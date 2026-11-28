@@ -68,7 +68,14 @@ export function buildHint(decision: Decision, facts: Pick<TaskFacts, "class">, d
   return `Route hint: for ${facts.class} work like this turn, prefer ${destination}.`;
 }
 
-/** Text of the latest user message that is the user's own (not a synthetic `Instructions from:` attachment). */
+/**
+ * A user-role text that is harness input, not the user's ask (#191): a child report (the host's `<subagent …>` on 2.0.x and the
+ * router's held placeholder; the host's `<background-result …>`, of any kind, on 2.3+) or the router's `<router-verdict …>`
+ * entry. On 2.3+ every dispatch reports back this way inside the same turn; read as the ask, it changed the turn's hint.
+ */
+const HARNESS_ENTRY = /^\s*<(?:subagent|background-result|router-verdict)[\s>]/;
+
+/** Text of the latest user message that is the user's own (not a synthetic `Instructions from:` attachment nor harness input). */
 export function latestUserText(messages: readonly unknown[] | undefined): string | null {
   if (messages === undefined) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -80,7 +87,7 @@ export function latestUserText(messages: readonly unknown[] | undefined): string
       .filter((part): part is { type: "text"; text: string } =>
         typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string")
       .map((part) => part.text)
-      .filter((text) => !/^Instructions from:/m.test(text));
+      .filter((text) => !/^Instructions from:/m.test(text) && !HARNESS_ENTRY.test(text));
     if (texts.length > 0) return texts.join("\n").slice(0, HINT_MAX_USER_CHARS);
   }
   return null;
