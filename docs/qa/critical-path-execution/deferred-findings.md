@@ -15,9 +15,9 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 29 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191),
-16 are obsolete or superseded, 73 are open (8 of them re-checked in the code or docs today, 2 re-probed on OpenCode 2.4.2
-on 2026-11-28, 63 not re-verified).
+118 findings. 30 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
+QA-4.2-31 by #189), 16 are obsolete or superseded, 72 are open (9 of them re-checked in the code or docs today, 2
+re-probed on OpenCode 2.4.2 on 2026-11-28, 61 not re-verified).
 
 Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
 `won't fix`), G-14 is fixed (S11 passed on 2.4.2 with the updated test; triage `none`), and rows 1.2-r3-a and 1.2-r3-b
@@ -25,22 +25,22 @@ record what 2.4.2 showed (still open, in #191). No other row was re-checked for 
 
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
-| Executor fail-closed | 34 | 19 | 13 | 2 |
+| Executor fail-closed | 34 | 18 | 14 | 2 |
 | Observation accuracy | 15 | 12 | 2 | 1 |
 | POSIX | 2 | 2 | 0 | 0 |
 | Test hygiene | 18 | 13 | 5 | 0 |
 | Docs | 24 | 9 | 6 | 9 |
 | Other | 25 | 18 | 3 | 4 |
-| **Total** | **118** | **73** | **29** | **16** |
+| **Total** | **118** | **72** | **30** | **16** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in seven open proposed issues, below) | 37 |
+| `file issue` (in seven open proposed issues, below) | 36 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
 | `won't fix` (reason in the row) | 45 |
-| none: already fixed | 29 |
+| none: already fixed | 30 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
@@ -49,7 +49,7 @@ Proposed issues (the `file issue (Nx)` tag in the table):
 |---|---|---|
 | N1 | Executor: slot release, lock release and purge fail open | 0 (filed as #187; its 5 findings are fixed) |
 | N2 | Executor: integration lineage, regression runs, breaker window and failing-file reporting | 0 (filed as #188; its 5 findings are fixed) |
-| N3 | Executor: restart and recovery edge cases | 10 |
+| N3 | Executor: restart and recovery edge cases | 9 (QA-4.2-31 is fixed by #189) |
 | N4 | Executor: start, adopt, hot reload and dispose lifecycle | 6 |
 | N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 2 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a and 1.2-r3-b stay open, not observable keyless) |
 | N6 | Plan executor on POSIX | 2 |
@@ -133,7 +133,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | QA-4.1-r3-a | phase-4.1.md:65 | The `router_plan` tool description is shorter than the result text. | docs | minor (round 3) | open, not verified | won't fix (mitigated: the result text always precedes approval) |
 | QA-4.1-r3-b | phase-4.1.md:66 | The auto-approve failure hint names `action=approve`. | docs | minor (round 3) | open, not verified | won't fix (correct for configured consent; `auto` is global-only) |
 | 4.1-realpath | phase-4.1.md:67 | `realpathOfExistingPrefix` mangles a bare `C:` tail, consistently on both sides. | other | not recorded (no effect) | open: function unchanged at `src/router/config.ts:1984`; behaviour not re-checked | won't fix (no effect: both sides are mangled alike) |
-| QA-4.2-31 | phase-4.2.md:435 | A held task whose slot record vanished while its leases are held elsewhere loses the hold and gets a misleading item; stuck until a restart. | executor fail-closed | minor (round 3) | open, not verified | file issue (N3) |
+| QA-4.2-31 | phase-4.2.md:435 | A held task whose slot record vanished while its leases are held elsewhere loses the hold and gets a misleading item; stuck until a restart. | executor fail-closed | minor (round 3) | fixed since #189: the slot is re-provisioned and kept, the task stays held on it and resumes once when its leases are back; a failed re-provisioning's item names its reason (`reprovisionSlot` in `src/executor/runtime.ts`) | none |
 | QA-4.2-32 | phase-4.2.md:437 | The trailer search uses `log --all` but re-provisions from the task branch tip. | executor fail-closed | minor (round 3) | fixed since #188: searched in the history of the task branch tip, which is then re-provisioned from; a commit only another ref reaches raises the blocking item naming it (`attemptCommitted` in `src/executor/runtime.ts`) | none |
 | QA-4.2-33 | phase-4.2.md:439 | The takeover gate in `start` uses `recoverable`; a same-repo plan with a stale lock is not attached until adopt or restart. | executor fail-closed | minor (round 3) | open, not verified (executor ownership was re-scoped per repository since, CHANGELOG [Unreleased]) | file issue (N3) |
 | QA-4.2-34 | phase-4.2.md:441 | The qa-unparsable park marker is not added to `p.fed`. | other | minor (round 3) | open, not verified | won't fix (one extra, harmless evaluation) |

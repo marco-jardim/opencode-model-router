@@ -1035,6 +1035,441 @@ describe("QA-4.2 round 3: held-slot R2, binding eviction, failed re-attach", () 
   });
 });
 
+/**
+ * #189 (QA-4.2-31): unlike the QA-4.2-26 tests above (the record vanishes and the foreign lease goes in the same step),
+ * the record vanishes while the foreign lease is still held: R2 re-provisions the slot, keeps it, and the task stays held.
+ */
+describe("#189 (QA-4.2-31): a held task whose slot record vanished keeps its hold on a re-provisioned slot", () => {
+  const RESTORE = "restore the task branch";
+  const SLOT_LOST = "could not be re-provisioned";
+  const T1_PARKED = { taskId: "T1", n: "1", work: "reverify", reason: "lease-held" };
+
+  async function heldReprovisions(h: Harness): Promise<number> {
+    return (await h.events()).filter((e) => e.type === "metric" && e.metric.name === "counter" && e.metric.key === "slot-reprovisioned-held").length;
+  }
+
+  /** T1 is held at a restart in `state` (a foreign lease, QA-4.2-16), then its slot record and marker vanish. */
+  async function heldThenVanished(h: Harness, state: "completed" | "verifying" | "verified"): Promise<{ reg: RegistryDouble; old: string }> {
+    if (state === "verified") {
+      await h.begin();
+      const run = await h.running("T1", 1, "ses-c1");
+      run.complete("Done.");
+      await untilEnqueued(h, "T1");
+    } else {
+      await completedThenCrash(h);
+      if (state === "verifying") {
+        // Row 21 landed (the commit's batch), the process died before the verdict.
+        const slot = need(h.task("T1").slot, "slot of T1");
+        await h.parts().writer.append([
+          { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+          tr("T1", "completed", "verifying", "committed"),
+        ]);
+      }
+    }
+    await h.crash();
+    const reg = foreignLease(h);
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    expect(h.state("T1")).toBe(state);
+    const old = need(h.task("T1").slot, "slot of T1");
+    h.slots.records.delete(old);
+    dropSlotMarker(h, old);
+    return { reg, old };
+  }
+
+  /** A tick: the hold's retry finds the vanished record and R2 re-provisions T1 under the hold. Returns the new slot. */
+  async function tickUntilHeld(h: Harness): Promise<string> {
+    h.runtime.onLeaseReleased();
+    await until(async () => (await heldReprovisions(h)) === 1, "the held re-provisioning counted", () => ({
+      state: h.state("T1"), slot: h.task("T1").slot, raised: h.parts().policy.raised.map((i) => i.text), logs: h.logs,
+    }));
+    await h.runtime.settled();
+    return need(h.task("T1").slot, "re-provisioned slot");
+  }
+
+  const enqueuedT1 = (h: Harness): number => h.parts().queue.enqueued.flat().filter((id) => id === "T1").length;
+
+  it("verifying: a new slot is journaled and kept, T1 stays held (no verify, no item); after the release it is verified once", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg, old } = await heldThenVanished(h, "verifying");
+    const raised = h.parts().policy.raised.length;
+    const fresh = await tickUntilHeld(h);
+    expect(fresh).not.toBe(old);
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.slots.released).not.toContain(fresh);
+    expect(h.parts().policy.raised.slice(raised)).toEqual([]);
+    expect(h.verifier.calls).toEqual([]);
+    // Still held across ticks: the re-registered re-verify is parked `lease-held` again (#194), nothing runs.
+    for (let i = 0; i < 2; i++) h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual([]);
+    expect(await parkedRows(h)).toEqual([T1_PARKED, T1_PARKED]);
+    expect(h.parts().leases.holder("src/T1.ts")?.taskId).toBe("T9");
+
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(enqueuedT1(h)).toBe(1);
+    expect(h.task("T1").slot).toBe(fresh);
+    // The leases were re-taken on the new tree.
+    expect(h.parts().leases.holder("src/T1.ts")?.taskId).toBe("T1");
+    expect(h.ledger().inbox.filter((i) => i.text.includes(RESTORE) || i.text.includes(SLOT_LOST))).toEqual([]);
+    expect(await heldReprovisions(h)).toBe(1);
+  });
+
+  it("completed: held on the re-provisioned slot; after the release commit-and-verify runs once and D11 finds the commit (no second commit)", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg, old } = await heldThenVanished(h, "completed");
+    const nonce = need(h.task("T1").attempts[0], "attempt 1").nonce;
+    // The commit landed before the crash: on the task branch (QA-4.2-20) and at the re-provisioned slot's HEAD (D11).
+    h.git.trailerCommit = HEAD_SHA;
+    h.git.dirty = () => false;
+    h.git.headBody = `T1: task (attempt 1)\n\n${attemptTrailer(PLAN_ID, "T1", 1, nonce)}\n`;
+    const mark = h.git.calls.length;
+    const raised = h.parts().policy.raised.length;
+    const fresh = await tickUntilHeld(h);
+    expect(fresh).not.toBe(old);
+    expect(h.state("T1")).toBe("completed");
+    expect(h.task("T1").attempts[0]?.context).not.toBe("slot lost before commit");
+    expect(h.verifier.calls).toEqual([]);
+    // The restart's hold item is still open: no second one, no slot-lost item.
+    expect(h.parts().policy.raised.slice(raised)).toEqual([]);
+    expect(h.ledger().inbox.filter((i) => i.text.includes(RESTORE) || i.text.includes(SLOT_LOST))).toEqual([]);
+
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(enqueuedT1(h)).toBe(1);
+    expect(h.git.calls.slice(mark).some((c) => c.args[0] === "commit")).toBe(false);
+    const ev = await h.events();
+    expect(ev.filter((e) => e.type === "task-transition" && e.taskId === "T1" && e.from === "completed" && e.to === "verifying")).toHaveLength(1);
+    expect(h.task("T1").slot).toBe(fresh);
+  });
+
+  it("verified: held on the re-provisioned slot (not enqueued, no item); after the release enqueued exactly once, never re-verified", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg, old } = await heldThenVanished(h, "verified");
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    const raised = h.parts().policy.raised.length;
+    const fresh = await tickUntilHeld(h);
+    expect(fresh).not.toBe(old);
+    expect(h.state("T1")).toBe("verified");
+    expect(enqueuedT1(h)).toBe(0);
+    expect(h.parts().policy.raised.slice(raised)).toEqual([]);
+    expect(h.ledger().inbox.filter((i) => i.text.includes(RESTORE) || i.text.includes(SLOT_LOST))).toEqual([]);
+
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await until(() => enqueuedT1(h) > 0, "T1 enqueued");
+    for (let i = 0; i < 2; i++) h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    expect(enqueuedT1(h)).toBe(1);
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(h.task("T1").slot).toBe(fresh);
+  });
+
+  it.each([
+    { reason: "cap" as const, message: "lease registry capacity reached (64/64)", said: "the lease registry is at capacity" },
+    { reason: "invalid" as const, message: "write path escapes the checkout", said: "the lease registry refused its leases as invalid" },
+  ])("lease $reason: the re-provisioning is undone and the item names the reason, never 'restore the task branch'", async ({ reason, message, said }) => {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const old = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot: old, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    dropSlotMarker(h, old);
+    const reg = h.deps.leaseRegistry;
+    if (!(reg instanceof RegistryDouble)) throw new Error("registry double expected");
+    const acquire = reg.acquireWrite.bind(reg);
+    // The old tree's rebuild succeeds; the new tree's leases are refused.
+    reg.acquireWrite = (holder, writes) => (holder.tree === slotPathOf(old) ? acquire(holder, writes) : { ok: false, reason, message });
+    const logMark = h.log.length;
+    await h.restart();
+    await until(() => h.parts().policy.raised.some((i) => i.text.includes(SLOT_LOST)), "the slot-lost item");
+    await h.runtime.settled();
+
+    const acquired = h.log.slice(logMark).filter((l) => l.startsWith("slots.acquire:"));
+    expect(acquired).toHaveLength(1);
+    expect(h.slots.released).toEqual([old, "slot-2"]);
+    expect(h.task("T1").slot).toBe(old);
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.logs.some((l) => l.startsWith(`warn: re-provisioning T1 from ${taskBranchName(PLAN_ID, "T1")}: lease ${reason}`) && l.includes(message))).toBe(true);
+    const items = h.parts().policy.raised.filter((i) => i.text.includes(SLOT_LOST));
+    expect(items).toHaveLength(1);
+    expect(items[0]?.text).toContain(`${said} (${message})`);
+    expect(items[0]?.text).not.toContain(RESTORE);
+    expect(h.verifier.calls).toEqual([]);
+    expect(await heldReprovisions(h)).toBe(0);
+  });
+
+  it("a crash after the held re-provisioning: on restart T1 is held again on the new slot, never acquired twice; verified once after the release", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg } = await heldThenVanished(h, "verifying");
+    const fresh = await tickUntilHeld(h);
+    const logMark = h.log.length;
+    const raised = h.ledger().inbox.length;
+    await h.restart();
+    await h.runtime.settled();
+    expect(h.log.slice(logMark).filter((l) => l.startsWith("slots.acquire:"))).toEqual([]);
+    expect(h.task("T1").slot).toBe(fresh);
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.verifier.calls).toEqual([]);
+    // Held again by the restart's lease rebuild (its item names the hold), not re-provisioned.
+    expect(h.ledger().inbox.slice(raised).map((i) => i.text).filter((t) => t.startsWith("could not re-take the leases of T1"))).toHaveLength(1);
+    expect(h.ledger().inbox.filter((i) => i.text.includes(SLOT_LOST))).toEqual([]);
+
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(h.task("T1").slot).toBe(fresh);
+    expect(await heldReprovisions(h)).toBe(1);
+  });
+
+  it("the leases are released while the held re-provisioning runs: verified exactly once", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg, old } = await heldThenVanished(h, "verifying");
+    const acquire = reg.acquireWrite.bind(reg);
+    let raced = false;
+    // The foreign holder lets go right after the new tree's acquisition was refused (before T1 is held again).
+    reg.acquireWrite = (holder, writes) => {
+      const r = acquire(holder, writes);
+      if (!raced && !r.ok && holder.tree !== slotPathOf(old)) {
+        raced = true;
+        reg.held.delete("src/T1.ts");
+        h.runtime.onLeaseReleased();
+      }
+      return r;
+    };
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    for (let i = 0; i < 2; i++) h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    expect(raced).toBe(true);
+    expect(await heldReprovisions(h)).toBe(1);
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(enqueuedT1(h)).toBe(1);
+    const ev = await h.events();
+    expect(ev.filter((e) => e.type === "attempt-verdict" && e.taskId === "T1")).toHaveLength(1);
+    expect(h.task("T1").slot).not.toBe(old);
+  });
+
+  it("an abort of a task held on its re-provisioned slot releases the new slot", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await heldThenVanished(h, "verifying");
+    const fresh = await tickUntilHeld(h);
+    expect(h.slots.released).not.toContain(fresh);
+    await h.runtime.abort(PLAN_ID, ORCH);
+    await until(() => h.slots.released.includes(fresh), "the re-provisioned slot released");
+    expect(h.ledger().status).toBe("aborted");
+    expect(h.state("T1")).toBe("cancelled");
+    expect(h.task("T1").slot).toBeNull();
+    expect(h.verifier.calls).toEqual([]);
+  });
+
+  /** T1 completed, committed (row 21 landed) and verifying when the process dies; returns its slot. */
+  async function verifyingAtCrash(h: Harness): Promise<string> {
+    await completedThenCrash(h);
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    return slot;
+  }
+
+  const HOLD_PREFIX = "could not re-take the leases of T1 ";
+  const holdItems = (h: Harness): string[] => h.parts().policy.raised.map((i) => i.text).filter((t) => t.startsWith(HOLD_PREFIX));
+  const slotLostItems = (h: Harness): string[] => h.parts().policy.raised.map((i) => i.text).filter((t) => t.includes(SLOT_LOST));
+
+  async function counted(h: Harness, key: string): Promise<number> {
+    return (await h.events()).filter((e) => e.type === "metric" && e.metric.name === "counter" && e.metric.key === key).length;
+  }
+
+  it.each(["verifying", "verified"] as const)(
+    "a NEW hold: %s at startup with its slot record already gone and the leases held elsewhere raises exactly one hold item, no slot-lost item",
+    async (state) => {
+      const h = await mk(planOf([task("T1")]));
+      if (state === "verified") {
+        await h.begin();
+        const run = await h.running("T1", 1, "ses-c1");
+        run.complete("Done.");
+        await untilEnqueued(h, "T1");
+      } else await verifyingAtCrash(h);
+      const old = need(h.task("T1").slot, "slot of T1");
+      await h.crash();
+      // No old tree at the restart: the lease rebuild has nothing to fail on, so it raises no hold item.
+      h.slots.records.delete(old);
+      dropSlotMarker(h, old);
+      const reg = foreignLease(h);
+      h.engine();
+      await h.runtime.start();
+      await until(async () => (await heldReprovisions(h)) === 1, "the held re-provisioning counted", () => ({ raised: h.parts().policy.raised.map((i) => i.text), logs: h.logs }));
+      await h.runtime.settled();
+      const fresh = need(h.task("T1").slot, "re-provisioned slot");
+      expect(fresh).not.toBe(old);
+      expect(h.state("T1")).toBe(state);
+      const holds = h.parts().policy.raised.filter((i) => i.text.startsWith(HOLD_PREFIX));
+      expect(holds).toHaveLength(1);
+      expect(holds[0]).toMatchObject({ kind: "failure", severity: "blocking", taskId: "T1", options: [] });
+      expect(holds[0]?.text).toBe(
+        `${HOLD_PREFIX}on its re-provisioned slot ${fresh}; held by omr:other-plan:T9. T1 is held (no adopt, commit, verify or enqueue) ` +
+          "until its leases are free: finish or abort the holder (or abort T1); it resumes on its own once the leases are released",
+      );
+      expect(slotLostItems(h)).toEqual([]);
+      expect(enqueuedT1(h)).toBe(0);
+      // Later ticks, still held, raise no second one.
+      for (let i = 0; i < 2; i++) h.runtime.onLeaseReleased();
+      await h.runtime.settled();
+      expect(holdItems(h)).toHaveLength(1);
+
+      reg.held.delete("src/T1.ts");
+      h.runtime.onLeaseReleased();
+      await untilEnqueued(h, "T1");
+      await h.runtime.settled();
+      expect(enqueuedT1(h)).toBe(1);
+      expect(h.verifier.calls).toEqual(["T1#1"]);
+      expect(h.task("T1").slot).toBe(fresh);
+    },
+  );
+
+  it("verified: the leases are released while the held re-provisioning journals its slot: enqueued after settled(), with no further lease release", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg, old } = await heldThenVanished(h, "verified");
+    const acquire = reg.acquireWrite.bind(reg);
+    let raced = false;
+    // The foreign holder lets go right after the new tree's acquisition was refused: its release tick finds no hold yet.
+    reg.acquireWrite = (holder, writes) => {
+      const r = acquire(holder, writes);
+      if (!raced && !r.ok && holder.tree !== slotPathOf(old)) {
+        raced = true;
+        reg.held.delete("src/T1.ts");
+        h.runtime.onLeaseReleased();
+      }
+      return r;
+    };
+    h.runtime.onLeaseReleased(); // the tick whose retry finds the vanished record
+    await until(async () => (await heldReprovisions(h)) === 1, "the held re-provisioning counted");
+    await h.runtime.settled();
+    expect(raced).toBe(true);
+    expect(enqueuedT1(h)).toBe(1);
+    expect(h.state("T1")).toBe("verified");
+    expect(h.task("T1").slot).not.toBe(old);
+    expect(h.parts().leases.holder("src/T1.ts")?.taskId).toBe("T1");
+  });
+
+  it("a task held at startup whose re-provisioning FAILS leaves the hold: a lease release never resumes it on its old slot, back in the pool", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await verifyingAtCrash(h);
+    await h.crash();
+    dropSlotMarker(h, old); // the record stays (leased to T1): the restart's lease rebuild fails on it and holds T1
+    const reg = foreignLease(h);
+    h.slots.acquire = async () => {
+      throw new Error("pool exhausted");
+    };
+    h.engine();
+    await h.runtime.start();
+    await until(() => slotLostItems(h).length > 0, "the slot-lost item", () => ({ raised: h.parts().policy.raised.map((i) => i.text), logs: h.logs }));
+    await h.runtime.settled();
+    expect(holdItems(h)).toHaveLength(1);
+    expect(h.slots.released).toEqual([old]);
+    expect(h.slots.records.get(old)?.state).toBe("ready");
+    expect(slotLostItems(h)).toHaveLength(1);
+    expect(slotLostItems(h)[0]).toContain("no slot could be acquired (pool exhausted)");
+    expect(slotLostItems(h)[0]).not.toContain(RESTORE);
+
+    reg.held.delete("src/T1.ts");
+    for (let i = 0; i < 2; i++) h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    // Not resumed on the released slot, its leases not rebuilt on that tree, no second R2 attempt.
+    expect(h.verifier.calls).toEqual([]);
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.task("T1").slot).toBe(old);
+    expect(h.parts().leases.holder("src/T1.ts")).toBeNull();
+    expect(slotLostItems(h)).toHaveLength(1);
+    expect(await counted(h, "lease-held-slot-lost")).toBe(0);
+  });
+
+  it.each([
+    { what: "released to the pool", rec: (r: SlotRecord): SlotRecord => ({ ...r, state: "ready", owner: null }) },
+    { what: "leased to another task", rec: (r: SlotRecord): SlotRecord => ({ ...r, owner: `omr:${PLAN_ID}:T9` }) },
+  ])("a held task whose slot record is $what counts as vanished: re-provisioned, never resumed on that slot", async ({ rec }) => {
+    const h = await mk(planOf([task("T1")]));
+    await verifyingAtCrash(h);
+    await h.crash();
+    const reg = foreignLease(h);
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    const old = need(h.task("T1").slot, "slot of T1");
+    h.slots.records.set(old, rec(need(h.slots.records.get(old), `record of ${old}`)));
+    dropSlotMarker(h, old);
+    const fresh = await tickUntilHeld(h);
+    expect(fresh).not.toBe(old);
+    expect(await counted(h, "lease-held-slot-lost")).toBe(1);
+    expect(h.slots.released).not.toContain(old); // not this task's: never released by it
+    expect(h.verifier.calls).toEqual([]);
+
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(h.task("T1").slot).toBe(fresh);
+  });
+
+  it("mid-run: a held task whose slot record vanished and whose re-provisioning fails gets an item saying so (not 'after a restart') and leaves the hold", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const { reg, old } = await heldThenVanished(h, "verifying");
+    h.slots.acquire = async () => {
+      throw new Error("pool exhausted");
+    };
+    h.runtime.onLeaseReleased();
+    await until(() => slotLostItems(h).length > 0, "the slot-lost item");
+    await h.runtime.settled();
+    const items = slotLostItems(h);
+    expect(items).toEqual([
+      `the slot of T1 (${old}) is no longer leased to it in the slot pool and it could not be re-provisioned from ` +
+        `${taskBranchName(PLAN_ID, "T1")}: no slot could be acquired (pool exhausted); fix the cause and restart to re-provision it, or abort the task`,
+    ]);
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual([]);
+    expect(h.state("T1")).toBe("verifying");
+  });
+
+  it("a stale slot that cannot be given back: the item names the release failure, not a save failure", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await verifyingAtCrash(h);
+    await h.crash();
+    dropSlotMarker(h, old);
+    const release = h.slots.release.bind(h.slots);
+    h.slots.release = async (s) => {
+      if (s === old) throw new Error("EBUSY: slot busy");
+      await release(s);
+    };
+    const logMark = h.log.length;
+    h.engine();
+    await h.runtime.start();
+    await until(() => slotLostItems(h).length > 0, "the slot-lost item");
+    await h.runtime.settled();
+    expect(slotLostItems(h)).toHaveLength(1);
+    expect(slotLostItems(h)[0]).toContain(": its old slot could not be given back to the pool first (the pool's release failed: EBUSY: slot busy);");
+    expect(slotLostItems(h)[0]).not.toContain("its own item names");
+    expect(h.log.slice(logMark).filter((l) => l.startsWith("slots.acquire:"))).toEqual([]);
+    expect(h.task("T1").slot).toBe(old);
+  });
+});
+
 /** A running T1 whose child (`ses-c1`) recovery adopted after a restart and re-bound through the binding port. */
 async function adoptedAndRebound(): Promise<Harness> {
   const h = await mk(planOf([task("T1")]));
@@ -3059,6 +3494,9 @@ describe("R2: a completed/verifying/verified task whose slot lost its marker", (
     expect(calls.some((c) => c.args[0] === "switch" || c.args[0] === "commit")).toBe(false);
     expect(h.task("T1").attempts[0]?.context).not.toBe("slot lost before commit");
     expect(openFailures(h)).toHaveLength(1);
+    // #189: git could not tell; nothing asks to restore a branch that may be fine.
+    expect(openFailures(h)[0]?.text).toContain(`from ${BRANCH}: git could not tell whether this attempt's commit exists; fix the cause and restart`);
+    expect(openFailures(h)[0]?.text).not.toContain("restore the task branch");
   });
 
   it("QA-4.2-32 (#188): completed, marker missing, not on the task branch and the search beyond it fails: nothing re-provisioned, one blocking item", async () => {
@@ -3082,6 +3520,89 @@ describe("R2: a completed/verifying/verified task whose slot lost its marker", (
     const items = openFailures(h);
     expect(items).toHaveLength(1);
     expect(items[0]?.text).not.toContain("reachable only from another ref");
+    expect(items[0]?.text).toContain("git could not tell whether this attempt's commit exists");
+    expect(items[0]?.text).not.toContain("restore the task branch");
+  });
+
+  /** T1 committed (row 21 landed) and verifying when the process dies, its slot's marker gone. */
+  async function verifyingMarkerMissing(h: Harness): Promise<string> {
+    await completedThenCrash(h);
+    const old = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([{ type: "task-slot", taskId: "T1", slot: old, branch: BRANCH }, tr("T1", "completed", "verifying", "committed")]);
+    dropMarker(h, old);
+    return old;
+  }
+
+  it("#189: verifying, marker missing, no task branch: nothing is re-provisioned and the item asks to restore the task branch", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await verifyingMarkerMissing(h);
+    noBranch(h);
+    const logMark = h.log.length;
+    await h.restart();
+    await until(() => openFailures(h).length > 0, "the blocking item");
+    await h.runtime.settled();
+    expect(h.log.slice(logMark).filter((l) => l.startsWith("slots.acquire:"))).toEqual([]);
+    expect(h.task("T1").slot).toBe(old);
+    expect(openFailures(h).map((i) => i.text)).toEqual([
+      `the slot of T1 (${old}) no longer carries its marker after a restart and it could not be re-provisioned from ${BRANCH}: ` +
+        "the task branch does not exist; restore the task branch or abort the task",
+    ]);
+  });
+
+  it("#189: verifying, marker missing, the task branch unreadable (exit 128): the item and the log name the exit and stderr", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await verifyingMarkerMissing(h);
+    gitFails(h, (args) => args[0] === "rev-parse" && args.includes(verifyRef), 128, "fatal: not a git repository\n");
+    const logMark = h.log.length;
+    await h.restart();
+    await until(() => openFailures(h).length > 0, "the blocking item");
+    await h.runtime.settled();
+    expect(h.log.slice(logMark).filter((l) => l.startsWith("slots.acquire:"))).toEqual([]);
+    expect(h.task("T1").slot).toBe(old);
+    expect(openFailures(h).map((i) => i.text)).toEqual([
+      `the slot of T1 (${old}) no longer carries its marker after a restart and it could not be re-provisioned from ${BRANCH}: ` +
+        "the task branch could not be read (exit 128: fatal: not a git repository); fix the cause and restart to re-provision it, or abort the task",
+    ]);
+    expect(h.logs).toContain(`warn: task branch of T1 unreadable ${JSON.stringify("exit 128: fatal: not a git repository")}`);
+  });
+
+  it.each([
+    {
+      step: "reset failed",
+      said: "resetting the new slot to the branch tip failed (reset boom)",
+      arm: (h: Harness): void => {
+        h.slots.reset = async () => {
+          throw new Error("reset boom");
+        };
+      },
+    },
+    {
+      step: "checkout failed",
+      said: "checking out the branch tip in the new slot failed (spawn EPERM)",
+      arm: (h: Harness): void => {
+        const run = h.git.run.bind(h.git);
+        h.git.run = async (args, o) => {
+          if (args[0] === "switch") throw new Error("spawn EPERM");
+          return run(args, o);
+        };
+      },
+    },
+  ])("#189: verifying, marker missing, a step of the re-provisioning throws ($step): undone, the item names that step", async ({ step, said, arm }) => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await verifyingMarkerMissing(h);
+    arm(h);
+    await h.restart();
+    await until(() => openFailures(h).length > 0, "the blocking item");
+    await h.runtime.settled();
+    // The new slot (slot-2) was acquired, then given back by the undo.
+    expect(h.slots.released).toEqual([old, "slot-2"]);
+    expect(h.task("T1").slot).toBe(old);
+    expect(h.logs.some((l) => l.startsWith(`warn: re-provisioning T1 from ${BRANCH}: ${step}`))).toBe(true);
+    expect(openFailures(h).map((i) => i.text)).toEqual([
+      `the slot of T1 (${old}) no longer carries its marker after a restart and it could not be re-provisioned from ${BRANCH}: ` +
+        `${said}; fix the cause and restart to re-provision it, or abort the task`,
+    ]);
+    expect(h.verifier.calls).toEqual([]);
   });
 });
 

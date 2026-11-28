@@ -699,7 +699,8 @@ interface RecoveredWork {
   readonly n: number;
   readonly nonce: string;
   readonly state: TaskState;
-  readonly work: { kind: "reverify"; slotValid: boolean | null } | { kind: "end"; end: ChildEnd };
+  /** `vanished` (#189): the slot was lost mid-run (`slotVanished`), not found invalid at a restart. */
+  readonly work: { kind: "reverify"; slotValid: boolean | null; vanished?: boolean } | { kind: "end"; end: ChildEnd };
   started: boolean;
   /** #194: why this work was last counted as parked (`recovered-work-parked`); null until parked, reset on admission. */
   parked: string | null;
@@ -895,6 +896,91 @@ const SLOT_LOST_BEFORE_COMMIT = "slot lost before commit";
  * unknown (git cannot tell, or `elsewhere`: a commit only another ref reaches).
  */
 type AttemptCommit = { kind: "on-branch"; tip: string } | { kind: "none" } | { kind: "unknown"; elsewhere: string | null };
+
+/** #189 (QA-4.2-31): why R2 could not re-provision a slot; the blocking item names it. */
+type ReprovisionFailure =
+  | "no branch"
+  | "branch unreadable"
+  | "release failed"
+  | "slot unavailable"
+  | "save failed"
+  | "reset failed"
+  | "checkout failed"
+  | "lease cap"
+  | "lease invalid"
+  | "lease error"
+  | "journal failed"
+  | "task moved";
+
+/**
+ * #189 (QA-4.2-31): the outcome of R2's re-provisioning. `held`: the new slot is journaled and kept, but its leases are
+ * held elsewhere, so the task is held (`leaseHeld`) on it until they are back.
+ */
+type Reprovision =
+  | { kind: "ok" }
+  | { kind: "held"; holders: LeaseHolderInfo[] }
+  | { kind: "failed"; reason: ReprovisionFailure; detail: string };
+
+/** QA-4.2-26: how every lease-hold item of `taskId` starts (#189 dedupes on it). */
+function leaseHoldPrefix(taskId: TaskId): string {
+  return `could not re-take the leases of ${taskId} `;
+}
+
+/**
+ * QA-4.2-26: the item of a task held because another holder has its leases: it says the task is held and what ends the
+ * hold. `where`: "after restart" (the lease rebuild) or the re-provisioned slot (#189, QA-4.2-31).
+ */
+function leaseHoldText(taskId: TaskId, holders: readonly LeaseHolderInfo[], where: string): string {
+  return (
+    `${leaseHoldPrefix(taskId)}${where}; held by ${holders.map((h) => h.holderID).join(", ")}. ` +
+    `${taskId} is held (no adopt, commit, verify or enqueue) until its leases are free: finish or abort the holder ` +
+    `(or abort ${taskId}); it resumes on its own once the leases are released`
+  );
+}
+
+/** Why R2 raises the slot-lost item: the trailer search's `unknown` (QA-4.2-32) or a failed re-provisioning. */
+type SlotLostWhy = { elsewhere: string | null } | { reason: ReprovisionFailure; detail: string };
+
+/**
+ * #189 (QA-4.2-31): the end of the slot-lost item, after "could not be re-provisioned from <branch>". Only a task branch
+ * that does not exist (or does not reach this attempt's commit) asks for the branch to be restored; every other failure
+ * is named, with its detail.
+ */
+function slotLostCause(why: SlotLostWhy): string {
+  const retry = "fix the cause and restart to re-provision it, or abort the task";
+  if ("elsewhere" in why) {
+    if (why.elsewhere === null) return `: git could not tell whether this attempt's commit exists; ${retry}`;
+    return `; this attempt's commit ${why.elsewhere} is reachable only from another ref, not from the task branch; restore the task branch or abort the task`;
+  }
+  const said = why.detail.replace(/\s+/g, " ").trim().slice(0, 300);
+  const detail = said === "" ? "" : ` (${said})`;
+  switch (why.reason) {
+    case "no branch":
+      return ": the task branch does not exist; restore the task branch or abort the task";
+    case "branch unreadable":
+      return `: the task branch could not be read${detail}; ${retry}`;
+    case "release failed":
+      return `: its old slot could not be given back to the pool first${detail}; ${retry}`;
+    case "slot unavailable":
+      return `: no slot could be acquired${detail}; ${retry}`;
+    case "save failed":
+      return `: the work in the new slot could not be saved before its reset (its own item names that slot); ${retry}`;
+    case "reset failed":
+      return `: resetting the new slot to the branch tip failed${detail}; ${retry}`;
+    case "checkout failed":
+      return `: checking out the branch tip in the new slot failed${detail}; ${retry}`;
+    case "lease cap":
+      return `: the lease registry is at capacity${detail}; ${retry}`;
+    case "lease invalid":
+      return `: the lease registry refused its leases as invalid${detail}; ${retry}`;
+    case "lease error":
+      return `: taking its leases on the new slot failed${detail}; ${retry}`;
+    case "journal failed":
+      return `: journaling the new slot failed${detail}; ${retry}`;
+    case "task moved":
+      return ": the task moved on while it was re-provisioned; check its state, or abort the task";
+  }
+}
 
 /**
  * Wake reason of the refused plan's one wake (QA-3.1-19). `WakeReason` (types.ts, owned elsewhere) has no `plan-refused`
@@ -1247,17 +1333,19 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         continue;
       }
       // QA-4.2-26: the pool's record itself, never the cached lease (`slotLeaseOf` caches it on the first retry, which
-      // would hide a record that vanished since). A lookup error is retried next tick.
+      // would hide a record that vanished since). A lookup error is retried next tick. #189: a record no longer leased to
+      // this task (back in the pool, or another task's) counts as vanished: its leases are never rebuilt on that tree.
       let tree: string | null;
       try {
-        tree = (await slotsFor(p.planId).get(t.slot))?.path ?? null;
+        const rec = await slotsFor(p.planId).get(t.slot);
+        tree = rec !== null && rec.owner === leaseHolderID(p.planId, id) && rec.state === "leased" ? rec.path : null;
       } catch (e) {
         d.log("warn", `slot lookup of held ${id} failed; retried next tick`, errorText(e));
         continue;
       }
       if (tree === null) {
-        // A vanished slot record never comes back, so no retry could succeed: the task leaves the hold at once and goes
-        // through R2 (re-provisioning from its branch).
+        // A vanished slot record never comes back (nor does a slot that is not ours), so no retry could succeed: the task
+        // leaves the hold at once and goes through R2 (re-provisioning from its branch).
         p.leaseHeld.delete(id);
         counter(p, "lease-held-slot-lost", { taskId: id });
         slotVanished(p, id);
@@ -1283,15 +1371,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   }
 
   /**
-   * QA-4.2-26: R2 for a held task whose slot record vanished: `completed`/`verifying` re-verify with an invalid slot
-   * (QA-4.2-13/-20 included), `verified` is re-provisioned from its branch and re-enqueued; a `running` task needs
-   * nothing here (its end is processed as usual and a commit without a slot fails, counted).
+   * QA-4.2-26: R2 for a held task whose slot record vanished (#189: or is no longer leased to it): `completed`/
+   * `verifying` re-verify with an invalid slot (QA-4.2-13/-20 included), `verified` is re-provisioned from its branch and
+   * re-enqueued; a `running` task needs nothing here (its end is processed as usual and a commit without a slot fails,
+   * counted). #189 (QA-4.2-31): leases still held elsewhere keep the task held on its re-provisioned slot;
+   * `resumeHeldTask` resumes it once they are back.
    */
   function slotVanished(p: PlanRt, taskId: TaskId): void {
     p.slotLeases.delete(taskId);
     const waiting = p.recoveredWork.get(taskId);
     if (waiting?.work.kind === "reverify" && !waiting.started) {
       waiting.work.slotValid = false;
+      waiting.work.vanished = true;
       schedule(p);
       return;
     }
@@ -1299,8 +1390,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       withTask(p, taskId, async () => {
         const t = own(p.writer.ledger, taskId);
         if (t === null || p.disposed) return;
-        if (t.state === "completed" || t.state === "verifying") await reverify(p, taskId, false);
-        else if (t.state === "verified" && (await reprovisionOrRaise(p, t)) && !p.latch) p.collab.queue.enqueue([taskId]);
+        if (t.state === "completed" || t.state === "verifying") await reverify(p, taskId, false, true);
+        else if (t.state === "verified" && (await reprovisionOrRaise(p, t, true)) && !p.latch) p.collab.queue.enqueue([taskId]);
       }),
     );
   }
@@ -1378,7 +1469,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
 
   /**
    * R2 must still try to recover an invalid slot even when the old tree's lease rebuild failed. Re-provisioning
-   * performs its own lease acquisition/undo; only commit/check/verify remains held until leases are back: a
+   * performs its own lease acquisition: leases still held elsewhere keep the new slot and hold the task on it (#189,
+   * QA-4.2-31), any other failure undoes it. Only commit/check/verify remains held until leases are back: a
    * re-verify of a valid slot and a completed child's end (commit then verify). An end that needs no verification
    * (a failed, lost, capacity-stopped or interrupted child) is recorded at once and releases its token.
    */
@@ -1426,7 +1518,16 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           // Context/leases may have changed while this task waited for its mutex. Never spend a grader rerun on admission.
           parked = held() ? "lease-held" : closed();
           if (parked !== null) return;
-          if (w.work.kind === "reverify") await reverify(p, w.taskId, w.work.slotValid);
+          if (w.work.kind === "reverify") {
+            // #189 (QA-4.2-31): re-provisioned, but held on the new slot: the work waits again as a re-verify of a valid
+            // slot (parked `lease-held`, as `parkWithoutContext` re-parks). Re-registered here, not in `finally`: leases
+            // released meanwhile resume it (`resumeHeldTask` finds it), and `finally` leaves the new entry alone.
+            if ((await reverify(p, w.taskId, w.work.slotValid, w.work.vanished === true)) === "held" && p.recoveredWork.get(w.taskId) === w) {
+              p.recoveredWork.delete(w.taskId);
+              const cur = own(p.writer.ledger, w.taskId);
+              if (cur !== null) registerRecoveredWork(p, cur, { kind: "reverify", slotValid: true });
+            }
+          }
           // N3 / minor-1: an end whose task moved on (e.g. row 34 closed the attempt) still needs its bookkeeping:
           // `processEndNow` ignores a closed attempt and still releases its token and binding and forgets its session.
           else await processEndNow(p, w.taskId, w.n, w.work.end);
@@ -4794,7 +4895,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     const task = own(p.writer.ledger, taskId);
     if (task === null || task.state !== "ready") return;
     const slotName = task.slot;
-    if (slotName !== null && !(await releaseGoneSlot(p, taskId, slotName))) return;
+    if (slotName !== null && (await releaseGoneSlot(p, taskId, slotName)) !== null) return;
     const applied = await appendIf(p, (cur) => {
       const c = own(cur, taskId);
       return c === null || c.state !== "ready" || c.slot === null ? [] : [ts(taskId, null, null)];
@@ -4807,8 +4908,9 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   /**
    * R2: a foreign slot is untouched. An owned slot with a missing/invalid marker can still hold work: save it before
    * returning it to the pool, or retain its lease and durable hold. Metadata-less directories are quarantined, not lost.
+   * Null when the slot went back to the pool (or was not ours); else why it could not (#189: R2's item names it).
    */
-  async function releaseGoneSlot(p: PlanRt, taskId: TaskId, slotName: string): Promise<boolean> {
+  async function releaseGoneSlot(p: PlanRt, taskId: TaskId, slotName: string): Promise<string | null> {
     let held = false;
     try {
       const rec = await slotsFor(p.planId).get(slotName);
@@ -4816,13 +4918,13 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     } catch (e) {
       d.log("warn", `slot lookup of the bad slot ${slotName} failed`, errorText(e));
       await wipHold(p, taskId, slotName, "its recovery release");
-      return false;
+      return `its pool record could not be read: ${errorText(e)}; its own item names the slot`;
     }
-    if (!held) return true;
+    if (!held) return null;
     const saved = await snapshotTaskSlot(p, taskId, slotName, "recovery-release");
     if (saved === "failed") {
       await wipHold(p, taskId, slotName, "its recovery release");
-      return false;
+      return "its work could not be saved; its own item names the slot";
     }
     if (p.slotLeases.get(taskId)?.slot === slotName) p.slotLeases.delete(taskId);
     wipFailRaised.delete(`${p.planId}/${slotName}`);
@@ -4831,51 +4933,76 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       counter(p, "bad-slot-released", { taskId, slot: slotName });
     } catch (e) {
       d.log("warn", `releasing the bad slot ${slotName} of ${taskId} failed`, errorText(e));
-      return false;
+      return `the pool's release failed: ${errorText(e)}`;
     }
-    return true;
+    return null;
   }
 
   /**
    * R2: a `completed`/`verifying`/`verified` task whose slot marker is missing or foreign gets a slot again from its task
    * branch `omr/<planId>/t/<taskId>`: the stale slot goes back to the pool (only if the pool still records it as ours), a
    * slot is acquired, reset to the branch tip and checked out (detached) at it, the task's leases move to the new tree
-   * (released and re-taken, as `rebuild` does) and the slot is journaled (state re-checked, D2). False when the branch
-   * does not exist (nothing touched) or a later step fails (the new slot is returned); the caller raises the blocking item.
+   * (released and re-taken, as `rebuild` does) and the slot is journaled (state re-checked, D2). `failed` (with its
+   * reason) when the branch does not exist (nothing touched) or a later step fails (the new slot is returned); the caller
+   * raises the blocking item. #189 (QA-4.2-31): `held` when the leases are held elsewhere: the new slot is journaled and
+   * kept (its cached lease too) and the task is held on it (`leaseHeld`, one hold item while none is open);
+   * `retryHeldLeases` re-takes its leases on the new tree and resumes it once they are free. A failed journal write still
+   * returns the new slot (`failed`). A failure after the stale slot was given up also ends a hold: the ledger's slot is
+   * not this task's any more, so no lease rebuild may resume the task on it.
    */
-  async function reprovisionSlot(p: PlanRt, taskId: TaskId, knownTip?: string): Promise<boolean> {
+  async function reprovisionSlot(p: PlanRt, taskId: TaskId, knownTip?: string): Promise<Reprovision> {
     const t0 = own(p.writer.ledger, taskId);
-    if (t0 === null || (t0.state !== "completed" && t0.state !== "verifying" && t0.state !== "verified")) return false;
+    if (t0 === null || (t0.state !== "completed" && t0.state !== "verifying" && t0.state !== "verified")) {
+      return { kind: "failed", reason: "task moved", detail: t0 === null ? "the task is gone" : `it is ${t0.state}` };
+    }
     const from = t0.state;
     const branch = taskBranchName(p.planId, taskId);
     const o = { cwd: p.writer.ledger.repo.toplevel, timeoutMs: GIT_TIMEOUT_MS };
     // QA-4.2-32 (#188): the tip whose history the trailer search read, when there was one.
     let tip = knownTip ?? "";
     if (tip === "") {
+      // Why the branch could not be read; "" when it does not exist (`--verify --quiet`: exit 1, no output).
+      let unreadable = "";
       try {
         const r = await d.git.run(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], o);
         tip = r.code === 0 ? r.stdout.trim() : "";
+        if (tip === "" && !(r.code === 1 && r.stdout.trim() === "")) {
+          const stderr = r.stderr.trim();
+          unreadable = `exit ${r.code}: ${stderr === "" ? "no commit id" : stderr.slice(0, 2000)}`;
+        }
       } catch (e) {
-        d.log("warn", `task branch of ${taskId} unreadable`, errorText(e));
+        unreadable = errorText(e);
       }
+      if (unreadable !== "") d.log("warn", `task branch of ${taskId} unreadable`, unreadable);
+      if (tip === "") return { kind: "failed", reason: unreadable === "" ? "no branch" : "branch unreadable", detail: unreadable };
     }
-    if (tip === "") return false;
     const stale = t0.slot;
-    // Missing marker evidence is not permission to discard an owned tree. A failed save stops re-provisioning.
-    if (stale !== null && !(await releaseGoneSlot(p, taskId, stale))) return false;
+    // Missing marker evidence is not permission to discard an owned tree. A failed save (or release) stops here.
+    const kept = stale === null ? null : await releaseGoneSlot(p, taskId, stale);
+    if (kept !== null) return { kind: "failed", reason: "release failed", detail: kept };
+    // #189: from here the ledger's slot is not this task's (back in the pool, or another task's). A failure must not
+    // leave the task held on it: a lease release would rebuild its leases on that tree and resume it there.
+    const failed = (reason: ReprovisionFailure, detail: string): Reprovision => {
+      p.leaseHeld.delete(taskId);
+      return { kind: "failed", reason, detail };
+    };
     p.slotLeases.delete(taskId);
     let slot: SlotLease | null = null;
-    const undo = async (why: string, e?: unknown): Promise<false> => {
-      d.log("warn", `re-provisioning ${taskId} from ${branch}: ${why}`, e === undefined ? "" : errorText(e));
+    const undo = async (reason: ReprovisionFailure, cause: unknown): Promise<Reprovision> => {
+      const detail = errorText(cause);
+      d.log("warn", `re-provisioning ${taskId} from ${branch}: ${reason}`, detail);
       const s = slot;
-      if (s !== null && !(await releaseSlotSaved(p, taskId, s.slot, "reprovision-undo"))) return false;
+      if (s !== null && !(await releaseSlotSaved(p, taskId, s.slot, "reprovision-undo"))) return failed(reason, detail);
       p.slotLeases.delete(taskId);
-      return false;
+      return failed(reason, detail);
     };
+    // The step a throw below comes from (the item names it).
+    let step: ReprovisionFailure = "slot unavailable";
     try {
       const { verifiedResetBase, ...acquired } = await slotsFor(p.planId).acquire(p.planId, leaseHolderID(p.planId, taskId), tip);
       slot = acquired;
       p.slotLeases.set(taskId, slot);
+      step = "reset failed";
       if (verifiedResetBase === undefined) {
         const saved = await saveBeforeLaunchReset(p, t0, slot, slot.commit);
         if (saved === "failed") {
@@ -4883,26 +5010,30 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           // still names the stale slot, and a cache naming this one would hand it to the verifier or a release.
           await wipHold(p, taskId, slot.slot, "its re-provisioning reset");
           if (p.slotLeases.get(taskId)?.slot === slot.slot) p.slotLeases.delete(taskId);
-          return false;
+          return failed("save failed", "");
         }
       }
       if (verifiedResetBase !== tip) await slotsFor(p.planId).reset(slot.slot, tip);
       // QA-PDF21-12: the cached lease follows the reset (a re-acquired slot's lease names its pre-reset commit).
       slot = leaseAt(slot, tip);
       p.slotLeases.set(taskId, slot);
+      step = "checkout failed";
       // Detached at the tip: the branch may still be checked out in the stale worktree, and the ref itself stays put.
       const r = await d.git.run(["switch", "--detach", tip], { cwd: slot.path, timeoutMs: GIT_TIMEOUT_MS });
       if (r.code !== 0) return await undo("checkout failed", r.stderr.slice(0, 2000));
     } catch (e) {
-      return await undo("slot unavailable", e);
+      return await undo(step, e);
     }
     const lease = slot;
     releaseLeases(p, taskId);
+    // #189 (QA-4.2-31): the holders when another task holds the leases (the new slot is kept, the task held on it).
+    let holders: LeaseHolderInfo[] | null = null;
     try {
       const got = p.leases.acquireTask({ taskId, tree: lease.path, writes: t0.footprint.writes });
-      if (!got.ok) return await undo("leases held elsewhere");
+      if (!got.ok && got.reason !== "held") return await undo(got.reason === "cap" ? "lease cap" : "lease invalid", got.message);
+      if (!got.ok) holders = got.holders;
       // QA-4.2-16: the leases are back on the new tree; a hold from the failed rebuild ends here.
-      p.leaseHeld.delete(taskId);
+      else p.leaseHeld.delete(taskId);
     } catch (e) {
       return await undo("lease error", e);
     }
@@ -4916,19 +5047,33 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       return await undo("journal failed", e);
     }
     const now = own(p.writer.ledger, taskId);
-    if (now === null || now.slot !== lease.slot) return await undo("the task moved");
+    if (now === null || now.slot !== lease.slot) {
+      return await undo("task moved", now === null ? "the task is gone" : `it is ${now.state} on ${now.slot ?? "no slot"}`);
+    }
+    if (holders !== null) {
+      // Held only once the ledger names the new slot: a retry before that would look up the stale (vanished) record.
+      p.leaseHeld.add(taskId);
+      counter(p, "slot-reprovisioned-held", { taskId, slot: lease.slot });
+      // A lease release during the journal write found no hold to retry: this tick retries it.
+      schedule(p);
+      // Only while still held: a hold that already ended leaves no stale blocking item.
+      if (p.leaseHeld.has(taskId)) await raiseLeaseHold(p, taskId, holders, `on its re-provisioned slot ${lease.slot}`);
+      return { kind: "held", holders };
+    }
     counter(p, "slot-reprovisioned", { taskId });
-    return true;
+    return { kind: "ok" };
   }
 
   /**
    * R2 for `completed`/`verifying`/`verified`: re-provision from the task branch; when that is impossible (no branch, a
    * failed step) the slot is not this task's any more and its work cannot be trusted: one blocking item, a human decides.
+   * #189 (QA-4.2-31): a task held on its new slot gets the hold item instead; `resumeHeldTask` resumes it once its leases
+   * are back. `vanished`: the slot was lost mid-run (`slotVanished`), not found invalid at a restart.
    */
-  async function reprovisionOrRaise(p: PlanRt, t: TaskNode): Promise<boolean> {
-    if (await reprovisionSlot(p, t.id)) return true;
-    await raiseSlotLost(p, t);
-    return false;
+  async function reprovisionOrRaise(p: PlanRt, t: TaskNode, vanished = false): Promise<boolean> {
+    const r = await reprovisionSlot(p, t.id);
+    if (r.kind === "failed") await raiseSlotLost(p, t, r, vanished);
+    return r.kind === "ok";
   }
 
   /**
@@ -4991,15 +5136,17 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
 
   /**
    * R2: the blocking item of a task whose slot cannot be re-provisioned and whose work may exist (a human decides).
-   * QA-4.2-32 (#188): `elsewhere` names this attempt's commit when only another ref reaches it.
+   * QA-4.2-32 (#188): `elsewhere` names this attempt's commit when only another ref reaches it (null: git could not tell
+   * whether it exists). #189 (QA-4.2-31): a failed re-provisioning names its reason (`slotLostCause`); `vanished`: the
+   * slot was lost mid-run (`slotVanished`: its pool record is gone or no longer this task's), not found invalid at a restart.
    */
-  async function raiseSlotLost(p: PlanRt, t: TaskNode, elsewhere: string | null = null): Promise<void> {
-    const found = elsewhere === null ? "" : `; this attempt's commit ${elsewhere} is reachable only from another ref, not from the task branch`;
+  async function raiseSlotLost(p: PlanRt, t: TaskNode, why: SlotLostWhy, vanished = false): Promise<void> {
+    const lost = vanished ? "is no longer leased to it in the slot pool" : "no longer carries its marker after a restart";
     await raiseSafe(p, {
       kind: "failure",
       severity: "blocking",
       taskId: t.id,
-      text: `the slot of ${t.id} (${t.slot ?? "none"}) no longer carries its marker after a restart and it could not be re-provisioned from ${taskBranchName(p.planId, t.id)}${found}; restore the task branch or abort the task`,
+      text: `the slot of ${t.id} (${t.slot ?? "none"}) ${lost} and it could not be re-provisioned from ${taskBranchName(p.planId, t.id)}${slotLostCause(why)}`,
       options: [],
     });
   }
@@ -5030,11 +5177,16 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
   }
 
-  /** `completed` -> commit-and-verify (D11 finds a commit made before the crash); `verifying` -> the verifier again. */
-  async function reverify(p: PlanRt, taskId: TaskId, slotValid: boolean | null): Promise<void> {
+  /**
+   * `completed` -> commit-and-verify (D11 finds a commit made before the crash); `verifying` -> the verifier again.
+   * #189 (QA-4.2-31): `held` when the task was re-provisioned but its leases are held elsewhere: it waits on its new
+   * slot (`leaseHeld`) and nothing else ran; `done` otherwise. `vanished`: an invalid slot was lost mid-run
+   * (`slotVanished`), which the slot-lost item says.
+   */
+  async function reverify(p: PlanRt, taskId: TaskId, slotValid: boolean | null, vanished = false): Promise<"held" | "done"> {
     const t0 = own(p.writer.ledger, taskId);
     const a = t0 === null ? undefined : t0.attempts[t0.attempts.length - 1];
-    if (t0 === null || a === undefined || t0.slot === null) return;
+    if (t0 === null || a === undefined || t0.slot === null) return "done";
     const n = a.n;
     if (slotValid === false) {
       // QA-4.2-20: the branch tip may hold an EARLIER attempt's commit, so a `completed` task is re-provisioned only once
@@ -5045,35 +5197,40 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         const committed = await attemptCommitted(p, taskId, a);
         if (committed.kind === "none") {
           await slotLostBeforeCommit(p, taskId, n);
-          return;
+          return "done";
         }
         if (committed.kind === "unknown") {
-          await raiseSlotLost(p, t0, committed.elsewhere);
-          return;
+          await raiseSlotLost(p, t0, { elsewhere: committed.elsewhere }, vanished);
+          return "done";
         }
         tip = committed.tip; // QA-4.2-32 (#188): re-provisioned from the very tip whose history carries the commit
       }
-      if (!(await reprovisionSlot(p, taskId, tip))) {
-        await raiseSlotLost(p, t0);
-        return;
+      const r = await reprovisionSlot(p, taskId, tip);
+      // #189 (QA-4.2-31): held on its new slot (its hold item raised): the caller re-parks it (or `resumeHeldTask` resumes
+      // it).
+      if (r.kind === "held") return "held";
+      if (r.kind === "failed") {
+        await raiseSlotLost(p, t0, r, vanished);
+        return "done";
       }
     }
     // Re-read: a re-provisioned task has a new slot.
     const t = own(p.writer.ledger, taskId);
-    if (t === null || t.slot === null) return;
+    if (t === null || t.slot === null) return "done";
     if (t.state === "completed") {
       await commitAndVerify(p, taskId, n);
-      return;
+      return "done";
     }
-    if (t.state !== "verifying") return;
+    if (t.state !== "verifying") return "done";
     let lease: SlotLease;
     try {
       lease = await slotLeaseOf(p, t);
     } catch (e) {
       d.log("warn", `reverify of ${taskId}: slot unavailable`, errorText(e));
-      return;
+      return "done";
     }
     await verifyAttempt(p, taskId, n, lease);
+    return "done";
   }
 
   /** Step 7: `qa-running` with no QA task in flight -> the latest done QA task's report; `awaiting-qa` -> onAwaitingQa. */
@@ -5317,16 +5474,23 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           severity: "blocking",
           taskId: f.taskId,
           // QA-4.2-26: the item says the task is held and what ends the hold.
-          text:
-            `could not re-take the leases of ${f.taskId} after restart; held by ${f.holders.map((h) => h.holderID).join(", ")}. ` +
-            `${f.taskId} is held (no adopt, commit, verify or enqueue) until its leases are free: finish or abort the holder ` +
-            `(or abort ${f.taskId}); it resumes on its own once the leases are released`,
+          text: leaseHoldText(f.taskId, f.holders, "after restart"),
           options: [],
         });
       } catch (e) {
         d.log("warn", "lease rebuild inbox failed", errorText(e));
       }
     }
+  }
+
+  /**
+   * #189 (QA-4.2-31): the hold item of a task R2 re-provisioned onto a slot whose leases another holder has, unless an
+   * item announcing its hold is still open (the restart's lease rebuild raises one when the old tree still existed).
+   */
+  async function raiseLeaseHold(p: PlanRt, taskId: TaskId, holders: readonly LeaseHolderInfo[], where: string): Promise<void> {
+    const prefix = leaseHoldPrefix(taskId);
+    if (p.writer.ledger.inbox.some((x) => x.answer === null && x.taskId === taskId && x.text.startsWith(prefix))) return;
+    await raiseSafe(p, { kind: "failure", severity: "blocking", taskId, text: leaseHoldText(taskId, holders, where), options: [] });
   }
 
   /** R1a: a rejected interrupt that still means "nothing runs any more" (not found / not busy) is a success. */
