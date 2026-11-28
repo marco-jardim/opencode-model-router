@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { runArgv } from "../../src/verify/exec";
 import type { GitOps, StatusEntry } from "../../src/executor/git";
@@ -118,6 +118,7 @@ function errno(code: string, p: string): NodeJS.ErrnoException {
 function key(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
+const windowsKey = key;
 
 interface MemFs extends FileSystem {
   nodes: Map<string, Node>;
@@ -133,7 +134,12 @@ interface MemFs extends FileSystem {
   text(path: string): string | null;
 }
 
-function memFs(): MemFs {
+/**
+ * `posix` (#192): a POSIX file system, case-sensitive with forward slashes (keys keep the path's case; realpath answers
+ * with forward slashes). Default: Windows semantics (case-insensitive keys, backslash realpath).
+ */
+function memFs(o: { posix?: boolean } = {}): MemFs {
+  const key = (p: string): string => (o.posix === true ? p.replace(/\/+$/, "") : windowsKey(p));
   const nodes = new Map<string, Node>();
   const targets = new Map<string, string>();
   const removed: MemFs["removed"] = [];
@@ -205,14 +211,15 @@ function memFs(): MemFs {
       return { kind: "file", size: n.text.length, mtimeMs: 0 };
     },
     async realpath(p) {
+      const native = (q: string): string => (o.posix === true ? q || "/" : q.replace(/\//g, "\\"));
       const parts = key(p).split("/");
       let acc = "";
       for (let i = 0; i < parts.length; i++) {
         acc = i === 0 ? (parts[0] ?? "") : `${acc}/${parts[i]}`;
         const target = targets.get(acc);
-        if (target !== undefined) return [key(target), ...parts.slice(i + 1)].join("/").replace(/\//g, "\\");
+        if (target !== undefined) return native([key(target), ...parts.slice(i + 1)].join("/"));
       }
-      return key(p).replace(/\//g, "\\");
+      return native(key(p));
     },
     async fsyncDir() { /* nothing to flush */ },
   };
@@ -267,7 +274,8 @@ interface FakeGit extends GitOps {
   worktrees: Map<string, string>;
 }
 
-function fakeGit(fs: MemFs): FakeGit {
+/** `joinPath` (#192): how added worktrees lay out the checkout's files (win32 by default, posix for a POSIX layout). */
+function fakeGit(fs: MemFs, joinPath: (...parts: string[]) => string = win32.join): FakeGit {
   const maybeFail = (op: string): void => {
     const f = g.fail.get(op);
     if (f !== undefined && f.times > 0) { f.times -= 1; throw f.error; }
@@ -298,7 +306,7 @@ function fakeGit(fs: MemFs): FakeGit {
       g.worktrees.set(key(path), lockReason);
       g.badPointers.delete(key(path));
       fs.dir(path);
-      for (const [rel, text] of Object.entries(g.files)) fs.put(win32.join(path, ...rel.split("/")), text);
+      for (const [rel, text] of Object.entries(g.files)) fs.put(joinPath(path, ...rel.split("/")), text);
       g.heads.set(key(path), commit);
     },
     async worktreeRemove(path, lockReason) {
@@ -353,22 +361,49 @@ interface Harness {
   marker(slot: string): SlotRecord;
 }
 
-function harness(o: { maxParallel?: number; fs?: MemFs; config?: Pick<ExecutorConfig, "provision" | "python"> } = {}): Harness {
-  const fs = o.fs ?? memFs();
-  const git = fakeGit(fs);
+/** Where a harness pool lives: the repository, executor home, markers, slots directory, platform and its path join. */
+interface Layout {
+  top: string; home: string; markers: string; slots: string; platform: NodeJS.Platform; join: (...parts: string[]) => string; posix: boolean;
+}
+
+const DRIVE_LAYOUT: Layout = { top: TOP, home: HOME, markers: MARKERS, slots: SLOTS, platform: "win32", join: win32.join, posix: false };
+
+const layoutRoots: string[] = [];
+afterAll(() => { for (const root of layoutRoots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+/**
+ * #192: a host-native layout under a real temp root, with the host's platform. registerSlot and slotEnvFor key roots with
+ * the host's path functions, so the slot-environment tests run on every OS with it (the drive layout matches on win32 only).
+ */
+function hostLayout(): Layout {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "omr-pool-")));
+  layoutRoots.push(root);
+  const api = process.platform === "win32" ? win32 : posix;
+  return {
+    top: api.join(root, "repo", "main"), home: api.join(root, "omr-home"), markers: api.join(root, "omr-home", "markers"),
+    slots: api.join(root, "omr-slots", PLAN), platform: process.platform, join: api.join, posix: process.platform !== "win32",
+  };
+}
+
+const sidecarIn = (markers: string, slot: string, extension: string): string => markerPath(markers, PLAN, slot).replace(/\.json$/, `.${extension}`);
+
+function harness(o: { maxParallel?: number; fs?: MemFs; config?: Pick<ExecutorConfig, "provision" | "python">; layout?: Layout } = {}): Harness {
+  const layout = o.layout ?? DRIVE_LAYOUT;
+  const fs = o.fs ?? memFs({ posix: layout.posix });
+  const git = fakeGit(fs, layout.join);
   const clock = autoClock();
   const prov = fakeProvisioner(fs, o.config);
   const provisioned: string[] = [];
   const warnings: string[] = [];
   const current = { integrationHead: C1 };
   const pool = createSlotPool({
-    planId: PLAN, repoKey: "repo-key", toplevel: TOP, slotsDir: SLOTS, markersDir: MARKERS, executorHome: HOME,
-    maxParallel: o.maxParallel ?? 4, git, fs, clock, provisioner: prov, platform: "win32",
+    planId: PLAN, repoKey: "repo-key", toplevel: layout.top, slotsDir: layout.slots, markersDir: layout.markers, executorHome: layout.home,
+    maxParallel: o.maxParallel ?? 4, git, fs, clock, provisioner: prov, platform: layout.platform,
     integrationHead: () => current.integrationHead,
     logger: { warn: (m) => { warnings.push(m); } }, onProvision: (slot, managers) => { provisioned.push(`${slot}:${managers.join(",")}`); },
   });
   const read = (slot: string): SlotRecord => {
-    const text = fs.text(markerPath(MARKERS, PLAN, slot));
+    const text = fs.text(markerPath(layout.markers, PLAN, slot));
     if (text === null) throw new Error(`no marker for ${slot}`);
     return JSON.parse(text) as SlotRecord;
   };
@@ -406,14 +441,16 @@ describe("SlotPool lifecycle", () => {
     expect(await h.fs.lstat(SLOTS)).not.toBeNull();
   });
 
-  // executor is Windows-only (G-16): registerSlot keys `D:\…` roots with the host's path functions, so only win32 matches them.
-  it.runIf(process.platform === "win32")("registers the slot environment once it is usable and drops it when released slots are retired", async () => {
-    const h = harness();
+  // #192: a host-native temp root, so registerSlot's host path functions key the slot on every OS.
+  it("registers the slot environment once it is usable and drops it when released slots are retired", async () => {
+    const L = hostLayout();
+    const h = harness({ layout: L });
     await h.pool.open();
     const lease = await h.pool.acquire(PLAN, "task-1", C1);
-    const env = slotEnvFor(lease.path, "win32");
-    expect(env?.set["VIRTUAL_ENV"]).toBe(win32.join(lease.path, ".venv"));
-    expect(slotEnvFor(slotPath("slot-2"), "win32")).toBeNull();
+    expect(lease.path).toBe(L.join(L.slots, "slot-1"));
+    const env = slotEnvFor(lease.path, L.platform);
+    expect(env?.set["VIRTUAL_ENV"]).toBe(L.join(lease.path, ".venv"));
+    expect(slotEnvFor(L.join(L.slots, "slot-2"), L.platform)).toBeNull();
   });
 
   it("a slot without a package manager is leased without provisioning", async () => {
@@ -1074,8 +1111,14 @@ describe("SlotPool input validation and open()", () => {
   it("default slotsDir is on the repository drive and needs a drive letter", () => {
     expect(defaultSlotsDir("D:\\repo\\main", PLAN)).toBe(`D:\\.omr-slots\\${PLAN}`);
     expect(defaultSlotsDir("c:/repo", PLAN)).toBe(`c:\\.omr-slots\\${PLAN}`);
-    expect(() => defaultSlotsDir("/home/a/repo", PLAN)).toThrow(/drive-letter/);
+    expect(() => defaultSlotsDir("/home/a/repo", PLAN, { platform: "win32" })).toThrow(/drive-letter/);
     expect(() => defaultSlotsDir("D:\\repo", "BAD")).toThrow(/invalid plan id/);
+  });
+
+  it("#192: default slotsDir on POSIX is under the canonical home, and a repository holding the home has none", () => {
+    expect(defaultSlotsDir("/home/a/repo", PLAN, { platform: "linux", homedir: "/home/a" })).toBe(`/home/a/.omr-slots/${PLAN}`);
+    expect(() => defaultSlotsDir("/home/a", PLAN, { platform: "linux", homedir: "/home/a" })).toThrow(/home directory.*set executor\.slotsDir/);
+    expect(() => defaultSlotsDir("/home/a", "BAD", { platform: "linux", homedir: "/home/a" })).toThrow(/invalid plan id/);
   });
 
   it("list of another plan reads that plan's markers", async () => {
@@ -1103,14 +1146,14 @@ function record(slot: string, over: Partial<SlotRecord> = {}): SlotRecord {
   };
 }
 
-function seeded(recs: SlotRecord[], dirs: string[] = [], maxParallel?: number): Harness {
-  const fs = memFs();
-  for (const r of recs) fs.put(markerPath(MARKERS, r.planId, r.slot), JSON.stringify(r));
+function seeded(recs: SlotRecord[], dirs: string[] = [], maxParallel?: number, layout: Layout = DRIVE_LAYOUT): Harness {
+  const fs = memFs({ posix: layout.posix });
+  for (const r of recs) fs.put(markerPath(layout.markers, r.planId, r.slot), JSON.stringify(r));
   for (const d of dirs) {
     fs.dir(d);
-    fs.put(win32.join(d, "requirements.txt"), "pytest\n");
+    fs.put(layout.join(d, "requirements.txt"), "pytest\n");
   }
-  return harness({ fs, ...(maxParallel === undefined ? {} : { maxParallel }) });
+  return harness({ fs, layout, ...(maxParallel === undefined ? {} : { maxParallel }) });
 }
 
 describe("SlotPool claims that meet a changed slot", () => {
@@ -1312,14 +1355,16 @@ describe("SlotPool repair", () => {
     expect(h.marker("slot-1").state).toBe("leased");
   });
 
-  // executor is Windows-only (G-16): registerSlot keys `D:\…` roots with the host's path functions, so only win32 matches them.
-  it.runIf(process.platform === "win32")("leased and ready markers survive a restart: the same owner gets its slot, a new owner resets a ready one", async () => {
+  // #192: a host-native temp root, so registerSlot's host path functions key the slot on every OS.
+  it("leased and ready markers survive a restart: the same owner gets its slot, a new owner resets a ready one", async () => {
+    const L = hostLayout();
+    const at = (slot: string): string => L.join(L.slots, slot);
     const h = seeded([
-      record("slot-1", { state: "leased", owner: "t1", managers: ["pip"] }),
-      record("slot-2", { state: "ready", owner: null, commit: C1 }),
-    ], [slotPath("slot-1"), slotPath("slot-2")]);
+      record("slot-1", { state: "leased", owner: "t1", managers: ["pip"], path: at("slot-1") }),
+      record("slot-2", { state: "ready", owner: null, commit: C1, path: at("slot-2") }),
+    ], [at("slot-1"), at("slot-2")], undefined, L);
     await h.pool.open();
-    expect(slotEnvFor(slotPath("slot-1"), "win32")?.set["VIRTUAL_ENV"]).toBeDefined();
+    expect(slotEnvFor(at("slot-1"), L.platform)?.set["VIRTUAL_ENV"]).toBe(L.join(at("slot-1"), ".venv"));
     expect(await h.pool.acquire(PLAN, "t1", C1)).toMatchObject({ slot: "slot-1" });
     expect(h.states("slot-1")).toEqual([]);
     expect(await h.pool.acquire(PLAN, "t2", C3)).toMatchObject({ slot: "slot-2", commit: C3 });
@@ -1385,33 +1430,40 @@ describe("SlotPool sidecars, stages and gc locking (QA-2.4-25 to QA-2.4-29)", ()
     expect(bare.git.resetKeeps[0]).not.toContain("/stale");
   });
 
-  // executor is Windows-only (G-16): registerSlot keys `D:\…` roots with the host's path functions, so only win32 matches them.
-  it.runIf(process.platform === "win32")("QA-2.4-27: the executables found after provisioning are recorded, written beside the marker and restored", async () => {
-    const h = harness();
+  /** #192: the venv's executables directory of a host layout: `.venv\Scripts` (win32, .exe only) or `.venv/bin`. */
+  const venvBin = (L: Layout, slot: string, name: string): string =>
+    (L.platform === "win32" ? L.join(slot, ".venv", "Scripts", `${name}.exe`) : L.join(slot, ".venv", "bin", name));
+
+  // #192: a host-native temp root, so registerSlot's host path functions key the slot on every OS.
+  it("QA-2.4-27: the executables found after provisioning are recorded, written beside the marker and restored", async () => {
+    const L = hostLayout();
+    const h = harness({ layout: L });
     const original = h.prov.provision.bind(h.prov);
     h.prov.provision = async (slot, detection, o) => {
       await original(slot, detection, o);
-      h.fs.put(win32.join(slot, ".venv", "Scripts", "python.exe"), "exe");
+      h.fs.put(venvBin(L, slot, "python"), "exe");
     };
     await h.pool.open();
     const lease = await h.pool.acquire(PLAN, "t1", C1);
-    const exe = { path: win32.join(lease.path, ".venv", "Scripts", "python.exe"), size: 3, mtimeMs: 0 };
-    expect(slotEnvFor(lease.path, "win32")?.bins).toEqual([exe]);
-    expect(JSON.parse(h.fs.text(sidecar(lease.slot, "bins")) ?? "null")).toEqual([exe]);
+    const exe = { path: venvBin(L, lease.path, "python"), size: 3, mtimeMs: 0 };
+    expect(slotEnvFor(lease.path, L.platform)?.bins).toEqual([exe]);
+    expect(JSON.parse(h.fs.text(sidecarIn(L.markers, lease.slot, "bins")) ?? "null")).toEqual([exe]);
     await h.pool.release(lease.slot);
 
     unregisterSlot(lease.path);
-    const again = harness({ fs: h.fs });
+    const again = harness({ fs: h.fs, layout: L });
     await again.pool.open();
-    expect(slotEnvFor(lease.path, "win32")?.bins).toEqual([exe]);
+    expect(slotEnvFor(lease.path, L.platform)?.bins).toEqual([exe]);
   });
 
-  // executor is Windows-only (G-16): registerSlot keys `D:\…` roots with the host's path functions, so only win32 matches them.
-  it.runIf(process.platform === "win32")("QA-2.4-27: a slot without a usable .bins file registers no executables and warns", async () => {
-    const h = seeded([record("slot-1", { state: "ready", owner: null, managers: ["pip"] })], [slotPath("slot-1")]);
-    h.fs.put(sidecar("slot-1", "bins"), "{ not json");
+  // #192: a host-native temp root, so registerSlot's host path functions key the slot on every OS.
+  it("QA-2.4-27: a slot without a usable .bins file registers no executables and warns", async () => {
+    const L = hostLayout();
+    const at = L.join(L.slots, "slot-1");
+    const h = seeded([record("slot-1", { state: "ready", owner: null, managers: ["pip"], path: at })], [at], undefined, L);
+    h.fs.put(sidecarIn(L.markers, "slot-1", "bins"), "{ not json");
     await h.pool.open();
-    expect(slotEnvFor(slotPath("slot-1"), "win32")?.bins).toEqual([]);
+    expect(slotEnvFor(at, L.platform)?.bins).toEqual([]);
     expect(h.warnings.some(w => w.includes(".bins"))).toBe(true);
   });
 
@@ -1445,19 +1497,20 @@ describe("SlotPool sidecars, stages and gc locking (QA-2.4-25 to QA-2.4-29)", ()
     expect(JSON.parse(h.fs.text(sidecar(lease.slot, "bins")) ?? "null")).toEqual([]);
   });
 
-  // executor is Windows-only (G-16): registerSlot keys `D:\…` roots with the host's path functions, so only win32 matches them.
-  it.runIf(process.platform === "win32")("QA-2.4-31: a large .bins list is not written, the slot still leases and router_run falls back to PATH", async () => {
-    const h = harness();
+  // #192: a host-native temp root, so registerSlot's host path functions key the slot on every OS.
+  it("QA-2.4-31: a large .bins list is not written, the slot still leases and router_run falls back to PATH", async () => {
+    const L = hostLayout();
+    const h = harness({ layout: L });
     const original = h.prov.provision.bind(h.prov);
     h.prov.provision = async (slot, detection, o) => {
       await original(slot, detection, o);
-      for (let n = 0; n < 600; n++) h.fs.put(win32.join(slot, ".venv", "Scripts", `a-rather-long-tool-name-${String(n).padStart(4, "0")}.exe`), "x");
+      for (let n = 0; n < 600; n++) h.fs.put(venvBin(L, slot, `a-rather-long-tool-name-${String(n).padStart(4, "0")}`), "x");
     };
     await h.pool.open();
     const lease = await h.pool.acquire(PLAN, "t1", C1);
     expect(lease.slot).toBe("slot-1");
-    expect(h.fs.text(sidecar(lease.slot, "bins"))).toBeNull();
-    expect(slotEnvFor(lease.path, "win32")?.bins).toEqual([]);
+    expect(h.fs.text(sidecarIn(L.markers, lease.slot, "bins"))).toBeNull();
+    expect(slotEnvFor(lease.path, L.platform)?.bins).toEqual([]);
     expect(h.warnings.some(w => w.includes(".bins") && w.includes("exceed"))).toBe(true);
     expect(h.marker(lease.slot).state).toBe("leased");
   });

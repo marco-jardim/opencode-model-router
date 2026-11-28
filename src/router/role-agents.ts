@@ -18,6 +18,7 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import { EXECUTOR_HOME_DIRNAME, resolveExecutorHome } from "../executor/paths";
+import { defaultSlotsRoot } from "../executor/slots/root";
 import { onDrvfs, reachesFolded, resolveCommonDirOnDisk, type CommonDirDeps } from "./common-dir";
 import { resolveActiveTiers, resolveRolesRouting, resolveRouting, slotsDirProblem, type RouterConfig, type TierConfig } from "./config";
 import {
@@ -308,11 +309,11 @@ function executorDirectoryRoot(path: string, realpath: Realpath, requireSame = t
 
 /** D6: reject overlap with non-slot worktrees, but existing executor worktrees must not block future slots. */
 function executorSlotsRootPattern(path: string, worktrees: readonly string[], realpath: Realpath): { pattern?: string; problem?: string } {
-  const problem = slotsDirProblem(path);
+  const problem = slotsDirProblem(path, process.platform);
   if (problem !== undefined) return { problem };
   const canonical = executorDirectoryRoot(path, realpath);
   if (canonical.root === undefined) return { problem: canonical.problem };
-  const after = slotsDirProblem(canonical.root);
+  const after = slotsDirProblem(canonical.root, process.platform);
   if (after !== undefined) return { problem: `canonical form ${canonical.root} ${after}` };
   for (const [index, worktree] of worktrees.entries()) {
     let root: string;
@@ -655,7 +656,7 @@ export async function registerRoleAgents(
         }
       }
       // An unresolved home cannot be protected by a final deny: do not grant the slots root either (D6).
-      if (!outside && home !== undefined && hasLocalActions && (slotsDir !== null || process.platform === "win32")) {
+      if (!outside && home !== undefined && hasLocalActions) {
         // Match create.ts's location toplevel, not Git's first (main) worktree on another drive.
         let toplevel: string | undefined;
         try {
@@ -667,12 +668,20 @@ export async function registerRoleAgents(
             } catch { /* Unresolved entries cannot select a drive; the slots overlap check still fails closed. */ }
           }
         } catch { /* A missing canonical location cannot select a default drive. */ }
-        const drive = /^([A-Za-z]):[\\/]/.exec(toplevel ?? "");
-        const root = slotsDir ?? (drive === null ? undefined : `${drive[1]}:\\.omr-slots`);
+        // #192: the same default root as the pool and create.ts (win32: the toplevel's drive; POSIX: the real home).
+        let root: string | undefined = slotsDir ?? undefined;
+        let rootProblem = "the repository toplevel is not on a drive-letter path";
+        if (slotsDir === null) {
+          try {
+            root = defaultSlotsRoot({ platform: process.platform, ...(toplevel === undefined ? {} : { toplevel }) });
+          } catch (error) {
+            if (process.platform !== "win32") rootProblem = errorText(error);
+          }
+        }
         const slots = worktreeListingProblem !== undefined
           ? { problem: `the worktree listing failed (${worktreeListingProblem})` }
           : root === undefined
-          ? { problem: "the repository toplevel is not on a drive-letter path" }
+          ? { problem: rootProblem }
           : executorSlotsRootPattern(root, worktrees, realpath);
         if (slots.pattern === undefined) {
           executorProblems.push(["roles:executor-slots", `${PREFIX}executor slots root ${root ?? "(default)"} ${slots.problem ?? "is not usable"}; not granted`]);

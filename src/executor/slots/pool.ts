@@ -15,6 +15,7 @@ import { registerSlot, unregisterSlot } from "./env";
 import type { SlotBin } from "./env";
 import { DEPENDENCY_DIRS, SLOT_SWEEP_MAX_ENTRIES, needsProvision } from "./provision";
 import type { Detection, Provisioner } from "./provision";
+import { defaultSlotsRoot, privateDirProblem } from "./root";
 
 export const UNKNOWN_PLAN_GC_AGE_MS = 7 * 24 * 3_600_000;
 export { SLOT_SWEEP_MAX_ENTRIES }; // one cap, defined next to the provisioner's own sweep
@@ -38,6 +39,10 @@ export interface SlotPoolDeps {
   /** The ledger's current integration head; required for acquireSpecial, omitted only by task-only/gc handles. */
   integrationHead?(): string | Promise<string>;
   platform?: NodeJS.Platform; logger?: { warn(m: string): void };
+  /** POSIX: the canonical home directory of the default slots root gc trusts (default: the process's, see slots/root.ts). */
+  homedir?: string;
+  /** POSIX: the uid the slots directory and its root must belong to (default: `process.getuid()`). */
+  uid?: number;
   onProvision?: (slot: string, managers: readonly string[]) => void; // test and smoke hook
 }
 
@@ -236,14 +241,14 @@ export function assertSafeSlotDir(path: string, slot: string, slotsDir: string, 
   if (comparable(api.dirname(resolved), platform) !== comparable(root, platform)) fail("parent is not slotsDir");
 }
 
-/** Default `slotsDir`: `<repo drive>:\.omr-slots\<planId>` (D18). A repository without a drive letter has no default. */
-export function defaultSlotsDir(toplevel: string, planId: PlanId): string {
+/**
+ * Default `slotsDir`: `<default slots root>\<planId>` (D18, #192): `<repo drive>:\.omr-slots\<planId>` on win32 (a
+ * repository without a drive letter has no default), `<real home>/.omr-slots/<planId>` on POSIX ({@link defaultSlotsRoot}).
+ */
+export function defaultSlotsDir(toplevel: string, planId: PlanId, opts: { platform?: NodeJS.Platform; homedir?: string } = {}): string {
   if (!PLAN_ID_PATTERN.test(planId)) throw new ExecutorError("E_INVALID_INPUT", "invalid plan id", { planId: String(planId).slice(0, 80) });
-  const drive = /^([A-Za-z]):[\\/]/.exec(toplevel);
-  if (drive === null) {
-    throw new ExecutorError("E_INVALID_INPUT", "the repository is not on a drive-letter path; set executor.slotsDir", { toplevel: String(toplevel).slice(0, 200) });
-  }
-  return `${drive[1]}:\\.omr-slots\\${planId}`;
+  const root = defaultSlotsRoot({ ...opts, toplevel: String(toplevel) });
+  return shapeApi(root).join(root, planId);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -285,7 +290,8 @@ interface FileCtx {
   fs: FileSystem; clock: Clock; markersDir: string; platform: NodeJS.Platform; logger?: { warn(m: string): void };
 }
 
-async function mkdirp(fs: FileSystem, p: string, platform: NodeJS.Platform): Promise<void> {
+/** `mode` (POSIX only, #192): the permission bits of every directory created, e.g. 0o700 for the slots directory. */
+async function mkdirp(fs: FileSystem, p: string, platform: NodeJS.Platform, mode?: number): Promise<void> {
   const api = pathApi(platform);
   const missing: string[] = [];
   let cur = api.resolve(p);
@@ -298,7 +304,8 @@ async function mkdirp(fs: FileSystem, p: string, platform: NodeJS.Platform): Pro
   }
   for (const dir of missing.reverse()) {
     try {
-      await fs.mkdir(dir);
+      if (mode === undefined || platform === "win32") await fs.mkdir(dir);
+      else await fs.mkdir(dir, { mode });
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
     }
@@ -665,9 +672,9 @@ export async function gcSlots(
     for (const bad of plan.invalid) reported.push(`${bad.file}: ${bad.reason}`);
     const planTrusted: string[] = [...trusted];
     try {
-      planTrusted.push(defaultSlotsDir(d.toplevel, planId));
+      planTrusted.push(defaultSlotsDir(d.toplevel, planId, { platform, ...(d.homedir === undefined ? {} : { homedir: d.homedir }) }));
     } catch {
-      // no drive-letter default for this repository: only the explicitly trusted directories apply
+      // no default for this repository (win32: no drive letter; POSIX: it holds the home): only the explicitly trusted directories apply
       planTrusted.length = trusted.length;
     }
     for (const { file, rec } of plan.records) {
@@ -1417,7 +1424,17 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     validateSlotsDir();
     // QA-5.1-22: a gc-only handle (`create: false`) creates no directory; a missing slotsDir holds no slot to check.
     const create = opts.create !== false;
-    if (create) await mkdirp(d.fs, d.slotsDir, platform);
+    // POSIX (#192): mkdirp's 0700 applies only to what it creates. The slots root (the parent) and slotsDir must be ours;
+    // one of ours open to the group or others is made private, while a gc-only handle only checks the owner. The root
+    // is checked before anything is created in it.
+    const ensurePrivate = async (dir: string): Promise<void> => {
+      if (platform === "win32") return;
+      const problem = await privateDirProblem(d.fs, dir, { uid: d.uid ?? process.getuid?.(), makePrivate: create });
+      if (problem !== undefined) throw new ExecutorError("E_SLOT_UNAVAILABLE", `slots directory ${dir} ${problem}`, { slotsDir: dir });
+    };
+    await ensurePrivate(api.dirname(api.resolve(d.slotsDir)));
+    // POSIX (#192): the slots directory and any parent the pool creates (`~/.omr-slots`) are private to the user.
+    if (create) await mkdirp(d.fs, d.slotsDir, platform, 0o700);
     const st = await d.fs.lstat(d.slotsDir);
     if (st === null ? create : st.kind !== "dir") {
       throw new ExecutorError("E_SLOT_UNAVAILABLE", `slotsDir ${d.slotsDir} is not a real directory`, { slotsDir: d.slotsDir });
@@ -1425,6 +1442,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     if (st !== null && comparable(await d.fs.realpath(d.slotsDir), platform) !== comparable(d.slotsDir, platform)) {
       throw new ExecutorError("E_SLOT_UNAVAILABLE", `slotsDir ${d.slotsDir} resolves through a link`, { slotsDir: d.slotsDir });
     }
+    if (st !== null) await ensurePrivate(d.slotsDir);
     for (const other of await listPlanDirs(fileCtx)) {
       if (other === d.planId) continue;
       for (const { rec } of (await readPlanMarkers(fileCtx, other)).records) {

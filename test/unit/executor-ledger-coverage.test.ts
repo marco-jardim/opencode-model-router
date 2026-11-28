@@ -4,11 +4,11 @@
 // Not reachable from the public API, so not covered here: the `?? ""` fallbacks of `parseJournal`, the
 // non-`ledger-init` guard of `initLedger` (its only caller checks first), a migration that advances the schema (the table is empty),
 // `ensureJournal` with no journal (every start rotates into one) and the journal-continues-later check of a snapshot load.
-import { mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createLedgerStore, createNodeFileSystem, type LedgerStoreDeps } from "../../src/executor/ledger.js";
+import { createLedgerStore, createNodeFileSystem, fsyncDirIgnorable, type LedgerStoreDeps } from "../../src/executor/ledger.js";
 import {
   ExecutorError,
   type ExecutorEventInput,
@@ -708,6 +708,37 @@ describe("createNodeFileSystem", () => {
     const root = await newRoot();
     await expect(realFs.fsyncDir(root)).resolves.toBeUndefined();
     await expect(realFs.fsyncDir(join(root, "missing"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("#192: fsyncDir ignores EPERM/EACCES/EISDIR on win32 and EINVAL/ENOTSUP/EOPNOTSUPP on POSIX, never ENOENT", () => {
+    const codes = ["EPERM", "EACCES", "EISDIR", "EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOENT", "EIO", undefined];
+    expect(codes.filter((code) => fsyncDirIgnorable(code, "win32"))).toEqual(["EPERM", "EACCES", "EISDIR"]);
+    for (const platform of ["linux", "darwin"] as const) {
+      expect(codes.filter((code) => fsyncDirIgnorable(code, platform))).toEqual(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
+    }
+  });
+
+  it("#192: lstat reports owner and mode on POSIX only, and chmod sets the mode", async () => {
+    const root = await newRoot();
+    const dir = join(root, "private");
+    await realFs.mkdir(dir);
+    await realFs.chmod?.(dir, 0o700);
+    const st = await realFs.lstat(dir);
+    if (process.platform === "win32") {
+      expect(st).toEqual({ kind: "dir", size: expect.any(Number), mtimeMs: expect.any(Number) });
+    } else {
+      expect(st?.uid).toBe(process.getuid?.());
+      expect((st?.mode ?? 0) & 0o777).toBe(0o700);
+    }
+  });
+
+  it("#192: mkdir passes a mode only when one is asked for", async () => {
+    const root = await newRoot();
+    await realFs.mkdir(join(root, "plain", "deep"));
+    await realFs.mkdir(join(root, "private", "deep"), { mode: 0o700 });
+    expect((await realFs.lstat(join(root, "plain", "deep")))?.kind).toBe("dir");
+    expect((await realFs.lstat(join(root, "private", "deep")))?.kind).toBe("dir");
+    if (process.platform !== "win32") expect((await stat(join(root, "private", "deep"))).mode & 0o777).toBe(0o700);
   });
 });
 

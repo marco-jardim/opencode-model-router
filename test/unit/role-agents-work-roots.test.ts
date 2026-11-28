@@ -7,7 +7,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { invalidateConfigCache, loadConfig, localOverridePath, overridePath, resolveRouting, type RouterConfig } from "../../src/router/config";
 import { evaluatePermission, permissionMatches, permissionRules, type PermissionMap } from "../../src/router/read-only";
@@ -186,17 +186,54 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     expect(opts.warn).toHaveBeenCalledWith("roles:executor-home", expect.stringContaining("(fail closed)"));
   });
 
-  it.skipIf(process.platform === "win32")("silently skips the default slots root on POSIX", async () => {
+  // #192: with the executor enabled (production keeps it off outside Windows: executorPlatform false), POSIX grants the same
+  // default root as the pool, <real home>/.omr-slots.
+  it.skipIf(process.platform === "win32")("grants the default slots root under the canonical home on POSIX", async () => {
     const cfg = rolesConfig(undefined);
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
+    const realHome = realpathSync.native(homedir());
     const main = "/repo", home = "/repo/.git/omr-executor";
+    const opts = { ...options(main, vi.fn(async () => [main])), realpath: (path: string) => path,
+      executorHome: vi.fn(async () => home) };
+    const result = await registerRoleAgents({}, cfg, opts);
+    expect(result.externalDirectory).toEqual([join(main, "*"), join(realHome, ".omr-slots", "*")]);
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
+    expect(opts.warn).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform === "win32")("#192: refuses the default slots root on POSIX when the repository is the home directory", async () => {
+    const cfg = rolesConfig(undefined);
+    cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
+    cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
+    const main = realpathSync.native(homedir()), home = join(main, ".git", "omr-executor");
     const opts = { ...options(main, vi.fn(async () => [main])), realpath: (path: string) => path,
       executorHome: vi.fn(async () => home) };
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.externalDirectory).toEqual([join(main, "*")]);
     expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
-    expect(opts.warn).not.toHaveBeenCalled();
+    expect(opts.warn).toHaveBeenCalledTimes(1);
+    expect(opts.warn).toHaveBeenCalledWith("roles:executor-slots", expect.stringContaining(
+      `executor slots root (default) the repository ${main} is or contains the home directory ${main}, which holds the default slots root; set executor.slotsDir; not granted`,
+    ));
+  });
+
+  it.skipIf(process.platform === "win32")("#192: refuses the default slots root on POSIX when the repository toplevel is unknown, as win32 does", async () => {
+    const cfg = rolesConfig(undefined);
+    cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
+    cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
+    // No listed worktree contains the location, so its toplevel (and the default root it would select) is unknown.
+    const main = "/repo", home = "/elsewhere/.git/omr-executor";
+    const opts = { ...options(main, vi.fn(async () => ["/elsewhere"])), realpath: (path: string) => path,
+      executorHome: vi.fn(async () => home) };
+    const result = await registerRoleAgents({}, cfg, opts);
+    expect(result.externalDirectory).toEqual([join("/elsewhere", "*")]);
+    expect(result.externalDirectory.some((pattern) => pattern.includes(".omr-slots"))).toBe(false);
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
+    expect(opts.warn).toHaveBeenCalledTimes(1);
+    expect(opts.warn).toHaveBeenCalledWith("roles:executor-slots", expect.stringContaining(
+      "executor slots root (default) the repository toplevel is unknown; set executor.slotsDir; not granted",
+    ));
   });
 
   it("QA-DF1-19/G-12 a location outside routing.workRoots still lists the worktrees and keeps the workRoots patterns", async () => {
