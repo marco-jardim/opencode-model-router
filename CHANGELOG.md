@@ -142,6 +142,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tree can outlive the killed server), and a fresh rerun deletes `.venv` or `node_modules` only under that lock:
   provisioning after a crash waits until the lock's heartbeat is 60 s old. This supersedes the rule in the phase 2.4
   report ("stale when the pid is dead on this host or the heartbeat is older than 60 s").
+- **Roles mode: `trace.needTerms` no longer logs prompt words (#200).** A needs-table term whose pattern has a gap
+  (`\s`, `[^\n]`, `.`, `*`, `+`, `{m,n}`) logged what it matched, so "remote acme internal push" was recorded as
+  `network:remote acme internal push`. Such a term now logs its id in the needs table (`network:term-5`), also when
+  the prompt joins the words with hyphens, by the same rule as `trace.riskSources.term` (#194). Single-word terms
+  still log the word, and a match is never logged with blanks. Rows written earlier are not rewritten.
 
 ### Security
 

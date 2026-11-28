@@ -594,6 +594,19 @@ describe("role dispatch path", () => {
     expect(logged).not.toContain("notes.md");
   });
 
+  // #200: a needs-table term with a gap (`[^\n]{0,40}`, `\s+`) matched the words between its fixed ones, and they were logged.
+  it("#200: a gap-bearing need term is traced by its id — `remote acme internal push` logs `network:term-5`, not the words", async () => {
+    const world = makeWorld({ delegation: "roles", engine: "shadow" });
+    const c = call(world, { agent: "general", prompt: "[route class=other risk=low scope=single]\nremote acme internal push", description: "gap probe" });
+    const outcome = await world.router.route(c);
+    world.router.commit(c.callID, applied(c.args, outcome));
+    const row = (await world.rows()).find((r) => r.decisionID === outcome.decisionID)!;
+    const terms = row.trace?.needTerms ?? [];
+    expect(terms).toEqual(expect.arrayContaining(["network:term-5", "shell:implied-by-network"]));
+    expect(terms.join(" ")).not.toMatch(/acme|internal/);
+    expect(JSON.stringify(row)).not.toContain("acme");
+  });
+
   it("QA-G-B-3: a dynamic role's route-line needs= is authoritative, narrow-only; the text's terms are traced; a fixed role is unchanged", async () => {
     const world = makeWorld({ delegation: "roles", engine: "shadow" });
     const text = "Read the release notes and write a short summary into your answer only.";
