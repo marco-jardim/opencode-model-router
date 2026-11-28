@@ -26,6 +26,7 @@ import {
 import type { RouterConfig, TierConfig, Preset, ModeConfig, EffortLevel } from "./router/config";
 import { buildAgentOptions, warnAgentOptionsEffortOnce } from "./router/agent-options";
 import { gitTools, nearestCheckout, type GitRootResolver } from "./router/git-tools";
+import { forgetHandles } from "./router/diff-handles";
 import { gitMetadataUnknownDirectoryRefusal, gitMetadataWriteRefusal } from "./router/git-metadata-guard";
 import { isReadOnlyTier, legacyReadOnlyTools, mergePermissions, readOnlyPermissions } from "./router/read-only";
 import { buildPluginAgentDefinition, mergeHostAgentEntry, pluginAgentMarker } from "./router/plugin-agents";
@@ -134,6 +135,7 @@ import {
   DEFAULT_TIER_CAPS,
   READ_ONLY_TOOLS,
   awaitExecutionEnd,
+  isHandleExpansion,
   lastStepContext,
 } from "./router/sessions";
 import type { Cap, SubagentState } from "./router/sessions";
@@ -693,6 +695,9 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   /** The role of a session: what its tool hooks named, else what the dispatch registry recorded for it. */
   const roleOfSession = (sessionID: unknown): RoleSpec | undefined => typeof sessionID !== "string" || sessionID === ""
     ? undefined : roleSpecOf(roleSessions.get(sessionID) ?? lookupDispatch(sessionID)?.agent);
+  /** A read-only call for the trajectory: a read-only tool, or (#108 slice 5) a role session's handle expansion. */
+  const roleReadOnly = (sessionID: unknown, tool: string, args: unknown): boolean =>
+    READ_ONLY_TOOLS.has(tool) || (isHandleExpansion(tool, args) && roleOfSession(sessionID) !== undefined);
   /**
    * Handoff 11 (P-10, P-18): the ONE work-root resolver of `router_run` and `router_git_*`, from the child's binding (bound by the
    * adapter's `execute.before` before any tool of the child runs). Not a role session → `{ role: false }` (git keeps today's
@@ -1981,10 +1986,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
           : `[router_plan] ${planCallerRefusal}`,
       } } : {}),
       // QA-G-A2-2: a role session's work root must belong to the repository its dispatch listed the worktrees in (this directory's).
-      // #108: roles mode at start implies OpenCode v2 (`startedInRoles`); a role session's router_git_diff is then stat-first.
+      // #108: roles mode at start implies OpenCode v2 (`startedInRoles`); a role session's router_git_diff is then stat-first,
+      // its summary lines carry gd_ handles and router_git_show expands them (slice 3).
       ...gitTools(rolesAtStart ? {
         resolveWorkRoot: resolveWorkRootFor("router_git"), ...(ctx.directory ? { dispatchRepository: ctx.directory } : {}),
-        ...(crossRepoAtStart ? { resolveRoot: resolveGitRootFor } : {}), summarizeDiffs: true,
+        ...(crossRepoAtStart ? { resolveRoot: resolveGitRootFor } : {}), summarizeDiffs: true, handles: true,
       } : {}),
       // #84 P2.1 (handoffs 11, 13): roles mode only. `router_run` runs in the bound work root; each run feeds the `run` signal.
       ...(rolesAtStart ? {
@@ -3020,7 +3026,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       if (res.block) {
         trajectoryStore.recordToolEvent(sid, {
           tool: input.tool,
-          readOnly: READ_ONLY_TOOLS.has(input.tool),
+          readOnly: roleReadOnly(sid, input.tool, output?.args),
           blocked: true,
           selfScript: res.guard === "anti_self_script",
         });
@@ -3049,7 +3055,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         noteBypassedRoleCall(input?.sessionID); // QA-P21-1-7
         return;
       }
-      sessionStore.recordToolCall(input, output);
+      // #108 slice 5: a role session's handle expansion is a read (cap banner); every other session is unchanged.
+      sessionStore.recordToolCall(input, output, { roleExpansionReads: roleOfSession(input?.sessionID) !== undefined });
 
       // #84 P2.1 (handoffs 13, 15-17, 23): role children only (roles mode on v2). Edit times feed the `run` signal; the parent's
       // `task` return feeds the return/run signals, read BEFORE any router note is put in front of the child's text.
@@ -3110,7 +3117,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       if (sid && sessionStore.isSubagent(sid) && typeof input?.tool === "string") {
         trajectoryStore.recordToolEvent(sid, {
           tool: input.tool,
-          readOnly: READ_ONLY_TOOLS.has(input.tool),
+          readOnly: roleReadOnly(sid, input.tool, input?.args),
         });
         try {
           const profile = roleGuardProfileOf(sid, input?.agent); // handoff 27, as in the before-hook
@@ -3204,6 +3211,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
             // QA-SYNC1-14: its calls' arguments and routed-role copies go too.
             forgetSessionTaskArgs(id);
             releasePendingClaimOf(id);
+            forgetHandles(id); // #108 slice 3: its router_git_diff handles
           }
         } catch {
           // best-effort: cleanup must never crash a real session

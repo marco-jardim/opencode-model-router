@@ -80,7 +80,8 @@ export function buildGuardPolicy(
     deliverableFirst: g.deliverableFirst ?? true,
     blockScriptWrites: g.blockScriptWrites ?? false,
     deliverableSignal: null,
-    ...(profile ? { reader: profile.kind === "reader", needMoreOnExhaustion: true } : {}),
+    // #108 slice 5: a role's handle expansions (router_git_show with handle) are reads; tier agents keep the policy shape.
+    ...(profile ? { reader: profile.kind === "reader", needMoreOnExhaustion: true, handleReads: true } : {}),
   };
 }
 

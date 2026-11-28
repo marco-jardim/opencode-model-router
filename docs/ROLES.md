@@ -241,8 +241,9 @@ parent's directory.
   repositories** below); the work root's limits above still apply to every call without it.
 - **A role agent's `router_git_diff` is stat-first (#108).** With roles mode selected at start (OpenCode v2), a role
   agent's `router_git_diff` without `path` in mode `patch` (the default) or `cached`, in its work root or with `root`,
-  changes in two ways. Tiers mode, the root session and OpenCode v1 keep the plain patch, and no tool's schema or
-  description changes.
+  changes in two ways, and the lines it lists carry handles that `router_git_show` expands (below). Tiers mode, the
+  root session and OpenCode v1 keep the plain patch and today's schemas: only roles mode's `router_git_show` declares
+  `handle`, `lines` and `side`, and no tool's description changes.
   - **Excluded content.** Lockfiles (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`,
     `bun.lock`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `composer.lock`, `Gemfile.lock`,
     `go.sum`, at any depth), snapshots (`**/__snapshots__/**`, `*.snap`), goldens (`test/golden/**`) and fixtures
@@ -262,8 +263,42 @@ parent's directory.
     `<path> | sensitive: content withheld` (never their counts or content; a rename with a sensitive name on either
     side counts as sensitive). A summary is at most 4096 bytes; the line with the exact number of entries it leaves
     out, by category, may be followed by notes of at most 1 KiB (git's warnings, the skipped-links notice). The
-    excluded list after a small patch has the same bound. Neither carries a content hash. `path`, `mode: "stat"` and
-    `mode: "name-only"` answer as before.
+    excluded list after a small patch has the same bound. Neither carries a content hash (a handle is a keyed digest,
+    below). `path`, `mode: "stat"` and `mode: "name-only"` answer as before.
+  - **Handles (`gd_`).** Every line of a summary or of the excluded list that is shown and not sensitive ends with
+    ` | gd_<10 hex>` when a side of that file version can be expanded, and the list's header says
+    `Expand a file's lines with router_git_show({ handle, lines: "a-b" }).` (for a diff that reads the working tree
+    also `Handles expand the old side; read the working-tree side with read.`). Lines the 4096-byte bound leaves out,
+    sensitive files, symlinks, submodules, unmerged paths and binary files get none; a binary file never gets one
+    because git's count (`binary`) does not say which side is binary. A small patch without excluded files is
+    unchanged. If the file listing changes or fails while the summary is made, the summary is still given, without
+    handles, and says why (`[router_git] handles unavailable: the working tree changed while listing; call again`).
+  - **Expanding a handle.** `router_git_show({ handle, lines?, side? })` answers with one header line,
+    `[router_git] gd_3f9a1c2b0e new src/a.ts @ 1a2b3c4d5e6f, lines 10-40 of 212`, then those lines of that side's blob,
+    each ending in LF (a CR stays with its line), with URL credentials redacted; a handle listed through `root` starts
+    with the repository's provenance line. `lines` is `"a"` (from line a) or `"a-b"` (lines a to b), 1-based in that
+    side's numbering (the hunk headers' numbers); without it the answer starts at line 1. A call shows at most 400
+    lines or 16 KiB of whole lines (a single longer line is cut there, with a marker) and then says where to continue
+    (`call again with lines 410-900`); an end past the last line is clipped (the header says so), a start past it is
+    refused. `side` is `new` (the default) or `old` (the default for a deleted file). The sides are blobs pinned when
+    the diff was listed, read with `git cat-file blob` (no filters, no textconv), at most 4 MiB; a blob with a NUL byte
+    in its first 8000 bytes is refused as binary. A cached diff or a commit range has both sides; a diff that reads
+    the working tree has the index's (or, with one `ref`, the commit's) blob as its old side, and its new side is the
+    working tree, which `router_git_show` never reads: it refuses and points to `read` with offset/limit (the same line
+    numbers). An added file has no old side, a deleted file no new side.
+  - **Handle scope.** A handle belongs to the session whose summary listed it (looked up by the host's session id),
+    lasts 2 hours after its last use, at most 1024 per session (16384 overall, least recently used dropped first), and
+    is lost on a restart or with its session. Every expansion resolves the repository again: the bound work root must
+    be the one the handle was listed in, a `root` is resolved again with the same admission checks, and the top level
+    and work-root scope must be the recorded ones; both names are checked for sensitivity again. Only the stored blob
+    id reaches git, never an argument of the call. `handle` cannot be combined with `ref`, `path` or `root`; the root
+    session and tier agents are refused (`pass ref (and path) instead`).
+  - **Guard.** Under a role's guard profile an expansion counts as a read: it moves the read-only cap banner
+    (`[cap: N/MAX]`), an identical expansion (same handle, side and lines) is refused by `redundant_read` in `enforced`
+    mode and flagged in `advisory`, and a producer's expansions count toward `read_budget`. A different `lines` range
+    is another read. `router_git_diff`, `router_git_status`, every call without `handle` and a malformed one (refused
+    before git runs) are not reads; tier agents and OpenCode v1 are unchanged
+    ([guard table](./ENFORCEMENT.md#guard-evaluation-evaluateguards)).
 - The `git worktree list` runs that validate work roots inherit the user's system and global `safe.directory` values
   (only those), so a repository trusted that way does not fail with "dubious ownership".
 - **Acceptance checks run in the work root.** The deterministic checks of a role dispatch's `[acceptance]` block run in

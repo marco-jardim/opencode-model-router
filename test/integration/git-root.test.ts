@@ -36,6 +36,7 @@ import { resetDispatchRouting } from "../../src/routing/wire/dispatch";
 import { addToWorkingSet, forgetWorkingSet } from "../../src/routing/wire/working-set";
 import { GIT_ROOT_OUTSIDE_READ_SET, GIT_ROOT_RESOLVES_OUTSIDE } from "../../src/routing/roles/git-root";
 import { approvalsPath } from "../../src/routing/roles/approvals";
+import { lookupHandle } from "../../src/router/diff-handles";
 
 const temps: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -358,5 +359,35 @@ describe("router_git root through junctions and worktrees (3b.5)", { timeout: 60
     expect(raw).toContain("diff --git a/f0.ts b/f0.ts");
     expect(raw).toContain("@@");
     expect(raw).not.toContain("diff summary");
+  });
+
+  it("#108 slice 3: a handle listed through root expands after the provenance line; its root is resolved again every time", async () => {
+    const { work, parent, repo } = fixture();
+    const body = (prefix: string): string => `${Array.from({ length: 12 }, (_, i) => `${prefix} line ${i} ${"x".repeat(24)}`).join("\n")}\n`;
+    for (let i = 0; i < 17; i++) writeFileSync(join(repo, `f${i}.ts`), body(`old ${i}`));
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+    for (let i = 0; i < 17; i++) writeFileSync(join(repo, `f${i}.ts`), body(`new ${i}`));
+    git(repo, "add", "-A");
+    const { dir } = home({ routing: { delegation: "roles", repoParents: [parent] } });
+    const hooks = await plugin(dir);
+    await bindExact(hooks, dir, work);
+    const summary = await call(hooks, "router_git_diff", { root: repo, mode: "cached" });
+    expect(provenanceOf(summary)).toMatchObject({ name: "lib-b", branch: "main" });
+    const handle = /^f3\.ts \| \+12 -12 \| (gd_[0-9a-f]{10})$/m.exec(summary)?.[1];
+    expect(handle, summary).toBeDefined();
+    const blob = git(repo, "rev-parse", ":f3.ts").trim();
+    const out = await call(hooks, "router_git_show", { handle, lines: "1-2" });
+    expect(provenanceOf(out)).toEqual(provenanceOf(summary));
+    expect(out.slice(out.indexOf("\n") + 1)).toBe(`[router_git] ${handle} new f3.ts @ ${blob.slice(0, 12)}, lines 1-2 of 12\n${body("new 3").split("\n").slice(0, 2).join("\n")}\n`);
+    // The repository is resolved again on every expansion: once it is gone, the resolver's refusal answers, naming the handle.
+    rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    const refused = await call(hooks, "router_git_show", { handle, lines: "1-2" });
+    expect(refused.startsWith(`${REFUSED}${handle}: `), refused).toBe(true);
+    expect(refused).not.toContain("new 3 line");
+    // session.deleted drops the session's handles (index.ts → forgetHandles).
+    expect(lookupHandle(CHILD, handle!)).toBeDefined();
+    await hooks.event({ event: { type: "session.deleted", properties: { info: { id: CHILD } } } });
+    expect(lookupHandle(CHILD, handle!)).toBeUndefined();
   });
 });

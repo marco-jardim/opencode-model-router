@@ -1,5 +1,5 @@
 import { fingerprintToolCall } from "./fingerprint";
-import { READ_ONLY_TOOLS } from "../router/sessions";
+import { READ_ONLY_TOOLS, isHandleExpansion } from "../router/sessions";
 import { REFUSAL_CAP } from "../router/guard-profile";
 
 // ---------------------------------------------------------------------------
@@ -27,6 +27,11 @@ export interface GuardPolicy {
   reader?: boolean;
   /** Role budget (§2.6): on exhaustion the child is told to return `NEED MORE: budget` with a progress summary. */
   needMoreOnExhaustion?: boolean;
+  /**
+   * #108 slice 5 (role profiles only): a `router_git_show` handle expansion is a read (clause 4 for everyone, clause 5 for
+   * producers). Absent/false: it is `other`, as every router_git_* call (tier policy, OpenCode v1).
+   */
+  handleReads?: boolean;
 }
 
 export interface GuardCall {
@@ -174,6 +179,7 @@ export function classify(call: GuardCall, policy: GuardPolicy): GuardKind {
   if (FINISH_TOOLS.has(call.tool)) return "finish";
   if (isSelfScript(call, policy)) return "self_script";
   if (READ_ONLY_TOOLS.has(call.tool)) return "read";
+  if (policy.handleReads === true && isHandleExpansion(call.tool, call.args)) return "read";
   if (MUTATION_TOOLS.has(call.tool)) return "mutation";
   return "other";
 }
