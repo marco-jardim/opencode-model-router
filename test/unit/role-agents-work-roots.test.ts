@@ -165,7 +165,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     expect(opts.warn).not.toHaveBeenCalled();
   });
 
-  it.skipIf(process.platform === "win32")("QA-62C-13 off Windows a linked .git is refused: nothing is denied, one warning, no git", async () => {
+  it.skipIf(process.platform === "win32")("QA-62C-13/QA-62C-15 off Windows a linked .git fails closed: no deny, every allow withheld, one warning, no git", async () => {
     const base = temp(), main = join(base, "main"), elsewhere = join(base, "elsewhere");
     mkdirSync(join(elsewhere, ".git", "omr-executor"), { recursive: true });
     mkdirSync(main, { recursive: true });
@@ -179,8 +179,11 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     expect(result.failed).toBe(false);
     expect(spawn).not.toHaveBeenCalled();
     expect(result.externalDirectoryDenied).toEqual([]);
+    // QA-62C-15 (#192): the worktree allow would cover the home that cannot be denied, so it is withheld too.
+    expect(result.externalDirectory).toEqual([]);
     expect(opts.warn).toHaveBeenCalledTimes(1);
     expect(opts.warn).toHaveBeenCalledWith("roles:executor-home", expect.stringContaining("its .git is a link"));
+    expect(opts.warn).toHaveBeenCalledWith("roles:executor-home", expect.stringContaining("(fail closed)"));
   });
 
   it.skipIf(process.platform === "win32")("silently skips the default slots root on POSIX", async () => {

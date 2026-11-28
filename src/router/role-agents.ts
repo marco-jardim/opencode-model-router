@@ -18,10 +18,10 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import { EXECUTOR_HOME_DIRNAME, resolveExecutorHome } from "../executor/paths";
+import { onDrvfs, reachesFolded, resolveCommonDirOnDisk, type CommonDirDeps } from "./common-dir";
 import { resolveActiveTiers, resolveRolesRouting, resolveRouting, slotsDirProblem, type RouterConfig, type TierConfig } from "./config";
 import {
-  GIT_TOOL_NAMES, gitEnvironment, gitExecutable, gitPointers, hardeningArgs, inheritedSafeDirectoryArgs, nearestRepository, spawnBounded,
-  workRootGuards,
+  GIT_TOOL_NAMES, gitEnvironment, gitExecutable, hardeningArgs, inheritedSafeDirectoryArgs, spawnBounded, workRootGuards,
 } from "./git-tools";
 import { positiveBudget, REFUSAL_CAP, ROUTE_BUDGET_RAISE_MAX, TIER_GUARD_BUDGET } from "./guard-profile";
 import { PLUGIN_AGENT, pluginAgentMarker, pluginAgentPolicy, type PluginAgentMarker } from "./plugin-agents";
@@ -244,22 +244,39 @@ export function approvedRootPattern(path: string, realpath: Realpath = nativeRea
 }
 
 /**
- * QA-62C-1, QA-62C-13: the git common directory of the repository holding `directory`, read from disk without running
- * git (used off Windows, where the executor never runs but a Windows host sharing the repository may). The nearest
- * checkout ({@link nearestRepository}) is read by the hardened {@link gitPointers}: `.git` and `commondir` at most 4 KiB,
- * regular files only, opened non-blocking, a linked `.git` and a network or device pointer refused. `common` is the
- * git directory's `commondir` target when present, else the git directory (`<checkout>/.git` or what `gitdir:` names).
- * `{}` when no repository is found or its `.git` names no git directory; `problem` when the pointers are refused or unreadable.
+ * What {@link executorHomeOnDisk} found: no repository; the `external_directory` deny pattern of every executor home and the
+ * homes (as found and canonical) on a Windows drive under WSL, where letter case is not significant; or why a home of a
+ * repository found cannot be denied.
  */
-function gitCommonDirOnDisk(directory: string): { common?: string; problem?: string } {
-  const checkout = nearestRepository(resolvePath(directory));
-  if (checkout === undefined) return {};
-  try {
-    const pointers = gitPointers(checkout);
-    return pointers === undefined ? {} : { common: pointers.common };
-  } catch (error) {
-    return { problem: errorText(error) };
+type HomeOnDisk =
+  | { readonly kind: "none" }
+  | { readonly kind: "deny"; readonly deny: string[]; readonly folded: readonly string[] }
+  | { readonly kind: "problem"; readonly problem: string };
+
+/**
+ * QA-62C-1, QA-62C-13, QA-62C-15 (#192): the executor homes in the git common directories of the repository holding
+ * `directory`, found on disk without running git ({@link resolveCommonDirOnDisk}: git's discovery order, a bare repository
+ * and the repository enclosing it included, hardened pointer reads, a Windows drive pointer mapped under WSL). Each home
+ * that does not exist yet gets its canonical parent and the literal name. `problem` when a repository is found but a home
+ * cannot be denied (a common directory cannot be read, or a home has no canonical form).
+ */
+function executorHomeOnDisk(directory: string, realpath: Realpath, deps: CommonDirDeps): HomeOnDisk {
+  const found = resolveCommonDirOnDisk(resolvePath(directory), deps);
+  if (found.kind === "none") return found;
+  if (found.kind === "unresolved") return { kind: "problem", problem: `the git common directory could not be read (${found.reason})` };
+  const deny: string[] = [];
+  const folded: string[] = [];
+  for (const common of found.commons) {
+    const home = join(common, EXECUTOR_HOME_DIRNAME);
+    const canonical = executorDirectoryRoot(home, realpath, false);
+    if (canonical.root === undefined) {
+      return { kind: "problem", problem: `the executor home ${home} ${canonical.problem ?? "has no canonical long form"}` };
+    }
+    deny.push(join(canonical.root, "*"));
+    const root = found.drvfsRoot;
+    if (root !== undefined) folded.push(...[home, canonical.root].filter((path) => onDrvfs(path, root)));
   }
+  return { kind: "deny", deny: [...new Set(deny)], folded: [...new Set(folded)] };
 }
 
 /** Executor directories may not exist yet; only ENOENT permits using a canonical parent and the literal basename. */
@@ -508,11 +525,15 @@ export interface RoleRegistrationOptions {
   /**
    * G-16: false when the plan executor cannot run on this platform (the caller asks `executorPlatformSupported`): the
    * executor is treated as disabled, so no executor-home lookup runs and no slots root is granted. The executor home in
-   * the git common directory (found on disk by {@link gitCommonDirOnDisk}, no git) is still denied whenever that directory
+   * the git common directory (found on disk by {@link executorHomeOnDisk}, no git) is still denied whenever that directory
    * resolves, even before the home exists (QA-62C-1, QA-62C-14: a Windows host may run the executor on a repository
-   * shared with WSL). Absent: true.
+   * shared with WSL). Off win32, a repository whose home cannot be denied fails closed (QA-62C-15). Absent: true.
    */
   executorPlatform?: boolean;
+  /** #192 seam (tests): the platform of the QA-62C-15 decisions and the on-disk lookup; default `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** #192 seams (tests): the on-disk common-directory lookup's OS access ({@link resolveCommonDirOnDisk}). */
+  commonDir?: Omit<CommonDirDeps, "platform">;
   /** Clock in epoch ms for the approval expiry; default `Date.now`. */
   now?: () => number;
 }
@@ -581,6 +602,12 @@ export async function registerRoleAgents(
     const executorEnabled = opts.executorPlatform !== false
       && executorRouting.leases.mode === "enforce" && cfg.enforcement?.verify?.require !== "never";
     const executorProblems: Array<readonly [key: string, message: string]> = [];
+    const platform = opts.platform ?? process.platform;
+    const commonDirDeps: CommonDirDeps = { ...opts.commonDir, platform };
+    // QA-62C-15 (#192): off win32, why a repository's executor home cannot be denied; set, every allow is withheld below.
+    let withheld: string | undefined;
+    // #192: homes found on disk on a Windows drive under WSL; the allows that reach them in another letter case are withheld.
+    let folded: readonly string[] = [];
     // QA-62F-1, QA-62F-9: outside every work root, listed worktrees or configured roots can still cover the executor
     // home in the git common directory, even when listing failed. Resolve the home (one read-only, guarded rev-parse)
     // and deny it there; the slots-root grant below stays inside the work roots only.
@@ -609,7 +636,21 @@ export async function registerRoleAgents(
               && (directoryError.code === "ENOENT" || directoryError.code === "ENOTDIR");
           }
         }
-        if (!notRepository) {
+        // QA-62C-15 (#192): off win32 git fails on repositories it cannot read (Linux git under WSL and a Git for Windows
+        // worktree whose `.git` names `gitdir: D:/…` reports none; an invalid gitfile or dubious ownership fails). On any
+        // failure look on disk: homes found there are denied (no slots grant: git cannot run the executor here), and a
+        // repository whose home cannot be denied fails closed; with no repository on disk git's answer stands (D7 silence,
+        // else one warning). win32 keeps git's answer.
+        const found: HomeOnDisk = platform === "win32" ? { kind: "none" } : executorHomeOnDisk(homeDirectory, realpath, commonDirDeps);
+        if (found.kind === "deny") {
+          externalDirectoryDenied = found.deny;
+          folded = found.folded;
+          if (!notRepository) {
+            executorProblems.push(["roles:executor-home", `${PREFIX}the executor home could not be resolved (${problem}); it is denied as found on disk and role agents get no slots external_directory rule`]);
+          }
+        } else if (found.kind === "problem") {
+          withheld = found.problem;
+        } else if (!notRepository) {
           executorProblems.push(["roles:executor-home", `${PREFIX}the executor home could not be resolved (${problem}); the executor home is not denied and role agents get no slots external_directory rule`]);
         }
       }
@@ -645,17 +686,31 @@ export async function registerRoleAgents(
       // Deny the executor home in the common directory, found on disk without running git, whether or not it exists yet
       // (QA-62C-14: a deny on a missing path is harmless, and the Windows host may create it later); never grant the slots
       // root here. A home that does not exist yet gets its canonical parent and the literal name, like the win32 branch.
-      const found = gitCommonDirOnDisk(worktrees[0] ?? opts.directory);
-      if (found.problem !== undefined) {
-        executorProblems.push(["roles:executor-home", `${PREFIX}the git common directory could not be read (${found.problem}); the executor home is not denied`]);
-      } else if (found.common !== undefined) {
-        const home = join(found.common, EXECUTOR_HOME_DIRNAME);
-        const canonical = executorDirectoryRoot(home, opts.realpath ?? nativeRealpath, false);
-        if (canonical.root !== undefined) {
-          externalDirectoryDenied = [join(canonical.root, "*")];
-        } else {
-          executorProblems.push(["roles:executor-home", `${PREFIX}the executor home ${home} ${canonical.problem ?? "has no canonical long form"}; the executor home is not denied`]);
-        }
+      // QA-62C-15 (#192): found in git's discovery order (a bare repository too, a drive pointer mapped under WSL); off
+      // win32 a repository whose home cannot be denied fails closed.
+      const found = executorHomeOnDisk(worktrees[0] ?? opts.directory, opts.realpath ?? nativeRealpath, commonDirDeps);
+      if (found.kind === "deny") {
+        externalDirectoryDenied = found.deny;
+        folded = found.folded;
+      } else if (found.kind === "problem") {
+        if (platform === "win32") executorProblems.push(["roles:executor-home", `${PREFIX}${found.problem}; the executor home is not denied`]);
+        else withheld = found.problem;
+      }
+    }
+    // QA-62C-15 (#192): fail closed. Any allow (worktree, work root, repository parent or approval) could cover the home
+    // that cannot be denied: role agents get no external_directory rule at all, one warning, and no slots grant (none was
+    // added: the home was not resolved).
+    if (withheld !== undefined) {
+      externalDirectory = [];
+      executorProblems.push(["roles:executor-home", `${PREFIX}${withheld}; the executor home is not denied, so role agents get no external_directory rule (fail closed)`]);
+    } else if (folded.length > 0) {
+      // #192: on a Windows drive under WSL names match in any letter case, but the host's deny matches case-sensitively off
+      // win32: `/mnt/d/x/.GIT/omr-executor/…` passes an allow on `/mnt/d/x/*` and misses the deny. Withhold every allow
+      // that reaches a home once case is ignored, with one warning.
+      const reaching = externalDirectory.filter((pattern) => folded.some((home) => reachesFolded(pattern, home)));
+      if (reaching.length > 0) {
+        externalDirectory = externalDirectory.filter((pattern) => !reaching.includes(pattern));
+        executorProblems.push(["roles:executor-home", `${PREFIX}the executor home ${folded.join(", ")} is on a Windows drive, where letter case is not significant, but the deny matches case-sensitively; role agents do not get the external_directory rules that reach it (${reaching.join(", ")})`]);
       }
     }
     built = new Map();

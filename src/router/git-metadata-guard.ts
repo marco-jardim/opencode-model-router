@@ -152,9 +152,10 @@ function directoryOrLocalLink(path: string): boolean {
 
 /**
  * #161: `dir` has git's bare repository shape, as git's own discovery checks it: a `HEAD` regular file, and `objects` and `refs`
- * directories, each also a link to a local directory ({@link directoryOrLocalLink}).
+ * directories, each also a link to a local directory ({@link directoryOrLocalLink}). Also used by the on-disk common-directory
+ * lookup of role agent registration (router/common-dir.ts, #192).
  */
-function bareShaped(dir: string): boolean {
+export function bareShaped(dir: string): boolean {
   return entryKind(join(dir, "HEAD")) === "file" && directoryOrLocalLink(join(dir, "objects")) && directoryOrLocalLink(join(dir, "refs"));
 }
 
