@@ -1752,6 +1752,63 @@ describe("SlotPool gc", () => {
     expect(await h.fs.lstat(markerPath(MARKERS, PLAN, "slot-1"))).toBeNull();
   });
 
+  it("#187: purge, EBUSY partway through the removal, purge: the second purge finishes the slot without the unsaved-work check", async () => {
+    const h = harness();
+    const path = await leased(h);
+    h.pool.close();
+    // As create.ts PlanSlotPools.purge: each purge collects through a fresh gc-only handle and saves nothing itself.
+    const purgeGc = async (): Promise<{ removed: string[]; reported: string[] }> => {
+      const pool = createSlotPool({
+        planId: PLAN, repoKey: "repo-key", toplevel: TOP, slotsDir: SLOTS, markersDir: MARKERS, executorHome: HOME,
+        maxParallel: 4, git: h.git, fs: h.fs, clock: h.clock, provisioner: h.prov, platform: "win32",
+        integrationHead: () => h.integrationHead,
+      });
+      await pool.open({ create: false });
+      try { return await pool.gc(async (id) => (id === PLAN ? true : null)); } finally { pool.close(); }
+    };
+    const realRm = h.fs.rm;
+    let busy = true;
+    h.fs.rm = async (p, o) => {
+      if (busy && key(p) === key(path)) {
+        // Part of the slot went before a file in use stopped the removal: git can no longer read what is left of it.
+        const tracked = win32.join(path, "requirements.txt");
+        if (h.fs.text(tracked) !== null) await realRm(tracked, { recursive: false });
+        h.git.badPointers.add(key(path));
+        h.git.status = [{ xy: " D", path: "requirements.txt", orig: null }];
+        throw errno("EBUSY", p);
+      }
+      await realRm(p, o);
+    };
+    const first = await purgeGc();
+    expect(first.removed).toEqual([]);
+    expect(first.reported.join("\n")).toContain("EBUSY");
+    expect(h.marker("slot-1")).toMatchObject({ state: "retired", owner: null, removing: true });
+    busy = false; // the user closed what held the file
+    const second = await purgeGc();
+    expect(second.removed).toEqual([path]);
+    expect(second.reported.join("\n")).not.toContain("unsaved work");
+    expect(await h.fs.lstat(path)).toBeNull();
+    expect(await h.fs.lstat(markerPath(MARKERS, PLAN, "slot-1"))).toBeNull();
+    expect(h.git.worktrees.has(key(path))).toBe(false);
+  });
+
+  it("#187: a slot retired without `removing` (a failure before its deletion began) keeps the unsaved-work check", async () => {
+    const h = harness();
+    const path = await leased(h);
+    // The pool's worktree list does not name the folder: retired, nothing deleted, no `removing`.
+    h.git.worktrees.delete(key(path));
+    const refused = await h.pool.gc(async () => true);
+    expect(refused.reported.join("\n")).toContain("nothing was deleted");
+    expect(h.marker("slot-1").state).toBe("retired");
+    expect(h.marker("slot-1").removing).toBeUndefined();
+    h.git.worktrees.set(key(path), slotLockReason(PLAN, "slot-1"));
+    h.git.badPointers.add(key(path));
+    const out = await h.pool.gc(async () => true);
+    expect(out.removed).toEqual([]);
+    expect(out.reported.join("\n")).toContain("unsaved work prevents collection");
+    expect(await h.fs.lstat(path)).not.toBeNull();
+  });
+
   // Regression: gc only unregistered the slot environment when the marker was missing, not when left `retired` (memo section 6).
   it("a slot left `retired` by a failed gc is no longer registered for slotEnvFor", async () => {
     const h = harness();
@@ -2054,6 +2111,11 @@ describe("slot name, marker path, lock reason and safe dir", () => {
     ];
     for (const m of mutations) expect(isSlotRecord({ ...good, ...m }), JSON.stringify(m)).toBe(false);
     for (const v of [null, "x", [], 5]) expect(isSlotRecord(v)).toBe(false);
+    // #187: `removing` is only `true`, and only on a retired marker.
+    expect(isSlotRecord({ ...good, state: "retired", owner: null, removing: true })).toBe(true);
+    for (const m of [{ state: "retired", owner: null, removing: false }, { state: "retired", owner: null, removing: "yes" }, { removing: true }]) {
+      expect(isSlotRecord({ ...good, ...m }), JSON.stringify(m)).toBe(false);
+    }
   });
 });
 

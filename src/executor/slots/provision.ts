@@ -650,11 +650,10 @@ export function createProvisioner(deps: {
     await removeRetrying(target, st.kind === "dir");
   }
 
-  async function freshen(slot: string, d: Detection): Promise<void> {
-    for (const manager of d.managers) {
-      const rel = FRESH_REMOVES[manager] ?? (manager === "yarn" && !d.yarnBerry ? "node_modules" : undefined);
-      if (rel !== undefined) await removeDependencyDir(slot, rel);
-    }
+  /** The fresh removal of one manager's dependency directory (`.venv`, yarn classic's `node_modules`), if it has one. */
+  async function freshen(slot: string, d: Detection, manager: Manager): Promise<void> {
+    const rel = FRESH_REMOVES[manager] ?? (manager === "yarn" && !d.yarnBerry ? "node_modules" : undefined);
+    if (rel !== undefined) await removeDependencyDir(slot, rel);
   }
 
   /** Heartbeat write: tmp + rename, but only while `held()` is true, so a release can never be undone by a late beat. */
@@ -745,11 +744,15 @@ export function createProvisioner(deps: {
     }
   }
 
+  /**
+   * R2-pre-1 (#187): only the heartbeat age makes a well-formed lock stale, on every host. A dead owner pid is no proof
+   * that its install stopped: the process tree below a killed server outlives it (ADR 0007 C16/O16) and may still write
+   * in the slot, so an interrupted provisioning stage reruns only once the dead owner's heartbeat is LOCK_STALE_MS old.
+   */
   const isStale = (text: string | null): boolean => {
     if (text === null) return false;
     const body = parseLock(text);
     if (body === null) return true;
-    if (body.hostname === spawner.hostname && !spawner.isAlive(body.pid)) return true;
     return clock.now() - body.heartbeatAt > LOCK_STALE_MS;
   };
 
@@ -840,11 +843,17 @@ export function createProvisioner(deps: {
     async provision(slot, d, o) {
       const steps = planProvision(slot, d, host, config);
       aborted(slot, o.signal);
-      if (o.fresh) await freshen(slot, d);
       for (const manager of d.managers) {
         const own = steps.filter((s) => s.manager === manager);
-        if (own.length === 0) continue;
+        if (own.length === 0) {
+          // No install of this manager runs, here or in an earlier run with this configuration: nothing to wait for.
+          if (o.fresh) await freshen(slot, d, manager);
+          continue;
+        }
+        // R2-pre-1 (#187): the fresh removal runs under the manager's install lock too. An interrupted stage reruns fresh,
+        // and a dead owner's install may still write in that directory until its lock goes stale.
         await withManagerLock(manager, slot, o.signal, async () => {
+          if (o.fresh) await freshen(slot, d, manager);
           for (const step of own) await runStep(step, slot, o.signal);
         });
       }

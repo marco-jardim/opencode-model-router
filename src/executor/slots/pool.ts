@@ -199,6 +199,8 @@ export function isSlotRecord(v: unknown): v is SlotRecord {
   const manifests = v["manifests"];
   if (!isPlainRecord(manifests)) return false;
   if (!Object.values(manifests).every((h) => typeof h === "string" && MANIFEST_DIGEST_PATTERN.test(h))) return false;
+  const removing = v["removing"];
+  if (removing !== undefined && (removing !== true || state !== "retired")) return false;
   const createdAt = v["createdAt"];
   const updatedAt = v["updatedAt"];
   return typeof createdAt === "string" && createdAt.length <= 40 && typeof updatedAt === "string" && updatedAt.length <= 40;
@@ -586,9 +588,12 @@ async function retireSlot(x: RetireCtx, rec: SlotRecord, deadline: number, trust
     }
   }
   const reason = slotLockReason(cur.planId, cur.slot);
+  // #187: an earlier gc passed the check below and began deleting this slot (`removing`); what is left of it (its `.git`
+  // link and part of its files already gone) is finished without the check, which it could never pass again.
+  const removing = cur.state === "retired" && cur.removing === true;
   // GC is not permission to discard work. Check before retiring the marker too: a refusal must keep its owner so
   // a restarted runtime can reconstruct the hold and save it. Invalid metadata is likewise not a clean tree.
-  if (saved === false && await x.fs.lstat(cur.path) !== null) {
+  if (saved === false && !removing && await x.fs.lstat(cur.path) !== null) {
     try {
       await assertRealSlotDir(x.fs, cur.path, x.platform);
       await x.git.verifySlotPointers(cur.path);
@@ -611,11 +616,13 @@ async function retireSlot(x: RetireCtx, rec: SlotRecord, deadline: number, trust
     try {
       await x.git.verifySlotPointers(cur.path);
     } catch (error) {
-      if (saved === false) throw new Error(`cannot collect unsaved work with invalid git pointers: ${messageOf(error)}`);
+      if (saved === false && !removing) throw new Error(`cannot collect unsaved work with invalid git pointers: ${messageOf(error)}`);
       note = `git pointers were invalid (${messageOf(error)}); the worktree entry was dropped by path and lock reason`;
     }
     assertSafeSlotDir(cur.path, cur.slot, trustedParent, x.platform);
     if (st.kind !== "dir") throw new Error(`not a real directory (${st.kind})`);
+    // #187: from here on the slot is being deleted; the marker says so before the first destructive step.
+    if (!removing) await writeMarkerFile(x, { ...cur, state: "retired", owner: null, removing: true, updatedAt: x.clock.iso() });
     const sweep = await sweepLinks(x, cur.path, { skipDependencyDirs: false, tracked: null, removeRootGitLink: true });
     if (sweep.truncated) throw new Error(`more than ${SLOT_SWEEP_MAX_ENTRIES} entries; link sweep stopped`);
     const limit = Math.min(x.clock.now() + SLOT_RM_BUDGET_MS, deadline);

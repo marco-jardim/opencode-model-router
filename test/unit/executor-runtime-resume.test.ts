@@ -1765,6 +1765,36 @@ describe("pdf2-1 round 4: blocked dependents, re-provisioning and slot paths", (
     expect(await status(h.r.slot)).toBe("");
   }, TEST_MS);
 
+  it("N-3 (#187): the queue's release of a blocked dependent keeps the slot while its pool record cannot be read", async () => {
+    const h = await rig();
+    const inputs = captureInputs(h);
+    const logs: string[] = [];
+    h.deps.log = (level, message) => { logs.push(`${level}: ${message}`); };
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    await writeFile(join(h.r.slot, "b.txt"), "dependent's unsaved work\n");
+    vi.spyOn(h.deps.launcher, "gate").mockReturnValue({ ok: false, reason: "no-context", wake: { reason: "stale-context", stateKey: "n3-ready" } });
+    first.end({ kind: "lost", childSessionID: "ses-1", reason: "runner-error", endedAt: h.deps.clock.iso() });
+    await untilState(h, "ready");
+    const { input, releaseSlot } = releaseSlotOf(inputs);
+    await input.writer.append([
+      { type: "task-transition", taskId: "T1", from: "ready", to: "blocked", trigger: "dep-reverted", detail: null },
+      { type: "task-slot", taskId: "T1", slot: null, branch: null },
+    ]);
+    const readable = h.pool.get.getMockImplementation();
+    h.pool.get.mockRejectedValue(new Error("marker unreadable"));
+    await releaseSlot("T1", "slot-1");
+    expect(h.pool.release).not.toHaveBeenCalled();
+    expect(logs).toContain("warn: slot lookup of slot-1 failed; the slot is kept, not released");
+    expect(await status(h.r.slot)).toContain("b.txt");
+    // Once the record reads again, the queue's next release saves the work and frees the slot.
+    if (readable !== undefined) h.pool.get.mockImplementation(readable);
+    await releaseSlot("T1", "slot-1");
+    expect(await sh(h.r.top, "show", `refs/heads/${wipRef}:b.txt`)).toBe("dependent's unsaved work\n");
+    expect(h.pool.release).toHaveBeenCalledExactlyOnceWith("slot-1");
+  }, TEST_MS);
+
   it("M1: a RUNNING dependent blocked by a reverted dependency is saved once and released by the runtime only", async () => {
     const seen = { slot: null as string | null, snapshots: 0 };
     const h = await rig({

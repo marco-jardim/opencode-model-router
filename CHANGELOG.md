@@ -116,6 +116,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`executor: it could not be wired; it is disposed and plans are not executed`), and the plugin starts without it.
   A user-defined `/plan` with exactly the router's `/plan` description is treated as the router's own. Disposal now
   waits, at most 10 s, for a start in flight; a start that ends later attaches nothing and closes the ledger it opened.
+- **OpenCode v2: the plan executor's slot release, lock release and purge fail closed (#187).** `purge` now refuses
+  while the gc leaves a slot of the plan behind (files in use, a folder git does not list as locked by the executor,
+  an entry without a slot marker): the refs and the ledger are kept, and the error names each slot and the way out
+  (close what holds the files; or check the folder for work, then `git worktree unlock` and
+  `git worktree remove --force` it, see [EXECUTOR.md](docs/EXECUTOR.md#interrupted-attempts)). A slot the gc began
+  deleting after its unsaved-work check passed is marked `removing`, so the next purge finishes it instead of refusing
+  the half-deleted folder as unsaved work. A slot whose pool record cannot be read is no longer released on a guess. A
+  repo lock the integration queue cannot remove on release is reported and retried in the background (5 times, only
+  while the file is still that lock's), and a failed restart `reset`/`clean` of a slot (non-zero git exits included)
+  is logged; the task's next launch still resets that slot through the pool and is skipped if that reset fails. A
+  package manager install lock whose owner died on this host is no longer taken over at once (the install's process
+  tree can outlive the killed server), and a fresh rerun deletes `.venv` or `node_modules` only under that lock:
+  provisioning after a crash waits until the lock's heartbeat is 60 s old. This supersedes the rule in the phase 2.4
+  report ("stale when the pid is dead on this host or the heartbeat is older than 60 s").
 
 ### Security
 

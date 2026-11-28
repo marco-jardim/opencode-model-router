@@ -15,34 +15,34 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 23 are fixed since they were deferred (the five N2 rows by #188), 15 are obsolete or superseded, 80 are
-open (11 of them re-checked in the code or docs today, 69 not re-verified).
+118 findings. 28 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187), 15 are
+obsolete or superseded, 75 are open (8 of them re-checked in the code or docs today, 67 not re-verified).
 
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
-| Executor fail-closed | 34 | 24 | 8 | 2 |
+| Executor fail-closed | 34 | 19 | 13 | 2 |
 | Observation accuracy | 15 | 12 | 2 | 1 |
 | POSIX | 2 | 2 | 0 | 0 |
 | Test hygiene | 18 | 14 | 4 | 0 |
 | Docs | 24 | 9 | 6 | 9 |
 | Other | 25 | 19 | 3 | 3 |
-| **Total** | **118** | **80** | **23** | **15** |
+| **Total** | **118** | **75** | **28** | **15** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in eight open proposed issues, below) | 44 |
+| `file issue` (in seven open proposed issues, below) | 39 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
 | `won't fix` (reason in the row) | 44 |
-| none: already fixed | 23 |
+| none: already fixed | 28 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
 
 | Tag | Proposed issue | Findings |
 |---|---|---|
-| N1 | Executor: slot release, lock release and purge fail open | 5 |
+| N1 | Executor: slot release, lock release and purge fail open | 0 (filed as #187; its 5 findings are fixed) |
 | N2 | Executor: integration lineage, regression runs, breaker window and failing-file reporting | 0 (filed as #188; its 5 findings are fixed) |
 | N3 | Executor: restart and recovery edge cases | 10 |
 | N4 | Executor: start, adopt, hot reload and dispose lifecycle | 6 |
@@ -56,15 +56,16 @@ Most worth an issue:
 
 1. **QA-5.1-28 (N1):** `purge` removes the refs and the ledger even when the pool reported slots it could not remove
    (EBUSY, lock mismatch). Checked in `src/executor/runtime.ts:6030-6041`. It fits what the 2026-11-27 close-out found:
-   two DF-2 slots left as locked worktree entries with no ledger (not proven to be the cause).
+   two DF-2 slots left as locked worktree entries with no ledger (not proven to be the cause). Fixed since #187.
 2. **R2-5 (N5):** C16 (no orphaned child resumed after a host restart) was probed on 2.0.26 only. OpenCode 2.3+ changed
    native child handling (#167, #174), so the hypothesis is now worth testing.
 3. **R2-pre-3 (N1):** `resetSlotContents` logs a failed `reset`/`clean` and returns, so the relaunched attempt starts in
-   a slot that was not reset. Checked in `src/executor/runtime.ts:4798-4805`.
+   a slot that was not reset. Checked in `src/executor/runtime.ts:4798-4805`. Fixed since #187 (the relaunch was
+   already reset through the pool first; the failure is now detected and logged).
 4. **3.2-m2 (N2):** fixed in #188. `firstUpstream` took the oldest journaled upstream, so a reused retry branch could
    replay another task's reverted change; the newest journaled upstream its tip contains is used now.
 5. **N-3 (N1):** `slotHeldBy` answers "held" when the pool lookup throws (`src/executor/runtime.ts:1489-1495`), so a
-   release gate fails open.
+   release gate fails open. Fixed since #187.
 6. **QA-4.2-42 (N3):** `sameToplevel` uses plain `realpathSync` (`src/executor/recovery.ts:120-123`). An 8.3 short-name
    toplevel marks the repository's own plans as foreign. This is a one-line fix.
 7. **G-16 and QA-62C-15 (N6):** the plan executor's slots, provisioning and environments are Windows-first, and the
@@ -120,7 +121,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | 3.1-r3-d | phase-3.1.md:614 | Test gaps: the streak's ignore branch, the parallel test's second-round count, an M41 fallback test with `{type:"user", text}`. | test hygiene | minor (round 3) | open, not verified | file issue (N7) |
 | 3.1-wake | phase-3.1.md:616 | `WakeReason` has no `plan-refused`; the refusal wake goes out as `inbox`. | other | not recorded | open: checked `src/executor/runtime.ts:818-819` | won't fix (works through the inbox wake; type cleanup only) |
 | 3.2-m2 | phase-3.2.md:892 | `firstUpstream` takes the oldest journaled upstream; a reused retry branch could replay another task's reverted change. | executor fail-closed | minor (round 3) | fixed since #188: the newest journaled upstream the tip contains, also when it is the merge base (`reintegrationUpstream` in `src/executor/integrate/queue.ts`) | none |
-| 3.2-m3 | phase-3.2.md:894 | `release()` swallows a failed compare-and-delete and leaves its lock file; same-host waiters wait for the process to exit. | executor fail-closed | minor (round 3) | open, not verified | file issue (N1) |
+| 3.2-m3 | phase-3.2.md:894 | `release()` swallows a failed compare-and-delete and leaves its lock file; same-host waiters wait for the process to exit. | executor fail-closed | minor (round 3) | fixed since #187: the failure is reported and retried in the background with the lock's token (`LOCK_RELEASE_RETRIES`), then reported again if it gives up | none |
 | 3.2-m4 | phase-3.2.md:896 | A culprit with no ids, rebuilt from history after the suite commands failed to resolve, gets no regression run. | executor fail-closed | minor (round 3) | fixed since #188: the suite commands are resolved once more, else the revert is not built and the phase (suite setting) or the plan (resolver error) pauses with the reason (`runRevert` in `src/executor/integrate/queue.ts`) | none |
 | 3.2-cov | phase-3.2.md:897 | A task cancelled between the post-lock re-check and the `openEntry` batch only logs `not-verified-at-batch`. | executor fail-closed | not recorded (coverage note) | open, not reproduced, not verified | won't fix (no reproduction; revisit with one) |
 | QA-4.1-r3-a | phase-4.1.md:65 | The `router_plan` tool description is shorter than the result text. | docs | minor (round 3) | open, not verified | won't fix (mitigated: the result text always precedes approval) |
@@ -139,7 +140,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | QA-4.2-41 | phase-4.2.md:451 | Negative assertions after a fixed `pause(20)` or `pause(50)` can pass vacuously on a slow runner. | test hygiene | minor (re-check) | open, not verified | file issue (N7) |
 | QA-4.2-42 | phase-4.2.md:453 | `sameToplevel` uses plain `realpathSync`; an 8.3 short-name toplevel marks this repository's plans foreign (fail-closed). | other | minor (re-check) | open: checked `src/executor/recovery.ts:120-123` | file issue (N3) |
 | QA-4.2-43 | phase-4.2.md:455 | Coverage skip lists cite raw line numbers instead of function names. | test hygiene | minor (re-check) | open, not verified | file issue (N7) |
-| QA-5.1-28 | phase-5.1.md:221 | `purge` ignores `reported` slots (EBUSY, lock mismatch) and still removes the refs and the ledger. | executor fail-closed | minor (deferred) | open: checked `src/executor/runtime.ts:6030-6041` (refuses only on unsaved-work notes) | file issue (N1) |
+| QA-5.1-28 | phase-5.1.md:221 | `purge` ignores `reported` slots (EBUSY, lock mismatch) and still removes the refs and the ledger. | executor fail-closed | minor (deferred) | fixed since #187: purge refuses, refs and ledger kept, while the gc leaves a slot of the plan behind, and names the way out; a slot whose deletion began (`removing` marker) is finished by the next gc without the unsaved-work check | none |
 | QA-5.1-29 | phase-5.1.md:222 | A hot-reload copy that starts while the old copy still has `/plan` registered reads it as a user command. | other | minor (deferred) | open, not verified | file issue (N4) |
 | QA-5.1-30 | phase-5.1.md:223 | A verdict in the dispose micro-window, or a check failure before a cut, is re-verified, not journaled. | executor fail-closed | minor (deferred) | open, not verified | won't fix (fails safe: re-verified, never lost) |
 | QA-5.1-32 | phase-5.1.md:225 | An `adopt` that throws partway leaves the executor adopted but not started. | executor fail-closed | minor (deferred) | open, not verified | file issue (N4) |
@@ -160,7 +161,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | N-1 | pdf2-1.md:123 | A READY dependent's save in `releaseBlockedSlot` runs outside the task lock. | executor fail-closed | minor | fixed since G-1 (global.md:68, :124) | none |
 | N-5 | pdf2-1.md:124 | READY dependents' saves delay cancelling the live dependents. | other | minor | fixed since G-1's N-1 change (global.md:69, :125) | none |
 | relaunch-during-sweep | pdf2-1.md:125 | A blocked task relaunched while `sweepBlocked` is still saving would share the slot. | executor fail-closed | minor | open per the report; G-1's re-check just before `launcher.launch` (global.md:98-101) may cover it; not verified | won't fix (not reachable through row 34) |
-| N-3 | pdf2-1.md:126 | `slotHeldBy` returns true when the pool lookup fails; as a release gate it should fail closed. | executor fail-closed | nit, pre-existing | open: checked `src/executor/runtime.ts:1489-1495` | file issue (N1) |
+| N-3 | pdf2-1.md:126 | `slotHeldBy` returns true when the pool lookup fails; as a release gate it should fail closed. | executor fail-closed | nit, pre-existing | fixed since #187: a failed lookup keeps the slot at the release gates (`parkTask`, `retryHeldSave`, `releaseBlockedSlot`) | none |
 | N-4 | pdf2-1.md:127 | `blockedSweeps` entries are not removed when the queue's release never runs. | other | nit | open, not verified | won't fix (at most one entry per task) |
 | Scope-P3 | phase-6.1.md:644 | `failingFiles` reporting is wrong for explicit `cwd` overrides. | observation accuracy | P3 | fixed since `f802e9a`: full runs resolve failing files at the command's cwd (`src/executor/integrate/checks.ts:802`, `:1066`) and a command with its own cwd is never scoped or rerun from the slot root (`:756`); re-checked and pinned by tests in #188 | none |
 | Oracle-R3-P2-1 | phase-6.1.md:645 | The oracle does not correlate the verification candidate with the checked candidate. | observation accuracy | P2 | open, not verified; the soak analyzer loads the smoke oracles (`scripts/soak-analyze.mjs:94, :671`) | fold into #140 |
@@ -175,9 +176,9 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | R2-8 | phase-6.1.md:654 | The G9 session assertion is always true. | test hygiene | nit | fixed since 6.2.FIX (global.md:73, :200) | none |
 | R2-9 | phase-6.1.md:655 | CHANGELOG/ROLES describe `roleFloor` as "global only". | docs | nit | fixed since 6.2.FIX (global.md:74, :189) | none |
 | R2-10 | phase-6.1.md:656 | The idle oracle accepts multiple pre-launch capacity re-inits. | observation accuracy | nit | open, not verified; the soak analyzer loads the idle oracle (`scripts/soak-analyze.mjs:94`) | fold into #140 |
-| R2-pre-1 | phase-6.1.md:657 | Interrupted provisioning reruns while its install lock is already stale. | executor fail-closed | not assigned, pre-existing | open, not verified | file issue (N1) |
+| R2-pre-1 | phase-6.1.md:657 | Interrupted provisioning reruns while its install lock is already stale. | executor fail-closed | not assigned, pre-existing | fixed since #187: only the heartbeat age (60 s) makes an install lock stale, a dead owner pid no longer does, and the fresh removal runs under the lock; this supersedes the phase-2.4.md:403 rule ("stale when the pid is dead on this host or the heartbeat is older than 60 s") | none |
 | R2-pre-2 | phase-6.1.md:658 | Restart re-verification can overlap the dead server's verification tree. | executor fail-closed | not assigned, pre-existing | open, not verified | file issue (N3) |
-| R2-pre-3 | phase-6.1.md:659 | `resetSlotContents` swallows a failed reset. | executor fail-closed | not assigned, pre-existing | open: checked `src/executor/runtime.ts:4798-4805` (a failed WIP save now keeps the slot, :4794-4796) | file issue (N1) |
+| R2-pre-3 | phase-6.1.md:659 | `resetSlotContents` swallows a failed reset. | executor fail-closed | not assigned, pre-existing | fixed since #187: a non-zero git exit is detected and logged with the slot; the next launch resets the slot through the pool first and is skipped if that reset fails | none |
 | Recovery-R1-m1 | phase-6.1.md:660 | `closePlan` waits beyond `PLAN_TASK_ABORT_MS`; non-grader work continues. | executor fail-closed | minor | open, not verified (the adapter's 30 s disposal bound in CHANGELOG [Unreleased] is another layer) | file issue (N4) |
 | Recovery-R1-m2 | phase-6.1.md:661 | An in-flight grader dispatch is absent from the snapshot; `accept()` is abandoned, not drained. | executor fail-closed | minor | open, not verified | file issue (N4) |
 | Recovery-R1-m7 | phase-6.1.md:662 | Parked recovered work has no inbox item, counter or observation. | observation accuracy | minor | open, not verified | file issue (N8) |

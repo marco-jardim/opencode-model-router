@@ -904,7 +904,9 @@ describe("createProvisioner", () => {
     fs.readdir = async (p) => (key(p) === key(venv) ? Array.from({ length: SLOT_SWEEP_MAX_ENTRIES + 1 }, (_, i) => `f${i}`) : realReaddir(p));
     spawner.hold = false;
     await expect(provisioner.provision(slot(1), detection(["poetry"]), { fresh: true })).rejects.toThrow(/more than 2000000 entries/);
-    expect(fs.removed).toEqual([]);
+    // #187: the fresh removal runs under the manager's install lock, which the refusal releases (its own removal).
+    expect(fs.removed.filter(r => !r.path.endsWith(".lock"))).toEqual([]);
+    expect([...fs.nodes.keys()].some(k => k.endsWith(".lock"))).toBe(false);
     expect(spawner.calls).toEqual([]);
   }, 120_000);
 
@@ -980,7 +982,8 @@ describe("createProvisioner", () => {
       const broken = setup();
       broken.fs.nodes.set(key(venv), "dir");
       let attempts = 0;
-      broken.fs.rm = async (p) => { attempts += 1; throw errno("ENOSPC", p); };
+      // Counted on the environment only: since #187 the removal runs under the install lock, whose release also fails here.
+      broken.fs.rm = async (p) => { if (key(p) === key(venv)) attempts += 1; throw errno("ENOSPC", p); };
       broken.spawner.hold = false;
       await expect(broken.provisioner.provision(slot(5), detection(["poetry"]), { fresh: true })).rejects.toMatchObject({ code: "ENOSPC" });
       expect(attempts).toBe(1);
@@ -1134,19 +1137,60 @@ describe("createProvisioner", () => {
     expect(removals).toEqual([{ path: link, recursive: false }, { path: venv, recursive: true }]);
   });
 
-  it("takes over a lock whose owner died on this host", async () => {
+  it("R2-pre-1 (#187): takes over a lock whose owner died on this host only once its heartbeat is stale", async () => {
     const { spawner, provisioner, clock, fs, lock } = setup();
     const now = clock.now();
     fs.put(lock("uv"), JSON.stringify({ pid: 777, hostname: "host-a", startedAt: now, heartbeatAt: now }));
+    expect(spawner.isAlive(777)).toBe(false);
     const done = provisioner.provision(slot(1), detection(["uv"]), { fresh: false });
     await settle();
     expect(spawner.calls).toHaveLength(0);
-    clock.advance(1_000);
-    await settle();
+    // The dead owner's install tree can outlive it (ADR 0007 C16/O16): no takeover while its heartbeat is 60 s old or less.
+    while (clock.now() - now < 60_000) {
+      clock.advance(1_000);
+      await settle();
+      expect(spawner.calls).toHaveLength(0);
+    }
+    expect(await fs.readText(lock("uv"))).toContain('"pid":777');
+    // Older than LOCK_STALE_MS: stale, taken over after the recheck.
+    for (let i = 0; i < 10 && spawner.calls.length === 0; i++) {
+      clock.advance(1_000);
+      await settle();
+    }
     expect(spawner.calls).toHaveLength(1);
     spawner.calls[0]?.resolve();
     await done;
     expect([...fs.nodes.keys()].some(k => k.endsWith(".stale"))).toBe(false);
+  });
+
+  it("R2-pre-1 (#187): a fresh rerun removes nothing in the slot while a dead owner's install lock is fresh", async () => {
+    const python = join(bin, exe("pytool"));
+    const { spawner, provisioner, clock, fs, lock } = setup({ provision: "auto", python });
+    spawner.hold = false;
+    const venv = join(slot(1), ".venv");
+    fs.nodes.set(key(venv), "dir");
+    fs.put(join(venv, "pyvenv.cfg"), "home = the dead owner's install\n");
+    const now = clock.now();
+    fs.put(lock("pip"), JSON.stringify({ pid: 777, hostname: "host-a", startedAt: now, heartbeatAt: now }));
+    const slotRemovals = (): string[] => fs.removed.map(r => r.path).filter(p => key(p).startsWith(key(slot(1))));
+    const done = provisioner.provision(slot(1), detection(["pip"], { python }), { fresh: true });
+    await settle();
+    // The dead owner's install may still write in .venv (ADR 0007 C16/O16): the fresh removal waits for the lock.
+    while (clock.now() - now < 60_000) {
+      clock.advance(1_000);
+      await settle();
+      expect(slotRemovals()).toEqual([]);
+      expect(spawner.calls).toHaveLength(0);
+    }
+    expect(await fs.readText(join(venv, "pyvenv.cfg"))).toBe("home = the dead owner's install\n");
+    for (let i = 0; i < 10 && spawner.calls.length === 0; i++) {
+      clock.advance(1_000);
+      await settle();
+    }
+    await done;
+    // Once the lock is taken over: the removal, then the install, both under the lock.
+    expect(slotRemovals()).toEqual([venv]);
+    expect(spawner.calls.length).toBeGreaterThan(0);
   });
 
   it("takes over a damaged lock and a lock with a stale heartbeat from another host", async () => {

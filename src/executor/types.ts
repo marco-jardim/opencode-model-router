@@ -218,6 +218,12 @@ export interface SlotRecord {
   manifests: Record<string, string>;
   createdAt: IsoTime;
   updatedAt: IsoTime;
+  /**
+   * #187: written by the gc on a `retired` marker once its unsaved-work check passed (or the caller saved the slot) and it
+   * starts deleting the slot. A gc interrupted there (EBUSY) finishes the removal later without that check, which a
+   * half-deleted slot could never pass again. Absent on every other marker (a broken slot retired by the pool included).
+   */
+  removing?: true;
 }
 
 export type IntegrationStep =
