@@ -102,41 +102,100 @@ const COMPILED_RULES: readonly CompiledRule[] = (() => {
   });
 })();
 
+// ---------------------------------------------------------------------------
+// Term labels (#194, #200): what a decision row may log for a vocabulary match
+// ---------------------------------------------------------------------------
+
+/**
+ * #194 (R2-6), #200: what a decision row may log for one vocabulary term, derived once from the term's source. The label
+ * tables of the high-risk terms ({@link highRiskTermOf}) and of the needs table (`trace.needTerms`) are both built with
+ * {@link termLabelOf}. Only a single-token term names a word: a closed one (`\bbilling\b`) its matched word, an open one
+ * (`\bdeploy\w*`, `\b(?:en|de)crypt\w*`) only one of its literal stems (`deploy`, `encrypt`), never the rest of the prompt's
+ * word. A term with a gap or a separator ({@link hasGap}) can span the prompt's own words, also joined by hyphens
+ * (`npm-acme-internal-publish`, `remote-acme-push`): it logs its table id.
+ */
+type TermLabel = { readonly kind: "id" } | { readonly kind: "word" } | { readonly kind: "stems"; readonly stems: readonly string[] };
+/** `\b`, an optional `(?:a|b)` of lower-case literals, lower-case literals, `\w*`: nothing else. */
+const OPEN_TERM_SHAPE = /^\\b(?:\(\?:([a-z]+(?:\|[a-z]+)*)\))?([a-z]+)\\w\*$/;
+
+/**
+ * True when a regex source has a gap or a separator, a part that can match the prompt's own text between or around its fixed
+ * words: `\s` (in or out of a class), any negated class (`[^\n]`), or, outside a class, a blank, an unescaped `.`, `*`, `+`
+ * or `{` (a `{m,n}` quantifier). Escapes other than `\s` and the rest of a class are single characters. A lookahead counts
+ * too: a gap anywhere in the source makes the whole term an id.
+ */
+function hasGap(source: string): boolean {
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") {
+      if (source[i + 1] === "s") return true;
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (c === "[") {
+      if (source[i + 1] === "^") return true;
+      inClass = true;
+      continue;
+    }
+    if (c === " " || c === "." || c === "*" || c === "+" || c === "{") return true;
+  }
+  return false;
+}
+
+/** The {@link TermLabel} of one term source: an open term's stems first (its `\w*` is no gap), else id or word by {@link hasGap}. */
+function termLabelOf(source: string): TermLabel {
+  const open = OPEN_TERM_SHAPE.exec(source);
+  if (open !== null) return { kind: "stems", stems: (open[1]?.split("|") ?? [""]).map((prefix) => prefix + (open[2] ?? "")) };
+  return hasGap(source) ? { kind: "id" } : { kind: "word" };
+}
+
+/**
+ * How one match of term `index` is logged: the matched word (lower-cased) or the matched stem when its {@link TermLabel}
+ * allows one and `word` accepts it, else `term-<index>`.
+ */
+function matchLabel(label: TermLabel | undefined, text: string, index: number, word: RegExp): string {
+  const matched = text.toLowerCase();
+  const named = label === undefined || label.kind === "id" ? ""
+    : label.kind === "word" ? matched : label.stems.find((stem) => matched.startsWith(stem)) ?? "";
+  return word.test(named) ? named : `term-${index}`;
+}
+
 interface CompiledNeed {
   readonly need: Need;
   readonly implies: readonly Need[];
   readonly res: readonly RegExp[];
+  /** #200, one per term: the load-time label table of this need ({@link termLabelOf}). */
+  readonly labels: readonly TermLabel[];
 }
 
 const COMPILED_NEEDS: readonly CompiledNeed[] = NEED_RULES.map((rule) => ({
   need: rule.need,
   implies: rule.implies ?? [],
   res: rule.terms.map(globalCopy),
+  labels: rule.terms.map((re) => termLabelOf(re.source)),
 }));
+
+/**
+ * #200: the ids of the needs-table terms whose matches are logged as `term-<n>` whatever they matched (their source has a gap),
+ * as `<need>:term-<n>` in table order. For tests and docs; scanning reads {@link COMPILED_NEEDS}.
+ */
+export const GAPPED_NEED_TERMS: readonly string[] = COMPILED_NEEDS.flatMap((rule) =>
+  rule.labels.flatMap((label, index) => (label.kind === "id" ? [`${rule.need}:term-${index}`] : [])),
+);
 
 const HIGH_RISK_RES: readonly RegExp[] = [
   ...HIGH_RISK_TERMS.map(globalCopy),
   ...HIGH_RISK_CASE_SENSITIVE_TERMS.map((re) => new RegExp(re.source, "g")),
 ];
-/**
- * #194 (R2-6): what {@link highRiskTermOf} may log for each high-risk term, derived once from the term's source. Only a
- * single-token term names a word: a closed one (`\bbilling\b`) its matched word, an open one (`\bdeploy\w*`,
- * `\b(?:en|de)crypt\w*`) only one of its literal stems (`deploy`, `encrypt`), never the rest of the prompt's word. A term
- * with a gap or a separator (`[^\n]`, `\s`, `.`, `*`, `+`, `{m,n}`) can span the prompt's own words, also joined by
- * hyphens (`npm-acme-internal-publish`): it logs its table id.
- */
-type RiskTermLabel = { readonly kind: "id" } | { readonly kind: "word" } | { readonly kind: "stems"; readonly stems: readonly string[] };
-/** `\b`, an optional `(?:a|b)` of lower-case literals, lower-case literals, `\w*`: nothing else. */
-const OPEN_RISK_TERM_SHAPE = /^\\b(?:\(\?:([a-z]+(?:\|[a-z]+)*)\))?([a-z]+)\\w\*$/;
-function riskTermLabel(source: string): RiskTermLabel {
-  const open = OPEN_RISK_TERM_SHAPE.exec(source);
-  if (open !== null) return { kind: "stems", stems: (open[1]?.split("|") ?? [""]).map((prefix) => prefix + (open[2] ?? "")) };
-  if (source.includes("[^\\n]")) return { kind: "id" };
-  // Escapes and character classes are single atoms; `\s` stays a separator. What is left may hold `?` and groups only.
-  const atoms = source.replace(/\\./g, (e) => (e === "\\s" ? " " : "a")).replace(/\[[^\]]*\]/g, "a");
-  return /[ .*+{]/.test(atoms) ? { kind: "id" } : { kind: "word" };
-}
-const HIGH_RISK_LABELS: readonly RiskTermLabel[] = HIGH_RISK_RES.map((re) => riskTermLabel(re.source));
+/** #194 (R2-6): what {@link highRiskTermOf} may log for each high-risk term ({@link termLabelOf}). */
+const HIGH_RISK_LABELS: readonly TermLabel[] = HIGH_RISK_RES.map((re) => termLabelOf(re.source));
+/** A logged high-risk word: lower-case letters and hyphens, at most 40 characters. */
+const RISK_WORD = /^[a-z-]{1,40}$/;
 const MEDIUM_RISK_RES: readonly RegExp[] = MEDIUM_RISK_TERMS.map(globalCopy);
 const REPO_SCOPE_RES: readonly RegExp[] = REPO_SCOPE_TERMS.map(globalCopy);
 const ABS_PATH_RES: readonly RegExp[] = [WINDOWS_ABS_PATH_RE, POSIX_ABS_PATH_RE].map(globalCopy);
@@ -463,23 +522,24 @@ function externalPath(needsText: string, cwd: string): string | null {
 }
 
 /**
- * One need R9 found in a text, and why — never text of the prompt itself (D14, QA-G-B-2-2): the matched vocabulary word
- * (lower-cased, e.g. `update`, `run the tests`), else the term's id in the needs table (`term-<n>`); `url` for a URL;
- * `path` for an absolute path outside cwd; `implied-by-<need>`.
+ * One need R9 found in a text, and why — never text of the prompt itself (D14, QA-G-B-2-2): `url` for a URL; the term's id in
+ * the needs table (`term-<n>`) when the term's source has a gap (#200, the {@link termLabelOf} rule of the high-risk terms:
+ * `\s`, `[^\n]`, `.`, `*`, `+`, `{m,n}`; e.g. `run the tests`, `remote … push`), whatever it matched; else the matched
+ * vocabulary word (lower-cased, a single word, e.g. `update`), or `term-<n>` when the match is not one; `path` for an absolute
+ * path outside cwd; `implied-by-<need>`.
  */
 export interface NeedMatch {
   readonly need: Need;
   readonly term: string;
 }
 
-/** A matched vocabulary word: letters, blanks and hyphens only, short. Anything else (a URL, a path, a file name, `&&`) is not. */
-const VOCABULARY_WORD = /^[a-z][a-z -]{0,39}$/;
+/** A matched vocabulary word: one word of letters and hyphens, short. Anything else (blanks, a URL, a path, a file name, `&&`) is not. */
+const VOCABULARY_WORD = /^[a-z][a-z-]{0,39}$/;
 
-/** QA-G-B-2-2: how a term match is named in a {@link NeedMatch} (see there). */
-function termLabel(need: Need, hit: { readonly index: number; readonly text: string }): string {
-  if (need === "web" && /^https?:\/\//i.test(hit.text)) return "url";
-  const word = hit.text.toLowerCase().replace(/\s+/g, " ").trim();
-  return VOCABULARY_WORD.test(word) ? word : `term-${hit.index}`;
+/** QA-G-B-2-2, #200: how a term match is named in a {@link NeedMatch} (see there). */
+function termLabel(rule: CompiledNeed, hit: { readonly index: number; readonly text: string }): string {
+  if (rule.need === "web" && /^https?:\/\//i.test(hit.text)) return "url";
+  return matchLabel(rule.labels[hit.index], hit.text, hit.index, VOCABULARY_WORD);
 }
 
 /**
@@ -493,7 +553,7 @@ function scanNeeds(needsText: string, cwd: string | null, matches?: NeedMatch[])
     const hit = firstHit(rule.res, rule.need === "external_dir" ? needsText : pathFreeText, true);
     if (hit === null) continue;
     needs.add(rule.need);
-    matches?.push({ need: rule.need, term: termLabel(rule.need, hit) });
+    matches?.push({ need: rule.need, term: termLabel(rule, hit) });
     for (const implied of rule.implies) {
       needs.add(implied);
       matches?.push({ need: implied, term: `implied-by-${rule.need}` });
@@ -693,9 +753,5 @@ export function highRiskTermOf(text: string): string | undefined {
   if (hit === null) return undefined;
   // Multiword/command regexes can span arbitrary arguments, and credential names can be private: log only a table id for
   // those (#194: decided by the term's shape, HIGH_RISK_LABELS). An open term logs its stem, never the prompt's word.
-  const label = HIGH_RISK_LABELS[hit.index];
-  const matched = hit.text.toLowerCase();
-  const word = label === undefined || label.kind === "id" ? ""
-    : label.kind === "word" ? matched : label.stems.find((stem) => matched.startsWith(stem)) ?? "";
-  return /^[a-z-]{1,40}$/.test(word) ? word : `term-${hit.index}`;
+  return matchLabel(HIGH_RISK_LABELS[hit.index], hit.text, hit.index, RISK_WORD);
 }
