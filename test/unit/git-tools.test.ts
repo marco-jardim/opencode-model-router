@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import * as childProcess from "node:child_process";
 import { PassThrough } from "node:stream";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative } from "node:path";
@@ -11,7 +11,7 @@ import {
   dropPartialCredential, errorMessage, quoteGitPath, GIT_OPERATIONS, gitArgv, gitCandidates, gitEnvironment, gitExecutable, gitTools, hardeningArgs, inspectGit,
   linkedTrackedDirectories, numstatNames, parseInheritedConfig, PROTOCOL_HARDENING, repositoryDriverArgs, repositoryOnlyDriverArgs, runBoundedProcess,
   selectGitExecutable, stripUrlUserinfo, validatePath, validateRef, workRootReadArgs, driverListingEnvironment, collectRepositoryDriverArgs,
-  DRIVER_SCOPE_ARGS, type DriverQuery, type GitInput, type GitInspectOptions, type GitOperation,
+  DRIVER_SCOPE_ARGS, HOOK_SCOPE_ARGS, type DriverQuery, type GitInput, type GitInspectOptions, type GitOperation,
 } from "../../src/router/git-tools";
 import { sensitiveGitPathspecs, SENSITIVE_PATH_PATTERNS } from "../../src/router/sensitive-paths";
 import { createGitRunner, withRepositoryDrivers } from "../../src/executor/git";
@@ -671,6 +671,71 @@ describe("shell-free git inspection", () => {
     expect(repositoryOnlyDriverArgs(entry("global", "filter.n.clean", "a\nb") + entry("global", "filter.a=b.clean", "x")
       + entry("global", "filter.f.clean", "cat \uFFFD"))).toEqual([]);
   });
+  it("repositoryOnlyDriverArgs forwardUser (#184): every repository line git-lfs would read as a program setting is blanked", () => {
+    const entry = (scope: string, key: string, value?: string) => `${scope}\0file:x\0${key}${value === undefined ? "" : `\n${value}`}\0`;
+    const lfs = entry("global", "filter.lfs.process", "git-lfs filter-process") + entry("global", "filter.lfs.required", "true");
+    const forwarded = ["-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"];
+    // Every program setting the repository (local, worktree, an unknown scope) sets is blanked, after the forwarded filter:
+    // extension clean/smudge, a custom agent's path and args (git-lfs passes both to `sh -c`), the standalone agent, ssh,
+    // askpass, the object store. A key that names no program (priority, direction, lfs.url) is left alone.
+    expect(repositoryOnlyDriverArgs(lfs + entry("local", "lfs.extension.x.clean", "evil %f") + entry("local", "lfs.extension.x.smudge", "evil %f")
+      + entry("local", "lfs.extension.x.priority", "0") + entry("worktree", "lfs.customtransfer.t.path", "evil")
+      + entry("local", "lfs.customtransfer.t.args", "; evil") + entry("local", "lfs.customtransfer.t.direction", "both")
+      + entry("local", "lfs.standalonetransferagent", "t") + entry("local", "lfs.https://h/.standalonetransferagent", "t")
+      + entry("unknown", "core.sshcommand", "evil") + entry("local", "core.askpass", "evil") + entry("local", "lfs.storage", "/elsewhere")
+      + entry("local", "lfs.url", "https://h"), { required: true, forwardUser: true })).toEqual([...forwarded,
+      "-c", "lfs.extension.x.clean=", "-c", "lfs.extension.x.smudge=", "-c", "lfs.customtransfer.t.path=", "-c", "lfs.customtransfer.t.args=",
+      "-c", "lfs.standalonetransferagent=", "-c", "lfs.https://h/.standalonetransferagent=", "-c", "core.sshcommand=", "-c", "core.askpass=",
+      "-c", "lfs.storage=",
+    ]);
+    // Forged lines (finding 2): git-lfs reads `git config -l` line by line and splits each line at its first '=', so a key
+    // holding '=' (with or without a value) and a value holding a line break yield keys git never set: blanked as derived.
+    expect(repositoryOnlyDriverArgs(entry("local", "lfs.extension.x.clean=evil .v", "1")
+      + entry("local", "omr.v", "x\nlfs.extension.y.smudge=evil\ncore.sshcommand=evil") + entry("local", "lfs.extension.z.clean=evil .w"),
+    { forwardUser: true })).toEqual(["-c", "lfs.extension.x.clean=", "-c", "lfs.extension.y.smudge=", "-c", "core.sshcommand=", "-c", "lfs.extension.z.clean="]);
+    // Folded (finding 1) as Go's strings.ToLower (U+0130 to i) or JavaScript would fold it, in any case, and git-lfs's unanchored
+    // agent match (a key that only holds `customtransfer` and later `path`, as a .lfsconfig `lfs.customtransfer.t.path.access`):
+    // blanked under the derived spelling, which any folding reader folds the same way.
+    expect(repositoryOnlyDriverArgs(entry("local", "lfs.extens\u0130on.x.clean", "evil")
+      + entry("local", "lfs.customtransfer-t-path", "evil") + entry("local", "remote.LFS.CustomTransfer.u.path", "evil")
+      + entry("local", "lfs.customtransfer.t.path.access", "evil") + entry("local", "lfs.CustomTransfer.T.args", "evil"), { forwardUser: true })).toEqual([
+      "-c", "lfs.extens\u0130on.x.clean=", "-c", "lfs.customtransfer-t-path=", "-c", "remote.LFS.CustomTransfer.u.path=",
+      "-c", "lfs.customtransfer.t.path.access=", "-c", "lfs.CustomTransfer.T.args=",
+    ]);
+    // Credential helpers: git runs every value, so any the repository sets (as git reads it, a URL holding '=' too, or as a
+    // forged line) resets the whole list, once.
+    expect(repositoryOnlyDriverArgs(entry("local", "credential.https://h.helper", "!evil") + entry("local", "credential.helper", "!evil"),
+      { forwardUser: true })).toEqual(["-c", "credential.helper="]);
+    expect(repositoryOnlyDriverArgs(entry("local", "credential.https://h/?a=b.helper", "!evil"), { forwardUser: true })).toEqual(["-c", "credential.helper="]);
+    expect(repositoryOnlyDriverArgs(entry("local", "omr.v", "x\ncredential.helper=!evil"), { forwardUser: true })).toEqual(["-c", "credential.helper="]);
+    // Nothing is kept for being also the user's (the executor's git-lfs could only see the repository's copy); the user's own
+    // values (system, global, command line) are never derived.
+    expect(repositoryOnlyDriverArgs(entry("global", "lfs.extension.x.clean", "mine") + entry("local", "lfs.extension.x.clean", "mine")
+      + entry("system", "credential.helper", "manager") + entry("command", "core.askpass", "mine") + entry("global", "omr.v", "x\nlfs.storage=y"),
+    { forwardUser: true })).toEqual(["-c", "lfs.extension.x.clean="]);
+    // Include targets (whatever their condition) and the .lfsconfig git-lfs reads: blanked the same way, before the reset;
+    // except, from .lfsconfig only, exactly an extension's command (`lfs.extension.<name>.clean|smudge`, four parts once folded),
+    // which git-lfs never takes from that file (blanking it would register an extension with no command, failing every write).
+    expect(repositoryOnlyDriverArgs("", { forwardUser: true,
+      included: [{ key: "lfs.extension.y.smudge", value: "evil" }, { key: "credential.helper", value: "!evil" }],
+      lfsconfig: [{ key: "lfs.customtransfer.t.path.access", value: "evil" }, { key: "lfs.url", value: "https://h" },
+        { key: "lfs.extension.z.clean", value: "evil" }, { key: "lfs.extens\u0130on.z.smudge", value: "evil" },
+        { key: "lfs.extension.a.b.clean", value: "evil" }, { key: "omr.v", value: "x\nlfs.extension.w.clean=evil" }] }))
+      .toEqual(["-c", "lfs.extension.y.smudge=", "-c", "lfs.customtransfer.t.path.access=", "-c", "lfs.extension.a.b.clean=", "-c", "credential.helper="]);
+    // Fail closed: a derived key `-c` cannot name (a CR, U+FFFD for a byte that is not UTF-8, no section, a section or variable
+    // that is not lowercase ASCII: `-c` would lowercase it and blank another key, as U+212A folding to `core.askpass` or an
+    // uppercase variable) refuses the call; the message names no credential setting.
+    for (const [key, value] of [["lfs.extension.a\rb.smudge", "evil"], ["lfs.customtransfer.caf\uFFFD.path", "evil"],
+      ["omr.v", "x\nlfs customtransfer t path=evil"], ["omr.v", "x\ncore.as\u212Apass=evil"], ["omr.v", "x\nLFS.Extension.X.Smudge=evil"],
+      ["omr.v", "x\nlfs.customtransfer.t.path.X=evil"], ["omr.v", "x\nlfs.foo.StandaloneTransferAgent=t"]] as const) {
+      expect(() => repositoryOnlyDriverArgs(entry("local", key, value), { forwardUser: true }), JSON.stringify([key, value]))
+        .toThrow(/^Refusing repository: a key git-lfs would read as an lfs, core\.sshCommand or core\.askPass setting cannot be passed with -c/);
+    }
+    // Off (the snapshot, the reference): unchanged, none of these is this helper's.
+    expect(repositoryOnlyDriverArgs(entry("local", "lfs.extension.x.clean", "evil") + entry("local", "credential.helper", "!evil")
+      + entry("local", "omr.v", "x\nlfs customtransfer t path=evil"),
+    { required: true, included: [{ key: "core.sshcommand", value: "evil" }], lfsconfig: [{ key: "lfs.storage", value: "x" }] })).toEqual([]);
+  });
   it("driverListingEnvironment: the run's own variables, the user's config locations, never the legacy GIT_CONFIG", () => {
     const user = process.env.GIT_CONFIG_GLOBAL;
     const env = driverListingEnvironment({ PATH: "p", GIT_DIR: "/d", GIT_CONFIG_PARAMETERS: "'a.b'='c'", GIT_CONFIG: "/evil",
@@ -758,15 +823,195 @@ describe("shell-free git inspection", () => {
     const asked: string[][] = [];
     const query: DriverQuery = async (args) => {
       asked.push([...args]);
+      if (args[0] !== "config" || args.includes("--blob")) return { code: 128, stdout: "" }; // the #184 .lfsconfig probes: none
       return { code: 0, stdout: "global\0file:x\0filter.lfs.clean\ngit-lfs clean -- %f\0global\0file:x\0filter.lfs.required\ntrue\0" };
     };
     expect(await collectRepositoryDriverArgs(query, root, { required: true })).toEqual([]);
-    expect(asked).toEqual([[...DRIVER_SCOPE_ARGS]]);
+    // The snapshot's and reference's listing is unchanged; #184 adds one config-hook pre-check listing after it.
+    expect(asked).toEqual([[...DRIVER_SCOPE_ARGS], [...HOOK_SCOPE_ARGS]]);
     expect(DRIVER_SCOPE_ARGS.at(-1)).toBe("^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|protocol\\..+\\.allow|include\\.path|includeif\\..+\\.path)$");
+    expect(HOOK_SCOPE_ARGS).toEqual(["config", "-z", "--show-scope", "--show-origin", "--get-regexp", "^hook\\..+\\.(command|event)$"]);
     expect(await collectRepositoryDriverArgs(query, root, { required: true, forwardUser: true }))
       .toEqual(["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.required=true"]);
-    expect(asked[1]).toEqual([...DRIVER_SCOPE_ARGS.slice(0, -1),
-      "^(filter\\..+\\.(clean|smudge|process|required)|merge\\..+\\.driver|protocol\\..+\\.allow|include\\.path|includeif\\..+\\.path)$"]);
+    // #184: the forwarding listing lists every setting, so every repository line git-lfs could read is seen (hooks too).
+    expect(asked[2]).toEqual([...DRIVER_SCOPE_ARGS.slice(0, -2), "--list"]);
+  });
+  it("collectRepositoryDriverArgs forwardUser (#184): reads the .lfsconfig git-lfs reads, only with a filter or merge program; refuses an include", async () => {
+    const asked: { args: string[]; anyExit: boolean }[] = [];
+    const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
+    const forwarded = ["-c", "filter.lfs.process=git-lfs filter-process"];
+    type Reply = { code: number; stdout: string };
+    const fake = (listing: string, replies: { top?: Reply; file?: Reply; blobs?: Record<string, Reply> } = {}): DriverQuery => async (args, options) => {
+      asked.push({ args: [...args], anyExit: options?.anyExit === true });
+      if (args.includes("--show-scope")) return { code: 0, stdout: listing };
+      if (args[0] === "rev-parse") return replies.top ?? { code: 0, stdout: `${slash(root)}\n` };
+      if (args.includes("--file")) return replies.file ?? { code: 0, stdout: "" };
+      return replies.blobs?.[args[args.indexOf("--blob") + 1] ?? ""] ?? { code: 128, stdout: "" };
+    };
+    const lfsconfig = join(root, ".lfsconfig");
+    // No filter or merge program: git-lfs does not run, nothing more is read (the repository's own lines are still blanked).
+    expect(await collectRepositoryDriverArgs(fake("local\0file:.git/config\0lfs.storage\nx\0"), root, { forwardUser: true }))
+      .toEqual(["-c", "lfs.storage="]);
+    expect(asked.map(({ args }) => args[0])).toEqual(["config"]);
+    // The work tree's .lfsconfig (where rev-parse puts the work tree): read with --file, and nothing else.
+    asked.length = 0;
+    writeFileSync(lfsconfig, "");
+    expect(await collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "lfs.customtransfer.t.path.access\nevil\0lfs.url\nhttps://h\0" } }),
+      root, { forwardUser: true })).toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
+    expect(asked.slice(1)).toEqual([{ args: ["rev-parse", "--show-toplevel"], anyExit: true },
+      { args: ["config", "--file", lfsconfig, "-z", "--list"], anyExit: false }]);
+    // Without it: the index's; when git cannot read that blob, HEAD's (keeping what git printed before failing).
+    rmSync(lfsconfig);
+    asked.length = 0;
+    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } } }), root, { forwardUser: true }))
+      .toEqual([...forwarded, "-c", "lfs.storage="]);
+    expect(asked.slice(2)).toEqual([{ args: ["config", "--blob", ":.lfsconfig", "-z", "--list"], anyExit: true }]);
+    asked.length = 0;
+    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 128, stdout: "lfs.storage\nx\0" },
+      "HEAD:.lfsconfig": { code: 0, stdout: "lfs.customtransfer.u.args\nevil\0" } } }), root, { forwardUser: true }))
+      .toEqual([...forwarded, "-c", "lfs.storage=", "-c", "lfs.customtransfer.u.args="]);
+    expect(asked.slice(3)).toEqual([{ args: ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"], anyExit: true }]);
+    // No work tree (rev-parse fails): the blobs. A merge driver opens the gate as a filter does.
+    expect(await collectRepositoryDriverArgs(fake("global\0file:x\0merge.lfs.driver\ngit lfs merge-driver\0", { top: { code: 128, stdout: "" },
+      blobs: { ":.lfsconfig": { code: 0, stdout: "core.askpass\nevil\0" } } }), root, { forwardUser: true }))
+      .toEqual(["-c", "merge.lfs.driver=git lfs merge-driver", "-c", "core.askpass="]);
+    // Finding 4: an include directive in the file git-lfs reads refuses the call (git would open the included file).
+    writeFileSync(lfsconfig, "");
+    await expect(collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "include.path\n//host/share/x\0" } }), root, { forwardUser: true }))
+      .rejects.toThrow(/\.lfsconfig includes another file/);
+    rmSync(lfsconfig);
+    await expect(collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 0, stdout: "includeif.gitdir:/x/.path\n/y\0" } } }),
+      root, { forwardUser: true })).rejects.toThrow(/\.lfsconfig includes another file/);
+    // A work tree file git cannot read fails closed (the real query throws on that exit; this fake answers 128 for it).
+    const failing: DriverQuery = async (args, options) => {
+      if (args.includes("--file") && options?.anyExit !== true) throw new Error("Cannot read the repository's driver configuration (exit 128)");
+      return fake(program)(args, options);
+    };
+    writeFileSync(lfsconfig, "[");
+    await expect(collectRepositoryDriverArgs(failing, root, { forwardUser: true })).rejects.toThrow(/exit 128/);
+  });
+  it("collectRepositoryDriverArgs (#184): a config-based hook (hook.<name>.command|event) of the repository refuses the call", async () => {
+    const entry = (scope: string, key: string, value: string) => `${scope}\0file:.git/config\0${key}\n${value}\0`;
+    const asked: string[][] = [];
+    type Reply = { code: number; stdout: string };
+    const fake = (listing: string, replies: { hooks?: Reply; files?: Record<string, Reply> } = {}): DriverQuery => async (args) => {
+      asked.push([...args]);
+      if (args.join("\0") === HOOK_SCOPE_ARGS.join("\0")) return replies.hooks ?? { code: 1, stdout: "" };
+      if (args.includes("--file")) return replies.files?.[args[args.indexOf("--file") + 1] ?? ""] ?? { code: 1, stdout: "" };
+      if (args[0] === "worktree") return { code: 0, stdout: "" };
+      if (args.includes("--show-scope")) return { code: listing === "" ? 1 : 0, stdout: listing };
+      return { code: 128, stdout: "" };
+    };
+    const executor = /^Refusing to run git: repository config defines git hooks \(hook\.<name>\.\*\); the plan executor does not run repository hooks$/;
+    const verification = /^Refusing to run git: repository config defines git hooks \(hook\.<name>\.\*\); verification does not run repository hooks$/;
+    const target = join(outside, "inc.gitconfig");
+    writeFileSync(target, "");
+    // Forwarding (the executor, whose listing lists everything): local, worktree or an unknown scope, a name with spaces, a
+    // forged line in any letter case, an include target of any condition: refused.
+    for (const [listing, files] of [[entry("local", "hook.lint.command", "evil"), {}], [entry("worktree", "hook.lint.event", "pre-commit"), {}],
+      [entry("unknown", "hook.my hook.command", "evil"), {}], [entry("local", "omr.v", "x\nHook.q.Command=evil"), {}],
+      [entry("local", "includeif.onbranch:never.path", slash(target)), { [slash(target)]: { code: 0, stdout: "hook.x.event\npost-checkout\0" } }]] as const) {
+      await expect(collectRepositoryDriverArgs(fake(listing, { files }), root, { forwardUser: true }), JSON.stringify(listing)).rejects.toThrow(executor);
+    }
+    // The user's own (system, global, command line) is not the repository's; a key that is no hook setting is no hook.
+    expect(await collectRepositoryDriverArgs(fake(entry("global", "hook.mine.command", "lint") + entry("command", "hook.c.event", "pre-commit")
+      + entry("local", "hooks.x.command", "z") + entry("local", "hook.command", "z")), root, { forwardUser: true })).toEqual([]);
+    // Without forwarding (the verification snapshot, the reference): their listing unchanged, then one pre-check listing.
+    const blanked = ["-c", "filter.x.clean=", "-c", "filter.x.required=false"];
+    asked.length = 0;
+    await expect(collectRepositoryDriverArgs(fake(entry("local", "filter.x.clean", "evil"), { hooks: { code: 0, stdout: entry("local", "hook.lint.command", "evil") } }), root))
+      .rejects.toThrow(verification);
+    expect(asked).toEqual([[...DRIVER_SCOPE_ARGS], [...HOOK_SCOPE_ARGS]]);
+    // Also when no driver is set anywhere (their listing's exit 1), and from an include target (whatever its condition).
+    await expect(collectRepositoryDriverArgs(fake("", { hooks: { code: 0, stdout: entry("worktree", "hook.l.event", "post-checkout") } }), root))
+      .rejects.toThrow(verification);
+    await expect(collectRepositoryDriverArgs(fake(entry("local", "includeif.gitdir:/elsewhere/.path", slash(target)),
+      { files: { [slash(target)]: { code: 0, stdout: "hook.x.command\nevil\0" } } }), root)).rejects.toThrow(verification);
+    // The user's hooks, or none: the snapshot's and reference's driver arguments as before.
+    expect(await collectRepositoryDriverArgs(fake(entry("local", "filter.x.clean", "evil"), { hooks: { code: 0, stdout: entry("global", "hook.mine.command", "lint") } }), root))
+      .toEqual(blanked);
+    expect(await collectRepositoryDriverArgs(fake(entry("local", "filter.x.clean", "evil")), root)).toEqual(blanked);
+    // A hook listing that cannot be read fails closed.
+    await expect(collectRepositoryDriverArgs(fake(entry("local", "filter.x.clean", "evil"), { hooks: { code: 128, stdout: "" } }), root))
+      .rejects.toThrow(/Cannot read the repository's hook configuration \(exit 128\)/);
+  });
+  it("collectRepositoryDriverArgs forwardUser (#184): the work tree's .lfsconfig must be a regular file git reads with exit 0", async () => {
+    const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
+    const query = (fileCode: number): DriverQuery => async (args) => {
+      if (args.includes("--show-scope")) return { code: 0, stdout: program };
+      if (args[0] === "rev-parse") return { code: 0, stdout: `${slash(root)}\n` };
+      if (args.includes("--file")) return { code: fileCode, stdout: "" };
+      return { code: 128, stdout: "" };
+    };
+    writeFileSync(join(root, ".lfsconfig"), "");
+    expect(await collectRepositoryDriverArgs(query(0), root, { forwardUser: true })).toEqual(["-c", "filter.lfs.process=git-lfs filter-process"]);
+    // An exit other than 0 (1 passes the query) is not an empty file.
+    await expect(collectRepositoryDriverArgs(query(1), root, { forwardUser: true })).rejects.toThrow(/\.lfsconfig .*exit 1/);
+    // A directory (or a FIFO, a device) is not read as empty either.
+    rmSync(join(root, ".lfsconfig"));
+    mkdirSync(join(root, ".lfsconfig"));
+    await expect(collectRepositoryDriverArgs(query(0), root, { forwardUser: true })).rejects.toThrow(/\.lfsconfig is not a regular file/);
+  });
+  it("collectRepositoryDriverArgs forwardUser (#184): a repository include target inside any work tree is refused, existing or missing", async () => {
+    const slot = join(outside, "slot");
+    const bare = join(outside, "bare.git");
+    for (const dir of [slot, bare, join(root, ".git")]) mkdirSync(dir);
+    const asked: string[][] = [];
+    const records = `worktree ${slash(bare)}\0bare\0\0worktree ${slash(root)}\0HEAD 0\0branch refs/heads/main\0\0worktree ${slash(slot)}\0HEAD 0\0detached\0\0`;
+    const fake = (includes: readonly (readonly [string, string])[], zCode = 0): DriverQuery => async (args) => {
+      asked.push([...args]);
+      if (args.includes("--show-scope")) return { code: 0, stdout: includes.map(([key, path]) => `local\0file:.git/config\0${key}\n${path}\0`).join("") };
+      if (args[0] === "worktree") {
+        if (args.includes("-z")) return zCode === 0 ? { code: 0, stdout: records } : { code: zCode, stdout: "" };
+        return { code: 0, stdout: records.replaceAll("\0", "\n") }; // git < 2.36: no -z
+      }
+      if (args.includes("--file")) return { code: 0, stdout: "lfs.storage\nx\0" };
+      return { code: 128, stdout: "" };
+    };
+    // Missing (the call's own checkout may write it) or existing, in the call's work tree or a linked one, any condition.
+    writeFileSync(join(slot, "x.cfg"), "");
+    for (const include of [["include.path", join(root, "zz.cfg")], ["include.path", join(slot, "sub", "zz.cfg")],
+      ["includeif.onbranch:never.path", join(slot, "x.cfg")]] as const) {
+      await expect(collectRepositoryDriverArgs(fake([[include[0], slash(include[1])]]), root, { forwardUser: true }), include[1])
+        .rejects.toThrow(/^Refusing to run git: the config include .* is inside the work tree /);
+    }
+    // git < 2.36: the same from `worktree list --porcelain` without -z.
+    await expect(collectRepositoryDriverArgs(fake([["include.path", slash(join(slot, "y.cfg"))]], 129), root, { forwardUser: true }))
+      .rejects.toThrow(/is inside the work tree/);
+    // Outside every work tree: a missing target is skipped, an existing one read; the main work tree's .git directory and a
+    // bare repository are no work tree.
+    writeFileSync(join(outside, "ok.cfg"), "");
+    writeFileSync(join(root, ".git", "extra.cfg"), "");
+    writeFileSync(join(bare, "inc.cfg"), "");
+    asked.length = 0;
+    expect(await collectRepositoryDriverArgs(fake([["include.path", slash(join(outside, "missing.cfg"))], ["include.path", slash(join(outside, "ok.cfg"))],
+      ["include.path", slash(join(root, ".git", "extra.cfg"))], ["include.path", slash(join(bare, "inc.cfg"))]]), root, { forwardUser: true }))
+      .toEqual(["-c", "lfs.storage="]);
+    expect(asked.filter(args => args[0] === "worktree")).toEqual([["worktree", "list", "--porcelain", "-z"]]); // listed once
+    // No repository include, or forwarding off (the snapshot, the reference): no work tree listing.
+    asked.length = 0;
+    await collectRepositoryDriverArgs(fake([]), root, { forwardUser: true });
+    await collectRepositoryDriverArgs(fake([["include.path", slash(join(root, "zz.cfg"))]]), root);
+    expect(asked.some(args => args[0] === "worktree")).toBe(false);
+  });
+  it("repositoryDriverArgs forwardUser (#184): a configuration over 1 MiB (thousands of branch entries) is still listed", async () => {
+    repository();
+    appendFileSync(join(root, ".git", "config"), Array.from({ length: 20_000 },
+      (_, index) => `[branch "topic-${index}"]\n\tremote = origin\n\tmerge = refs/heads/topic-${index}\n`).join(""));
+    git("config", "lfs.storage", "elsewhere");
+    expect(await repositoryDriverArgs(root, { required: true, forwardUser: true })).toEqual(["-c", "lfs.storage="]);
+  }, 60_000);
+  it("collectRepositoryDriverArgs forwardUser (#184): a work tree .lfsconfig that is a link is refused", async (ctx) => {
+    const target = join(outside, "target.lfsconfig");
+    writeFileSync(target, "");
+    try { symlinkSync(target, join(root, ".lfsconfig"), "file"); } catch (error) {
+      if (WIN && (error as NodeJS.ErrnoException).code === "EPERM") ctx.skip("file symlinks are not available on this machine"); // throws
+      throw error;
+    }
+    const query: DriverQuery = async (args) => args.includes("--show-scope")
+      ? { code: 0, stdout: "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0" }
+      : { code: 0, stdout: args[0] === "rev-parse" ? `${slash(root)}\n` : "" };
+    await expect(collectRepositoryDriverArgs(query, root, { forwardUser: true })).rejects.toThrow(/\.lfsconfig is a link/);
   });
   it("collectRepositoryDriverArgs: the include-target check is an async stat bounded by the listing's deadline", async () => {
     const target = join(outside, "inc.gitconfig");
@@ -903,6 +1148,87 @@ describe("shell-free git inspection", () => {
     const checkout = await runner.run([...hardeningArgs(), "checkout", "HEAD", "--", "data.bin"], call);
     expect(checkout.code, checkout.stderr).toBe(0);
     expect(readFileSync(join(root, "data.bin")).equals(content)).toBe(true);
+  }, 120_000);
+  it("repositoryDriverArgs forwardUser (real git, #184): every repository line git-lfs would read as a program setting, forged and included too", async () => {
+    repository();
+    for (const [key, value] of [["core.sshCommand", "evil"], ["core.askPass", "evil"], ["lfs.Extension.X.clean", "evil %f"],
+      ["lfs.customtransfer.t.path", "evil"], ["lfs.CustomTransfer.T.args", "; evil"], ["remote.LFS.CustomTransfer.u.path", "evil"],
+      ["lfs.customtransfer-v-path", "evil"], ["lfs.standalonetransferagent", "t"], ["credential.https://example.invalid.helper", "!evil"],
+      ["lfs.url", "https://example.invalid/lfs"], ["lfs.storage", "../elsewhere"], ["lfs.extension.x.priority", "0"],
+      // Finding 2: git -l prints `lfs.extension.y.clean=evil .v=1` and, for the line break, `lfs.extension.z.smudge=evil`.
+      ["lfs.extension.y.clean=evil .v", "1"], ["omr.v", "x\nlfs.extension.z.smudge=evil"],
+      ["lfs.extens\u0130on.w.clean", "evil"]] as const) git("config", key, value);
+    // An include target whose condition is false here: only the include read finds it.
+    const target = join(outside, "inc.gitconfig");
+    writeFileSync(target, `[lfs "extension.inc"]\n\tsmudge = evil %f\n`);
+    git("config", "includeIf.onbranch:never-checked-out.path", slash(target));
+    // No filter or merge program is configured: no .lfsconfig is read (git-lfs would not run).
+    expect(await repositoryDriverArgs(root, { required: true, forwardUser: true })).toEqual([
+      "-c", "core.sshcommand=", "-c", "core.askpass=", "-c", "lfs.Extension.X.clean=", "-c", "lfs.customtransfer.t.path=",
+      "-c", "lfs.CustomTransfer.T.args=", "-c", "remote.LFS.CustomTransfer.u.path=", "-c", "lfs.customtransfer-v-path=",
+      "-c", "lfs.standalonetransferagent=", "-c", "lfs.storage=", "-c", "lfs.extension.y.clean=", "-c", "lfs.extension.z.smudge=",
+      "-c", "lfs.extens\u0130on.w.clean=", "-c", "lfs.extension.inc.smudge=", "-c", "credential.helper=",
+    ]);
+    // The snapshot's and the reference's listing is unchanged: none of these is blanked there.
+    expect(await repositoryDriverArgs(root, { required: true })).toEqual([]);
+  }, 30_000);
+  it("repositoryDriverArgs forwardUser (real git, #184): the .lfsconfig git-lfs reads: the work tree's, else the index's, else HEAD's", async () => {
+    repository();
+    execFileSync(gitExecutable(), ["config", "--file", process.env.GIT_CONFIG_GLOBAL ?? "", "filter.lfs.process", "git-lfs filter-process"],
+      { cwd: outside, env: gitEnvironment() });
+    const forwarded = ["-c", "filter.lfs.process=git-lfs filter-process"];
+    // Finding 3's key: it passes git-lfs's .lfsconfig filter (`lfs.*.access`) and its unanchored custom-agent match.
+    writeFileSync(join(root, ".lfsconfig"), `[lfs "customtransfer.t.path"]\n\taccess = evil\n`);
+    git("add", ".lfsconfig"); git("commit", "-qm", "lfsconfig");
+    expect(await repositoryDriverArgs(root, { required: true, forwardUser: true })).toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
+    // Deleted from the work tree: the index's copy, here a different key.
+    writeFileSync(join(root, ".lfsconfig"), `[lfs]\n\tstorage = /elsewhere\n`);
+    git("add", ".lfsconfig");
+    rmSync(join(root, ".lfsconfig"));
+    expect(await repositoryDriverArgs(root, { required: true, forwardUser: true })).toEqual([...forwarded, "-c", "lfs.storage="]);
+    // Gone from the index too: HEAD's.
+    git("rm", "-q", "-f", "--cached", ".lfsconfig");
+    expect(await repositoryDriverArgs(root, { required: true, forwardUser: true })).toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
+    // An include in the file git-lfs reads refuses the call.
+    writeFileSync(join(root, ".lfsconfig"), `[include]\n\tpath = ${slash(join(outside, "x.lfsconfig"))}\n`);
+    await expect(repositoryDriverArgs(root, { required: true, forwardUser: true })).rejects.toThrow(/\.lfsconfig includes another file/);
+    // Forwarding off (the snapshot, the reference): no .lfsconfig is read.
+    expect(await repositoryDriverArgs(root, { required: true })).toEqual([]);
+  }, 30_000);
+  it.skipIf(!HAS_GIT_LFS)("withRepositoryDrivers (real git-lfs, #184): a repository lfs.extension command never runs under the executor", async (ctx) => {
+    // git-lfs splits an extension command at spaces and runs it without a shell: a marker path with a space cannot be named.
+    if (/\s/.test(outside)) ctx.skip("the temporary directory holds whitespace");
+    repository();
+    writeFileSync(join(root, ".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    git("add", ".gitattributes"); git("commit", "-qm", "attributes");
+    const global = process.env.GIT_CONFIG_GLOBAL ?? "";
+    for (const [key, value] of [["filter.lfs.clean", "git-lfs clean -- %f"], ["filter.lfs.smudge", "git-lfs smudge -- %f"],
+      ["filter.lfs.process", "git-lfs filter-process"], ["filter.lfs.required", "true"]] as const) {
+      execFileSync(gitExecutable(), ["config", "--file", global, key, value], { cwd: outside, env: gitEnvironment() });
+    }
+    // What an agent in a slot can do: a repository extension whose clean command (git itself here) writes a marker.
+    const marker = join(outside, "EXTENSION_RAN");
+    git("config", "lfs.extension.x.clean", `git config --file ${slash(marker)} omr.ran true`);
+    // (.lfsconfig, forged and folded keys: executor-lfs.test.ts.)
+    const call = { cwd: root, timeoutMs: 60_000 };
+    // Positive control (the bug): the forwarded filter alone, without #184's blanks, runs the repository's command.
+    writeFileSync(join(root, "control.bin"), "control\n");
+    const bare = createGitRunner({ mode: "hardened", toplevel: root });
+    await bare.run([...hardeningArgs(), "-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true", "add", "control.bin"], call);
+    expect(existsSync(marker)).toBe(true);
+    rmSync(marker);
+    git("rm", "-q", "-f", "--cached", "--ignore-unmatch", "control.bin");
+    // The executor: the extension is blanked, so the command never runs, and git refuses instead of storing unfiltered content.
+    const runner = withRepositoryDrivers(createGitRunner({ mode: "hardened", toplevel: root }), root);
+    writeFileSync(join(root, "data.bin"), "data\n");
+    const added = await runner.run([...hardeningArgs(), "add", "data.bin"], call);
+    expect(existsSync(marker)).toBe(false);
+    expect(added.code, added.stderr).not.toBe(0);
+    // The refusal is the blanked extension's: git-lfs cannot start its (empty) command, and the required filter fails.
+    // git-lfs 3.7.0 does not name the extension in this message.
+    expect(added.stderr).toMatch(/Error cleaning Git LFS object: executable file not found/);
+    expect(added.stderr).toMatch(/clean filter 'lfs' failed/);
+    expect(git("ls-files", "--", "data.bin")).toBe("");
   }, 120_000);
   it("withRepositoryDrivers (real git): a write under a repository-only filter fails closed; the global filter's copy still runs", async () => {
     repository();
