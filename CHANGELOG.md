@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-11-28
+
 ### Added
 
 - **OpenCode v2: an overrides file can remove a key it inherits inside `presets` by setting it to `null` (#80).** The
