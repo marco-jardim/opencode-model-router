@@ -912,6 +912,11 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   /** Fallback step counter per session (QA-3.1-8: `e.stepKey` wins); bounded, and dropped when the session ends. */
   const stepState = new Map<string, { k: number; open: boolean }>();
   let disposed = false;
+  /**
+   * #190: every `start()` in flight (each never rejects; removed once settled; create.ts memoises `start`, but a direct
+   * caller may start twice). `dispose` waits for them, bounded by QUEUE_DISPOSE_MS, before closing the plans.
+   */
+  const startRuns = new Set<Promise<void>>();
   const collected = new Set<PlanId>();
   const forgotten = new Set<string>();
   /** The child's final text of a completed attempt (row 15), by `<plan>/<task>#<n>`, for the plan-task verifier's `observe`. */
@@ -4051,12 +4056,14 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       const p = await build(writer, refusedBy !== null);
       onRegistered();
       if (refusedBy !== null) {
-        await refusePassive(p, refusedBy);
+        // #190: no refusal item or orchestrator wake once dispose began.
+        if (!disposed) await refusePassive(p, refusedBy);
         return p;
       }
       const st = writer.ledger.status;
       // An existing ledger (start, adopt, a plan opened by an action) is recovered; a just-created one is not (4.2.5).
-      if (st === "running" || st === "paused") await activate(p, existingLedger);
+      // #190: never once dispose began (the plan is registered: dispose closes it).
+      if ((st === "running" || st === "paused") && !disposed) await activate(p, existingLedger);
       return p;
     } finally {
       if (reserved) unreserve(planId);
@@ -4213,6 +4220,12 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     attachSlotObservations(d.observations, d.clock, writer);
     try { await rebuildHeldSlots(p); }
     catch (error) { d.log("warn", "slot holds will be rechecked before collection", errorText(error)); }
+    if (disposed) {
+      // #190: a dispose that landed during the awaits above registers nothing; the caller closes the writer it opened.
+      detachSlotObservations(d.clock, writer);
+      await disposeQueue(p);
+      throw new ExecutorError("E_DISPOSED", "the runtime is disposing; no new attachment");
+    }
     plans.set(planId, p);
     observeSchedulerLedger(d.observations, writer.ledger, "attach");
     observe(p, "runtime-attach");
@@ -5270,6 +5283,23 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     await p.writer.close();
   }
 
+  /** #190: `dispose`'s wait for the starts in flight, bounded by QUEUE_DISPOSE_MS on the injected clock (one warning). */
+  async function waitForStarts(runs: ReadonlyArray<Promise<void>>): Promise<void> {
+    const fire: { timeout: () => void } = { timeout: () => undefined };
+    const timeout = new Promise<"timeout">((resolve) => {
+      fire.timeout = () => resolve("timeout");
+    });
+    const h = d.clock.setTimer(QUEUE_DISPOSE_MS, () => fire.timeout());
+    try {
+      const done = Promise.all(runs).then(() => "started" as const);
+      if ((await Promise.race([done, timeout])) === "timeout") {
+        d.log("warn", `start did not finish in ${QUEUE_DISPOSE_MS} ms; disposing without it (it attaches nothing now)`);
+      }
+    } finally {
+      d.clock.clearTimer(h);
+    }
+  }
+
   /** QA-4.2-3: `queue.dispose()`, bounded by QUEUE_DISPOSE_MS (a hung queue is logged, never blocks the close). */
   async function disposeQueue(p: PlanRt): Promise<void> {
     const fire: { timeout: () => void } = { timeout: () => undefined };
@@ -5296,7 +5326,31 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     const ledger = await d.store.read(planId);
     if (isForeign(ledger.repo.toplevel)) return attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
     const writer = await d.store.open(planId, d.holder(sessionID));
-    return attach(writer, true);
+    return attachOpened(writer);
+  }
+
+  /** #190: an action that would open, take over or create a ledger refuses once dispose began, before any store change. */
+  function refuseDisposed(): void {
+    if (disposed) throw new ExecutorError("E_DISPOSED", "the runtime is disposing; no plan is opened or created");
+  }
+
+  /**
+   * #190: `attach` of a writer the caller opened or created; one that never registered (a dispose cut its `build`) is closed
+   * here. `existing: false` for a just-created ledger (compile).
+   */
+  async function attachOpened(writer: LedgerWriter, o: { existing?: boolean; onRegistered?: () => void } = {}): Promise<PlanRt> {
+    try {
+      return await attach(writer, o.existing ?? true, o.onRegistered);
+    } catch (err) {
+      if (plans.get(writer.planId)?.writer !== writer) {
+        try {
+          await writer.close();
+        } catch (e) {
+          d.log("warn", `ledger of ${writer.planId} could not be closed`, errorText(e));
+        }
+      }
+      throw err;
+    }
   }
 
   /**
@@ -5312,7 +5366,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         return;
       }
       const writer = await d.store.open(planId, d.holder(orchestrator));
-      await attach(writer, true, onRegistered);
+      await attachOpened(writer, { onRegistered });
       d.log("warn", `adopt of ${planId} failed; the plan is attached again for ${orchestrator}`);
     } catch (e) {
       d.log("error", `plan ${planId} could not be attached again after a failed adopt`, errorText(e));
@@ -5594,8 +5648,74 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     if (!ok) throw new ExecutorError("E_PLAN_STATE", `plan ${p.planId} is ${p.writer.ledger.status}`, p.writer.ledger.status);
   }
 
+  /** `start()`'s work: the host feed, recovery and the attachment of every running or paused plan of the store. */
+  async function startPlans(): Promise<void> {
+    // QA-3.1-1 (memo M46): the runtime feeds itself from the host's session events: provider of each step, capacity
+    // signals, the orchestrator's idle flag and the end of a late-adopted child (L12) all come from here.
+    if (offEvents === null) offEvents = d.hosts.onEvent(onHostEvent);
+    // QA-4.2-17/-21: a running or paused plan of another repository (its own toplevel, never its absence from the
+    // recover() report) is attached passively.
+    if (d.recovery !== null) {
+      try {
+        // L2: recover() reports this repository's running or paused plans. It no longer limits takeover (QA-4.2-33,
+        // #189): any stale plan of this repository is taken over below, and one `reconcile` cannot classify is paused.
+        for (const r of await d.recovery.recover()) {
+          // Nit: the engine's report carries full feeds; the plan's first recoverPlan reuses it (one reconcile, not two).
+          const feeds: ReconcileFeed[] = [];
+          for (const a of r.actions) if (isFeed(a)) feeds.push(a);
+          if (d.recovery.reconcile !== undefined && feeds.length === r.actions.length) recoverReports.set(r.planId, feeds);
+        }
+      } catch (e) {
+        d.log("error", "recovery failed", errorText(e));
+      }
+    }
+    // QA-3.1-19: deterministic single-plan pick: a running plan before a paused one, then by plan id; the others attach
+    // passively (refused, woken once) instead of not at all.
+    const rank = (s: LedgerStatus): number => (s === "running" ? 0 : 1);
+    const entries = disposed ? [] : (await d.store.list())
+      .filter((e) => e.status === "running" || e.status === "paused")
+      .sort((a, b) => rank(a.status) - rank(b.status) || (a.planId < b.planId ? -1 : a.planId > b.planId ? 1 : 0));
+    for (const e of entries) {
+      // QA-5.1-33: a dispose that lands while start() reads the store attaches nothing more (dispose closed what it saw).
+      if (disposed) break;
+      if (plans.has(e.planId)) continue;
+      try {
+        const ledger = await d.store.read(e.planId);
+        if (disposed) break;
+        if (isForeign(ledger.repo.toplevel)) {
+          await attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
+          continue;
+        }
+        const holder = d.holder(e.orchestratorSessionID);
+        let writer: LedgerWriter;
+        try {
+          writer = await d.store.open(e.planId, holder);
+        } catch (err) {
+          // L2: `open` never takes over; a stale holder of an eligible plan is (the store refuses a live one with
+          // E_LOCK_HELD: skipped and logged below, nothing interrupted). Plans of another toplevel are never taken over.
+          // QA-4.2-33 (#189): eligible is this repository's plan (foreign ones attached above), whether or not the
+          // recover() report carried it; the attachment reconciles a plan the report missed (QA-4.2-21).
+          if (errorCode(err) !== "E_LOCK_HELD" || d.recovery === null) throw err;
+          writer = await d.store.takeover(e.planId, holder, RECOVER_TAKEOVER_REASON);
+        }
+        if (disposed) {
+          // QA-5.1-33: opened while dispose ran: closed, never attached (the next process recovers the plan).
+          await writer.close();
+          break;
+        }
+        // A same-repo plan the report missed still attaches actively and recoverPlan reconciles it.
+        await attachOpened(writer);
+      } catch (err) {
+        d.log("warn", `plan ${e.planId} not attached`, errorText(err));
+      }
+    }
+    // A report no activation consumed (a refused or failed attach) is stale for any later activation.
+    recoverReports.clear();
+  }
+
   const handle: ExecutorRuntimeHandle = {
     async compile(i) {
+      refuseDisposed();
       const r = await d.compiler.compile(i.path, {
         ...(i.phases === undefined ? {} : { phases: i.phases }),
         ...(i.doneBefore === undefined ? {} : { doneBefore: i.doneBefore }),
@@ -5604,6 +5724,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         now: d.clock.iso(),
       });
       if (isForeign(r.draft.repo.toplevel)) throw new ExecutorError("E_INVALID_INPUT", "the plan belongs to another repository");
+      refuseDisposed();
       const writer = await d.store.create(r.draft, d.holder(i.sessionID));
       const planId = r.draft.planId;
       d.forgetSlots?.(planId);
@@ -5612,7 +5733,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       if (timer !== undefined) d.clock.clearTimer(timer);
       collectionTimers.delete(planId);
       collectionDelays.delete(planId);
-      await attach(writer, false);
+      await attachOpened(writer, { existing: false });
       return { planId: r.draft.planId, summary: r.summary, residuePrompt: r.residueRequest?.prompt ?? null };
     },
 
@@ -5987,6 +6108,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     },
 
     async adopt(planId, sessionID) {
+      refuseDisposed();
       const recovery = d.recovery;
       if (recovery === null) throw new ExecutorError("E_PLAN_STATE", "recovery is not available", planId);
       // QA-3.1-19 / QA-4.2-25: every cheap refusal (state, foreign repository, single-plan rule, with the slot reserved,
@@ -6061,6 +6183,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
             throw new ExecutorError("E_PLAN_STATE", `plan ${planId} belongs to another repository; its attachment is read-only`, { planId });
           }
           // L3: the reopened local ledger is reconciled on activation.
+          // #190: a dispose that landed meanwhile opens and takes over nothing.
+          refuseDisposed();
           let writer: LedgerWriter;
           try {
             writer = await d.store.open(planId, d.holder(sessionID));
@@ -6069,11 +6193,11 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
             writer = await d.store.takeover(planId, d.holder(sessionID), "adopt");
           }
           // The gate opens once the new attachment is registered (before its recovery runs: recovery takes task mutexes).
-          await attach(writer, true, openGate);
+          await attachOpened(writer, { onRegistered: openGate });
         } catch (e) {
           // QA-4.2-25: the old attachment is closed and the adopt failed: the plan is attached again under its own
-          // orchestrator, so it is not stranded and the ends waiting on the gate are processed.
-          if (oldOrchestrator !== null && !plans.has(planId)) await reattachAfterFailedAdopt(planId, oldOrchestrator, openGate);
+          // orchestrator, so it is not stranded and the ends waiting on the gate are processed (#190: not once disposing).
+          if (oldOrchestrator !== null && !plans.has(planId) && !disposed) await reattachAfterFailedAdopt(planId, oldOrchestrator, openGate);
           throw e;
         }
       } finally {
@@ -6083,6 +6207,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     },
 
     async gc() {
+      refuseDisposed();
       // A restarted runtime has not attached terminal plans. Open them before entering the pool's gc so failures
       // propagate as E_PLAN_STATE (and no pool mutex is held while a save consults its markers).
       for (const entry of await d.store.list()) {
@@ -6090,7 +6215,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         if (plans.has(entry.planId)) continue;
         const ledger = await d.store.read(entry.planId);
         if (isForeign(ledger.repo.toplevel)) continue;
-        await attach(await d.store.open(entry.planId, d.holder(ledger.orchestrator.sessionID)));
+        refuseDisposed();
+        await attachOpened(await d.store.open(entry.planId, d.holder(ledger.orchestrator.sessionID)));
       }
       // QA-PDF21-15: a finished plan's slot whose work could not be saved is saved again first; a save that fails again
       // refuses the gc (its worktree would be deleted with the work).
@@ -6215,60 +6341,17 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       return null;
     },
 
-    async start() {
-      // QA-3.1-1 (memo M46): the runtime feeds itself from the host's session events: provider of each step, capacity
-      // signals, the orchestrator's idle flag and the end of a late-adopted child (L12) all come from here.
-      if (offEvents === null && !disposed) offEvents = d.hosts.onEvent(onHostEvent);
-      // QA-4.2-17/-21: a running or paused plan of another repository (its own toplevel, never its absence from the
-      // recover() report) is attached passively.
-      if (d.recovery !== null) {
-        try {
-          // L2: recover() reports this repository's running or paused plans. It no longer limits takeover (QA-4.2-33,
-          // #189): any stale plan of this repository is taken over below, and one `reconcile` cannot classify is paused.
-          for (const r of await d.recovery.recover()) {
-            // Nit: the engine's report carries full feeds; the plan's first recoverPlan reuses it (one reconcile, not two).
-            const feeds: ReconcileFeed[] = [];
-            for (const a of r.actions) if (isFeed(a)) feeds.push(a);
-            if (d.recovery.reconcile !== undefined && feeds.length === r.actions.length) recoverReports.set(r.planId, feeds);
-          }
-        } catch (e) {
-          d.log("error", "recovery failed", errorText(e));
-        }
-      }
-      // QA-3.1-19: deterministic single-plan pick: a running plan before a paused one, then by plan id; the others attach
-      // passively (refused, woken once) instead of not at all.
-      const rank = (s: LedgerStatus): number => (s === "running" ? 0 : 1);
-      const entries = (await d.store.list())
-        .filter((e) => e.status === "running" || e.status === "paused")
-        .sort((a, b) => rank(a.status) - rank(b.status) || (a.planId < b.planId ? -1 : a.planId > b.planId ? 1 : 0));
-      for (const e of entries) {
-        if (plans.has(e.planId)) continue;
-        try {
-          const ledger = await d.store.read(e.planId);
-          if (isForeign(ledger.repo.toplevel)) {
-            await attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
-            continue;
-          }
-          const holder = d.holder(e.orchestratorSessionID);
-          let writer: LedgerWriter;
-          try {
-            writer = await d.store.open(e.planId, holder);
-          } catch (err) {
-            // L2: `open` never takes over; a stale holder of an eligible plan is (the store refuses a live one with
-            // E_LOCK_HELD: skipped and logged below, nothing interrupted). Plans of another toplevel are never taken over.
-            // QA-4.2-33 (#189): eligible is this repository's plan (foreign ones attached above), whether or not the
-            // recover() report carried it; the attachment reconciles a plan the report missed (QA-4.2-21).
-            if (errorCode(err) !== "E_LOCK_HELD" || d.recovery === null) throw err;
-            writer = await d.store.takeover(e.planId, holder, RECOVER_TAKEOVER_REASON);
-          }
-          // A same-repo plan the report missed still attaches actively and recoverPlan reconciles it.
-          await attach(writer, true);
-        } catch (err) {
-          d.log("warn", `plan ${e.planId} not attached`, errorText(err));
-        }
-      }
-      // A report no activation consumed (a refused or failed attach) is stale for any later activation.
-      recoverReports.clear();
+    start() {
+      // QA-5.1-33: a disposed runtime starts nothing: no host feed, no recovery, no attachment.
+      if (disposed) return Promise.resolve();
+      // #190: dispose waits for an in-flight start (it can still register a plan, which dispose must close).
+      const run = startPlans();
+      const tracked = run.then(() => undefined, () => undefined);
+      startRuns.add(tracked);
+      void tracked.then(() => {
+        startRuns.delete(tracked);
+      });
+      return run;
     },
 
     async dispose() {
@@ -6333,10 +6416,16 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       } catch (e) {
         d.log("warn", "launcher dispose failed", errorText(e));
       }
+      // #190: the starts in flight too: a plan one still registers is closed below, never left attached after dispose. The
+      // wait is bounded (a host call that never answers during recovery must not hold the claim); a start that ends later
+      // registers nothing (`build`) and closes the writer it opened (`attachOpened`).
+      let startWait: Promise<void> | null = startRuns.size === 0 ? null : waitForStarts([...startRuns]);
       for (;;) {
         const work = [...pending].filter((pr) => !childWaits.has(pr));
+        if (startWait !== null) work.push(startWait);
         if (work.length === 0) break;
         await Promise.allSettled(work);
+        startWait = null; // settled: the starts ended, or the bound gave up on them
       }
       for (const p of [...plans.values()]) {
         try {

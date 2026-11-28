@@ -1036,6 +1036,24 @@ const BACKGROUND_DRAIN_MS = 5_000;
 /** Host-facing executor wait: allow the runtime's 10 s per-plan queue bound plus runtime/pool teardown headroom. */
 const EXECUTOR_DISPOSE_MS = 30_000;
 /**
+ * #190 (QA-5.1-29): the `/plan` description each live router copy of this process registered, keyed by copy. A hot reload
+ * starts the new copy while the old one still has its `/plan` registered; that `/plan` is the router's own, never a user
+ * command. Process-wide (every module copy shares it) under a versioned registry key; a copy's entry goes at its cleanup.
+ */
+const ROUTER_PLAN_COMMANDS_KEY = Symbol.for("opencode-model-router.v2.router-plan-commands@1");
+function routerPlanCommands(): Map<object, string> {
+  const existing: unknown = Reflect.get(globalThis, ROUTER_PLAN_COMMANDS_KEY);
+  if (existing instanceof Map) return existing;
+  const created = new Map<object, string>();
+  Reflect.set(globalThis, ROUTER_PLAN_COMMANDS_KEY, created);
+  return created;
+}
+/** QA-5.1-29: whether a listed host command is a `/plan` some live router copy of this process registered. */
+function isRouterPlanCommand(command: unknown): boolean {
+  const description: unknown = typeof command === "object" && command !== null ? Reflect.get(command, "description") : undefined;
+  return typeof description === "string" && [...routerPlanCommands().values()].includes(description);
+}
+/**
  * Non-enumerable slot on the cleanup function `registerV2Hooks` returns: `() => Promise<void>` that resolves once no background
  * work is in flight (verdict posts, recoveries, reloads, including work they start). Lets integration tests await what an
  * adoption or a gate started instead of polling for it; nothing in the plugin reads it.
@@ -1139,7 +1157,8 @@ export interface V2ExecutorHost {
   /**
    * QA-5.1-26: hands the adapter an executor assembled after the factory returned (a claim handover). The adapter adopts it
    * through the path it adopts the factory's executor by (its providers and hooks, `start()`, the W7 dispose) and answers
-   * true. False: not adopted (the adapter is disposing, or it already holds another executor); the caller disposes it.
+   * true. False: not adopted (the adapter is disposing, it already holds another executor, or the wiring failed and was
+   * undone, QA-5.1-32); the caller disposes it.
    */
   onExecutor(built: V2Executor): boolean;
 }
@@ -1923,6 +1942,10 @@ export async function registerV2Hooks(
   });
   let eventTask: Promise<void> | undefined;
   let disposed = false;
+  /** QA-5.1-29: this copy's key in the process-wide `/plan` registry (`routerPlanCommands`). */
+  const routerPlanOwner = {};
+  /** QA-5.1-29: set once cleanup removed this copy's command registration and its registry entry. */
+  let routerPlanReleased = false;
   const within = <T>(context: ToolContext, operation: () => Promise<T>): Promise<T> =>
     runtime ? runtime.withToolContext(context, operation) : operation();
   /** QA-PDF12-7: a context rebuilt from journaled data runs its operation but never becomes the parent's retained context. */
@@ -2829,6 +2852,10 @@ export async function registerV2Hooks(
     await engine.dispose();
     await eventTask;
     await Promise.allSettled(registrations.map((registration) => registration.dispose()));
+    // QA-5.1-29: only now is this copy's `/plan` gone from the host; a copy starting while this one disposes still sees it
+    // as the router's. `routerPlanReleased`: a late call of the disposed transform never records it again.
+    routerPlanReleased = true;
+    routerPlanCommands().delete(routerPlanOwner);
     await hooks.dispose?.();
   };
 
@@ -2837,7 +2864,9 @@ export async function registerV2Hooks(
     // router-modified agents, which would defeat the originals diff on refresh.
     const agents = await ctx.agent.list();
     // The legacy config bridge has no host commands. Capture the real registry before our transform owns /plan.
-    const userPlanCommandDefined = (await ctx.command.list?.())?.data.some((command) => command.name === "plan") ?? false;
+    // QA-5.1-29: a `/plan` a live router copy registered (the old copy of a hot reload) is not a user command.
+    const userPlanCommandDefined = (await ctx.command.list?.())?.data
+      .some((command) => command.name === "plan" && !isRouterPlanCommand(command)) ?? false;
     let warnedPlanCommand = false;
     const baseSeed: Record<string, LegacyAgent> = {};
     for (const agent of agents.data) baseSeed[agent.id] = {
@@ -3088,6 +3117,12 @@ export async function registerV2Hooks(
         }
         return false;
       });
+      // QA-5.1-29: this copy's `/plan`, so a hot-reload copy that lists the commands meanwhile does not take it for a user's.
+      const planDescription = commands.find(([name]) => name === "plan")?.[1].description;
+      if (!routerPlanReleased && typeof planDescription === "string" && planDescription !== "") {
+        routerPlanCommands().set(routerPlanOwner, planDescription);
+      }
+      else routerPlanCommands().delete(routerPlanOwner);
       for (const [name, definition] of commands) editor.add({
         name,
         description: definition.description,
@@ -4260,21 +4295,17 @@ export async function registerV2Hooks(
         knownAgent: (agent) => config.agent[agent] !== undefined,
         lifetime: executorLifetime.signal,
         // QA-5.1-26: a claim handover's executor goes through `adopt`, as the factory's does at start.
+        // QA-5.1-32: `adopt` never throws; a wiring that failed partway is undone and answers false (the caller disposes it).
         onExecutor: (handed) => {
-          let adopted: boolean;
-          try {
-            adopted = adopt(handed);
-          } catch (error) {
-            ingestLogger.warn("[router] executor: the handed-over executor could not be wired", { error: String(error) });
-            // Adopted before the failure: W7 disposes it, so the caller must not.
-            return executor === handed;
-          }
+          const adopted = adopt(handed);
           if (adopted) trackBackground(retryHookWiring);
           return adopted;
         },
       };
-      /** Settles once the retry hook of the adopted executor is registered (`adopt`). */
+      /** Settles once the retry hook of the adopted executor is registered and its runtime started (`adopt`). */
       let retryHookWiring: Promise<void> = Promise.resolve();
+      /** QA-5.1-32: executors whose wiring failed (`adopt` logged the failure; the startup path logs it no second time). */
+      const unwired = new WeakSet<V2Executor>();
       /**
        * QA-5.1-26: the one path an executor is adopted by: the factory's at start, or the one a claim handover assembles later
        * (`host.onExecutor`). It sets `executor`, which the host events, the step tracking, the launcher metrics and the
@@ -4282,14 +4313,59 @@ export async function registerV2Hooks(
        * provider, the executor instructions and the retry hook, and starts the runtime (`start()` is memoised: recovery runs
        * once). Idempotent: the executor already adopted answers true and registers nothing again. Refused (false): another
        * executor while one is adopted, or any once dispose began (its owner disposes it). The retry hook's registration is
-       * asynchronous: `retryHookWiring` settles with it.
+       * asynchronous: `retryHookWiring` settles with it. QA-5.1-32: never throws; a wiring that fails partway is undone (false).
        */
-      const adopt = (built: V2Executor): boolean => {
+      const adopt = (built: V2Executor, startup = false): boolean => {
         if (executor === built) return true;
         if (disposed || executor !== null) return false;
         executor = built;
         const unregisters: Array<() => void> = [];
-        registrations.push({ dispose: async () => { for (const unregister of unregisters.splice(0)) unregister(); } });
+        const unregisterAll = (): void => {
+          for (const unregister of unregisters.splice(0)) {
+            try {
+              unregister();
+            } catch (error) {
+              ingestLogger.warn("[router] executor: a registration could not be removed", { error: String(error) });
+            }
+          }
+        };
+        registrations.push({ dispose: async () => { unregisterAll(); } });
+        let wiring: Promise<void>;
+        try {
+          wiring = wireExecutor(built, unregisters);
+        } catch (error) {
+          // QA-5.1-32: a partial adopt leaves nothing behind: the executor is not adopted and the caller disposes it. The
+          // one visible line for this failure (the startup path below adds none).
+          unregisterAll();
+          executor = null;
+          unwired.add(built);
+          ingestLogger.warn("[router] executor: it could not be wired; it is disposed and plans are not executed", { error: String(error) });
+          return false;
+        }
+        // QA-5.1-33/-34: the runtime starts once the retry hook is registered, so no plan child it launches or recovers has a
+        // host retry the hook does not see. A failed registration of a handed-over executor still starts it (adopted means
+        // started, QA-5.1-32), without the hook, as before; at startup the caller undoes the adopt instead (`unwireAdopted`).
+        // Nothing starts once dispose began.
+        const startRuntime = (): void => {
+          if (disposed || executor !== built) return;
+          trackBackground((async () => built.runtime.start())().catch((error: unknown) => {
+            ingestLogger.warn("[router] executor: it could not start", { error: String(error) });
+          }));
+        };
+        unwireAdopted = () => {
+          unregisterAll();
+          if (executor === built) executor = null;
+        };
+        retryHookWiring = wiring.then(startRuntime, (error: unknown) => {
+          if (!startup) startRuntime();
+          throw error;
+        });
+        return true;
+      };
+      /** #190: undoes the latest successful `adopt` (its registrations and `executor`); the startup path's async failure. */
+      let unwireAdopted: () => void = () => undefined;
+      /** `adopt`'s registrations (each one's removal goes to `unregisters`); resolves once the retry hook is registered. */
+      const wireExecutor = (built: V2Executor, unregisters: Array<() => void>): Promise<void> => {
         // W2 (3.1.7.a): every router tool call of a bound orchestrator refreshes the executor (guard 6, the ready set).
         unregisters.push(childRunner.onContextCaptured((c) => {
           try {
@@ -4317,7 +4393,7 @@ export async function registerV2Hooks(
         }));
         // W4 (3.1.7.c, ADR 0007 D13): the host's retry decision feeds the capacity signals; the executor stops the retry of a plan
         // child only. Registered only when an executor exists (M3); on any error the decision stays unchanged.
-        retryHookWiring = ctx.session.hook("retry", async (event) => {
+        return ctx.session.hook("retry", async (event) => {
           try {
             const sessionID = String(event.sessionID);
             // QA-3.1-21: the step's `step.started` may still wait in the event loop: the key must name this step, not the last one
@@ -4341,10 +4417,6 @@ export async function registerV2Hooks(
           if (disposed) await registration.dispose();
           else registrations.push(registration);
         });
-        trackBackground(built.runtime.start().catch((error: unknown) => {
-          ingestLogger.warn("[router] executor: it could not start", { error: String(error) });
-        }));
-        return true;
       };
       let built: V2Executor | null = null;
       try {
@@ -4353,9 +4425,19 @@ export async function registerV2Hooks(
         ingestLogger.warn("[router] executor: it could not be built; plans are not executed", { error: String(error) });
       }
       if (built !== null) {
-        if (adopt(built)) await retryHookWiring;
-        else {
-          ingestLogger.warn("[router] executor: the built executor was not adopted; it is disposed", {});
+        if (adopt(built, true)) {
+          try {
+            await retryHookWiring;
+          } catch (error) {
+            // #190 (L1): a retry hook the host refused asynchronously fails the wiring as a synchronous failure does: one
+            // warning, the adopt undone, the executor disposed (never started), and the plugin starts without it.
+            unwireAdopted();
+            ingestLogger.warn("[router] executor: it could not be wired; it is disposed and plans are not executed", { error: String(error) });
+            await disposeExecutor(built);
+          }
+        } else {
+          // QA-5.1-32: a failed wiring was logged by `adopt`; startup goes on without the executor.
+          if (!unwired.has(built)) ingestLogger.warn("[router] executor: the built executor was not adopted; it is disposed", {});
           await disposeExecutor(built);
         }
       }

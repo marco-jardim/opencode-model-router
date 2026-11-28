@@ -3829,6 +3829,8 @@ describe("residue, approval, completion and recovery wiring", () => {
       async adopt() {},
     };
     await h.runtime.dispose();
+    // #190: a disposed runtime attaches nothing; the adopt runs in a fresh runtime over the same store (the next process).
+    h.runtime = createExecutorRuntime(h.deps);
 
     const reasons: string[] = [];
     const open = h.store.open.bind(h.store);

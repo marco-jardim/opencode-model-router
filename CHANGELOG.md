@@ -110,6 +110,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt joins them with hyphens (`npm-acme-internal-publish`). A failed verification snapshot is labelled `harden` or
   `finalize` when it fails outside a git call. Recovered work parked without a root context, or behind held leases,
   is counted once per park in the ledger (`recovered-work-parked`, with task, attempt, work kind and reason).
+- **OpenCode v2: plan executor lifecycle (#190).** A hot-reload copy no longer takes the old copy's `/plan` for a
+  user command; a failed adopt is undone; the runtime starts only after its retry hook is registered and never after
+  dispose. An executor whose wiring fails at startup is disposed with one warning
+  (`executor: it could not be wired; it is disposed and plans are not executed`), and the plugin starts without it.
+  A user-defined `/plan` with exactly the router's `/plan` description is treated as the router's own. Disposal now
+  waits, at most 10 s, for a start in flight; a start that ends later attaches nothing and closes the ledger it opened.
 
 ### Security
 

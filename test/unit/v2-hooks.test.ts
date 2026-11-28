@@ -198,6 +198,77 @@ describe("OpenCode 2 hook adapter", () => {
     expect(f.commands.plan.description).toBe("Executor plan");
   });
 
+  it("#190 QA-5.1-29: a hot-reload copy that starts while the old copy's /plan is registered registers its own /plan", async () => {
+    const f = fixture();
+    // The new copy: its own host session and event stream, the old copy's host command registry.
+    const reloaded = fixture();
+    reloaded.ctx.command = f.ctx.command;
+    // As the host does, a transform's commands go when its registration goes; the old copy's goes only once released.
+    let releaseOld: () => void = () => undefined;
+    const oldRemoved = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let transforms = 0;
+    f.ctx.command.transform.mockImplementation(async (cb: (editor: { add: (command: { name: string }) => void }) => void) => {
+      const old = transforms++ === 0;
+      const added = new Map<string, unknown>();
+      cb({ add: (command) => { f.commands[command.name] = command; added.set(command.name, command); } });
+      f.transforms.command = cb;
+      const registration = { dispose: vi.fn(async () => {
+        if (old) await oldRemoved;
+        for (const [name, command] of added) if (f.commands[name] === command) delete f.commands[name];
+      }) };
+      f.registrations.push(registration);
+      return registration;
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const config = async (cfg: { command: Record<string, unknown> }) => {
+        cfg.command.plan = { description: "Executor plan", template: "executor" };
+      };
+      const stopOld = await f.start({ config });
+      const stale = f.commands.plan;
+      expect(stale.description).toBe("Executor plan");
+      // The new copy starts while the old one disposes: the old copy's /plan is still among the host's commands.
+      const stopping = stopOld();
+      await reloaded.start({ config });
+      expect(f.ctx.command.list).toHaveBeenCalledTimes(2);
+      expect(f.commands.plan).not.toBe(stale);
+      expect(f.commands.plan.description).toBe("Executor plan");
+      expect(warn.mock.calls.filter(([message]) => String(message).includes("/plan command conflict"))).toEqual([]);
+      // The old copy's registration goes: the new copy's /plan stays.
+      releaseOld();
+      await stopping;
+      expect(f.commands.plan?.description).toBe("Executor plan");
+      // The host rebuilds its registry from the live copy's transform: /plan is still the router's.
+      delete f.commands.plan;
+      f.transforms.command(f.editors.command);
+      expect(f.commands.plan?.description).toBe("Executor plan");
+    } finally {
+      releaseOld();
+      warn.mockRestore();
+    }
+  });
+
+  it("#190 QA-5.1-29: a late call of a disposed copy's command transform does not make a user /plan look like the router's", async () => {
+    const f = fixture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const config = async (cfg: { command: Record<string, unknown> }) => {
+        cfg.command.plan = { description: "Executor plan", template: "executor" };
+      };
+      const stopOld = await f.start({ config });
+      const lateTransform = f.transforms.command;
+      await stopOld();
+      // The host calls the disposed copy's transform once more (a registry rebuild racing the removal).
+      lateTransform({ add: () => undefined });
+      // A user /plan with the router's description: with no live router copy, it is the user's and is preserved.
+      const userPlan = { name: "plan", description: "Executor plan", execute: vi.fn(async () => {}) };
+      f.commands.plan = userPlan;
+      await f.start({ config });
+      expect(f.commands.plan).toBe(userPlan);
+      expect(warn.mock.calls.filter(([message]) => String(message).includes("/plan command conflict"))).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
   it.each([false, true])("filters v2 grep model content and raw structured matches (parts=%s)", async parts => {
     const f = fixture();
     await f.start({ config: async (cfg: { agent: Record<string, unknown> }) => { cfg.agent.fast = { permission: readOnlyPermissions() }; } });
@@ -1477,8 +1548,21 @@ describe("plan executor wiring in the v2 adapter (3.1.7: W2, W4, W5, W6, M41)", 
     return { runtime, launcher, emitted, state, factory };
   }
 
-  async function startWired(options: { executor?: V2ExecutorFactory; hooks?: Record<PropertyKey, unknown> } = {}) {
+  /** #190: the next session-hook registration completes only once `resolve()` is called (a host that registers it late). */
+  function heldRegistration(hook: ReturnType<typeof fixture>["ctx"]["session"]["hook"]): { resolve: () => void } {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const real = hook.getMockImplementation();
+    if (real === undefined) throw new Error("no session hook implementation");
+    hook.mockImplementationOnce(async (name, cb) => { await held; return real(name, cb); });
+    return { resolve: () => release() };
+  }
+
+  async function startWired(options: {
+    executor?: V2ExecutorFactory; hooks?: Record<PropertyKey, unknown>; prepare?: (f: ReturnType<typeof fixture>) => void;
+  } = {}) {
     const f = fixture();
+    options.prepare?.(f);
     const messagesBySession = new Map<string, unknown[]>();
     Object.assign(f.ctx.session, {
       get: vi.fn(async ({ sessionID }: { sessionID: string }) => (sessionID.startsWith("root") ? { id: sessionID } : { id: sessionID, parentID: "root", agent: "fast" })),
@@ -1662,6 +1746,142 @@ describe("plan executor wiring in the v2 adapter (3.1.7: W2, W4, W5, W6, M41)", 
     expect(w.listeners.size).toBe(0);
     expect(host.onExecutor(other as unknown as V2Executor)).toBe(false);
     expect(other.runtime.dispose).not.toHaveBeenCalled();
+  });
+
+  it("#190 QA-5.1-32: an adopt that fails partway is undone (not adopted, not started, nothing left registered); a later one is adopted", async () => {
+    const x = fakeExecutor();
+    const factory: V2ExecutorFactory = (host) => { x.factory(host); return null; };
+    // The turn-state providers that are registered now (a removal takes one out).
+    const active = new Set<string>();
+    const attach = (registry: { registerTurnStateProvider: (p: { name: string }) => () => void }): boolean => {
+      const original = registry.registerTurnStateProvider.bind(registry);
+      registry.registerTurnStateProvider = (p) => {
+        const off = original(p);
+        active.add(p.name);
+        return () => { active.delete(p.name); off(); };
+      };
+      return true;
+    };
+    const w = await startWired({ executor: factory, hooks: { [ROUTER_TURN_STATE_ATTACH]: attach } });
+    const host = x.state.host;
+    if (host === undefined) throw new Error("the factory was not called");
+    const before = [...active];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // The retry hook's registration throws after the feed and both providers were registered.
+      w.f.ctx.session.hook.mockImplementationOnce(() => { throw new Error("hook refused"); });
+      const handed = { runtime: x.runtime as unknown as V2Executor["runtime"], launcher: x.launcher };
+      expect(host.onExecutor(handed)).toBe(false); // not adopted: the caller disposes it
+      await w.tick();
+      expect(x.runtime.start).not.toHaveBeenCalled();
+      expect(w.listeners.size).toBe(0);
+      expect([...active]).toEqual(before);
+      w.f.emit({ id: "r0", type: "session.step.started", data: { sessionID: PLAN_CHILD, model: { providerID: "anthropic", id: "claude-x" } } });
+      await w.tick();
+      expect(x.emitted).toEqual([]); // no executor: the emitter is a no-op
+      // Nothing is left adopted: the next handover is wired and started.
+      expect(host.onExecutor(handed)).toBe(true);
+      await w.tick();
+      expect(x.runtime.start).toHaveBeenCalledTimes(1);
+      expect(w.listeners.size).toBe(1);
+      expect(active.size).toBe(before.length + 2);
+      expect(w.f.sessionHooks.retry).toBeDefined();
+    } finally { warn.mockRestore(); }
+  });
+
+  it("#190 QA-5.1-32: an executor whose wiring fails at startup is disposed with one visible warning; startup goes on", async () => {
+    const x = fakeExecutor();
+    const attach = (registry: { registerTurnStateProvider: (p: { name: string }) => () => void }): boolean => {
+      const original = registry.registerTurnStateProvider.bind(registry);
+      registry.registerTurnStateProvider = (p) => {
+        if (p.name === PLAN_PROVIDER_NAME) throw new Error("provider refused");
+        return original(p);
+      };
+      return true;
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const w = await startWired({ executor: x.factory, hooks: { [ROUTER_TURN_STATE_ATTACH]: attach } });
+      expect(x.runtime.start).not.toHaveBeenCalled();
+      expect(x.runtime.dispose).toHaveBeenCalledTimes(1);
+      expect(x.launcher.dispose).toHaveBeenCalledTimes(1);
+      expect(w.listeners.size).toBe(0);
+      expect(w.f.sessionHooks.retry).toBeUndefined();
+      // The registration after the executor's still ran: the plugin started without it.
+      expect(w.f.toolHooks["execute.after"]).toBeDefined();
+      const logged = warn.mock.calls.filter(([message]) => String(message).includes("[router] executor:"));
+      expect(logged).toHaveLength(1);
+      expect(String(logged[0]?.[0])).toContain("could not be wired; it is disposed and plans are not executed");
+    } finally { warn.mockRestore(); }
+  });
+
+  it("#190 L1: a retry hook the host refuses asynchronously at startup disposes the unstarted executor with one warning; startup goes on", async () => {
+    const x = fakeExecutor();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const w = await startWired({
+        executor: x.factory,
+        prepare: (f) => {
+          const real = f.ctx.session.hook.getMockImplementation();
+          if (real === undefined) throw new Error("no session hook implementation");
+          f.ctx.session.hook.mockImplementation(async (name, cb) => {
+            if (name === "retry") throw new Error("retry hook refused");
+            return real(name, cb);
+          });
+        },
+      });
+      expect(x.runtime.start).not.toHaveBeenCalled();
+      expect(x.runtime.dispose).toHaveBeenCalledTimes(1);
+      expect(x.launcher.dispose).toHaveBeenCalledTimes(1);
+      expect(w.listeners.size).toBe(0);
+      expect(w.f.toolHooks["execute.after"]).toBeDefined();
+      w.f.emit({ id: "l1", type: "session.step.started", data: { sessionID: PLAN_CHILD, model: { providerID: "anthropic", id: "claude-x" } } });
+      await w.tick();
+      expect(x.emitted).toEqual([]); // not adopted: the emitter is a no-op
+      const logged = warn.mock.calls.filter(([message]) => String(message).includes("[router] executor:"));
+      expect(logged).toHaveLength(1);
+      expect(String(logged[0]?.[0])).toContain("could not be wired; it is disposed and plans are not executed");
+    } finally { warn.mockRestore(); }
+  });
+
+  it("#190 QA-5.1-33/-34: a handed-over runtime starts only once its retry hook is registered, so an early plan-child retry is stopped", async () => {
+    const x = fakeExecutor();
+    const factory: V2ExecutorFactory = (host) => { x.factory(host); return null; };
+    const w = await startWired({ executor: factory });
+    const host = x.state.host;
+    if (host === undefined) throw new Error("the factory was not called");
+    const register = heldRegistration(w.f.ctx.session.hook);
+    const handed = { runtime: x.runtime as unknown as V2Executor["runtime"], launcher: x.launcher };
+    expect(host.onExecutor(handed)).toBe(true);
+    await w.tick();
+    // The window: adopted, its retry hook not registered yet. Nothing started, so no plan child exists whose retry it misses.
+    expect(w.f.sessionHooks.retry).toBeUndefined();
+    expect(x.runtime.start).not.toHaveBeenCalled();
+    register.resolve();
+    await w.tick();
+    expect(x.runtime.start).toHaveBeenCalledTimes(1);
+    // The first retry of a plan child after the start is the hook's: stopped.
+    const early = { sessionID: PLAN_CHILD, error: { type: "APIError", message: "rate limited", status: 429 }, decision: { retry: true } };
+    await w.f.sessionHooks.retry!(early);
+    expect(early.decision).toEqual({ retry: false });
+  });
+
+  it("#190 QA-5.1-33: a handover whose retry hook registers after dispose began starts nothing and removes the registration", async () => {
+    const x = fakeExecutor();
+    const factory: V2ExecutorFactory = (host) => { x.factory(host); return null; };
+    const w = await startWired({ executor: factory });
+    const host = x.state.host;
+    if (host === undefined) throw new Error("the factory was not called");
+    const register = heldRegistration(w.f.ctx.session.hook);
+    const handed = { runtime: x.runtime as unknown as V2Executor["runtime"], launcher: x.launcher };
+    expect(host.onExecutor(handed)).toBe(true);
+    const cleanup = w.cleanup();
+    await w.tick();
+    register.resolve();
+    await cleanup;
+    expect(x.runtime.start).not.toHaveBeenCalled();
+    expect(x.runtime.dispose).toHaveBeenCalledTimes(1);
+    expect(w.f.registrations.every((registration) => registration.dispose.mock.calls.length === 1)).toBe(true);
   });
 
   it("session.step.started carries the provider to the emitter; the adapter's stepKey follows the C10 recorded sequence (W4, QA-3.1-8)", async () => {
