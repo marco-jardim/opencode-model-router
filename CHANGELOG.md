@@ -193,6 +193,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it cannot be read, a report the router cannot prove processed is withheld and a resume of a child it does not know is
   refused, as under `auto`, but an untracked call dispatched by this process and session keeps its report and its
   resume in that session. A verified dispatch made by a child session is still not verified on 2.3+, in any mode.
+- **OpenCode v2: a same-process adopt and the old attachment's verification (#190).** Work of the cut attachment stops
+  at its next checkpoint without an inbox item: a re-provisioning slot claim still queued is cancelled (a provisioning
+  already running finishes), and no trailer search, commit or `cleanForChecks` starts after the cut. The adopt still
+  waits for work in progress; after 5 s it logs one warning naming what it waits for (`close-wait-slow` observation).
+  A plan-task grader is cancelled with its gate's deadline, also one whose session the host creates after the cut, and
+  a cut or timed-out gate is drained, at most 5 s with one warning, before its lease exemptions go or a retry starts.
+  The next attachment waits for an observation the old one started and verifies the observed attempt instead of the
+  restart fallback, which counted an attempt whose child committed on its own as `unverifiable`. A user `abort` cuts
+  that work the same way: a just-aborted plan gets no "restore the task branch" item.
 
 ### Security
 

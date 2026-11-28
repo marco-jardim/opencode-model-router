@@ -1456,11 +1456,20 @@ export interface SlotAcquisition extends SlotLease {
   readonly verifiedResetBase?: string;
 }
 
+/** Options of one `SlotPool.acquire`. */
+export interface SlotAcquireOptions {
+  /**
+   * Recovery-R1-m1 (#190): aborts the claim only while it is still queued (behind earlier claims or its base lookup); it then
+   * rejects with E_PLAN_STATE and leases nothing. A claim that started (claiming, provisioning, reset) runs to its end.
+   */
+  signal?: AbortSignal;
+}
+
 /** Pool of provisioned git worktrees (2.4). */
 export interface SlotPool {
   /** Never waits: a reset, provisioned slot leased to `owner`, or E_SLOT_UNAVAILABLE. Concurrent calls are claimed in call order; never double-leases.
    *  A task that already holds a slot gets the same slot back. err E_SLOT_UNAVAILABLE, E_PROVISION, E_SLOT_BROKEN */
-  acquire(planId: PlanId, owner: string, baseCommit: string): Promise<SlotAcquisition>;
+  acquire(planId: PlanId, owner: string, baseCommit: string, opts?: SlotAcquireOptions): Promise<SlotAcquisition>;
   acquireSpecial(planId: PlanId, kind: "integration" | "ci"): Promise<SlotAcquisition>;
   /** Checkout detached + clean tracked; re-provision on manifest drift. */
   reset(slot: string, commit: string): Promise<void>;

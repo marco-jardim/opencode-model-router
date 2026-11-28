@@ -50,6 +50,7 @@
  * - launch-step-end {taskId,attempt,result}; orchestrator {event}
  * - runtime-attach, activation, activation-end, promote, schedule, abort, dispose,
  *   detach, lease-released-notification: detail=null.
+ * - close-wait-slow {waitedMs,pending:[label]}: a plan close still waits for its cut attachment's work.
  * Other raw states: capacity-init {maxParallel,providers:[{provider,limit,holdUntilMs,
  * lastSignalAtMs,pausedUntilMs}]}; provider {provider,change,from,to,until};
  * lease-acquire {taskRef,ok}; lease-release {taskRef}.

@@ -22,8 +22,10 @@ import {
   type RecoveryDeps,
   type RecoveryEngine,
 } from "../../src/executor/recovery.js";
+import { createV2Observations, type ObservationRecord } from "../../src/compat/v2-observations.js";
 import {
   attemptTrailer,
+  CLOSE_WAIT_WARN_MS,
   COLLECT_RETRY_BASE_MS,
   commitTaskInSlot,
   createExecutorRuntime,
@@ -3611,6 +3613,336 @@ function trailerSearches(calls: ReadonlyArray<{ args: readonly string[] }>): str
   return calls.filter((c) => c.args[0] === "log" && c.args.some((a) => a.startsWith("--grep=")))
     .map((c) => c.args.slice(c.args.indexOf("-n") + 2));
 }
+
+describe("Recovery-R1-m1 (#190): an adopt never waits on what its cut pipelines no longer need", () => {
+  /** The slot `name` carries no marker any more (missing): the pool forgets its owner. */
+  function dropOwner(h: Harness, name: string): void {
+    for (const [owner, l] of [...h.slots.byOwner]) if (l.slot === name) h.slots.byOwner.delete(owner);
+  }
+
+  const openItems = (h: Harness): string[] => h.ledger().inbox.filter((i) => i.taskId === "T1" && i.answer === null).map((i) => i.text);
+  const slowCloses = (h: Harness): string[] => h.logs.filter((l) => l.startsWith("warn: closing plan"));
+  const BRANCH = taskBranchName(PLAN_ID, "T1");
+
+  /** A completed T1 whose slot lost its marker before a restart; its attempt's commit is on the task branch when `found`. */
+  async function completedWithoutMarker(h: Harness, found = true): Promise<string> {
+    const a = await completedThenCrash(h);
+    const old = need(h.task("T1").slot, "slot of T1");
+    h.git.dirty = () => false;
+    h.git.headBody = `T1: task (attempt 1)\n\n${attemptTrailer(PLAN_ID, "T1", 1, a.nonce)}\n`;
+    h.git.trailerCommit = found ? HEAD_SHA : "";
+    dropOwner(h, old);
+    return old;
+  }
+
+  /** The next `acquire` is a claim still queued: it ends only when its signal aborts (or at teardown, `end`). */
+  function queuedClaim(h: Harness): { claims: AbortSignal[]; end(): void } {
+    const acquire = h.slots.acquire.bind(h.slots);
+    const claims: AbortSignal[] = [];
+    const teardown: Array<() => void> = [];
+    h.slots.acquire = async (planId: string, owner: string, base: string, opts?: { signal?: AbortSignal }): Promise<SlotLease> => {
+      if (claims.length > 0) return acquire(planId, owner, base);
+      const signal = opts?.signal ?? new AbortController().signal;
+      claims.push(signal);
+      return new Promise<SlotLease>((_resolve, reject) => {
+        const cancelled = (): void => reject(new ExecutorError("E_PLAN_STATE", "the slot claim was cancelled before it started"));
+        teardown.push(cancelled);
+        signal.addEventListener("abort", cancelled, { once: true });
+      });
+    };
+    return { claims, end: () => { for (const end of teardown) end(); } };
+  }
+
+  it("a user abort during a re-provisioning claim still queued: the claim is aborted, no item; the attempt is forgotten before the slot release ends", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await completedWithoutMarker(h);
+    const claim = queuedClaim(h);
+    const forgot: string[] = [];
+    h.deps.verifier = { verify: (t, s, a) => h.verifier.verify(t, s, a), forget: async (_planId, taskId, n) => { forgot.push(`${taskId}#${n}`); } };
+    const release = h.slots.release.bind(h.slots);
+    const releaseGate = deferred<void>();
+    let releasing = false;
+    let aborting: Promise<void> | null = null;
+    try {
+      await h.restart();
+      await until(() => claim.claims.length === 1, "the re-provisioning claim is queued");
+      // The abort's own release of the old slot waits (a slow save) ...
+      h.slots.release = async (slot: string): Promise<void> => {
+        if (slot === old) {
+          releasing = true;
+          await releaseGate.promise;
+        }
+        return release(slot);
+      };
+      aborting = h.runtime.abort(PLAN_ID, ORCH);
+      await until(() => releasing, "the abort releases the old slot", () => ({ logs: h.logs }));
+      // ... yet the closed attempt is already forgotten: no plan-task record outlives the abort's ledger write.
+      expect(forgot).toContain("T1#1");
+      releaseGate.resolve();
+      await aborting;
+    } finally {
+      releaseGate.resolve();
+      claim.end();
+      await aborting?.catch(() => undefined);
+    }
+    await h.runtime.settled();
+    expect(claim.claims[0]?.aborted).toBe(true);
+    expect(h.ledger().status).toBe("aborted");
+    // The abort aborts the attachment without disposing the plan: the cut pipeline still raises nothing.
+    expect(openItems(h)).toEqual([]);
+    expect(h.logs.filter((l) => l.startsWith("warn: re-provisioning"))).toEqual([]);
+  });
+
+  it("a claim that already started ignores the cut: its slot goes back to ready, no item, the ledger keeps the old slot; the next attachment re-provisions once", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const old = await completedWithoutMarker(h);
+    const acquire = h.slots.acquire.bind(h.slots);
+    const provisioning = deferred<void>();
+    const got: { first: SlotLease | null; calls: number } = { first: null, calls: 0 };
+    h.slots.acquire = async (planId: string, owner: string, base: string): Promise<SlotLease> => {
+      got.calls += 1;
+      if (got.calls > 1) return acquire(planId, owner, base);
+      await provisioning.promise; // a provisioning in progress: the claim's signal no longer stops it
+      got.first = await acquire(planId, owner, base);
+      return got.first;
+    };
+    let adopting: Promise<void> | null = null;
+    try {
+      await h.restart();
+      await until(() => got.calls === 1, "the re-provisioning claim runs");
+      let adopted = false;
+      adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
+      await pause(20);
+      expect(adopted).toBe(false); // the close waits for the claim in progress
+      provisioning.resolve();
+      await adopting;
+    } finally {
+      provisioning.resolve();
+      await adopting?.catch(() => undefined);
+    }
+    const cutSlot = need(got.first, "the cut claim's slot").slot;
+    await untilEnqueued(h, "T1");
+    expect(h.slots.records.get(cutSlot)?.state).toBe("ready");
+    expect(h.slots.released).toContain(cutSlot);
+    const events = await h.events();
+    expect(events.filter((e) => e.type === "task-slot" && e.slot === cutSlot)).toEqual([]);
+    expect(events.filter((e) => e.type === "metric" && e.metric.name === "counter" && e.metric.key === "slot-reprovisioned")).toHaveLength(1);
+    expect(got.calls).toBe(2);
+    const fresh = need(h.task("T1").slot, "new slot");
+    expect([old, cutSlot]).not.toContain(fresh);
+    expect(openItems(h)).toEqual([]);
+    expect(h.logs.some((l) => l.startsWith(`info: re-provisioning T1 from ${BRANCH}: attachment cut`))).toBe(true);
+    expect(h.logs.filter((l) => l.startsWith("warn: re-provisioning"))).toEqual([]);
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+  });
+
+  it("adopt during the trailer search: the cut pipeline decides nothing on its answer (no item, no failed attempt); the next attachment searches again", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await completedWithoutMarker(h, false); // the first search finds nothing on the task branch
+    const run = h.git.run.bind(h.git);
+    const answer = deferred<void>();
+    let searches = 0;
+    h.git.run = async (args, o) => {
+      if (!(args[0] === "log" && args.some((a) => a.startsWith("--grep=")))) return run(args, o);
+      searches += 1;
+      const r = await run(args, o); // answered as git answers at the call
+      if (searches === 1) await answer.promise;
+      return r;
+    };
+    let adopting: Promise<void> | null = null;
+    try {
+      await h.restart();
+      await until(() => searches === 1, "the trailer search runs");
+      let adopted = false;
+      adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
+      await pause(20);
+      expect(adopted).toBe(false);
+      // The commit is on the task branch now: the cut pipeline's search beyond the branch would read it as elsewhere.
+      h.git.trailerCommit = HEAD_SHA;
+      answer.resolve();
+      await adopting;
+    } finally {
+      answer.resolve();
+      await adopting?.catch(() => undefined);
+    }
+    await untilEnqueued(h, "T1");
+    expect(openItems(h)).toEqual([]);
+    const ev = await h.events();
+    expect(ev.filter((e) => e.type === "task-transition" && e.taskId === "T1" && e.from === "completed" && e.to === "failed")).toEqual([]);
+    expect(searches).toBe(3); // the cut pipeline's two, then the next attachment's one on the task branch
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+  });
+
+  it("adopt during a held verified task's re-provisioning (reprovisionOrRaise): the queued claim is aborted, no item; the next attachment re-provisions it", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    const run = await h.running("T1", 1, "ses-c1");
+    run.complete("Done.");
+    await untilEnqueued(h, "T1");
+    await h.crash();
+    const reg = foreignLease(h);
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    const old = need(h.task("T1").slot, "slot of T1");
+    h.slots.records.delete(old);
+    dropSlotMarker(h, old);
+    const claim = queuedClaim(h);
+    try {
+      reg.held.delete("src/T1.ts");
+      h.runtime.onLeaseReleased();
+      await until(() => claim.claims.length === 1, "the held task's re-provisioning claim is queued");
+      await h.runtime.adopt(PLAN_ID, "ses-new");
+    } finally {
+      claim.end();
+    }
+    expect(claim.claims[0]?.aborted).toBe(true);
+    await until(
+      () => h.parts().queue.enqueued.some((ids) => ids.includes("T1")),
+      "T1 re-provisioned and enqueued by the next attachment",
+      () => ({ slot: h.task("T1").slot, items: openItems(h), logs: h.logs }),
+    );
+    await h.runtime.settled();
+    expect(h.task("T1").slot).not.toBe(old);
+    expect(openItems(h).filter((t) => t.includes("could not be re-provisioned"))).toEqual([]);
+  });
+
+  it("adopt during a re-provisioning claim still queued: the claim is aborted, no slot leaks, no item; the next attachment re-provisions once", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const a = await completedThenCrash(h);
+    const old = need(h.task("T1").slot, "slot of T1");
+    h.git.dirty = () => false;
+    h.git.headBody = `T1: task (attempt 1)\n\n${attemptTrailer(PLAN_ID, "T1", 1, a.nonce)}\n`;
+    h.git.trailerCommit = HEAD_SHA;
+    dropOwner(h, old);
+    const acquire = h.slots.acquire.bind(h.slots);
+    const claims: AbortSignal[] = [];
+    // Teardown only: a claim nothing cancelled is ended after the assertions, so a failing run cannot hang dispose.
+    const teardown: Array<() => void> = [];
+    h.slots.acquire = async (planId: string, owner: string, base: string, opts?: { signal?: AbortSignal }): Promise<SlotLease> => {
+      if (claims.length > 0) return acquire(planId, owner, base);
+      const signal = opts?.signal ?? new AbortController().signal;
+      claims.push(signal);
+      // Queued behind other claims (the pool's mutex): it ends only when its caller cancels it.
+      return new Promise<SlotLease>((_resolve, reject) => {
+        const cancelled = (): void => reject(new ExecutorError("E_PLAN_STATE", "the slot claim was cancelled before it started"));
+        teardown.push(cancelled);
+        signal.addEventListener("abort", cancelled, { once: true });
+      });
+    };
+    let adopting: Promise<void> | null = null;
+    try {
+      await h.restart();
+      await until(() => claims.length === 1, "the re-provisioning claim is queued");
+      let adopted = false;
+      adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
+      await until(() => adopted, "the adopt resolves although the queued claim never would", () => ({ logs: h.logs }));
+    } finally {
+      for (const end of teardown) end();
+      await adopting?.catch(() => undefined);
+    }
+    expect(claims[0]?.aborted).toBe(true);
+    await untilEnqueued(h, "T1");
+    // The cut pipeline raised nothing (no "could not be re-provisioned" item) and leaked no slot.
+    expect(openItems(h)).toEqual([]);
+    const fresh = need(h.task("T1").slot, "new slot");
+    expect(fresh).not.toBe(old);
+    expect([...h.slots.records.values()].filter((r) => r.state === "leased").map((r) => r.slot)).toEqual([fresh]);
+    expect(h.log.filter((l) => l.startsWith("slots.acquire:")).length).toBe(2); // the launch and the new attachment's re-provisioning
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(slowCloses(h)).toEqual([]);
+  });
+
+  it("adopt during a recovered commit: the close waits for it, warns once at CLOSE_WAIT_WARN_MS naming it (close-wait-slow); one commit, one verify", async () => {
+    const rows: ObservationRecord[] = [];
+    const sink = createV2Observations({ write: (line) => { rows.push(JSON.parse(line) as ObservationRecord); } });
+    const h = await mk(planOf([task("T1")]));
+    const a = await completedThenCrash(h);
+    h.deps.observations = sink;
+    const run = h.git.run.bind(h.git);
+    const commitGate = deferred<void>();
+    let commits = 0;
+    h.git.run = async (args, o) => {
+      if (args.includes("commit")) {
+        commits += 1;
+        if (commits === 1) await commitGate.promise;
+      }
+      return run(args, o);
+    };
+    let adopting: Promise<void> | null = null;
+    try {
+      await h.restart();
+      await until(() => commits === 1, "the recovered commit runs");
+      let adopted = false;
+      adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
+      await pause(20);
+      expect(adopted).toBe(false);
+      h.clock.advance(CLOSE_WAIT_WARN_MS - 1);
+      await pause(5);
+      expect(slowCloses(h)).toEqual([]);
+      h.clock.advance(1);
+      const pending = `recovered reverify of T1#1`;
+      expect(slowCloses(h)).toEqual([`warn: closing plan ${PLAN_ID} still waits after ${CLOSE_WAIT_WARN_MS} ms for: ${pending}`]);
+      sink.flush();
+      expect(rows.filter((r) => r.family === "scheduler" && r.action === "close-wait-slow"))
+        .toMatchObject([{ planId: PLAN_ID, state: { detail: { waitedMs: CLOSE_WAIT_WARN_MS, pending: [pending] } } }]);
+      expect(adopted).toBe(false); // no hard limit: the commit is still running
+      // The commit lands; D11 then finds it by its trailer on the clean tree.
+      h.git.dirty = () => false;
+      h.git.headBody = `T1: task (attempt 1)\n\n${attemptTrailer(PLAN_ID, "T1", 1, a.nonce)}\n`;
+      commitGate.resolve();
+      await adopting;
+      await untilEnqueued(h, "T1");
+      expect(commits).toBe(1);
+      expect(h.verifier.calls).toEqual(["T1#1"]);
+      expect(openItems(h)).toEqual([]);
+      h.clock.advance(CLOSE_WAIT_WARN_MS);
+      expect(slowCloses(h)).toHaveLength(1);
+    } finally {
+      commitGate.resolve();
+      await adopting?.catch(() => undefined);
+      sink.close();
+    }
+  });
+
+  it("phase-6.1 N2: an adopt during the verification's observation journals exactly one verdict; the cut pipeline cleans nothing, begin runs once", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const calls: string[] = [];
+    let observing!: () => void;
+    const blocked = new Promise<void>((resolve) => { observing = resolve; });
+    h.deps.verifier = {
+      begin: async (t, _s, a) => { calls.push(`begin ${t.id}#${a.n}`); },
+      // As plan-task's observe (N1): the verification's observation of the first attachment ends only with its cut.
+      observe: async (t, _s, a, _f, ctx) => {
+        calls.push(`observe ${t.id}#${a.n} ${t.state} ${ctx?.orchestratorSessionID ?? ""}`);
+        if (t.state !== "verifying" || ctx?.orchestratorSessionID !== ORCH || ctx.signal === undefined) return;
+        const signal = ctx.signal;
+        observing();
+        await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+      },
+      verify: async (t, _s, a, ctx) => {
+        calls.push(`verify ${t.id}#${a.n} ${ctx?.orchestratorSessionID ?? ""}`);
+        return { verdict: "pass", findings: "", ref: "checker:heavy" };
+      },
+    };
+    await h.begin();
+    const run = await h.running("T1", 1, "ses-c1");
+    run.complete("Done.");
+    await blocked;
+    const slot = need(h.task("T1").slot, "slot of T1");
+    h.engine();
+    await h.runtime.adopt(PLAN_ID, "ses-new");
+    await untilEnqueued(h, "T1");
+    const verdicts = (await h.events()).filter((e) => e.type === "attempt-verdict" && e.taskId === "T1");
+    expect(verdicts).toHaveLength(1);
+    expect(calls.filter((c) => c.startsWith("begin"))).toEqual(["begin T1#1"]);
+    expect(calls.filter((c) => c.startsWith("verify"))).toEqual(["verify T1#1 ses-new"]);
+    expect(calls).toContain("observe T1#1 verifying ses-new");
+    // Only the new attachment cleaned the slot for its checks; the cut one stopped at its checkpoint.
+    expect(h.log.filter((l) => l === `slots.cleanForChecks:${slot}`)).toHaveLength(1);
+    expect(openItems(h)).toEqual([]);
+  });
+});
 
 describe("breaker at activation (B5)", () => {
   it("a counted failure whose breaker feed was missed by a crash is fed once when the plan is recovered", async () => {

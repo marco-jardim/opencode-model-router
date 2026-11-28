@@ -3,7 +3,8 @@ import type { Plugin } from "@opencode/plugin";
 import type { ToolContext } from "@opencode/plugin/promise/tool";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { createV2Runtime, MAX_RUNNER_CHILDREN, RUNNER_CHILD_TTL_MS, STRAY_CLEANUP_TIMEOUT_MS, V2_GRADER_AGENT } from "../../src/compat/v2-client";
-import { createVerificationWiring } from "../../src/verify/wiring";
+import { createVerificationWiring, type PreparedVerification } from "../../src/verify/wiring";
+import { createDeadline } from "../../src/verify/deterministic";
 import type { RouterConfig } from "../../src/router/config";
 import * as routerConfig from "../../src/router/config";
 import ModelRouterPlugin from "../../src/index";
@@ -852,6 +853,50 @@ describe("native v2 child runner", () => {
     expect(inFlight.size).toBe(0);
     expect(context.session.interrupt).toHaveBeenCalledWith({ sessionID: "child" }, undefined);
     await wiring.disposeVerification();
+  });
+
+  it("Recovery-R1-m2 (#190): an opted-in gate's aborted deadline creates no grader session; aborted mid-run, the grader is interrupted and disposed", async () => {
+    const { runtime, context, toolContext, execute } = fixture();
+    const cfg = { activePreset: "p", presets: { p: { medium: { model: "p/model", description: "", whenToUse: [] } } }, rules: [], defaultTier: "medium" } as RouterConfig;
+    const wiring = createVerificationWiring({ client: runtime.client, childRunner: runtime.childRunner, directory: "/project", getConfig: () => cfg });
+    const prepared: PreparedVerification = { changedFiles: [], changeBaseline: "unavailable", reference: { kind: "none", reason: "test" }, snapshot: undefined };
+    const req = { tier: "medium", system: "Judge the changes", prompt: "inspect", cwd: "/artifact" };
+    const cut = createDeadline(60_000);
+    const live = createDeadline(60_000);
+    try {
+      // Opted in (plan-task) and already aborted: refused before any host call, so no session exists to clean up.
+      cut.abort("the plugin is shutting down");
+      const optedIn = wiring.buildGateDeps("parent", new Set(), { ...prepared, cancelGradersWithDeadline: true }, cut);
+      await expect(runtime.withToolContext(toolContext, () => optedIn.checker.dispatchGrader(req))).rejects.toThrow("the plugin is shutting down");
+      expect(context.tool.list).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(context.session.interrupt).not.toHaveBeenCalled();
+      expect(wiring.graderSessions.size).toBe(0);
+      // Not opted in (every other gate): the same aborted deadline does not cancel its grader dispatch.
+      const plain = wiring.buildGateDeps("parent", new Set(), prepared, cut);
+      await expect(runtime.withToolContext(toolContext, () => plain.checker.dispatchGrader(req))).resolves.toMatchObject({ sessionID: "child" });
+      expect(execute).toHaveBeenCalledOnce();
+      // Opted in and aborted while the grader runs: its session was registered, then it is interrupted and disposed.
+      const inFlight = new Set<string>();
+      execute.mockImplementationOnce(async (_input, native) => {
+        await native.progress({ sessionID: "child-2", status: "running" });
+        expect(inFlight.has("child-2")).toBe(true);
+        live.abort("the plugin is shutting down");
+        return new Promise((_resolve, reject) => {
+          if (native.signal.aborted) reject(native.signal.reason);
+          native.signal.addEventListener("abort", () => reject(native.signal.reason), { once: true });
+        });
+      });
+      const running = wiring.buildGateDeps("parent", inFlight, { ...prepared, cancelGradersWithDeadline: true }, live);
+      await expect(runtime.withToolContext(toolContext, () => running.checker.dispatchGrader(req))).rejects.toThrow();
+      expect(inFlight.size).toBe(0);
+      expect(wiring.graderSessions.size).toBe(0);
+      expect(JSON.stringify(context.session.interrupt.mock.calls)).toContain(`"sessionID":"child-2"`);
+    } finally {
+      cut.dispose();
+      live.dispose();
+      await wiring.disposeVerification();
+    }
   });
 
   it.each([

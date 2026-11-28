@@ -942,6 +942,60 @@ describe("SlotPool concurrency", () => {
     }
   });
 
+  it("Recovery-R1-m1 (#190): a claim cancelled while still queued (its lookup or the pool mutex) leases nothing; the next claim proceeds", async () => {
+    const h = harness({ maxParallel: 3 });
+    await h.pool.open();
+    const lookups = Array.from({ length: 3 }, () => deferred<string>());
+    const revParse = h.git.revParse.bind(h.git);
+    let calls = 0;
+    h.git.revParse = (cwd, rev) => cwd === TOP ? lookups[calls++]!.promise : revParse(cwd, rev);
+    const writes = h.fs.markerWrites.length;
+    const head = new AbortController();
+    const queued = new AbortController();
+    const attempts = [
+      h.pool.acquire(PLAN, "head", C1, { signal: head.signal }), // holds the pool mutex while its lookup hangs
+      h.pool.acquire(PLAN, "queued", C2, { signal: queued.signal }), // queued behind it on the mutex
+      h.pool.acquire(PLAN, "next", C3),
+    ];
+    const done = [false, false, false];
+    attempts.forEach((attempt, n) => { attempt.then(() => { done[n] = true; }, () => { done[n] = true; }); });
+    const settled = Promise.allSettled(attempts);
+    try {
+      queued.abort();
+      head.abort();
+      for (let i = 0; i < 5; i++) await new Promise<void>(resolve => { setImmediate(resolve); });
+      // Both end at once although every lookup still hangs; neither claimed or wrote anything.
+      expect(done).toEqual([true, true, false]);
+      for (const attempt of attempts.slice(0, 2)) {
+        await expect(attempt).rejects.toMatchObject({ code: "E_PLAN_STATE", message: "the slot claim was cancelled before it started" });
+      }
+      expect(h.fs.markerWrites.length).toBe(writes);
+      lookups.forEach((lookup, n) => { lookup.resolve([C1, C2, C3][n]!); });
+      expect((await settled)[2]).toEqual({ status: "fulfilled", value: expect.objectContaining({ slot: "slot-1", owner: "next", commit: C3 }) });
+      expect((await h.pool.list()).map(r => ({ slot: r.slot, state: r.state, owner: r.owner }))).toEqual([{ slot: "slot-1", state: "leased", owner: "next" }]);
+    } finally {
+      lookups.forEach(lookup => { lookup.resolve(C1); });
+      await settled;
+      h.pool.close();
+    }
+  });
+
+  it("Recovery-R1-m1 (#190): a cancel after the claim started never stops it: the slot is provisioned and leased", async () => {
+    const h = harness({ maxParallel: 2 });
+    await h.pool.open();
+    let open: () => void = () => undefined;
+    h.prov.gate = new Promise<void>(resolve => { open = resolve; });
+    const cancel = new AbortController();
+    const pending = h.pool.acquire(PLAN, "started", C1, { signal: cancel.signal });
+    const claimed = (): boolean => h.fs.markerWrites.some(text => (JSON.parse(text) as SlotRecord).owner === "started");
+    for (let i = 0; i < 50 && !claimed(); i++) await new Promise<void>(resolve => { setImmediate(resolve); });
+    expect(claimed()).toBe(true);
+    cancel.abort();
+    open();
+    await expect(pending).resolves.toMatchObject({ slot: "slot-1", owner: "started", commit: C1 });
+    expect(h.marker("slot-1")).toMatchObject({ state: "leased", owner: "started" });
+  });
+
   it("8 acquires on 4 slots: 4 succeed with distinct slots, 4 are refused as unavailable", async () => {
     const h = harness({ maxParallel: 4 });
     await h.pool.open();

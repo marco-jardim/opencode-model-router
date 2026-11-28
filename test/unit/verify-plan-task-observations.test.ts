@@ -105,17 +105,17 @@ function harness(observations?: V2Observations, verificationTask = task, diagnos
   });
   return {
     captures, warnings, logs, sleeps, onVerdict,
-    async run(a: Attempt, restart: boolean) {
+    async run(a: Attempt, restart: boolean, ctx: { orchestratorSessionID: string; signal?: AbortSignal } = context) {
       state.head = BASE;
       state.nonce = a.nonce;
       if (!restart) {
         // The child is not known at begin; diagnostics must use the attempt at capture time.
-        await verifier.begin?.(verificationTask, slot, { ...a, childSessionID: null }, context);
+        await verifier.begin?.(verificationTask, slot, { ...a, childSessionID: null }, ctx);
       }
-      await verifier.observe?.(verificationTask, slot, a, undefined, context);
-      await verifier.observe?.(verificationTask, slot, a, undefined, context);
+      await verifier.observe?.(verificationTask, slot, a, undefined, ctx);
+      await verifier.observe?.(verificationTask, slot, a, undefined, ctx);
       state.head = CANDIDATE;
-      return verifier.verify(verificationTask, slot, a, context);
+      return verifier.verify(verificationTask, slot, a, ctx);
     },
     async dispose() {
       await verifier.dispose?.();
@@ -172,6 +172,50 @@ describe("plan-task capture observations through the real verification wiring", 
         expect(rows.filter(r => r.spanKind === "service")).toEqual([]);
       } finally { await h.dispose(); sink.close(); }
     }
+  });
+
+  it("Recovery-R1-m2 (#190): a grader session created after an attachment cut is cancelled with the gate deadline and disposed before the cut resolves", async () => {
+    const realGate = await vi.importActual<typeof import("../../src/verify/gate")>("../../src/verify/gate");
+    vi.mocked(accept).mockImplementation(realGate.accept);
+    let dispatched!: () => void;
+    const dispatching = new Promise<void>(resolve => { dispatched = resolve; });
+    let create!: () => void;
+    const creation = new Promise<void>(resolve => { create = resolve; });
+    const events: string[] = [];
+    const signals: AbortSignal[] = [];
+    const childRunner: ChildSessionRunner = {
+      run: vi.fn(async (request) => {
+        const signal = request.signal ?? new AbortController().signal;
+        signals.push(signal);
+        dispatched();
+        // The host creates the grader session only after the cut, so the gate never knew it when it aborted its graders.
+        await creation;
+        await request.onCreated("grader-late");
+        events.push("created");
+        signal.throwIfAborted();
+        await new Promise<never>((_resolve, reject) => { signal.addEventListener("abort", () => reject(signal.reason), { once: true }); });
+        return { sessionID: "grader-late", text: "pass" };
+      }),
+      dispose: vi.fn(async (sessionID: string) => { events.push(`disposed ${sessionID}`); }),
+    };
+    const h = harness(undefined, task, { childRunner });
+    const attachment = new AbortController();
+    try {
+      const pending = h.run(attempt(1, true), false, { orchestratorSessionID: parent, signal: attachment.signal })
+        .then(result => { events.push("cut resolved"); return result; });
+      await dispatching;
+      expect(signals[0]?.aborted).toBe(false);
+      attachment.abort();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(signals[0]?.aborted).toBe(true);
+      expect(events).toEqual([]);
+      create();
+      expect(await pending).toMatchObject({ verdict: "unverifiable", cut: true });
+      expect(events).toEqual(["created", "disposed grader-late", "cut resolved"]);
+      expect(childRunner.run).toHaveBeenCalledTimes(1);
+      expect(h.onVerdict).not.toHaveBeenCalled();
+      expect(h.sleeps).toEqual([]);
+    } finally { await h.dispose(); }
   });
 
   it("exposes the startup and transient reasons before any verdict is published", async () => {
