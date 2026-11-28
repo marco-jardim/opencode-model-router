@@ -27,7 +27,7 @@ import {
   type RuntimeDeps,
 } from "../../src/executor/runtime.js";
 import { createScheduler } from "../../src/executor/schedule.js";
-import { createSlotPool, defaultSlotsDir } from "../../src/executor/slots/pool.js";
+import { createSlotPool, defaultSlotsDir, UNKNOWN_PLAN_GC_AGE_MS } from "../../src/executor/slots/pool.js";
 import { detectManagers, type Provisioner } from "../../src/executor/slots/provision.js";
 import {
   ExecutorError,
@@ -1324,6 +1324,93 @@ describe("runtime liveness and purge guards", () => {
     expect(remove).not.toHaveBeenCalled();
     await h.runtime.purge(PLAN_ID, ORCH);
     expect(remove).toHaveBeenCalledExactlyOnceWith(PLAN_ID);
+  });
+
+  it.each(["paused", "running"] as const)("#202: purge never collects a slot of another plan whose ledger exists (%s), however old its marker", async (status) => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    const { pool, fs, git, provisioner } = await physicalPool(h, 1);
+    try {
+      await h.begin();
+      await h.settled();
+      const other = planOf([task("T9")]);
+      other.planId = "plan-other";
+      other.status = status;
+      await (await h.store.create(other, h.deps.holder("ses-other"))).close();
+      // The other plan's clean, released slot; its marker was last written longer ago than the pool's unknown-plan age.
+      const ago = UNKNOWN_PLAN_GC_AGE_MS + 86_400_000;
+      const past: Clock = {
+        now: () => h.clock.now() - ago,
+        iso: (ms) => h.clock.iso(ms ?? h.clock.now() - ago),
+        setTimer: (ms, fn) => h.clock.setTimer(ms, fn),
+        clearTimer: (timer) => { h.clock.clearTimer(timer); },
+        randomHex: (bytes) => h.clock.randomHex(bytes),
+      };
+      const root = await fs.realpath(h.root);
+      const otherPool = createSlotPool({ planId: "plan-other", repoKey: "repo-key", toplevel: REPO,
+        slotsDir: join(root, "physical-slots"), markersDir: join(root, "markers"), executorHome: root,
+        maxParallel: 1, fs, git, clock: past, provisioner });
+      await otherPool.open();
+      const slot = await otherPool.acquire("plan-other", "plan:plan-other:T9", SHA);
+      await otherPool.release(slot.slot);
+      otherPool.close();
+      const gc = vi.spyOn(pool, "gc");
+
+      await h.runtime.purge(PLAN_ID, ORCH);
+
+      expect(await pool.list("plan-other")).toEqual([expect.objectContaining({ slot: slot.slot, state: "ready", path: slot.path })]);
+      expect(await fs.lstat(slot.path)).not.toBeNull();
+      await expect(h.store.read(PLAN_ID)).rejects.toMatchObject({ code: "E_LEDGER_NOT_FOUND" });
+      await expect(h.store.read("plan-other")).resolves.toMatchObject({ status });
+      const finished = need(gc.mock.calls[gc.mock.calls.length - 1]?.[0], "purge gc predicate");
+      expect(await finished(PLAN_ID)).toBe(true);
+      expect(await finished("plan-other")).toBe(false);
+      expect(await finished("plan-gone")).toBeNull();
+    } finally {
+      await h.close();
+      pool.close();
+    }
+  });
+
+  const UNSAVED_NOTE = "unsaved work prevents collection: slot has uncommitted changes; save its work before gc";
+
+  it("#202: purge is not refused by unsaved work in a slot outside the plan's slots directory", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    const reported = [
+      `${defaultSlotsDir(REPO, "plan-other")}\\slot-1: ${UNSAVED_NOTE}`,
+      `C:/elsewhere/plan-other/slot-2: ${UNSAVED_NOTE}`,
+    ];
+    const purgeSlots = vi.fn<NonNullable<RuntimeDeps["purgeSlots"]>>().mockResolvedValue({ removed: [], reported });
+    h.deps.purgeSlots = purgeSlots;
+    await h.runtime.purge(PLAN_ID, ORCH);
+    expect(purgeSlots).toHaveBeenCalledOnce();
+    await expect(h.store.read(PLAN_ID)).rejects.toMatchObject({ code: "E_LEDGER_NOT_FOUND" });
+  });
+
+  it.each([
+    ["the configured slots directory", (dir: string) => `${dir}/slot-1`],
+    ["the configured slots directory (other separators and case)", (dir: string) => `${dir.replace(/\//g, "\\").toUpperCase()}\\slot-1`],
+    ["the default slots directory", () => `${defaultSlotsDir(REPO, PLAN_ID)}\\slot-1`],
+  ] as const)("#202: unsaved work in a slot under %s still refuses purge, next to another plan's note", async (_where, slotPath) => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    const own = `${slotPath(need(h.ledger().config.slotsDir, "slotsDir"))}: ${UNSAVED_NOTE}`;
+    const reported = [`${defaultSlotsDir(REPO, "plan-other")}\\slot-1: ${UNSAVED_NOTE}`, own];
+    const remove = vi.spyOn(h.store, "remove");
+    h.deps.purgeSlots = vi.fn<NonNullable<RuntimeDeps["purgeSlots"]>>().mockResolvedValue({ removed: [], reported });
+    await expect(h.runtime.purge(PLAN_ID, ORCH)).rejects.toMatchObject({
+      code: "E_PLAN_STATE", message: expect.stringContaining("pool refused unsaved work"), detail: { planId: PLAN_ID, reported },
+    });
+    expect(remove).not.toHaveBeenCalled();
+    await expect(h.store.read(PLAN_ID)).resolves.toMatchObject({ status: "aborted" });
   });
 });
 

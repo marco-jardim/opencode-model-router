@@ -152,6 +152,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `network:remote acme internal push`. Such a term now logs its id in the needs table (`network:term-5`), also when
   the prompt joins the words with hyphens, by the same rule as `trace.riskSources.term` (#194). Single-word terms
   still log the word, and a match is never logged with blanks. Rows written earlier are not rewritten.
+- **OpenCode v2: purging a plan no longer touches another plan's slots (#202).** `router_plan action=purge` collected
+  the clean slots of every other plan in the repository, a paused one included, once their slot marker was more than
+  7 days old. It now follows the manual gc's rule: the slots of a plan whose ledger exists are kept, whatever their
+  age. Unsaved work in another plan's slot no longer refuses the purge; unsaved work in a slot under this plan's slots
+  directory still does.
 
 ### Security
 

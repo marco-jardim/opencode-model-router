@@ -840,6 +840,32 @@ export function nextCollectDelay(delay: number): number {
   return Math.min(Math.max(delay, COLLECT_RETRY_BASE_MS) * 2, COLLECT_RETRY_MAX_MS);
 }
 
+/** #202: the slots directories a purged plan's pool trusts: the configured one and the drive default (when there is one). */
+function purgeSlotsDirs(configured: string | null, toplevel: string, planId: PlanId): string[] {
+  const dirs = configured === null ? [] : [configured];
+  try {
+    dirs.push(defaultSlotsDir(toplevel, planId));
+  } catch {
+    // no drive-letter default for this repository: only the configured directory applies
+  }
+  return dirs;
+}
+
+/** `/` separators, runs collapsed, case folded: a looser match only makes more notes this plan's (refusing stays the default). */
+function slotNoteKey(s: string): string {
+  return s.replace(/[\\/]+/g, "/").toLowerCase();
+}
+
+/**
+ * #202: whether a gc note (`<slot path>: …`) names a slot outside every directory of `dirs`. A note that does not start
+ * with an absolute path is never foreign; with no known directory, no note is.
+ */
+function foreignSlotNote(note: string, dirs: readonly string[]): boolean {
+  if (dirs.length === 0 || !/^(?:[A-Za-z]:)?[\\/]/.test(note)) return false;
+  const key = slotNoteKey(note);
+  return !dirs.some((dir) => key.startsWith(`${slotNoteKey(dir).replace(/\/$/, "")}/`));
+}
+
 /**
  * QA-5.1-7: whether a finished plan's phase tags are settled. An aborted plan tags nothing: settled. A completed plan's passed
  * phase is settled once tagged, or once the queue settled its tag without one: the tag name exists at another commit
@@ -6344,13 +6370,26 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       await refuseUnsaved(p, "purge");
       const toplevel = p.writer.ledger.repo.toplevel;
       const slotsDir = planSlotsDirOf(p);
+      const ownSlots = purgeSlotsDirs(p.writer.ledger.config.slotsDir, toplevel, planId);
       await closePlan(p);
       // QA-5.1-11: the full gc runs before the ledger is removed; a pool that collection already closed still answers it
       // through a gc-only handle (create.ts PlanSlotPools), so a slot a partial gc could not remove is retried here.
-      const purged = async (id: PlanId): Promise<boolean | null> => (id === planId ? true : null);
+      // #202: any other plan follows the manual gc's rule: a plan whose ledger exists (paused, too) keeps its slots
+      // whatever their marker's age; only a plan with no ledger is left to the pool's age rule (`null`).
+      const purged = async (id: PlanId): Promise<boolean | null> => {
+        if (id === planId) return true;
+        try {
+          await d.store.read(id);
+          return false;
+        } catch (e) {
+          if (errorCode(e) === "E_LEDGER_NOT_FOUND") return null;
+          throw e;
+        }
+      };
       // QA-5.1-22: an invalid slotsDir with slot markers refuses here, before any ref or the ledger is removed.
       const report = d.purgeSlots !== undefined ? await d.purgeSlots(planId, purged) : await slotsFor(planId).gc(purged);
-      if (report.reported.some((note) => /uncommitted changes|unsaved work/.test(note))) {
+      // #202: only unsaved work of this plan's slots refuses; a note naming a slot outside its slots directory does not.
+      if (report.reported.some((note) => /uncommitted changes|unsaved work/.test(note) && !foreignSlotNote(note, ownSlots))) {
         throw new ExecutorError("E_PLAN_STATE", `plan ${planId}: pool refused unsaved work; purge refused`, { planId, reported: report.reported });
       }
       // QA-5.1-28 (#187): a slot of this plan the gc reported and did not remove (EBUSY, lock mismatch, ...) keeps the refs
