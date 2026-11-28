@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   there, or a home with no canonical form: a `.git` pointer naming no git directory, or a home path with a glob
   character or a `~N` segment), the router logs one warning and role agents get no `external_directory` rule at all
   (fail closed). Windows is unchanged. See docs/ROLES.md.
+- **OpenCode v2: a held `<router-verdict>` uses v2 vocabulary (#191).** The verdict of a background-verified dispatch
+  (every verified dispatch on OpenCode 2.3 and later) carried the OpenCode v1 tool result: a `task_id: …` line, the
+  child's text inside `<task_result>`, and the escalation hint ``re-run via `Task(subagent_type="medium")` ``. It now
+  carries what a foreground result shows on v2: the child's own text, unchanged, then the router's lines in v2
+  vocabulary, for example ``re-run via `subagent(agent="medium")` (escalated from fast)``. OpenCode v1 is unchanged.
 - **OpenCode v2: the plan executor applies filters set only in system or global configuration (#162).** Its hardened
   git reads no system or global configuration, so a filter (or merge driver) set only there, such as a globally
   installed Git LFS or git-crypt, was not applied: executor commits stored the raw content and checkouts wrote LFS

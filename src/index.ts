@@ -98,6 +98,7 @@ import { countUnknownBindings } from "./routing/outcomes/stats";
 import { roleAgentSteps } from "./router/role-agents";
 import type { HostBudgetObservation } from "./compat/v2-hooks";
 import { ROUTER_TURN_STATE_ATTACH, TURN_STATE_ROOT, type TurnStateRegistry } from "./compat/turn-state";
+import { v2Instructions } from "./compat/v2-vocabulary";
 import { ADOPTION_REFUSED, ROUTER_FINISH_ATTACH, type AdoptedRecords, type AdoptionRefused, type FinishApi, type FinishAttach, type FinishInput, type FinishResult, type HeldSink, type InflightJournal, type LeaseGuard, type PersistedRecord, type RestoredDispatch, type RoutedRoleSnapshot } from "./compat/background";
 import type { DispatchDelta } from "./verify/dispatch";
 import { configAsWritten, configuredV2OnlyKeys, setConfigNoticeHost } from "./router/config";
@@ -4410,6 +4411,19 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   type HeldSettlement = Parameters<HeldClaim["settle"]>[0];
   type HeldScratch = { output: string; title: string; metadata: Record<string, unknown> };
   /**
+   * #191: the result text a held verdict carries (the finish API is v2-only): the child's own final text, verbatim, then the
+   * lines the router added after the `task` frame the gate read (`taskOutputText`) and `line`, in v2 vocabulary
+   * (`v2Instructions`, as the adapter translates a foreground result). Neither the frame (`task_id:`, `<task_result>`) nor a v1
+   * tool name (`Task(subagent_type=…)`) reaches the parent.
+   */
+  function heldResultText(fin: FinishInput, scratch: HeldScratch, line?: string): string {
+    const withLine = (text: string): string => (line === undefined ? text : `${text.trimEnd()}\n\n${line}`);
+    const frame = taskOutputText(fin.childSessionID, fin.outputText);
+    // finishDispatch only appends to the frame; should that ever change, every router line is kept (translated), none dropped.
+    if (!scratch.output.startsWith(frame)) return v2Instructions(withLine(scratch.output));
+    return fin.outputText + v2Instructions(withLine(scratch.output.slice(frame.length)));
+  }
+  /**
    * QA-DF1-16: what a held entry settles with: a gate verdict as the gate reached it (method, reasons, caveats, notes), anything
    * else as `heldVerification`. QA-DF1-29: its `pass`/`outcome` are those of the posted tag (the gate's decision, `accepted`, which
    * a trivial skip or `strictUnverifiable` sets apart from the raw verdict), so every reader that re-derives a tag from them
@@ -4493,7 +4507,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     /** #193 (2.1-r3-c): the settlement of `settleHeld` could not be built; the claim settles UNVERIFIABLE with the scrubbed error. */
     const settleHeldUnavailable = (claim: HeldClaimResult | undefined, error: unknown): Promise<void> | undefined => {
       const reason = `verification unavailable: ${describeError(error)}`;
-      const text = `${scratch.output.trimEnd()}\n\n[router] UNVERIFIABLE — ${reason}`;
+      const text = heldResultText(fin, scratch, `[router] UNVERIFIABLE — ${reason}`);
       if (claim?.kind !== "claimed") return postHeldDirect(handle, "UNVERIFIABLE", text, reason);
       rememberHeldText(handle, fin.parentSessionID, text, { verdict: "UNVERIFIABLE", reason });
       observeV2(isV2Host ? ctx.routerObservations : undefined, () => ({ family: "completion-effect", effect: "verification-settle", source: "held-error", handle,
@@ -4512,7 +4526,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         claim ??= pending.markVerifying(fin.parentSessionID, handle);
         // QA-2.1-1: only a gate verdict is a verdict; none/deferred/skipped/error post UNVERIFIABLE with their reason.
         const held = heldOutcomeOf(outcome);
-        const text = held.line === undefined ? scratch.output : `${scratch.output.trimEnd()}\n\n${held.line}`;
+        const text = heldResultText(fin, scratch, held.line);
         const reason = held.reasons[0];
         if (claim.kind !== "claimed") return postHeldDirect(handle, held.verdict, text, reason);
         rememberHeldText(handle, fin.parentSessionID, text, { verdict: held.verdict, ...(reason !== undefined ? { reason } : {}) });
@@ -4559,7 +4573,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       const verdict = heldVerdictKind(claim.result.verdict.outcome, claim.result.verdict.pass);
       const reason = claim.result.verdict.reasons[0];
       const line = `[router] ${verdict}${reason === undefined ? "" : ` — ${scrubText(reason)}`}`;
-      trackHeldGate(postHeldDirect(handle, verdict, `${scratch.output.trimEnd()}\n\n${line}`, reason));
+      trackHeldGate(postHeldDirect(handle, verdict, heldResultText(fin, scratch, line), reason));
       return heldResult;
     }
     if (claim.kind === "joined") {
@@ -4574,7 +4588,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     const description = typeof args.description === "string" ? args.description : undefined;
     const dod = entry.dod ?? (prompt === undefined ? undefined : buildDelegationDoD({ prompt, description }));
     const settleLost = (reason: string): FinishResult => {
-      const text = `${scratch.output.trimEnd()}\n\n[router] UNVERIFIABLE — ${reason}`;
+      const text = heldResultText(fin, scratch, `[router] UNVERIFIABLE — ${reason}`);
       rememberHeldText(handle, fin.parentSessionID, text);
       observeV2(isV2Host ? ctx.routerObservations : undefined, () => ({ family: "completion-effect", effect: "verification-settle", source: "held-lost", handle,
         parentSessionID: fin.parentSessionID, callID: fin.callID, childSessionID: fin.childSessionID }));

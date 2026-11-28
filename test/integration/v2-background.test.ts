@@ -524,7 +524,9 @@ describe("DF-1-4 a resumed background dispatch", () => {
     h.emit({ type: "session.execution.succeeded", id: "ev-result-original", created: 2, data: { sessionID: CHILD } });
     await h.settled();
     expect(verdicts(h)).toHaveLength(1);
-    expect(verdicts(h)[0]).toContain("<task_result>\nESCALATE: authority — T1\n</task_result>");
+    // #191: the child's text opens the verdict body, without the v1 `task` frame (`task_id:`, `<task_result>`).
+    expect(verdicts(h)[0]).toMatch(/^<router-verdict [^>]*>\nESCALATE: authority — T1\n/);
+    expect(verdicts(h)[0]).not.toMatch(/task_id|<\/?task_result>/);
     const originalHandle = /handle="([^"]+)"/.exec(verdicts(h)[0])?.[1];
     expect(originalHandle).toBeDefined();
 
@@ -551,7 +553,8 @@ describe("DF-1-4 a resumed background dispatch", () => {
     const handles = [...allText(held).matchAll(/held — verdict pending \((vrf_[0-9a-f]+)\)/g)].map(match => match[1]);
     await h.settled();
     expect(verdicts(h)).toHaveLength(2);
-    expect(verdicts(h)[1]).toContain("<task_result>\nDONE: T2\n</task_result>");
+    expect(verdicts(h)[1]).toMatch(/^<router-verdict [^>]*>\nDONE: T2\n/);
+    expect(verdicts(h)[1]).not.toMatch(/task_id|<\/?task_result>/);
     expect(verdicts(h)[1]).not.toContain("T1");
     expect(verdicts(h)[1]).toContain(`handle="${resumedHandle}"`);
     expect(resumedHandle).not.toBe(originalHandle);
@@ -572,7 +575,8 @@ describe("DF-1-4 a resumed background dispatch", () => {
     const originalNotice = allText(original).match(/held — verdict pending \((vrf_[0-9a-f]+)\)/)?.[1];
     expect(originalNotice).toBeDefined();
     await h.settled();
-    expect(verdicts(h)[0]).toContain("<task_result>\nESCALATE: T1\n</task_result>");
+    expect(verdicts(h)[0]).toMatch(/^<router-verdict [^>]*>\nESCALATE: T1\n/);
+    expect(verdicts(h)[0]).not.toMatch(/task_id|<\/?task_result>/);
     expect(verdicts(h)[0]).toContain(`handle="${originalNotice}"`);
 
     const second = await h.before(dispatch({ background: true, sessionID: CHILD, prompt: "continue" }));
@@ -581,7 +585,8 @@ describe("DF-1-4 a resumed background dispatch", () => {
     h.emit({ type: "session.execution.succeeded", id: "ev-result-resumed-fresh", created: 3, data: { sessionID: CHILD } });
     await h.settled();
     expect(verdicts(h)).toHaveLength(2);
-    expect(verdicts(h)[1]).toContain("<task_result>\nDONE: T2\n</task_result>");
+    expect(verdicts(h)[1]).toMatch(/^<router-verdict [^>]*>\nDONE: T2\n/);
+    expect(verdicts(h)[1]).not.toMatch(/task_id|<\/?task_result>/);
     expect(verdicts(h)[1]).not.toContain("T1");
     const resumedHandle = /handle="([^"]+)"/.exec(verdicts(h)[1])?.[1];
     const history = [caller(first), turnOne, caller(second), completion(CHILD, "DONE: T2")];
@@ -819,6 +824,29 @@ describe("held verdicts posted to the parent (memo 5, 7.3)", () => {
       });
     }
   }
+
+  // #191 (role-spikes S10 re-probe, OpenCode 2.4.2): the real held gate of a background-verified dispatch fails, and its verdict
+  // is the text a v2 foreground call returns: the child's own text verbatim (v1-looking words included), then the router's FAIL
+  // lines with the v2 escalation hint. Neither the v1 `task` frame nor a v1 tool name is in the router's part.
+  it("#191 a held FAIL verdict carries the v2 escalation hint and no v1 vocabulary; the child's text is verbatim", async () => {
+    const h = await boot("auto");
+    h.emit(created(CHILD, ORCH));
+    const prompt = "VERIFY:required\nCreate absent.txt.\n[acceptance]\ncheck: fileExists path=absent.txt\n[/acceptance]";
+    const call = await h.before(dispatch({ agent: "fast", background: true, prompt }));
+    await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    const childText = "CHILD_OK: my own words keep Task(x) and task_id";
+    childSays(h, CHILD, childText);
+    h.emit(ended(CHILD));
+    await h.settled();
+    const posted = h.synthetic.filter((s) => s.text.startsWith("<router-verdict ")).map((s) => s.text);
+    expect(posted).toHaveLength(1);
+    const opening = `<router-verdict handle="${/handle="(vrf_[0-9a-f]{24})"/.exec(posted[0] ?? "")?.[1]}" sessionID="${CHILD}" verdict="FAIL">\n`;
+    expect(posted[0]?.startsWith(`${opening}${childText}\n\n[router ⚠ NOT ACCEPTED]`)).toBe(true);
+    const routerPart = (posted[0] ?? "").slice(opening.length + childText.length);
+    expect(routerPart).toContain("file not found");
+    expect(routerPart).toContain('NEXT: address the above, then re-run via `subagent(agent="medium")` (escalated from fast)');
+    for (const token of ["task_id", "<task_result>", "</task_result>", "Task(", "subagent_type"]) expect(routerPart).not.toContain(token);
+  }, 30_000);
 });
 
 describe("static engine: timing rows feed the background decision", () => {

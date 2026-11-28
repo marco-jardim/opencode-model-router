@@ -84,6 +84,7 @@ import type {
   RestoredDispatch, RestoredHold, RestoredHolds,
 } from "./background";
 import { PENDING_JOURNAL_VANISHED, pendingRecordIdentity } from "../verify/pending";
+import { v2Instructions } from "./v2-vocabulary";
 import type { ExecutorRuntimeHandle, LeaseRegistryPort, PlanTaskVerifier } from "../executor/runtime";
 import type { LeaseRegistry } from "../router/leases";
 import type {
@@ -212,16 +213,8 @@ export function executorHostContext(history: unknown): HostSessionContext {
   return { messages, toolInFlight: historyToolInFlight(entries) };
 }
 
-/** Translate the router's own v1 tool vocabulary at the v2 boundary. */
-export function v2Instructions(text: string): string {
-  return text
-    .replace(/\bTask(?=\s*\()/g, "subagent")
-    .replace(/\bTask (calls?|tool)\b/g, "subagent $1")
-    .replace(/\btask tool\b/g, "subagent tool")
-    .replace(/`task`/g, "`subagent`")
-    .replace(/\bsubagent_type\b/g, "agent")
-    .replace(/\btask_id\b/g, "sessionID");
-}
+/** Translate the router's own v1 tool vocabulary at the v2 boundary (src/compat/v2-vocabulary.ts, shared with the finish API). */
+export { v2Instructions };
 
 type LegacyAgent = Record<string, any>;
 type LegacyConfig = { agent: Record<string, LegacyAgent>; command: Record<string, any>; mcp?: Parameters<NonNullable<Hooks["config"]>>[0]["mcp"] };
