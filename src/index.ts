@@ -1202,6 +1202,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   }
   /** Late-bound: the lease guard exists only once the v2 adapter attaches (FinishAttach `leaseGate`); the wiring reads it per use. */
   let leaseGateRef: Pick<LeaseGuard, "waitTreeFree"> | undefined;
+  /**
+   * #191 (v2 only, FinishAttach `leaseGateScope: "held"`): only the gate of a background finish waits for `leaseGateRef`
+   * (`finishDispatch` `backgroundFinish`, read by the wiring through `leaseGateScope`).
+   */
+  let leaseGateHeldOnly = false;
   /** Phase 5.1 D11 (v2 only): the plan-task gates' own holders, exempt from the lease wait in their own slot tree. */
   const planTaskLeaseExemptions = createLeaseSelfExemptions((root) => planTreeKey(root));
   const {
@@ -1239,6 +1244,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
           return { waitedMs: wait.waitedMs, holders: wait.holders, fileCount: wait.holders.length === 0 ? 0 : fileCount };
         },
       },
+      // #191: under `routing.background.mode: "off"` only a background finish waits for the lease gate (a foreground check, as before).
+      leaseGateScope: () => (leaseGateHeldOnly ? "held" : undefined),
     }),
   });
   // 2.1.5b: sweep reference dirs a crashed instance left behind. Fire-and-forget; never throws.
@@ -3888,6 +3895,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     extra?: {
       delta?: DispatchDelta; dod?: ReturnType<typeof buildDelegationDoD>; graderParentSessionID?: string; workRoot?: string;
       unattributedWriters?: readonly string[];
+      /**
+       * #191: the finish of a background completion (`FinishInput.mode` background, held or not). Under a lease gate scoped to held
+       * results (`routing.background.mode: "off"`) only such a gate waits for file leases (`buildGateDeps` `backgroundFinish`).
+       */
+      backgroundFinish?: true;
       /** QA-SYNC1-3: the journaled dispatch-time head of a restored held entry; the branch check compares it as before. */
       restoredHead?: DispatchHeadState;
       /**
@@ -4057,7 +4069,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
           const completedFailures: string[] = [];
           // Keep the native grader unparented on the backend; only depth tracking uses its caller. DF-1-3 (v2 finish API only,
           // absent on the v1 after-hook): a background completion names the parent whose retained context launches the grader.
-          const gateDeps = buildGateDeps(extra?.graderParentSessionID, gateGraderSessions, verification, gateDeadline, false, orchestratorSessionID || null);
+          const gateDeps = buildGateDeps(extra?.graderParentSessionID, gateGraderSessions, verification, gateDeadline, false, orchestratorSessionID || null,
+            undefined, extra?.backgroundFinish === true);
           gateDeps.deterministic.onFailure = reason => completedFailures.push(reason);
           // #84 QA-G-B-2-1: a carried acceptance never passes on a testsPass/lintClean that ran no process.
           if (carriedRole) gateDeps.deterministic.noAffectedUnverifiable = CARRIED_NO_PROCESS_REASON;
@@ -4548,7 +4561,10 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     // DF-1-3: the held gate's grader launches from the orchestrator's retained context too (C14 launcher A).
     observeV2(isV2Host ? ctx.routerObservations : undefined, () => ({ family: "completion-effect", effect: "verification-enqueue", source: "held-gate", handle,
       parentSessionID: fin.parentSessionID, callID: fin.callID, childSessionID: fin.childSessionID }));
-    trackHeldGate(finishDispatch(callInput, scratch, undefined, { ...extra, graderParentSessionID: fin.parentSessionID }).then(settleHeld, (error: unknown) => {
+    // #191: a background finish, so a lease gate scoped to held results (`leaseGateScope: "held"`) applies to its gate.
+    trackHeldGate(finishDispatch(callInput, scratch, undefined, {
+      ...extra, graderParentSessionID: fin.parentSessionID, ...(fin.mode === "background" ? { backgroundFinish: true as const } : {}),
+    }).then(settleHeld, (error: unknown) => {
       logger.warn("[router] held verification failed", { handle, error: describeError(error) });
       return settleHeld({ kind: "error", reason: `verification unavailable: ${scrubText(String(error))}` });
     }));
@@ -4848,6 +4864,9 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       const outcome = await finishDispatch(callInput, scratch, undefined, {
         ...(delta === undefined ? {} : { delta }), graderParentSessionID: fin.parentSessionID,
         ...(restoredWorkRoot === undefined ? {} : { workRoot: restoredWorkRoot }),
+        // #191: a background finish that is not held (holding unavailable, a failed journal or hold write, the hold limit) still
+        // waits for file leases under a lease gate scoped to held results.
+        ...(fin.mode === "background" ? { backgroundFinish: true as const } : {}),
       });
       const suffix = suffixOf();
       const verification: FinishResult["verification"] =
@@ -4858,9 +4877,10 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       return { outputText: fin.outputText + suffix, suffix, verification, metadata: {} };
     },
   };
-  const attachFinish: FinishAttach = ({ held, leaseGate }) => {
+  const attachFinish: FinishAttach = ({ held, leaseGate, leaseGateScope }) => {
     heldSink = held;
     leaseGateRef = leaseGate;
+    leaseGateHeldOnly = leaseGateScope === "held";
     return finishApi;
   };
 

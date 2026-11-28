@@ -379,6 +379,11 @@ export type FinishAttach = (deps: {
   held: HeldSink;
   /** The lease gate before plugin verification runs (memo §2.5); absent when `routing.leases.mode` is not `enforce`. */
   leaseGate?: Pick<LeaseGuard, "waitTreeFree">;
+  /**
+   * #191: which checks wait for `leaseGate`. Absent: every plugin check. `"held"` (`routing.background.mode: "off"`): only the
+   * gate of a held result; a foreground check keeps the timing and result it had without a lease gate.
+   */
+  leaseGateScope?: "held";
 }) => FinishApi | undefined;
 
 // ---- in-flight registry ----------------------------------------------------------------------

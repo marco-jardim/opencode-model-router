@@ -185,6 +185,21 @@ describe("leaseGate (Phase 2.1.5): a verification run waits for the tree's holde
     expect(prepared.concurrentDispatches ?? 0).toBe(0);
   });
 
+  it("#191: a lease gate scoped to held results is not waited for by a foreground check, and is by a background finish", async () => {
+    const waitTreeFree = vi.fn(async () => ({ waitedMs: 0, holders: [], fileCount: 0 }));
+    const w = createVerificationWiring({
+      client: fakeClient(), directory: process.cwd(), getConfig: () => cfg(), leaseGate: { waitTreeFree }, leaseGateScope: () => "held",
+      logger: { warn: () => undefined },
+    });
+    const prepared = await w.prepareVerification(createChangedFileStore(), "lease-held-scope", "child");
+    await run(w, prepared); // a foreground check: no backgroundFinish
+    expect(waitTreeFree).not.toHaveBeenCalled();
+    const hook = w.buildGateDeps("PARENT", undefined, prepared, undefined, false, "PARENT", undefined, true).deterministic.testsPass;
+    if (hook === undefined) throw new Error("the gate deps carry no testsPass hook");
+    await hook(request);
+    expect(waitTreeFree).toHaveBeenCalledTimes(1);
+  });
+
   it("still verifies when the wait throws", async () => {
     const warn = vi.fn();
     const waitTreeFree = vi.fn(async () => { throw new Error("registry gone"); });

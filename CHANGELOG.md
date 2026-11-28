@@ -157,6 +157,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   7 days old. It now follows the manual gc's rule: the slots of a plan whose ledger exists are kept, whatever their
   age. Unsaved work in another plan's slot no longer refuses the purge; unsaved work in a slot under this plan's slots
   directory still does.
+- **OpenCode v2: with `routing.background.mode: "off"`, a verified dispatch is verified again on OpenCode 2.3+
+  (#191).** Since 2.3 the host runs every native subagent child in the background and returns only a running
+  acknowledgement, so under `off` the router never saw the child's final text: the call got `[router] This subagent is
+  still running. Its result has not been verified…` and no verification ever followed. Under `off` the router still asks
+  for the foreground, but a root orchestrator's verifying call the host backgrounds anyway is now held and verified as
+  under `auto`: the acknowledgement says `Its result is held until verification finishes.`, the `<background-result>`
+  text stays hidden until the verdict, the `<router-verdict>` entry is posted once, and the router state lists the hold.
+  The check of a background completion waits for the file leases of its tree, held or not. This also covers a verified
+  call the user backgrounds on 2.0.x, which was only marked unverified. A role-routed call is tracked without a hold
+  (`Router guarantees apply when it completes.`): it keeps its binding and its budget and authority notices, its
+  child's report gets the `[router` line defang of a foreground role result, and after a restart a lost role call wakes
+  the orchestrator once. Other calls, foreground results (OpenCode 2.0.x, still verified without a lease wait), the
+  dispatch arguments and the protocol are unchanged under `off`. The pending journal is now read under `off` too; while
+  it cannot be read, a report the router cannot prove processed is withheld and a resume of a child it does not know is
+  refused, as under `auto`, but an untracked call dispatched by this process and session keeps its report and its
+  resume in that session. A verified dispatch made by a child session is still not verified on 2.3+, in any mode.
 
 ### Security
 

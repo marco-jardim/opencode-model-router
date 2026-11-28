@@ -893,6 +893,15 @@ export function backgroundOutcomes(items: readonly HandleReport[]): BackgroundOu
 const LEASE_WAIT_POLL_MS = 100;
 
 /**
+ * #191 (v2 only): whether a gate's check waits for the lease gate. A lease gate scoped to held results (`"held"`,
+ * `routing.background.mode: "off"`) is waited for by the gate of a background finish only, so a foreground check keeps the
+ * timing and result it had without one; unscoped, by every check. Pure.
+ */
+export function leaseWaitApplies(scope: "held" | undefined, backgroundFinish: boolean): boolean {
+  return scope !== "held" || backgroundFinish;
+}
+
+/**
  * QA-2.1-11 (phase 2.1, v2 only): waits until no holder of `tree` other than the sessions in `exclude` edits it, or `deadlineMs`
  * passes. The producer's own leases stay until its completion is processed, after this gate, so waiting for them only delays
  * its own check. `waitTreeFree` waits for every other holder: with no excluded holder in the tree it is called as is (event
@@ -1157,7 +1166,7 @@ export interface VerificationWiring {
    * the changed files are "unavailable" and the reference is the untracked default. `deadline`
    * bounds every testsPass step (T3); without it each testsPass check owns one of gateBudgetMs.
    */
-  buildGateDeps(parentSessionID?: string, inFlight?: Set<string>, prepared?: PreparedVerification, deadline?: Deadline, forceLowPriority?: boolean, creatorSessionID?: string | null, serviceIdentity?: () => ServiceIdentity): GateDeps;
+  buildGateDeps(parentSessionID?: string, inFlight?: Set<string>, prepared?: PreparedVerification, deadline?: Deadline, forceLowPriority?: boolean, creatorSessionID?: string | null, serviceIdentity?: () => ServiceIdentity, backgroundFinish?: boolean): GateDeps;
   /**
    * 2.2.3: the idle-TTL sweep's hook into the plugin's one S5 batch coordinator (batch.ts B11):
    * evicts windows with no live member and batches whose seam hung past BATCH_STALE_GRACE_MS.
@@ -1229,6 +1238,11 @@ export function createVerificationWiring(deps: {
    * Plugin verification runs in a tree wait for its holders first.
    */
   leaseGate?: Pick<import("../compat/background").LeaseGuard, "waitTreeFree">;
+  /**
+   * #191 (v2 only): read per gate. `"held"` (`routing.background.mode: "off"`): only a background finish (`buildGateDeps`
+   * `backgroundFinish`) waits for `leaseGate`; absent: every check does (`leaseWaitApplies`).
+   */
+  leaseGateScope?: () => "held" | undefined;
   /** Test seams of the 2.4.5 background queue; used only when `background` is true. */
   background?: Pick<BackgroundQueueOptions, "now" | "timers" | "settleMs" | "retryBaseMs" | "maxAttempts" | "platform">;
 }): VerificationWiring {
@@ -1644,6 +1658,8 @@ export function createVerificationWiring(deps: {
     forceLowPriority = false,
     creatorSessionID: string | null = parentSessionID ?? null,
     serviceIdentity?: () => ServiceIdentity,
+    // #191: the gate of a background finish (held or not); see `leaseWaitApplies`.
+    backgroundFinish = false,
   ): GateDeps => {
     // A plan task's prepared verification already carries its service span; native dispatches carry none.
     const service = serviceIdentity === undefined ? prepared?.service : serviceObservation(deps.observations, serviceIdentity);
@@ -1712,8 +1728,9 @@ export function createVerificationWiring(deps: {
         try {
           void background?.preempt();
           // Phase 2.1 (v2, leases on): wait for the holders of the tree, within a quarter of the gate budget; then run
-          // anyway, with the concurrent-dispatches caveat for the holders that remain.
-          if (deps.leaseGate !== undefined) {
+          // anyway, with the concurrent-dispatches caveat for the holders that remain. #191: a lease gate scoped to held results
+          // is waited for by a background finish only.
+          if (deps.leaseGate !== undefined && leaseWaitApplies(deps.leaseGateScope?.(), backgroundFinish)) {
             const leaseWait = service?.start("service-wait", "lease");
             try {
               // QA-2.1-11: the producer's own leases never delay its own check.
