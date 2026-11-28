@@ -27,6 +27,9 @@ export const EXECUTOR_HOME_DIRNAME = "omr-executor";
 /** Name of the directory under the executor home that holds the slot markers (2.2.1.b). */
 export const SLOT_MARKERS_DIRNAME = "slots";
 
+/** #189 R2-pre-2: the directory under the executor home that holds the verification process journals, one per plan. */
+export const VERIFY_TREES_DIRNAME = "verify-trees";
+
 /** Result of one git run: the exit code (null when killed) and both streams as text. */
 export interface GitRunResult {
   code: number | null;
@@ -101,14 +104,16 @@ export async function resolveExecutorHome(dir: string, deps: ExecutorPathsDeps =
 }
 
 /**
- * True when `id` is a well-formed plan id (`PLAN_ID_PATTERN`, 2.2.1.c). The slot markers directory name (`slots`) is reserved, compared
- * case-insensitively because the home lives on a case-insensitive filesystem on Windows: a plan of that name would collide with it.
+ * True when `id` is a well-formed plan id (`PLAN_ID_PATTERN`, 2.2.1.c). The slot markers directory name (`slots`) and the
+ * verification journal directory name (`verify-trees`) are reserved, compared case-insensitively because the home lives on a
+ * case-insensitive filesystem on Windows: a plan of either name would collide with it.
  */
 export function isPlanId(id: unknown): id is PlanId {
   return (
     typeof id === "string" &&
     PLAN_ID_PATTERN.test(id) &&
     id.toLowerCase() !== SLOT_MARKERS_DIRNAME &&
+    id.toLowerCase() !== VERIFY_TREES_DIRNAME &&
     !WINDOWS_DEVICE_NAME.test(id)
   );
 }

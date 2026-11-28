@@ -61,6 +61,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenCode v2: a restart no longer re-verifies a plan task over the dead server's still-running checks (#189,
+  R2-pre-2).** A server killed by a signal skips the exit hook that ends its verification process trees, so the
+  restart's re-verification raced them (its clean, files held open on Windows, ports and locks) and could judge the
+  wrong tree. Plan-task verifications now record each process tree at spawn (its start, deadline and exit) in
+  `<executor home>/verify-trees/<plan>/<task>#<n>.json`. Before recovered work runs, one bounded sweep per activation
+  kills the trees of dead servers, and only these processes. On Windows: a recorded root still running whose creation
+  time lies in its spawn window (and before both the process now holding the dead server's PID and the sweep's process
+  snapshot), whose parent is the dead server and whose command line names its command or the slot, with its tree; and
+  a child of a recorded root that exited, created before that root's run ended (its exit, else its deadline plus the
+  kill grace, and at most 5 s after the dead server's last heartbeat: a journal with roots in flight has its
+  modification time refreshed every 2 s), whose command line names the slot, with its tree. On POSIX: a recorded
+  process group whose leader has the start ticks recorded at spawn. Any other process found where a recorded tree would
+  be is reported, never killed. A kill that cannot be confirmed (for example Constrained Language Mode, or a process
+  that does not name the slot) parks the slot's recovered work as `verify-tree-alive`, with one blocking item naming the
+  PIDs (a process started after the dead server's run could still start processes is listed apart, as possibly the
+  user's own); a journal that cannot be read or fails validation parks its task and is kept. `/plan resume` sweeps
+  again and closes the items of slots it finds clear. A restart's slot reset now removes a stale `index.lock` (git's
+  `Unable to create` error only) at most once, never in such a slot, and reports a reset that still fails. OpenCode v1
+  is unchanged.
 - **OpenCode v2: the advise route hint is no longer lost after a dispatch (#191).** The hint is classified from the
   latest user text. OpenCode 2.3+ reports every child to the orchestrator as a user-role entry after the tool result,
   so the hint classified that entry (the host's `<background-result>`, the router's held placeholder or its

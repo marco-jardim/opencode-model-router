@@ -572,8 +572,12 @@ async function refCommit(git: GitRunner, o: SlotCall, ref: string): Promise<stri
   return r.code === 0 && GIT_ID_PATTERN.test(oid) ? oid : null;
 }
 
-/** QA-PDF21-3: a snapshot step that failed on a leftover `index.lock`. */
-const SLOT_INDEX_LOCK_PATTERN = /index\.lock/i;
+/**
+ * QA-PDF21-3, #189 L7: a step that failed on a leftover `index.lock`, as git reports it (`Unable to create '…index.lock':
+ * File exists`). Any other failure that merely mentions the lock never removes it.
+ */
+export const STALE_INDEX_LOCK_PATTERN = /Unable to create '[^'\r\n]*index\.lock': File exists/i;
+const SLOT_INDEX_LOCK_PATTERN = STALE_INDEX_LOCK_PATTERN;
 
 /**
  * pdf2-1 (b): saves the slot's work (tracked changes and untracked, non-ignored files) at `refs/heads/<ref>` without

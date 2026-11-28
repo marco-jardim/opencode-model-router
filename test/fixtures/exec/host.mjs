@@ -28,6 +28,11 @@
 //       the grace finds the pipes closed with the sweep still pending
 //       (QA-1.2-29). The output also carries `settledIn`: ms from the abort.
 //
+//   node host.mjs server-tree <cwd> <pidFile> <command> [<pidFile> <command> ...]
+//       #189 R2-pre-2: runShell(<command>, { cwd, onSpawn }) for each pair; once
+//       every <pidFile> has content, print {"server": <pid>, "roots": [...]}
+//       (each root with its command) and stay alive until killed.
+//
 // Node targets run on $OMR_NODE when set, else process.execPath (under bun
 // that is bun.exe, not node).
 import childProcess from "node:child_process";
@@ -125,6 +130,19 @@ if (mode === "exit-mid-run") {
   const settledIn = Date.now() - abortedAt;
   writeFileSync(join(dir, "release"), "");
   process.stdout.write(`${JSON.stringify({ result, sweeper: standIn?.pid ?? null, settledIn })}\n`);
+} else if (mode === "server-tree") {
+  // #189 R2-pre-2: a "server" that runs each <command> through runShell in <cwd>, recording its root through onSpawn;
+  // once every <pidFile> has content (the grandchildren run), it prints {"server", "roots"} and waits to be killed.
+  const [cwd, ...pairs] = rest;
+  const runs = [];
+  for (let i = 0; i + 1 < pairs.length; i += 2) runs.push({ pidFile: pairs[i], command: pairs[i + 1] });
+  const roots = [];
+  for (const { command } of runs) {
+    void exec.runShell(command, { cwd, timeoutMs: 600000, onSpawn: (root) => roots.push({ ...root, command }) });
+  }
+  await waitFor(() => roots.length === runs.length && runs.every(({ pidFile }) => hasContent(pidFile)), "the grandchildren");
+  process.stdout.write(`${JSON.stringify({ server: process.pid, roots })}\n`);
+  setInterval(() => {}, 1000);
 } else {
   process.stderr.write(`host: unknown mode ${mode}\n`);
   process.exit(2);

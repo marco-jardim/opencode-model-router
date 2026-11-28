@@ -163,6 +163,22 @@ function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVerifier {
   };
 }
 
+describe("#189 R2-pre-2: the attempt's process journal reaches the gate", () => {
+  it("verify hands ctx.processJournal to buildGateDeps as prepared.processJournal; without one, the gate gets none", async () => {
+    acceptMock.mockImplementation(async () => pass());
+    const journal = { spawned: vi.fn(), exited: vi.fn(), settled: vi.fn() };
+    const h = harness();
+    orchestrators.set(h.deps, { orchestratorSessionID: "orch-1", processJournal: journal });
+    expect((await runAttempt(h)).verdict).toBe("pass");
+    expect(h.gateDepsCalls.length).toBeGreaterThan(0);
+    for (const call of h.gateDepsCalls) expect((call[2] as PreparedVerification).processJournal).toBe(journal);
+    const plain = harness();
+    expect((await runAttempt(plain)).verdict).toBe("pass");
+    expect(plain.gateDepsCalls.length).toBeGreaterThan(0);
+    for (const call of plain.gateDepsCalls) expect(call[2]).not.toHaveProperty("processJournal");
+  });
+});
+
 /** begin (after the reset), observe (before the router's commit), the router's commit and switch, observe again, verify. */
 async function runAttempt(h: Harness, t: TaskNode = task(), a: Attempt = attempt()) {
   const v = createPlanTaskVerifier(h.deps);

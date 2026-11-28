@@ -15,9 +15,10 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 30 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
-QA-4.2-31 by #189), 16 are obsolete or superseded, 72 are open (9 of them re-checked in the code or docs today, 2
-re-probed on OpenCode 2.4.2 on 2026-11-28, 61 not re-verified).
+118 findings. 35 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
+QA-4.2-31 and R2-pre-2 by #189, Recovery-R1-m1, Recovery-R1-m2 and the phase-6.1 N1 and N2 rows by #190), 16 are
+obsolete or superseded, 67 are open (9 of them re-checked in the code or docs today, 2 re-probed on OpenCode 2.4.2 on
+2026-11-28, 56 not re-verified).
 
 Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
 `won't fix`), G-14 is fixed (S11 passed on 2.4.2 with the updated test; triage `none`), and rows 1.2-r3-a and 1.2-r3-b
@@ -25,22 +26,22 @@ record what 2.4.2 showed (still open, in #191). No other row was re-checked for 
 
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
-| Executor fail-closed | 34 | 18 | 14 | 2 |
+| Executor fail-closed | 34 | 13 | 19 | 2 |
 | Observation accuracy | 15 | 12 | 2 | 1 |
 | POSIX | 2 | 2 | 0 | 0 |
 | Test hygiene | 18 | 13 | 5 | 0 |
 | Docs | 24 | 9 | 6 | 9 |
 | Other | 25 | 18 | 3 | 4 |
-| **Total** | **118** | **72** | **30** | **16** |
+| **Total** | **118** | **67** | **35** | **16** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in seven open proposed issues, below) | 36 |
+| `file issue` (in seven open proposed issues, below) | 31 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
 | `won't fix` (reason in the row) | 45 |
-| none: already fixed | 30 |
+| none: already fixed | 35 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
@@ -49,8 +50,8 @@ Proposed issues (the `file issue (Nx)` tag in the table):
 |---|---|---|
 | N1 | Executor: slot release, lock release and purge fail open | 0 (filed as #187; its 5 findings are fixed) |
 | N2 | Executor: integration lineage, regression runs, breaker window and failing-file reporting | 0 (filed as #188; its 5 findings are fixed) |
-| N3 | Executor: restart and recovery edge cases | 9 (QA-4.2-31 is fixed by #189) |
-| N4 | Executor: start, adopt, hot reload and dispose lifecycle | 6 |
+| N3 | Executor: restart and recovery edge cases | 6 (QA-4.2-31 and R2-pre-2 are fixed by #189, the phase-6.1 N1 and N2 rows by #190) |
+| N4 | Executor: start, adopt, hot reload and dispose lifecycle | 4 (Recovery-R1-m1 and Recovery-R1-m2 are fixed by #190) |
 | N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 2 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a and 1.2-r3-b stay open, not observable keyless) |
 | N6 | Plan executor on POSIX | 2 |
 | N7 | Test hygiene: flaky and vacuous tests, coverage leftovers, missing smoke points | 11 |
@@ -183,17 +184,17 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | R2-9 | phase-6.1.md:655 | CHANGELOG/ROLES describe `roleFloor` as "global only". | docs | nit | fixed since 6.2.FIX (global.md:74, :189) | none |
 | R2-10 | phase-6.1.md:656 | The idle oracle accepts multiple pre-launch capacity re-inits. | observation accuracy | nit | open, not verified; the soak analyzer loads the idle oracle (`scripts/soak-analyze.mjs:94`) | fold into #140 |
 | R2-pre-1 | phase-6.1.md:657 | Interrupted provisioning reruns while its install lock is already stale. | executor fail-closed | not assigned, pre-existing | fixed since #187: only the heartbeat age (60 s) makes an install lock stale, a dead owner pid no longer does, and the fresh removal runs under the lock; this supersedes the phase-2.4.md:403 rule ("stale when the pid is dead on this host or the heartbeat is older than 60 s") | none |
-| R2-pre-2 | phase-6.1.md:658 | Restart re-verification can overlap the dead server's verification tree. | executor fail-closed | not assigned, pre-existing | open, not verified | file issue (N3) |
+| R2-pre-2 | phase-6.1.md:658 | Restart re-verification can overlap the dead server's verification tree. | executor fail-closed | not assigned, pre-existing | fixed since #189: plan-task verifications journal their process trees at spawn and the activation kills a dead server's trees before recovered work runs; an unconfirmed kill parks the slot's work (`verify-tree-alive`) with a blocking item (`src/executor/verify-trees.ts`, `killRecordedTrees` in `src/verify/exec.ts`) | none |
 | R2-pre-3 | phase-6.1.md:659 | `resetSlotContents` swallows a failed reset. | executor fail-closed | not assigned, pre-existing | fixed since #187: a non-zero git exit is detected and logged with the slot; the next launch resets the slot through the pool first and is skipped if that reset fails | none |
-| Recovery-R1-m1 | phase-6.1.md:660 | `closePlan` waits beyond `PLAN_TASK_ABORT_MS`; non-grader work continues. | executor fail-closed | minor | open, not verified (the adapter's 30 s disposal bound in CHANGELOG [Unreleased] is another layer) | file issue (N4) |
-| Recovery-R1-m2 | phase-6.1.md:661 | An in-flight grader dispatch is absent from the snapshot; `accept()` is abandoned, not drained. | executor fail-closed | minor | open, not verified | file issue (N4) |
+| Recovery-R1-m1 | phase-6.1.md:660 | `closePlan` waits beyond `PLAN_TASK_ABORT_MS`; non-grader work continues. | executor fail-closed | minor | fixed since #190: a cut attachment's pipelines (`attachmentCut(p)`: `closePlan` or a user `abort`) stop at their next checkpoint without an item or a journal row, a queued re-provisioning claim is cancelled (`SlotPool.acquire` signal), and `closePlan` warns once after `CLOSE_WAIT_WARN_MS` (`close-wait-slow`); no hard limit by design | none |
+| Recovery-R1-m2 | phase-6.1.md:661 | An in-flight grader dispatch is absent from the snapshot; `accept()` is abandoned, not drained. | executor fail-closed | minor | fixed since #190: plan-task grader dispatches end with the gate's deadline (`cancelGradersWithDeadline`: cut, timeout, expiry), and a cut, timed-out or failed gate is drained (`drainGate`), at most `PLAN_TASK_ABORT_MS`, before its lease exemptions go; a gate that did not settle within that bound is never rerun over | none |
 | Recovery-R1-m7 | phase-6.1.md:662 | Parked recovered work has no inbox item, counter or observation. | observation accuracy | minor | open, not verified | file issue (N8) |
 | Recovery-R1-n1 | phase-6.1.md:663 | `applyFeed` has an unreachable `requeue-lost` guard. | other | nit | open, not verified | won't fix (harmless guard; m-A, its reason to keep, was fixed by G-1) |
 | Recovery-R1-n2 | phase-6.1.md:664 | Lease-held recovered work can request a spurious wake. | other | nit | open, not verified | file issue (N3) |
 | Recovery-R1-n3 | phase-6.1.md:665 | The recovery test has a stranded attempt-2 expectation. | test hygiene | nit | open, not verified | file issue (N7) |
 | Recovery-R1-n4 | phase-6.1.md:666 | Aborted attachments leave stale `recoveredWork` entries. | executor fail-closed | nit | fixed since `013a529` (pdf2-1 merge; round 4 minor-1) | none |
-| N1 | phase-6.1.md:667 | A cached running observation's `git status` can hold `index.lock` against a new attachment's commit or checks. | executor fail-closed | minor | open, not verified | file issue (N3) |
-| N2 | phase-6.1.md:668 | Cut verification drops record/change-store ids; the restart fallback can cost a counted `unverifiable`. | executor fail-closed | minor, pre-existing | open, not verified | file issue (N3) |
+| N1 | phase-6.1.md:667 | A cached running observation's `git status` can hold `index.lock` against a new attachment's commit or checks. | executor fail-closed | minor | fixed since #190: every `observe` waits for the shared observation, also one an earlier attachment started, so the router's commit and `cleanForChecks` never run while its tree snapshot still reads the slot; the wait is bounded by the observation's gate budget and the caller's attachment signal | none |
+| N2 | phase-6.1.md:668 | Cut verification drops record/change-store ids; the restart fallback can cost a counted `unverifiable`. | executor fail-closed | minor, pre-existing | fixed since #190: an attachment cut that decided nothing keeps the begin record, the child's final text and the store ids, so the next same-process attachment grades the observed attempt instead of taking the restart fallback; a decided verdict, any other result, a slot re-provisioned since, `forget` or the plugin's dispose clears them | none |
 | N3 | phase-6.1.md:669 | An admission identity mismatch drops a parked end's bookkeeping and leaks its token. | executor fail-closed | minor | fixed since pdf2-1 round 4 (pdf2-1.md:84), merged in `992816b` | none |
 | N4 | phase-6.1.md:670 | m3's background queuing is reached only by two tests that await `onChildEnd` before the native end. | test hygiene | nit | open, not verified | won't fix (correct and exactly-once per QA) |
 | N5 | phase-6.1.md:671 | Unwrapped recovery paragraph in EXECUTOR.md. | docs | nit | fixed in the 6.1 docs round | none |

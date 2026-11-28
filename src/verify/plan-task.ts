@@ -566,8 +566,8 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     }
   }
 
-  async function verifyWithAttachment(signal: AbortSignal | undefined, task: TaskNode, slot: SlotLease, attempt: Attempt, parent: string,
-    onDecided: (decided: PlanTaskVerdict) => void): Promise<PlanTaskVerdict> {
+  async function verifyWithAttachment(signal: AbortSignal | undefined, journal: PlanTaskContext["processJournal"], task: TaskNode, slot: SlotLease,
+    attempt: Attempt, parent: string, onDecided: (decided: PlanTaskVerdict) => void): Promise<PlanTaskVerdict> {
     const untilShutdown = <T>(work: Promise<T>): Promise<T> => untilStopped(work, signal);
     const key = keyOf(slot.planId, task.id, attempt.n);
     let record = records.get(key);
@@ -649,6 +649,8 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
         // The union is complete: the observed files and every path the candidate commits over the reset commit.
         changeBaseline: prepared.branchSwitch !== undefined ? "unavailable" : "available",
         snapshot: fresh,
+        // #189 R2-pre-2: the gate's check seams record every root they spawn in the attempt's process journal.
+        ...(journal === undefined ? {} : { processJournal: journal }),
       };
       const child = attempt.childSessionID ?? "";
       const producerTier = planTaskProducerTier(task, cfg);
@@ -747,7 +749,7 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     try {
       // Attachment cuts are handled inside the pipeline, including bounded grader abort/cleanup, before a new
       // attachment can verify this identity. Global dispose retains its prompt outer cut semantics.
-      const verifyNow = verifyWithAttachment.bind(undefined, ctx?.signal);
+      const verifyNow = verifyWithAttachment.bind(undefined, ctx?.signal, ctx?.processJournal);
       const result = await untilStopped(verifyNow(task, slot, attempt, orchestrator(ctx), (v) => { decided = v; }));
       return ctx?.signal?.aborted && decided === null ? cut() : result;
     } catch (error) {

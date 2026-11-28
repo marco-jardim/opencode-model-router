@@ -34,9 +34,12 @@ import {
   type ExecutorRuntimeHandle,
   type LeaseRegistryPort,
   type PlanCollaborators,
+  type PlanTaskContext,
   type RuntimeDeps,
 } from "../../src/executor/runtime.js";
 import { createScheduler } from "../../src/executor/schedule.js";
+import type { VerifyTreeSweep } from "../../src/executor/verify-trees.js";
+import { defaultSlotsDir } from "../../src/executor/slots/pool.js";
 import {
   ExecutorError,
   formatInboxId,
@@ -2121,6 +2124,345 @@ describe("short recovery barrier and context-admitted pipelines (D16)", () => {
     await h.runtime.settled();
     expect(h.verifier.calls).toEqual(["T1#1"]);
     expect(await parkedRows(h)).toHaveLength(1);
+  });
+});
+
+describe("#189 R2-pre-2: a dead server's verification trees are swept before recovered work verifies again", () => {
+  /**
+   * T1 left `verifying` by a server that died; the next process has `verifyTrees`, whose sweeps answer `answers(slot)` in
+   * turn (then nothing alive), and a verifier that records the context of each call.
+   */
+  async function verifyingThenRestart(answers: (slot: string) => VerifyTreeSweep[]) {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    await h.crash();
+    const queue = answers(slot);
+    const sweeps: string[] = [];
+    const sweepOptions: Array<{ slotsDir: string; signal?: AbortSignal }> = [];
+    const journals: string[] = [];
+    const journal = { spawned: vi.fn(), exited: vi.fn(), settled: vi.fn() };
+    const disposeTrees = vi.fn();
+    h.deps.verifyTrees = {
+      journal: (planId, taskId, n, s) => {
+        journals.push(`${planId}/${taskId}#${n}@${s.name}`);
+        return journal;
+      },
+      sweep: async (planId, opts) => {
+        sweeps.push(planId);
+        sweepOptions.push(opts);
+        h.log.push(`verifyTrees.sweep:${planId}`);
+        return queue.shift() ?? { alive: [], killed: [], cleared: 0, refused: [] };
+      },
+      purge: async () => {},
+      dispose: disposeTrees,
+    };
+    const contexts: Array<PlanTaskContext | undefined> = [];
+    const verify = h.verifier.verify.bind(h.verifier);
+    h.deps.verifier = { verify: async (t, s, a, ctx) => { contexts.push(ctx); return verify(t, s, a); } };
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    h.runtime.onRouterToolCall(ORCH);
+    await h.runtime.settled();
+    return { h, slot, sweeps, sweepOptions, journals, journal, contexts, disposeTrees };
+  }
+
+  /** The open items the sweeps raised for `slot` (a dead server's verification that may still run there). */
+  const treeItems = (h: Harness, slot: string): InboxItem[] =>
+    h.ledger().inbox.filter((i) => i.text.includes(`ran in slot ${slot} may still be running`));
+
+  const counterRows = async (h: Harness, key: string): Promise<Record<string, string>[]> =>
+    (await h.events()).flatMap((e) => (e.type === "metric" && e.metric.name === "counter" && e.metric.key === key ? [e.metric.labels] : []));
+
+  it("the activation sweeps before the re-verification cleans or verifies, and verify carries the attempt's journal", async () => {
+    const x = await verifyingThenRestart(() => [{ alive: [], killed: [4242], cleared: 1, refused: [] }]);
+    await untilEnqueued(x.h, "T1");
+    await x.h.runtime.settled();
+    expect(x.sweeps).toEqual([PLAN_ID]);
+    // L8: the sweep validates each journal's slot against the plan's slots directory; M2: it is aborted with the attachment.
+    expect(x.sweepOptions[0]?.slotsDir).toBe(x.h.ledger().config.slotsDir ?? defaultSlotsDir(REPO, PLAN_ID));
+    expect(x.sweepOptions[0]?.signal).toBeInstanceOf(AbortSignal);
+    const swept = x.h.log.indexOf(`verifyTrees.sweep:${PLAN_ID}`);
+    expect(swept).toBeGreaterThanOrEqual(0);
+    expect(swept).toBeLessThan(x.h.log.indexOf(`slots.cleanForChecks:${x.slot}`));
+    expect(x.h.verifier.calls).toEqual(["T1#1"]);
+    expect(x.journals).toEqual([`${PLAN_ID}/T1#1@${x.slot}`]);
+    expect(x.contexts[0]?.processJournal).toBe(x.journal);
+    expect(await parkedRows(x.h)).toEqual([]);
+    expect(await counterRows(x.h, "verify-tree-killed")).toEqual([{ pids: "4242" }]);
+    expect(x.h.ledger().inbox.filter((i) => i.answer === null && i.text.includes("may still be running"))).toEqual([]);
+  });
+
+  it("an unconfirmed kill parks the slot's recovered work with one blocking item naming the PIDs; a resume sweeps again, then verifies once", async () => {
+    const reason = "the sweep did not finish (PowerShell is not in FullLanguage mode (exit 3))";
+    const x = await verifyingThenRestart((slot) => [
+      { alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242, 4343], reason }], killed: [], cleared: 0, refused: [] },
+    ]);
+    for (let i = 0; i < 3; i++) x.h.runtime.onLeaseReleased();
+    await x.h.runtime.settled();
+    expect(x.h.state("T1")).toBe("verifying");
+    expect(x.h.verifier.calls).toEqual([]);
+    expect(x.h.log).not.toContain(`slots.cleanForChecks:${x.slot}`);
+    expect(await parkedRows(x.h)).toEqual([{ taskId: "T1", n: "1", work: "reverify", reason: "verify-tree-alive" }]);
+    expect(await counterRows(x.h, "verify-tree-alive")).toEqual([{ slot: x.slot, taskId: "T1", pids: "4242,4343" }]);
+    const items = x.h.ledger().inbox.filter((i) => i.answer === null && i.text.includes("may still be running"));
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: "failure", severity: "blocking", taskId: "T1" });
+    expect(items[0]?.text).toContain(`the verification of T1#1 that a dead server (pid 777) ran in slot ${x.slot} may still be running (pid 4242, 4343): ${reason}`);
+    expect(items[0]?.text).toContain(`then /plan resume ${PLAN_ID} (the resume sweeps again)`);
+    // The plan is running: the resume is a retry (no status change) that sweeps again, and now nothing is left.
+    expect(x.h.ledger().status).toBe("running");
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await untilEnqueued(x.h, "T1");
+    await x.h.runtime.settled();
+    expect(x.sweeps).toEqual([PLAN_ID, PLAN_ID]);
+    expect(x.h.verifier.calls).toEqual(["T1#1"]);
+    expect(await parkedRows(x.h)).toHaveLength(1);
+    // L6: the slot is confirmed clear, so its item is closed.
+    expect(treeItems(x.h, x.slot).map((i) => i.answer)).toEqual(["resolved: the sweep found nothing of the dead server left running"]);
+  });
+
+  it("re-review 5: the item lists the processes started after the recorded run apart, as maybe the user's own, to check first", async () => {
+    const reason = "taskkill did not end pid 4242; pid 4343 was started after the recorded run could still start processes (a later owner of its pid?), never killed";
+    const x = await verifyingThenRestart((slot) => [
+      { alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242, 4343], late: [4343], reason }], killed: [], cleared: 0, refused: [] },
+    ]);
+    for (let i = 0; i < 3; i++) x.h.runtime.onLeaseReleased();
+    await x.h.runtime.settled();
+    expect(x.h.verifier.calls).toEqual([]);
+    expect(await parkedRows(x.h)).toEqual([{ taskId: "T1", n: "1", work: "reverify", reason: "verify-tree-alive" }]);
+    const items = treeItems(x.h, x.slot).filter((i) => i.answer === null);
+    expect(items).toHaveLength(1);
+    const text = items[0]?.text ?? "";
+    // The failed kill is named in the PID list; the late one is not, but apart, with what to do about it.
+    expect(text).toContain(`ran in slot ${x.slot} may still be running (pid 4242): ${reason}`);
+    expect(text).toContain("; pid 4343 started after the dead server's run could still start processes, so they may be your own processes");
+    expect(text).toContain("check them before ending them");
+    expect(text).toContain(`then /plan resume ${PLAN_ID} (the resume sweeps again)`);
+  });
+
+  it("re-review 1: dispose stops the verification journals' heartbeat", async () => {
+    const x = await verifyingThenRestart(() => [{ alive: [], killed: [], cleared: 0, refused: [] }]);
+    await untilEnqueued(x.h, "T1");
+    await x.h.runtime.settled();
+    expect(x.disposeTrees).not.toHaveBeenCalled();
+    await x.h.runtime.dispose();
+    expect(x.disposeTrees).toHaveBeenCalledTimes(1);
+  });
+
+  it("L6: a resume that only re-sweeps leaves the streak breakers, phases and queue alone; a full resume still checks phases", async () => {
+    const alive = (slot: string): VerifyTreeSweep => ({ alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242], reason: "exit 3" }], killed: [], cleared: 0, refused: [] });
+    const x = await verifyingThenRestart((slot) => [alive(slot), alive(slot)]);
+    const checkPhase = vi.spyOn(x.h.parts().queue, "checkPhase");
+    const mark = x.h.log.length;
+    await x.h.runtime.resume(PLAN_ID, ORCH); // still alive
+    await x.h.runtime.settled();
+    expect(x.sweeps).toEqual([PLAN_ID, PLAN_ID]);
+    expect(checkPhase).not.toHaveBeenCalled();
+    expect(x.h.log.slice(mark).filter((l) => l.startsWith("queue."))).toEqual([]);
+    expect(treeItems(x.h, x.slot).filter((i) => i.answer === null).length).toBeGreaterThan(0);
+    await x.h.runtime.resume(PLAN_ID, ORCH); // clear now: admitted, the item closed
+    await untilEnqueued(x.h, "T1");
+    await x.h.runtime.settled();
+    expect(checkPhase).not.toHaveBeenCalled();
+    expect(treeItems(x.h, x.slot).every((i) => i.answer !== null)).toBe(true);
+    // Control: a full resume of a paused plan checks its phases.
+    await x.h.runtime.pause(PLAN_ID, ORCH);
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    expect(checkPhase).toHaveBeenCalled();
+  });
+
+  it("M2: a dispose while the activation sweeps aborts it; nothing is parked or raised for it", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    await h.crash();
+    let sweeping = false;
+    h.deps.verifyTrees = {
+      journal: () => ({ spawned() {}, exited() {}, settled() {} }),
+      sweep: (_planId, opts) => new Promise((resolve) => {
+        sweeping = true;
+        const unconfirmed: VerifyTreeSweep = { alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242], reason: "the sweep was aborted" }], killed: [], cleared: 0, refused: [] };
+        opts.signal?.addEventListener("abort", () => resolve(unconfirmed), { once: true });
+        // Without the signal (the defect) the sweep would end on its own, after the dispose.
+        setTimeout(() => resolve(unconfirmed), 1000);
+      }),
+      purge: async () => {},
+    };
+    h.engine();
+    const started = h.runtime.start();
+    await until(() => sweeping, "the activation sweep");
+    await h.runtime.dispose();
+    await started;
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(h.logs.filter((l) => l.includes("may still run") || l.includes("inbox raise failed"))).toEqual([]);
+    const events = await h.events();
+    expect(events.filter((e) => e.type === "inbox-added" && e.item.text.includes("may still be running"))).toEqual([]);
+    expect(events.filter((e) => e.type === "metric" && e.metric.name === "counter" && e.metric.key === "verify-tree-alive")).toEqual([]);
+  });
+
+  it("a resume whose sweep still cannot confirm keeps the work parked; an unreadable journal parks every recovered work", async () => {
+    const x = await verifyingThenRestart(() => [
+      { alive: [{ slot: "", taskId: null, n: null, serverPid: null, pids: [], reason: "the journal directory could not be read: EACCES" }], killed: [], cleared: 0, refused: [] },
+      { alive: [{ slot: "", taskId: null, n: null, serverPid: null, pids: [], reason: "the journal directory could not be read: EACCES" }], killed: [], cleared: 0, refused: [] },
+    ]);
+    const items = (): string[] => x.h.ledger().inbox.filter((i) => i.answer === null && i.text.includes("could not be swept")).map((i) => i.text);
+    expect(items()).toEqual([
+      `the verification process journal of plan ${PLAN_ID} could not be swept (the journal directory could not be read: EACCES); every recovered verification of the plan waits so it cannot overlap a dead server's checks: fix the cause, then /plan resume ${PLAN_ID} (the resume sweeps again)`,
+    ]);
+    expect(x.h.ledger().inbox.find((i) => i.text.includes("could not be swept"))?.taskId).toBeNull();
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await x.h.runtime.settled();
+    expect(x.sweeps).toEqual([PLAN_ID, PLAN_ID]);
+    expect(x.h.verifier.calls).toEqual([]);
+    // Raised again with the same text (the real policy deduplicates on it; this harness's policy records each raise).
+    expect(new Set(items()).size).toBe(1);
+    expect(await parkedRows(x.h)).toEqual([{ taskId: "T1", n: "1", work: "reverify", reason: "verify-tree-alive" }]);
+    // The third sweep finds nothing: admitted.
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await untilEnqueued(x.h, "T1");
+    expect(x.h.verifier.calls).toEqual(["T1#1"]);
+  });
+
+  it("a sweep that throws is taken as an unreadable journal (fail closed)", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    await h.crash();
+    h.deps.verifyTrees = {
+      journal: () => { throw new Error("unused"); },
+      sweep: async () => { throw new Error("sweep bug"); },
+      purge: async () => {},
+    };
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    h.runtime.onRouterToolCall(ORCH);
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual([]);
+    expect(h.ledger().inbox.some((i) => i.text.includes("could not be swept (sweep bug)"))).toBe(true);
+  });
+
+  it("a journal that cannot be created leaves the verification unjournaled, never failed", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    await h.crash();
+    const contexts: Array<PlanTaskContext | undefined> = [];
+    const verify = h.verifier.verify.bind(h.verifier);
+    h.deps.verifier = { verify: async (t, s, a, ctx) => { contexts.push(ctx); return verify(t, s, a); } };
+    h.deps.verifyTrees = { journal: () => { throw new Error("invalid id"); }, sweep: async () => ({ alive: [], killed: [], cleared: 0, refused: [] }), purge: async () => {} };
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    h.runtime.onRouterToolCall(ORCH);
+    await untilEnqueued(h, "T1");
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(contexts[0]).not.toHaveProperty("processJournal");
+    expect(h.logs.some((l) => l.includes("the verification of T1#1 is not journaled"))).toBe(true);
+  });
+});
+
+describe("#189 R2-pre-3 interplay: resetSlotContents and a stale index.lock", () => {
+  const LOCKED = "fatal: Unable to create 'C:/omr-rt/.git/worktrees/s/index.lock': File exists.";
+
+  it.each([false, true])("a reset failing on index.lock removes the lock once and retries; one that still fails is reported (persistent=%s)", async (persistent) => {
+    const h = await mk(planOf([task("T1")]));
+    h.deps.self = { pid: 100, hostname: "host-a", token: "before-kill" };
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    const run = h.git.run.bind(h.git);
+    let failures = 0;
+    h.git.run = async (args, o) => {
+      const fail = args.join(" ") === "reset --hard HEAD" && (persistent || failures === 0);
+      if (!fail) return run(args, o);
+      failures += 1;
+      h.git.calls.push({ args: [...args], cwd: o.cwd });
+      return { code: 128, signal: null, stdout: "", stderr: LOCKED, truncated: false, durationMs: 0 };
+    };
+    // The launcher is provably dead and no tool was in flight: the child is lost at once and its slot reset (R4).
+    h.engine(REPO, { self: { pid: 200, hostname: "host-a", token: "after-kill" }, isAlive: () => false });
+    await h.runtime.start();
+    // The reset precedes the relaunch (attempt 2, whose launch stays in flight).
+    await h.runOf("T1", 2);
+    const verbs = h.git.calls.map((c) => c.args.join(" "));
+    const resets = verbs.flatMap((v, i) => (v === "reset --hard HEAD" ? [i] : []));
+    expect(resets.length).toBeGreaterThanOrEqual(2);
+    // The retry follows the lock's removal (its path asked of git).
+    expect(verbs.slice(resets[0]! + 1, resets[1]!)).toContain("rev-parse --git-path index.lock");
+    // Metrics are journaled behind the plan's metric chain.
+    if (persistent) await until(async () => (await counterRows(h, "slot-reset-failed")).length > 0, "slot-reset-failed counted");
+    const failed = await counterRows(h, "slot-reset-failed");
+    if (persistent) {
+      expect(failed.length).toBeGreaterThanOrEqual(1);
+      expect(failed.every((row) => row.taskId === "T1" && row.op === "reset")).toBe(true);
+      expect(resets).toHaveLength(failed.length * 2); // exactly one retry per reset step
+      // R2-pre-3 (#187): the failure is logged with the slot and git's exit, once the reset's steps ran.
+      expect(h.logs.some((l) => l.includes("slot reset of T1 (") && l.includes("git reset --hard HEAD exited 128"))).toBe(true);
+    } else {
+      expect(failed).toEqual([]);
+      expect(failures).toBe(1);
+    }
+  });
+
+  async function counterRows(h: Harness, key: string): Promise<Record<string, string>[]> {
+    return (await h.events()).flatMap((e) => (e.type === "metric" && e.metric.name === "counter" && e.metric.key === key ? [e.metric.labels] : []));
+  }
+
+  /** T1 runs, the process dies with a provably dead launcher: the restart resets T1's slot (R4), every reset failing with `stderr`. */
+  async function resetFailing(stderr: string, trees?: (slot: string) => VerifyTreeSweep): Promise<{ h: Harness; verbs: () => string[] }> {
+    const h = await mk(planOf([task("T1")]));
+    h.deps.self = { pid: 100, hostname: "host-a", token: "before-kill" };
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.crash();
+    const run = h.git.run.bind(h.git);
+    h.git.run = async (args, o) => {
+      if (args.join(" ") !== "reset --hard HEAD") return run(args, o);
+      h.git.calls.push({ args: [...args], cwd: o.cwd });
+      return { code: 128, signal: null, stdout: "", stderr, truncated: false, durationMs: 0 };
+    };
+    if (trees !== undefined) {
+      h.deps.verifyTrees = { journal: () => ({ spawned() {}, exited() {}, settled() {} }), sweep: async () => trees(slot), purge: async () => {} };
+    }
+    h.engine(REPO, { self: { pid: 200, hostname: "host-a", token: "after-kill" }, isAlive: () => false });
+    await h.runtime.start();
+    await h.runOf("T1", 2);
+    await until(async () => (await counterRows(h, "slot-reset-failed")).length > 0, "slot-reset-failed counted");
+    return { h, verbs: () => h.git.calls.map((c) => c.args.join(" ")) };
+  }
+
+  it("L7: a failure that only mentions index.lock (not git's `Unable to create '…index.lock': File exists`) never removes it", async () => {
+    const x = await resetFailing("fatal: the index.lock of this worktree is held by another git");
+    expect(x.verbs()).not.toContain("rev-parse --git-path index.lock");
+    expect(x.verbs().filter((v) => v === "reset --hard HEAD")).toHaveLength(1);
+  });
+
+  it("L7: a slot that may still run a dead server's verification never has its index.lock removed", async () => {
+    const x = await resetFailing(LOCKED, (slot) => ({
+      alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242], reason: "exit 3" }], killed: [], cleared: 0, refused: [],
+    }));
+    expect(x.verbs()).not.toContain("rev-parse --git-path index.lock");
+    expect(x.verbs().filter((v) => v === "reset --hard HEAD")).toHaveLength(1);
   });
 });
 
