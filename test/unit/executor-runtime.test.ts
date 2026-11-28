@@ -4203,6 +4203,62 @@ describe("QA-3.1 round 1 regressions (runtime)", () => {
     expect(h.task("T1").attempts.map((a) => a.callID)).toEqual(["call-1", "call-2", "call-3"]);
   });
 
+  const lose = (run: RunDouble): void => run.confirm({ kind: "unconfirmed", reason: "threw", error: "runner crashed" });
+
+  it("#194 (3.1-r3-b): interleaved losses under captures C1, C2, C1 count C1 once; the plan keeps running", async () => {
+    const h = await mk(planOf([task("T1"), task("T2")]));
+    await h.begin();
+    const t1 = await h.runOf("T1", 1), t2 = await h.runOf("T2", 1);
+    h.launcher.gateValue = { ok: true, context: { ...GATE_CONTEXT, callID: "call-2", epoch: 2 }, ageMs: 0 };
+    lose(t1); // C1: counted (1)
+    lose(await h.runOf("T1", 2)); // C2: counted (2)
+    await h.runOf("T1", 3);
+    lose(t2); // C1 again, another task: the same capture's loss, not counted (remembering only C2 counted it: 3, paused)
+    // Row 11 counts the loss before it relaunches, so either T2 is relaunched or the streak paused the plan.
+    await until(() => h.launcher.runOf("T2", 2) !== undefined || h.ledger().status !== "running", "T2 relaunched or the plan paused");
+    expect(h.ledger().status).toBe("running");
+    expect(h.parts().policy.raised).toEqual([]);
+    expect(h.task("T1").attempts.map((a) => a.callID)).toEqual(["call-1", "call-2", "call-2"]);
+    expect(h.task("T2").attempts.map((a) => a.callID)).toEqual(["call-1", "call-2"]);
+  });
+
+  it("#194 (3.1-r3-c): a capture is (boot id, epoch, call id): the same call id captured in a new epoch is a new capture", async () => {
+    const h = await mk(planOf([task("T1"), task("T2")]));
+    await h.begin();
+    const t1 = await h.runOf("T1", 1), t2 = await h.runOf("T2", 1);
+    h.launcher.gateValue = { ok: true, context: { ...GATE_CONTEXT, epoch: 2 }, ageMs: 0 }; // same call id, new epoch
+    lose(t1); // (boot, 1, call-1): counted (1)
+    const t1b = await h.runOf("T1", 2);
+    expect(t1b.req.context).toEqual({ bootID: GATE_CONTEXT.bootID, epoch: 2, callID: "call-1" });
+    lose(t2); // (boot, 1, call-1), another task: not counted
+    const t2b = await h.runOf("T2", 2);
+    lose(t1b); // (boot, 2, call-1): a new capture, counted (2)
+    await h.runOf("T1", 3);
+    lose(t2b); // (boot, 2, call-1), another task: not counted (keyed by call id alone, T2 was lost under call-1 before: 3, paused)
+    await until(() => h.launcher.runOf("T2", 3) !== undefined || h.ledger().status !== "running", "T2 relaunched or the plan paused");
+    expect(h.ledger().status).toBe("running");
+    expect(h.parts().policy.raised).toEqual([]);
+  });
+
+  it("#194 (3.1-r3-c): a loss with no kept launch request (lost while dispatched, after a restart) is keyed by the attempt's journaled callID", async () => {
+    const h = await mk(planOf([task("T1"), task("T2"), task("T3")]));
+    await h.begin();
+    for (const id of ["T1", "T2", "T3"]) expect((await h.runOf(id, 1)).req.context.callID).toBe("call-1");
+    h.launcher.releaseAll(); // confirmed, then interrupted by dispose: the ledger keeps all three attempts dispatched
+    await h.settled();
+    h.launcher.gateValue = staleGate("stale-context:boot:2"); // nothing relaunches after the restart
+    await h.restart(); // the new runtime kept no launch request (boot id, epoch) of these attempts
+    expect(["T1", "T2", "T3"].map((id) => h.state(id))).toEqual(["dispatched", "dispatched", "dispatched"]);
+    for (const id of ["T1", "T2", "T3"]) {
+      await h.runtime.onChildEnd(id, 1, { kind: "lost", childSessionID: null, reason: "restart", endedAt: h.clock.iso() });
+    }
+    await h.settled();
+    expect(["T1", "T2", "T3"].map((id) => h.task(id).attempts[0]?.outcome)).toEqual(["lost", "lost", "lost"]);
+    // One capture (call-1), one counted loss: a key per attempt would count three and pause the plan.
+    expect(h.ledger().status).toBe("running");
+    expect(h.parts().policy.raised).toEqual([]);
+  });
+
   it("QA-3.1-5: a debounced wake after a failed delivery re-arms for the end of the window and journals no 'debounced' metric", async () => {
     const h = await mk(planOf([task("T1")]));
     h.launcher.gateValue = staleGate("stale-context:boot:1");

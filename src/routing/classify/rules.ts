@@ -118,6 +118,25 @@ const HIGH_RISK_RES: readonly RegExp[] = [
   ...HIGH_RISK_TERMS.map(globalCopy),
   ...HIGH_RISK_CASE_SENSITIVE_TERMS.map((re) => new RegExp(re.source, "g")),
 ];
+/**
+ * #194 (R2-6): what {@link highRiskTermOf} may log for each high-risk term, derived once from the term's source. Only a
+ * single-token term names a word: a closed one (`\bbilling\b`) its matched word, an open one (`\bdeploy\w*`,
+ * `\b(?:en|de)crypt\w*`) only one of its literal stems (`deploy`, `encrypt`), never the rest of the prompt's word. A term
+ * with a gap or a separator (`[^\n]`, `\s`, `.`, `*`, `+`, `{m,n}`) can span the prompt's own words, also joined by
+ * hyphens (`npm-acme-internal-publish`): it logs its table id.
+ */
+type RiskTermLabel = { readonly kind: "id" } | { readonly kind: "word" } | { readonly kind: "stems"; readonly stems: readonly string[] };
+/** `\b`, an optional `(?:a|b)` of lower-case literals, lower-case literals, `\w*`: nothing else. */
+const OPEN_RISK_TERM_SHAPE = /^\\b(?:\(\?:([a-z]+(?:\|[a-z]+)*)\))?([a-z]+)\\w\*$/;
+function riskTermLabel(source: string): RiskTermLabel {
+  const open = OPEN_RISK_TERM_SHAPE.exec(source);
+  if (open !== null) return { kind: "stems", stems: (open[1]?.split("|") ?? [""]).map((prefix) => prefix + (open[2] ?? "")) };
+  if (source.includes("[^\\n]")) return { kind: "id" };
+  // Escapes and character classes are single atoms; `\s` stays a separator. What is left may hold `?` and groups only.
+  const atoms = source.replace(/\\./g, (e) => (e === "\\s" ? " " : "a")).replace(/\[[^\]]*\]/g, "a");
+  return /[ .*+{]/.test(atoms) ? { kind: "id" } : { kind: "word" };
+}
+const HIGH_RISK_LABELS: readonly RiskTermLabel[] = HIGH_RISK_RES.map((re) => riskTermLabel(re.source));
 const MEDIUM_RISK_RES: readonly RegExp[] = MEDIUM_RISK_TERMS.map(globalCopy);
 const REPO_SCOPE_RES: readonly RegExp[] = REPO_SCOPE_TERMS.map(globalCopy);
 const ABS_PATH_RES: readonly RegExp[] = [WINDOWS_ABS_PATH_RE, POSIX_ABS_PATH_RE].map(globalCopy);
@@ -672,7 +691,11 @@ export function highRiskTermOf(text: string): string | undefined {
   const { riskText, prohibitionText } = splitSections(prepareBody(raw));
   const hit = firstHit(HIGH_RISK_RES, riskText, false) ?? firstHit(HIGH_RISK_RES, prohibitionText, true);
   if (hit === null) return undefined;
-  const word = hit.text.toLowerCase();
-  // Multiword/command regexes can span arbitrary arguments, and credential names can be private: log only a table id for those.
+  // Multiword/command regexes can span arbitrary arguments, and credential names can be private: log only a table id for
+  // those (#194: decided by the term's shape, HIGH_RISK_LABELS). An open term logs its stem, never the prompt's word.
+  const label = HIGH_RISK_LABELS[hit.index];
+  const matched = hit.text.toLowerCase();
+  const word = label === undefined || label.kind === "id" ? ""
+    : label.kind === "word" ? matched : label.stems.find((stem) => matched.startsWith(stem)) ?? "";
   return /^[a-z-]{1,40}$/.test(word) ? word : `term-${hit.index}`;
 }

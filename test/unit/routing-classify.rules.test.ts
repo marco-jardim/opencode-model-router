@@ -4,7 +4,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { classifyTrivial, normTaskKw } from "../../src/router/sessions";
 import { validateConfig } from "../../src/router/config";
-import { analyzeRules, classifyByRules, shapeOf } from "../../src/routing/classify/rules";
+import { analyzeRules, classifyByRules, highRiskTermOf, shapeOf } from "../../src/routing/classify/rules";
 import {
   HIGH_RISK_CASE_SENSITIVE_TERMS,
   HIGH_RISK_TERMS,
@@ -1006,6 +1006,43 @@ describe("negated prohibitions do not raise risk (A22, QA-1.2-29)", () => {
 
   it("a prohibition without a templated dispatch is ordinary text (negation ignored for risk)", () => {
     expect(classifyByRules("MUST NOT DO: never force-push", cfg).risk).toBe("high");
+  });
+
+  it("#194 (R2-6): an open risk term is logged as its vocabulary stem, never the prompt's word, also in a prohibition", () => {
+    expect(highRiskTermOf(dispatch("no edits outside src; deploymentAlice jobs are off limits"))).toBe("deploy");
+  });
+});
+describe("#194 (R2-6): the logged high-risk term is the matched vocabulary term, not the open pattern's text", () => {
+  it.each([
+    ["plan the deployment", "deploy"],
+    ["run deploySecretAlice now", "deploy"],
+    ["add encryption at rest", "encrypt"],
+    ["stop decryptingPayloadsForBob", "decrypt"],
+    ["use the cryptographyLibOfCarol", "crypto"],
+    ["list the vulnerabilities", "vulnerab"],
+    ["write the database migrationsForDave", "migrat"],
+    ["deploy", "deploy"],
+  ])("%s -> %s", (text, term) => {
+    expect(highRiskTermOf(text)).toBe(term);
+  });
+
+  it("closed terms keep their word; multiword and over-long matches keep the table id", () => {
+    expect(highRiskTermOf("touch the production settings")).toBe("production");
+    expect(highRiskTermOf("fix the billing page")).toBe("billing");
+    expect(highRiskTermOf("git push origin main --force")).toMatch(/^term-\d+$/);
+    expect(highRiskTermOf("escalate admin privileges for the job")).toMatch(/^term-\d+$/);
+    expect(highRiskTermOf(`deploy${"x".repeat(60)}`)).toBe("deploy");
+    expect(highRiskTermOf("rename foo to bar in a.ts")).toBeUndefined();
+  });
+
+  it("a term with a gap logs its table id even when the prompt joins its words with hyphens", () => {
+    // `\b(?:npm|...)\b[^\n]{0,40}\bpublish\w*`: the gap would carry the prompt's words (`acme`, `internal`).
+    expect(highRiskTermOf("run npm-acme-internal-publish")).toBe("term-41");
+    // `\bpublish\w*(?=[^\n]{0,40}\b(?:npm|...)\b)`: a term with a gap is never named by a word, also through a lookahead.
+    expect(highRiskTermOf("publishingEve to npm")).toBe("term-40");
+    for (const text of ["run npm-acme-internal-publish", "publishingEve to npm", "use ACME_SERVICE_TOKEN"]) {
+      expect(highRiskTermOf(text), text).not.toMatch(/acme|internal|eve/i);
+    }
   });
 });
 describe("classes hidden in excluded paragraphs cap the confidence (QA-1.2-30)", () => {

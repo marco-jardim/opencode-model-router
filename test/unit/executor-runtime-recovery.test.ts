@@ -1088,6 +1088,12 @@ async function completedThenCrash(h: Harness): Promise<Attempt> {
   return a;
 }
 
+/** #194 (Recovery-R1-m7): the labels of every `recovered-work-parked` counter journaled so far, in order. */
+async function parkedRows(h: Harness): Promise<Record<string, string>[]> {
+  return (await h.events()).flatMap((e) =>
+    e.type === "metric" && e.metric.name === "counter" && e.metric.key === "recovered-work-parked" ? [e.metric.labels] : []);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------------------------
@@ -1587,6 +1593,94 @@ describe("short recovery barrier and context-admitted pipelines (D16)", () => {
     expect(h.verifier.calls).toEqual(["T1#1"]);
     expect((await h.events()).filter((e) => e.type === "attempt-verdict" && e.taskId === "T1")).toHaveLength(1);
     expect((await h.events()).filter((e) => e.type === "task-transition" && e.taskId === "T1" && e.to === "failed")).toHaveLength(0);
+  });
+
+  it("#194 (Recovery-R1-m7): parked recovered work is counted once per park and reason (`recovered-work-parked`), then admitted", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    h.hosts.activityValue = "active";
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    h.launcher.gateValue = NO_CONTEXT;
+    h.hosts.say("ses-c1", { role: "assistant", text: "DONE: implemented", outcome: null });
+    await h.runtime.onChildEnd("T1", 1, { kind: "completed", childSessionID: "ses-c1", text: "DONE: implemented", endedAt: h.clock.iso() });
+    await h.runtime.settled();
+    // More ticks while the root has no context: still one counter for this park.
+    for (let i = 0; i < 3; i++) h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    expect(h.state("T1")).toBe("running");
+    expect(await parkedRows(h)).toEqual([{ taskId: "T1", n: "1", work: "end", reason: "no-context" }]);
+    h.launcher.gateValue = OK_GATE;
+    h.runtime.onRouterToolCall(ORCH);
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(await parkedRows(h)).toHaveLength(1);
+  });
+
+  it("#194 (Recovery-R1-m7): work admitted, then parked inside its pipeline (context gone under the task mutex), counts again", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    h.hosts.activityValue = "active";
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    h.launcher.gateValue = NO_CONTEXT;
+    h.hosts.say("ses-c1", { role: "assistant", text: "DONE: implemented", outcome: null });
+    await h.runtime.onChildEnd("T1", 1, { kind: "completed", childSessionID: "ses-c1", text: "DONE: implemented", endedAt: h.clock.iso() });
+    await h.runtime.settled();
+    expect(await parkedRows(h)).toEqual([{ taskId: "T1", n: "1", work: "end", reason: "no-context" }]);
+    // A paused plan's tick reads the gate only to admit recovered work: read 1 admits, read 2 is the pipeline's own check
+    // under the task mutex (closed: it parks), and every later read is open, so the next tick admits and processes it.
+    await h.runtime.pause(PLAN_ID, ORCH);
+    await h.runtime.settled();
+    let reads = 0;
+    const gate = vi.spyOn(h.launcher, "gate").mockImplementation(() => (++reads === 2 ? NO_CONTEXT : OK_GATE));
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    gate.mockRestore();
+    expect(reads).toBeGreaterThanOrEqual(4); // admit, pipeline (parked), admit, pipeline (processed)
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(endsOf(await h.events(), "T1")).toHaveLength(1);
+    // The park inside the pipeline is counted by its `finally`, although no later tick finds the work parked again.
+    expect(await parkedRows(h)).toEqual([
+      { taskId: "T1", n: "1", work: "end", reason: "no-context" },
+      { taskId: "T1", n: "1", work: "end", reason: "no-context" },
+    ]);
+  });
+
+  it("#194 (Recovery-R1-m7): a recovered re-verification behind held leases is counted `lease-held` once, then admitted", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const slot = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    await h.crash();
+    const reg = foreignLease(h); // the lease rebuild fails: T1 is held
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    // The root's context is there: only the hold parks it, also across ticks.
+    h.runtime.onRouterToolCall(ORCH);
+    for (let i = 0; i < 2; i++) h.runtime.onLeaseReleased();
+    await h.runtime.settled();
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.verifier.calls).toEqual([]);
+    expect(await parkedRows(h)).toEqual([{ taskId: "T1", n: "1", work: "reverify", reason: "lease-held" }]);
+    reg.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await untilEnqueued(h, "T1");
+    await h.runtime.settled();
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(await parkedRows(h)).toHaveLength(1);
   });
 });
 

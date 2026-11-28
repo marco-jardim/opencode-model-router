@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
   calls: [] as string[][], directories: [] as string[], binaries: [] as string[],
   priorities: [] as [number, number][], priorityThrows: false,
   hashError: null as Error | null,
+  realpathError: null as Error | null,
 }));
 /** git's own subcommand and arguments: the argv after the global options (`--no-pager`, `--no-optional-locks`, `-c k=v`). */
 const { subcommand } = vi.hoisted(() => ({
@@ -59,7 +60,10 @@ vi.mock("node:child_process", async () => {
   };
 });
 vi.mock("node:fs/promises", () => ({
-  realpath: async (path: string) => path,
+  realpath: async (path: string) => {
+    if (state.realpathError) throw state.realpathError;
+    return path;
+  },
   lstat: async () => ({ mode: 33188, size: 4, isFile: () => true, isSymbolicLink: () => false }),
   readFile: async () => {
     if (state.hashError) throw state.hashError;
@@ -116,7 +120,7 @@ beforeEach(() => Object.assign(state, {
   head: "head1", status: "", diff: "", index: "", untracked: "", content: "", stage: "", error: false,
   branchRef: "refs/heads/main",
   calls: [], directories: [], binaries: [], priorities: [], priorityThrows: false,
-  hashError: null,
+  hashError: null, realpathError: null,
 }));
 const capture = () => snapshotTree(process.cwd(), new AbortController().signal);
 describe("Git tree fingerprint adapter", () => {
@@ -221,6 +225,20 @@ describe("Git tree fingerprint adapter", () => {
     const onError = vi.fn();
     expect(await snapshotTree(process.cwd(), new AbortController().signal, { onError })).toBeUndefined();
     expect(onError).toHaveBeenCalledExactlyOnceWith("hash: read failed token=[REDACTED]");
+    expect(state.calls).toHaveLength(7);
+  });
+  it("#194 (R2-7): a hardened snapshot's setup failure is labelled `harden`, not `root`; nothing is spawned", async () => {
+    HARDENED.refuse = "Refusing git executable inside the session repository: D:/w/git.exe";
+    const onError = vi.fn();
+    expect(await snapshotTree(process.cwd(), new AbortController().signal, { onError, hardened: true })).toBeUndefined();
+    expect(onError).toHaveBeenCalledExactlyOnceWith("harden: Refusing git executable inside the session repository: D:/w/git.exe");
+    expect(state.calls).toEqual([]);
+  });
+  it("#194 (R2-7): a failure resolving the result's paths after every git call is labelled `finalize`", async () => {
+    state.realpathError = Object.assign(new Error("lstat failed token=secret-123456"), { code: "ENOENT" });
+    const onError = vi.fn();
+    expect(await snapshotTree(process.cwd(), new AbortController().signal, { onError })).toBeUndefined();
+    expect(onError).toHaveBeenCalledExactlyOnceWith("finalize: ENOENT: lstat failed token=[REDACTED]");
     expect(state.calls).toHaveLength(7);
   });
   it("ignores a throwing diagnostic callback and does not report errors on success", async () => {
