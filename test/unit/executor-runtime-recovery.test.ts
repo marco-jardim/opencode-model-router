@@ -2211,6 +2211,161 @@ describe("start and locks (L2)", () => {
     expect((await h.events()).some((e) => JSON.stringify(e).includes("lock-takeover"))).toBe(false);
     expect(h.hosts.interrupts).toEqual([]);
   });
+
+  it("#190 QA-5.1-33: start() after dispose subscribes nothing, recovers nothing and attaches no plan", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    h.hosts.activityValue = "active";
+    const recover = vi.spyOn(h.engine(), "recover");
+    const open = vi.spyOn(h.store, "open");
+    await h.runtime.dispose();
+    await h.runtime.start();
+    await h.runtime.settled();
+    expect(recover).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(h.hosts.listeners.size).toBe(0);
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    // Control: a runtime that is not disposed attaches the same plan.
+    await h.crash();
+    h.engine();
+    await h.runtime.start();
+    await h.runtime.settled();
+    expect(h.runtime.planLine(ORCH)).not.toBeNull();
+  });
+
+  it("#190 QA-5.1-33: a dispose that lands while start() lists the plans attaches none of them", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    // No recovery engine: the first `list` is start()'s own.
+    const listed = deferred<void>();
+    const list = h.store.list.bind(h.store);
+    vi.spyOn(h.store, "list").mockImplementationOnce(async () => { await listed.promise; return list(); });
+    const open = vi.spyOn(h.store, "open");
+    const starting = h.runtime.start();
+    // dispose() waits for the start in flight, so the list is released while it waits.
+    const disposing = h.runtime.dispose();
+    listed.resolve();
+    await disposing;
+    await starting;
+    expect(open).not.toHaveBeenCalled();
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+  });
+
+  /** #190: a crashed plan whose next start() is held at the store's `method` until `release()`; opened writers spy `close`. */
+  async function heldStart(method: "read" | "open" | "exportPlan") {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    const held = deferred<void>();
+    const closes: Array<ReturnType<typeof vi.fn>> = [];
+    const read = h.store.read.bind(h.store), open = h.store.open.bind(h.store), exportPlan = h.store.exportPlan.bind(h.store);
+    const reads = vi.spyOn(h.store, "read").mockImplementation(async (...args) => {
+      if (method === "read") await held.promise;
+      return read(...args);
+    });
+    const opens = vi.spyOn(h.store, "open").mockImplementation(async (...args) => {
+      if (method === "open") await held.promise;
+      const w = await open(...args);
+      const close = w.close.bind(w);
+      const spy = vi.fn(close);
+      w.close = spy;
+      closes.push(spy);
+      return w;
+    });
+    const exports = vi.spyOn(h.store, "exportPlan").mockImplementation(async (...args) => {
+      if (method === "exportPlan") await held.promise;
+      return exportPlan(...args);
+    });
+    const spy = { read: reads, open: opens, exportPlan: exports }[method];
+    const starting = h.runtime.start();
+    await until(() => spy.mock.calls.length > 0, `start() reached ${method}`);
+    return { h, starting, closes, opens, exports, release: () => held.resolve() };
+  }
+
+  it("#190 M2: a dispose that lands inside build() (its history export) attaches nothing, closes the writer and resolves", async () => {
+    const { h, starting, closes, release } = await heldStart("exportPlan");
+    const disposing = h.runtime.dispose();
+    release();
+    await disposing;
+    await starting;
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    expect(closes).toHaveLength(1);
+    expect(closes[0]).toHaveBeenCalledTimes(1);
+    expect(h.logs.some((l) => l.startsWith(`warn: plan ${PLAN_ID} not attached`))).toBe(true);
+  });
+
+  it("#190: a dispose that lands between open and attach closes the opened writer and builds nothing", async () => {
+    const { h, starting, closes, exports, release } = await heldStart("open");
+    const disposing = h.runtime.dispose();
+    release();
+    await disposing;
+    await starting;
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    expect(closes).toHaveLength(1);
+    expect(closes[0]).toHaveBeenCalledTimes(1);
+    expect(exports).not.toHaveBeenCalled();
+  });
+
+  it("#190: a dispose that lands while start() reads a ledger opens nothing", async () => {
+    const { h, starting, opens, release } = await heldStart("read");
+    const disposing = h.runtime.dispose();
+    release();
+    await disposing;
+    await starting;
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    expect(opens).not.toHaveBeenCalled();
+  });
+
+  it("#190 Low 1: dispose waits for a start in flight at most QUEUE_DISPOSE_MS, warns once; the late start attaches nothing", async () => {
+    const { h, starting, closes, release } = await heldStart("exportPlan");
+    let resolved = false;
+    const disposing = h.runtime.dispose().then(() => { resolved = true; });
+    const flush = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise<void>((r) => setImmediate(r)); };
+    await flush();
+    h.clock.advance(9_999); // QUEUE_DISPOSE_MS (10 s) minus 1 ms: the start is still waited for
+    await flush();
+    expect(resolved).toBe(false);
+    h.clock.advance(1);
+    await disposing; // create.ts releases the claim once the runtime's dispose resolves
+    expect(h.logs.filter((l) => l.startsWith("warn: start did not finish in 10000 ms"))).toHaveLength(1);
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    // The held call answers after dispose: the start registers nothing and closes the writer it opened.
+    release();
+    await starting;
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    expect(closes).toHaveLength(1);
+    expect(closes[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("#190 Low 2: adopt on a disposed runtime is refused before recovery: no takeover, no writer opened", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    await h.crash();
+    const recoveryAdopt = vi.spyOn(h.engine(), "adopt");
+    const open = vi.spyOn(h.store, "open");
+    const takeover = vi.spyOn(h.store, "takeover");
+    await h.runtime.dispose();
+    await expect(h.runtime.adopt(PLAN_ID, ORCH)).rejects.toThrow("the runtime is disposing");
+    expect(recoveryAdopt).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(takeover).not.toHaveBeenCalled();
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+  });
+
+  it("#190 Low 2: compile on a disposed runtime creates no ledger", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const create = vi.spyOn(h.store, "create");
+    await h.runtime.dispose();
+    await expect(h.runtime.compile({ path: `${REPO}/PLAN.md`, sessionID: ORCH })).rejects.toThrow("the runtime is disposing");
+    expect(create).not.toHaveBeenCalled();
+    expect(await h.store.list()).toEqual([]);
+  });
 });
 
 describe("launcher identity and immediate restart recovery (v2)", () => {
