@@ -1145,20 +1145,31 @@ describe("reprovisionSlot", () => {
     expect(h.verifier.calls).toEqual([]);
   });
 
-  it("leases held elsewhere undo the re-provisioning without a cause (lines 2852 without a cause, 2878)", async () => {
+  it("#189 (QA-4.2-31): leases held elsewhere keep the re-provisioned slot: journaled, the task held on it, no slot-lost item", async () => {
     const h = await mk(planOf([task("T1")]));
     const stale = await verifyingAfterCrash(h);
     h.registry.held.set("src/T1.ts", { holderID: "holder-x", taskRef: "other-plan/T7" });
+    const before = (await h.events()).length;
     await h.reattach();
-    // D16: the invalid-slot R2 attempt (including its lease-acquisition undo) finishes outside the global barrier.
+    // D16: the invalid-slot R2 attempt finishes outside the global barrier.
     await h.runtime.settled();
-    expect(h.logs).toContain(`warn: re-provisioning T1 from ${taskBranchName(PLAN_ID, "T1")}: leases held elsewhere ""`);
-    expect(h.slots.released).toEqual([stale, "slot-2"]);
-    expect(h.parts().policy.raised.filter((i) => i.text.includes(SLOT_LOST_TEXT))).toHaveLength(1);
+    expect(h.logs.some((l) => l.includes("re-provisioning T1 from"))).toBe(false);
+    expect(h.slots.released).toEqual([stale]);
+    expect(h.task("T1").slot).toBe("slot-2");
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.parts().policy.raised.filter((i) => i.text.includes(SLOT_LOST_TEXT))).toEqual([]);
+    expect(counters((await h.events()).slice(before), "slot-reprovisioned-held")).toHaveLength(1);
     expect(h.verifier.calls).toEqual([]);
+    // The leases come back: re-taken on the new tree, then verified once.
+    h.registry.held.delete("src/T1.ts");
+    h.runtime.onLeaseReleased();
+    await until(() => h.state("T1") === "verified", "T1 verified on its re-provisioned slot");
+    expect(h.verifier.calls).toEqual(["T1#1"]);
+    expect(h.task("T1").slot).toBe("slot-2");
+    expect(h.slots.released).toEqual([stale]);
   });
 
-  it("a lease-held invalid slot stays untouched until context admission, then retains the R2 acquisition/undo checks", async () => {
+  it("a lease-held invalid slot stays untouched until context admission, then is re-provisioned and held on the new slot", async () => {
     const h = await mk(planOf([task("T1")]));
     const stale = await verifyingAfterCrash(h);
     h.registry.held.set("src/T1.ts", { holderID: "holder-x", taskRef: "other-plan/T7" });
@@ -1174,9 +1185,11 @@ describe("reprovisionSlot", () => {
     h.launcher.gateValue = OK_GATE;
     h.runtime.onRouterToolCall(ORCH);
     await h.runtime.settled();
-    expect(h.slots.released).toEqual([stale, "slot-2"]);
-    expect(h.logs).toContain(`warn: re-provisioning T1 from ${taskBranchName(PLAN_ID, "T1")}: leases held elsewhere ""`);
-    expect(h.parts().policy.raised.filter((i) => i.text.includes(SLOT_LOST_TEXT))).toHaveLength(1);
+    // #189 (QA-4.2-31): no undo; the new slot is journaled and the task held on it.
+    expect(h.slots.released).toEqual([stale]);
+    expect(h.task("T1").slot).toBe("slot-2");
+    expect(h.logs.some((l) => l.includes("re-provisioning T1 from"))).toBe(false);
+    expect(h.parts().policy.raised.filter((i) => i.text.includes(SLOT_LOST_TEXT))).toEqual([]);
     expect(h.verifier.calls).toEqual([]);
   });
 
@@ -1422,7 +1435,7 @@ describe("applyFeed: adopt and requeue-lost arms", () => {
 // - `reconcileFeeds` (`a === undefined`): a tracked handle always names a journaled attempt.
 // - `forceToken` (`t === null`): callers pass a task they just read.
 // - Batch re-checks of a state the caller read under the task's own mutex: `requeueLost`, `reprovisionSlot` (its batch
-//   and the "the task moved" re-check) and `slotLostBeforeCommit`.
+//   and the "task moved" re-check, whose undo passes the moved state as its detail) and `slotLostBeforeCommit`.
 // - `reprovisionSlot`'s entry guard and the task/attempt/slot guards of `reverify`: the engine sends `reverify` only for
 //   completed/verifying tasks with a slot and an attempt.
 // - `raiseSlotLost`: only reached for a task holding a slot.

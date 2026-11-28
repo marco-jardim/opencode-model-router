@@ -2002,7 +2002,7 @@ describe("pdf2-1 round 4: blocked dependents, re-provisioning and slot paths", (
     expect(await status(h.r.slot)).toBe("");
   }, TEST_MS);
 
-  it("minor-4: a failed save before the re-provisioning reset keeps the new slot leased under its hold and drops its cached lease", async () => {
+  it("minor-4: a failed save before the re-provisioning reset keeps the new slot leased under its hold, names the save failure and ends the hold (nothing resumes on either slot)", async () => {
     const io = { failSave: false, refuse: false };
     const h = await rig({
       git: faultyGit(args => (io.failSave && args[0] === "add" ? "fail" : null)),
@@ -2049,13 +2049,20 @@ describe("pdf2-1 round 4: blocked dependents, re-provisioning and slot paths", (
     await next.settled();
     expect((await h.ledger()).tasks.T1).toMatchObject({ state: "verifying", slot: "slot-1" });
     expect(h.pool.release).not.toHaveBeenCalledWith("slot-2"); // kept leased under its hold
-    // The leases come back: the held task verifies with the slot its ledger names, not the cached new slot.
+    // The stale slot went back to the pool before the new one was acquired.
+    expect(h.pool.release).toHaveBeenCalledWith("slot-1");
+    expect((await h.ledger()).inbox.filter((i) => i.answer === null && i.text.includes("could not be re-provisioned")).map((i) => i.text)).toEqual([
+      expect.stringContaining(": the work in the new slot could not be saved before its reset (its own item names that slot);"),
+    ]);
+    // #189: that failure ended T1's hold, so the leases coming back resume nothing: not on slot-1 (the slot its ledger
+    // names, back in the pool) and not on the cached new slot.
     io.failSave = false;
     io.refuse = false;
     const verify = vi.spyOn(h.deps.verifier, "verify");
     next.onLeaseReleased();
-    await waitFor(() => { expect(verify).toHaveBeenCalled(); });
-    expect(verify.mock.calls[0]?.[1]).toMatchObject({ slot: "slot-1", path: h.r.slot });
+    await next.settled();
+    expect(verify).not.toHaveBeenCalled();
+    expect((await h.ledger()).tasks.T1).toMatchObject({ state: "verifying", slot: "slot-1" });
   }, TEST_MS);
 
   it("nit: a slot whose path is empty fails its save without running git in the process's cwd", async () => {

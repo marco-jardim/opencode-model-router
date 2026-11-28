@@ -116,6 +116,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   completed or aborted plan is refused before its attachment closes, so an abort's cleanup (child stops, slot saves
   and releases) is no longer cut off. Recovered work that waits for leases another holder has no longer wakes the
   orchestrator. Once the slot pool closes, no slot claim waits on its base lookup any more, and none claims a slot.
+  A task held because another holder has its leases, whose slot record vanishes meanwhile, stays held (QA-4.2-31): its
+  slot is re-provisioned from the task branch and kept, and the task resumes once (commit, verification or the
+  integration queue) when the leases are free. It no longer loses the new slot and gets an item asking to restore a
+  task branch that was fine; a task held this way for the first time gets the hold item. When re-provisioning fails,
+  the item names the reason (a lease registry at capacity, a failed checkout, …); it asks to restore the task branch
+  only when the branch is missing or does not reach the attempt's commit. Such a failure also ends the task's hold, so
+  a later lease release no longer resumes it on its old slot after that slot went back to the pool. A held task whose
+  slot the pool now records as free or leased to another task is re-provisioned as well, instead of being resumed on
+  that slot.
 - **OpenCode v2: a held background verification whose verdict cannot be settled no longer stays `verifying` (#193).**
   When a step before the held gate settled its pending entry threw, the entry stayed `verifying` with no verdict posted,
   and `router_verify` on its handle waited for that run until its deadline. The entry now settles exactly once as
