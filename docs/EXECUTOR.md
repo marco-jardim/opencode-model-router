@@ -85,6 +85,9 @@ children finish in order. Provider capacity, leases, gates and available slots c
 These are router guarantees, not an OS sandbox or a proof that tests are complete. Tools outside the lease hooks
 (`shell`, `execute`) are not lease-covered; trusted package/check scripts run code. Do not edit slots, executor state
 or the running plan by hand. A dirty or diverged owner branch is not force-reset to make landing succeed.
+The executor's git runs no repository hooks: classic hooks are off (an empty `core.hooksPath`), and a repository whose
+configuration defines config-based hooks (`hook.<name>.command` or `hook.<name>.event`) gets `E_GIT` on every
+executor git call.
 
 ## Assembly and lifecycle
 

@@ -176,8 +176,15 @@ export function gitCallLocation(args: readonly string[], cwd: string): { cwd: st
  * system and global configuration, so every filter clean/smudge/process/required and merge driver whose effective value is
  * the user's (system, global, command line) is passed on with `-c` (`forwardUser`, #162): a filter set only globally (Git
  * LFS, git-crypt) applies as with plain git. A user value `-c` cannot carry as git read it (a line break, a byte that is not
- * UTF-8) is not passed on: that filter is blanked and required, so only calls that use it fail. A configuration that cannot
- * be read, or a user driver name with a `=`, is `E_GIT`, and the call does not run.
+ * UTF-8) is not passed on: that filter is blanked and required, so only calls that use it fail. A forwarded filter program
+ * (git-lfs) reads the repository's configuration and `.lfsconfig` itself, line by line, so every key it would derive there as
+ * an extension command, a custom transfer agent, the standalone agent, `core.sshCommand`, `core.askPass` or `lfs.storage` is
+ * blanked, and a credential helper resets the helper list (#184, git-tools `repositoryOnlyDriverArgs`). A configuration that
+ * cannot be read, a user driver name with a `=`, such a key `-c` cannot name, a repository include target inside a work tree
+ * (the call itself may write it before git-lfs reads it), a `.lfsconfig` that is a link, not a regular file or includes
+ * another file, or a config-based hook (`hook.<name>.command|event`, which the empty `core.hooksPath` does not disable) in
+ * the repository's configuration, is `E_GIT`, and the call does not run. Not covered: a `.lfsconfig` the call itself writes
+ * (a checkout, cherry-pick or rebase) before git-lfs starts.
  */
 export function withRepositoryDrivers(inner: GitRunner, toplevel: string): GitRunner {
   let executable: string | undefined;

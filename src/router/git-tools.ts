@@ -106,10 +106,15 @@ const DRIVER_QUERY_TIMEOUT = "Git driver configuration query timed out";
  * throws. With `deadline` (a `performance.now()` value) a stat still pending then, or a deadline already past, throws.
  */
 async function includeTargetExists(path: string, deadline: number | undefined): Promise<boolean> {
+  return (await statWithin(path, deadline, true)) !== undefined;
+}
+
+/** {@link includeTargetExists}'s bounded stat, returning the stats (undefined: missing); `follow: false` is an lstat. */
+async function statWithin(path: string, deadline: number | undefined, follow: boolean): Promise<Stats | undefined> {
   const remaining = deadline === undefined ? undefined : deadline - performance.now();
   if (remaining !== undefined && remaining <= 0) throw new Error(DRIVER_QUERY_TIMEOUT);
-  const found = stat(path).then(() => true, (error: unknown) => {
-    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return false;
+  const found = (follow ? stat(path) : lstat(path)).then(stats => stats, (error: unknown) => {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return undefined;
     throw error;
   });
   if (remaining === undefined) return found;
@@ -233,8 +238,46 @@ export function workRootReadArgs(): string[] {
  * `protocol.<name>.allow` (a remote helper), and the include directives that can bring more of them in.
  */
 const REPOSITORY_DRIVER_QUERY = "^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|protocol\\..+\\.allow|include\\.path|includeif\\..+\\.path)$";
-/** {@link REPOSITORY_DRIVER_QUERY} plus `filter.<name>.required`: the listing of a call that forwards the user's drivers (#162). */
-const FORWARD_DRIVER_QUERY = "^(filter\\..+\\.(clean|smudge|process|required)|merge\\..+\\.driver|protocol\\..+\\.allow|include\\.path|includeif\\..+\\.path)$";
+/**
+ * #184: what a forwarded filter or merge program (git-lfs) runs, registers or writes to from a key it reads, matched against
+ * the key as git-lfs derives it (see {@link derivedKeys}) and folded (see {@link foldings}), as a superset of git-lfs's own
+ * matches: an extension's `clean`/`smudge` (any `lfs.*.clean|smudge`), a custom transfer agent's path or args (git-lfs finds
+ * agents with an unanchored `lfs.customtransfer.([^.]+).path` and passes path and args to `sh -c`: any key holding
+ * `customtransfer` and later `path` or `args`), the standalone agent that selects one (also per URL), `core.sshCommand`,
+ * `core.askPass`, and `lfs.storage` (where git-lfs writes objects). `s`: a CR in a key still matches, and is then refused.
+ */
+const LFS_PROGRAM_SETTING = /^lfs\..+\.(?:clean|smudge)$|customtransfer.*(?:path|args)|standalonetransferagent|^core\.(?:sshcommand|askpass)$|^lfs\.storage$/s;
+/** `credential.helper` and `credential.<url>.helper`: git runs every value, not only the last, so one `-c credential.helper=` resets them. */
+const CREDENTIAL_HELPER_SETTING = /^credential\..*helper$/s;
+/**
+ * Exactly an extension's command as git-lfs reads it (`lfs.extension.<name>.clean|smudge`, four parts once folded): git-lfs
+ * never takes one from `.lfsconfig` (its safe-key filter drops it), and blanking it there would register an extension with no
+ * command in git's configuration, failing every LFS write. Only such a `.lfsconfig` key is left out of the blanking.
+ */
+const LFS_EXTENSION_COMMAND = /^lfs\.extension\.[^.]+\.(?:clean|smudge)$/s;
+/**
+ * Any include directive, any letter or byte in its condition (`s`): in a `.lfsconfig` (git-lfs has git read the file with
+ * `--includes`), and in the repository's configuration when forwarding.
+ */
+const ANY_INCLUDE_KEY = /^(?:include|includeif\..*)\.path$/s;
+/**
+ * #184: config-based hooks (`hook.<name>.command`, attached to an event by `hook.<name>.event`; git 2.56 runs them), which no
+ * `core.hooksPath` disables and no verified `-c` setting turns off. Matched folded; `s`: any byte in the name.
+ */
+const HOOK_SETTING = /^hook\..+\.(?:command|event)$/s;
+/**
+ * The verification snapshot's and reference's hook pre-check ({@link DRIVER_SCOPE_ARGS}' format; their own listing is
+ * unchanged): every `hook.<name>.command|event`, includes followed as git follows them now. Exit 1: none.
+ */
+export const HOOK_SCOPE_ARGS: readonly string[] = Object.freeze(["config", "-z", "--show-scope", "--show-origin", "--get-regexp", "^hook\\..+\\.(command|event)$"]);
+/** What a verification include read lists: the repository driver query's keys and every config-based hook setting. */
+const INCLUDE_READ_QUERY = "^(filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver|protocol\\..+\\.allow|include\\.path|includeif\\..+\\.path|hook\\..+\\.(command|event))$";
+/**
+ * A key `-c <key>=` names exactly as git stores it: a lowercase section of letters, digits and `-`, an optional subsection
+ * (anything but a line break, NUL or U+FFFD, checked apart), and a lowercase variable that starts with a letter. `-c`
+ * lowercases a section or variable, so a key spelled otherwise would blank another key.
+ */
+const PASSABLE_KEY = /^[a-z0-9-]+(?:\.[^]*)?\.[a-z][a-z0-9-]*$/;
 const DRIVER_KEY = /^(?:filter\.(.+)\.(?:clean|smudge|process|required)|merge\..+\.driver)$/;
 /** A driver key that names a program; `filter.<name>.required` names none and is never blanked. */
 const PROGRAM_KEY = /^(?:filter\.(.+)\.(?:clean|smudge|process)|merge\..+\.driver)$/;
@@ -251,11 +294,17 @@ const MAX_INCLUDE_TARGETS = 50;
  * >= 2.26), NUL-separated: `<scope>\0<origin>\0<key>\n<value>\0`. Exit 1: none is set. Parsed by {@link parseDriverListing}.
  */
 export const DRIVER_SCOPE_ARGS: readonly string[] = Object.freeze(["config", "-z", "--show-scope", "--show-origin", "--get-regexp", REPOSITORY_DRIVER_QUERY]);
-/** {@link DRIVER_SCOPE_ARGS} that also lists `filter.<name>.required` (`forwardUser`, see {@link repositoryOnlyDriverArgs}). */
-const FORWARD_SCOPE_ARGS: readonly string[] = Object.freeze(["config", "-z", "--show-scope", "--show-origin", "--get-regexp", FORWARD_DRIVER_QUERY]);
+/**
+ * The listing of a call that forwards the user's drivers (`forwardUser`, see {@link repositoryOnlyDriverArgs}): every setting,
+ * in {@link DRIVER_SCOPE_ARGS}'s format, so the drivers to forward (`filter.<name>.required` too) and every repository line
+ * git-lfs could read (#184, any key and value) come from one listing.
+ */
+const FORWARD_SCOPE_ARGS: readonly string[] = Object.freeze(["config", "-z", "--show-scope", "--show-origin", "--list"]);
 
+/** One configuration entry; `value` is undefined for a value-less key. */
+export interface ConfigEntry { readonly key: string; readonly value: string | undefined }
 /** One entry of a {@link DRIVER_SCOPE_ARGS} listing; `value` is undefined for a value-less key. */
-export interface DriverEntry { readonly scope: string; readonly origin: string; readonly key: string; readonly value: string | undefined }
+export interface DriverEntry extends ConfigEntry { readonly scope: string; readonly origin: string }
 
 function splitConfigEntry(field: string): { key: string; value: string | undefined } {
   const newline = field.indexOf("\n");
@@ -289,10 +338,14 @@ export function parseDriverListing(listing: string): DriverEntry[] {
  *   configuration. A user key `-c` would not pass on as git read it (see {@link UNFORWARDABLE}) is not forwarded: it is
  *   blanked (a `required` key is not: blank reads as false) and its filter gets `required=true` whatever `required` is, so
  *   git refuses only where that filter is used; no other key of that filter is forwarded.
+ * - with `forwardUser`, last, every setting of the repository's configuration (the listing's repository scopes, `included`)
+ *   and of its `.lfsconfig` (`lfsconfig`) a forwarded filter program (git-lfs) would run, register or write to from is
+ *   neutralized (#184, see {@link repositoryProgramArgs}).
  * Throws when a key cannot be blanked (`-c` splits at the first `=`), and when a key to forward has a `=` in its name.
  */
-export function repositoryOnlyDriverArgs(listing: string,
-  options: { required?: boolean; forwardUser?: boolean; included?: readonly { key: string; value: string | undefined }[] } = {}): string[] {
+export function repositoryOnlyDriverArgs(listing: string, options: {
+  required?: boolean; forwardUser?: boolean; included?: readonly ConfigEntry[]; lfsconfig?: readonly ConfigEntry[];
+} = {}): string[] {
   const userValues = new Map<string, Set<string>>();
   const effective = new Map<string, { scope: string; value: string | undefined }>();
   const protocols = new Set<string>();
@@ -340,6 +393,69 @@ export function repositoryOnlyDriverArgs(listing: string,
     if (key.includes("=")) throw refuse();
     args.push("-c", `${key}=never`);
   }
+  if (options.forwardUser === true) {
+    const repository = parseDriverListing(listing).filter(({ scope }) => !USER_SCOPES.has(scope));
+    args.push(...repositoryProgramArgs([...repository, ...(options.included ?? [])], options.lfsconfig ?? []));
+  }
+  return args;
+}
+
+/**
+ * The keys git-lfs reads from one entry: it lists the configuration with `git config -l` (no `-z`), splits the output at line
+ * breaks and each line at its first `=`. A key holding `=`, or a value holding a line break, so yields keys git never set.
+ */
+function derivedKeys(key: string, value: string | undefined): string[] {
+  const keys: string[] = [];
+  for (const line of (value === undefined ? key : `${key}=${value}`).split("\n")) {
+    const equals = line.indexOf("=");
+    if (equals !== -1) keys.push(line.slice(0, equals));
+  }
+  return keys;
+}
+
+/**
+ * A key as a case-insensitive reader may fold it: Go's `strings.ToLower` (simple case mapping: U+0130 to `i`, U+212A to `k`,
+ * as JavaScript per code point otherwise) and, as a superset, JavaScript's `toLowerCase`. git-lfs 3.7.0 takes keys as git
+ * prints them; an older or later one that lowercases them is covered too.
+ */
+function foldings(key: string): string[] {
+  return [Array.from(key, letter => (letter === "\u0130" ? "i" : letter.toLowerCase())).join(""), key.toLowerCase()];
+}
+
+/**
+ * The #184 part of {@link repositoryOnlyDriverArgs} (`forwardUser`). A forwarded filter or merge program (git-lfs) runs in the
+ * call's environment and reads the repository's configuration and its `.lfsconfig` itself, line by line (see
+ * {@link derivedKeys}). For every key so derived from a `repository` or `lfsconfig` entry that matches
+ * {@link LFS_PROGRAM_SETTING} once folded (from `lfsconfig`, not {@link LFS_EXTENSION_COMMAND}): `-c <key>=`, spelled as
+ * derived (git-lfs takes a key's last value, git-lfs reads git's configuration after its
+ * `.lfsconfig`, and the command line comes last, so the blank wins). A credential helper ({@link CREDENTIAL_HELPER_SETTING}, as
+ * git or git-lfs reads it) gets one `-c credential.helper=`, which resets git's helper list. Nothing is kept for being also
+ * the user's: the executor's git hides the user's values, so git-lfs could only see the repository's copy. Throws (fail closed)
+ * for a key `-c` cannot name ({@link PASSABLE_KEY}: a CR, U+FFFD for a byte that is not UTF-8, a malformed section or name,
+ * a section or variable that is not lowercase).
+ */
+function repositoryProgramArgs(repository: readonly ConfigEntry[], lfsconfig: readonly ConfigEntry[]): string[] {
+  const blank = new Set<string>();
+  let helpers = false;
+  const matches = (pattern: RegExp, key: string) => foldings(key).some(folded => pattern.test(folded));
+  for (const [entries, fromLfsconfig] of [[repository, false], [lfsconfig, true]] as const) {
+    for (const { key, value } of entries) {
+      if (matches(CREDENTIAL_HELPER_SETTING, key)) helpers = true;
+      for (const derived of derivedKeys(key, value)) {
+        if (matches(CREDENTIAL_HELPER_SETTING, derived)) helpers = true;
+        else if (fromLfsconfig && matches(LFS_EXTENSION_COMMAND, derived)) continue;
+        else if (matches(LFS_PROGRAM_SETTING, derived)) blank.add(derived);
+      }
+    }
+  }
+  const args: string[] = [];
+  for (const key of blank) {
+    if (UNFORWARDABLE.test(key) || !PASSABLE_KEY.test(key)) {
+      throw new Error("Refusing repository: a key git-lfs would read as an lfs, core.sshCommand or core.askPass setting cannot be passed with -c to neutralize it");
+    }
+    args.push("-c", `${key}=`);
+  }
+  if (helpers) args.push("-c", "credential.helper=");
   return args;
 }
 
@@ -385,8 +501,12 @@ function forwardedUserDrivers(effective: ReadonlyMap<string, { scope: string; va
   return { args, refused };
 }
 
-/** One `git config` query, run where and as the protected command runs: its exit code and stdout. */
-export type DriverQuery = (args: readonly string[]) => Promise<{ readonly code: number | null; readonly stdout: string }>;
+/**
+ * One `git config` (or `rev-parse`) query, run where and as the protected command runs: its exit code and stdout. An exit
+ * other than 0 or 1 throws, unless `anyExit` (a probe whose failure is an answer, such as a missing `.lfsconfig` blob).
+ */
+export type DriverQuery = (args: readonly string[], options?: { anyExit?: boolean }) =>
+  Promise<{ readonly code: number | null; readonly stdout: string }>;
 
 /** The file an include directive names (git's rules: `~/`, absolute, else relative to the including file); undefined: none. */
 function includeTarget(value: string | undefined, base: string | undefined): string | undefined {
@@ -407,21 +527,41 @@ function includeTarget(value: string | undefined, base: string | undefined): str
  * POSIX git does; Git for Windows may fail on one instead); an unreadable, network or device target (on win32 also a
  * reserved device name such as `NUL` or `com1.cfg`), or more than {@link MAX_INCLUDE_TARGETS} targets or
  * {@link MAX_INCLUDE_DEPTH} levels, throws (fail closed). `deadline` (a `performance.now()` value, the queries' own) also
- * bounds the existence check of every target: one still pending then throws. `forwardUser`: the listing also reads
- * `filter.<name>.required`, see {@link repositoryOnlyDriverArgs}.
+ * bounds the existence check of every target: one still pending then throws. `forwardUser`: the listing and every include read
+ * list every setting ({@link FORWARD_SCOPE_ARGS}), and when a filter or merge program is configured (git-lfs runs as one,
+ * and only then reads `.lfsconfig`) the `.lfsconfig` git-lfs would read is read too ({@link lfsconfigEntries}, #184); see
+ * {@link repositoryOnlyDriverArgs}. Also with `forwardUser`, an include target (any include directive, any condition, existing
+ * or missing) inside a work tree of the repository throws: git-lfs reads the configuration, includes followed, when it
+ * starts, which may be after the call's own checkout, cherry-pick or rebase wrote a tracked target there. In both modes a
+ * config-based hook setting (`hook.<name>.command|event`) of the repository's configuration or of an include target throws
+ * ({@link refuseRepositoryHooks}): without forwarding, through one more listing ({@link HOOK_SCOPE_ARGS}) and the include reads.
  */
 export async function collectRepositoryDriverArgs(query: DriverQuery, cwd: string,
   options: { required?: boolean; forwardUser?: boolean; deadline?: number } = {}): Promise<string[]> {
-  const listed = await query(options.forwardUser === true ? FORWARD_SCOPE_ARGS : DRIVER_SCOPE_ARGS);
+  const forward = options.forwardUser === true;
+  const includeKey = (key: string) => (forward ? ANY_INCLUDE_KEY : INCLUDE_KEY).test(key);
+  const listed = await query(forward ? FORWARD_SCOPE_ARGS : DRIVER_SCOPE_ARGS);
+  if (listed.code !== 0 && listed.code !== 1) throw new Error(`Cannot read the repository's driver configuration (exit ${listed.code})`);
+  const refusal = forward ? EXECUTOR_HOOK_REFUSAL : VERIFICATION_HOOK_REFUSAL;
+  if (!forward) {
+    // The verification snapshot and reference fire hook events too (the reference's worktree add: post-checkout; an index
+    // write: post-index-change): one pre-check listing, their own listing unchanged.
+    const hooks = await query(HOOK_SCOPE_ARGS);
+    if (hooks.code !== 0 && hooks.code !== 1) throw new Error(`Cannot read the repository's hook configuration (exit ${hooks.code})`);
+    if (hooks.code === 0) refuseRepositoryHooks(parseDriverListing(hooks.stdout).filter(({ scope }) => !USER_SCOPES.has(scope)), false, refusal);
+  }
   if (listed.code === 1) return []; // nothing set anywhere
-  if (listed.code !== 0) throw new Error(`Cannot read the repository's driver configuration (exit ${listed.code})`);
+  const entries = parseDriverListing(listed.stdout);
+  if (forward) refuseRepositoryHooks(entries.filter(({ scope }) => !USER_SCOPES.has(scope)), true, refusal);
   const pending: { path: string; depth: number }[] = [];
-  for (const { scope, origin, key, value } of parseDriverListing(listed.stdout)) {
-    if (USER_SCOPES.has(scope) || !INCLUDE_KEY.test(key)) continue;
+  for (const { scope, origin, key, value } of entries) {
+    if (USER_SCOPES.has(scope) || !includeKey(key)) continue;
     const base = origin.startsWith("file:") ? dirname(resolve(cwd, origin.slice("file:".length))) : undefined;
     const path = includeTarget(value, base);
     if (path !== undefined) pending.push({ path, depth: 1 });
   }
+  // Listed once, only for a repository with an include directive.
+  const worktrees = forward && pending.length > 0 ? await worktreeRoots(query) : [];
   const included: { key: string; value: string | undefined }[] = [];
   const seen = new Set<string>();
   for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
@@ -437,16 +577,20 @@ export async function collectRepositoryDriverArgs(query: DriverQuery, cwd: strin
     if (process.platform === "win32" && WINDOWS_DEVICE.test(win32.basename(path).split(/[.:]/)[0]!.trimEnd())) {
       throw new Error(`Refusing repository: the config include ${path} names a reserved Windows device`);
     }
+    const tree = enclosingWorktree(worktrees, path);
+    if (tree !== undefined) {
+      throw new Error(`Refusing to run git: the config include ${path} is inside the work tree ${tree}, where git itself may write it during the call`);
+    }
     // Links are followed: a dangling link is skipped like a missing include, on every platform. POSIX git skips it too (its
     // access() follows the link); Git for Windows' access() may not, so it may fail on the link instead (not tested).
     if (!(await includeTargetExists(path, options.deadline))) continue;
-    const read = await query(["config", "--file", path, "-z", "--get-regexp", REPOSITORY_DRIVER_QUERY]);
+    const read = await query(["config", "--file", path, "-z", ...(forward ? ["--list"] : ["--get-regexp", INCLUDE_READ_QUERY])]);
     if (read.code === 1) continue;
     if (read.code !== 0) throw new Error(`Cannot read the config include ${path} (exit ${read.code})`);
     for (const field of read.stdout.split("\0")) {
       if (field === "") continue;
       const entry = splitConfigEntry(field);
-      if (!INCLUDE_KEY.test(entry.key)) {
+      if (!includeKey(entry.key)) {
         included.push(entry);
         continue;
       }
@@ -454,7 +598,109 @@ export async function collectRepositoryDriverArgs(query: DriverQuery, cwd: strin
       if (target !== undefined) pending.push({ path: target, depth: depth + 1 });
     }
   }
-  return repositoryOnlyDriverArgs(listed.stdout, { required: options.required === true, forwardUser: options.forwardUser === true, included });
+  refuseRepositoryHooks(included, forward, refusal); // an include target's hooks, whatever its condition
+  // git-lfs reads .lfsconfig only while it runs as a filter or merge program: with none configured (most repositories) the
+  // call starts no further process.
+  const programs = [...entries, ...included].some(({ key }) => PROGRAM_KEY.test(key));
+  const lfsconfig = forward && programs ? await lfsconfigEntries(query, options.deadline) : [];
+  return repositoryOnlyDriverArgs(listed.stdout, { required: options.required === true, forwardUser: forward, included, lfsconfig });
+}
+
+const EXECUTOR_HOOK_REFUSAL =
+  "Refusing to run git: repository config defines git hooks (hook.<name>.*); the plan executor does not run repository hooks";
+const VERIFICATION_HOOK_REFUSAL =
+  "Refusing to run git: repository config defines git hooks (hook.<name>.*); verification does not run repository hooks";
+
+/**
+ * #184: throws `refusal` when an entry of the repository's configuration (its own scopes or an include target) is a
+ * config-based hook setting ({@link HOOK_SETTING}, folded), or, with `derived` (forwarding), a key git-lfs would derive from it.
+ * The executor's empty `core.hooksPath` disables only classic hooks, and no `-c` setting is verified to disable these.
+ */
+function refuseRepositoryHooks(entries: readonly ConfigEntry[], derived: boolean, refusal: string): void {
+  const hook = (key: string) => foldings(key).some(folded => HOOK_SETTING.test(folded));
+  for (const { key, value } of entries) {
+    if (hook(key) || (derived && derivedKeys(key, value).some(hook))) throw new Error(refusal);
+  }
+}
+
+/** The entries of a `git config -z --list` (or `--get-regexp`) listing without scopes. */
+function configEntries(listing: string): ConfigEntry[] {
+  return listing.split("\0").filter(field => field !== "").map(splitConfigEntry);
+}
+
+/** `path` with its nearest existing ancestor resolved to its real path (links and junctions followed), the rest appended. */
+function canonicalPath(path: string): string {
+  let existing = resolve(path);
+  const rest: string[] = [];
+  while (!existsSync(existing) && dirname(existing) !== existing) {
+    rest.unshift(basename(existing));
+    existing = dirname(existing);
+  }
+  try { return join(realpath(existing), ...rest); } catch { return resolve(path); }
+}
+
+/**
+ * #184: the work trees of the repository, as real paths: `git worktree list --porcelain -z` (git >= 2.36), else its line
+ * format. A bare repository's entry is no work tree.
+ */
+async function worktreeRoots(query: DriverQuery): Promise<string[]> {
+  const listed = await query(["worktree", "list", "--porcelain", "-z"], { anyExit: true });
+  const fields = listed.code === 0 ? listed.stdout.split("\0") : (await query(["worktree", "list", "--porcelain"])).stdout.split("\n");
+  const roots: string[] = [];
+  let current: string | undefined;
+  for (const field of [...fields, "worktree "]) {
+    if (field.startsWith("worktree ")) {
+      if (current !== undefined && current !== "") roots.push(canonicalPath(current));
+      current = field.slice("worktree ".length);
+    } else if (field === "bare") {
+      current = undefined;
+    }
+  }
+  return roots;
+}
+
+/**
+ * The work tree of `roots` that holds `path` (both canonical), if any; the `.git` directory of a main work tree is no part of
+ * it (git writes no work tree file there).
+ */
+function enclosingWorktree(roots: readonly string[], path: string): string | undefined {
+  if (roots.length === 0) return undefined; // forwarding off, or no include: no file system call
+  const target = canonicalPath(path);
+  return roots.find(root => inside(root, target) && foldCase(relative(root, target).split(/[\\/]/)[0] ?? "") !== ".git");
+}
+
+/**
+ * #184: the `.lfsconfig` entries git-lfs would read where the protected command runs, picked as git-lfs picks the file: the
+ * work tree's `.lfsconfig` when it exists, else the index's (`:.lfsconfig`), else `HEAD:.lfsconfig` (a bare repository, or a
+ * call outside a work tree, starts at the index). The work tree's file must be a regular file git reads with exit 0 (else
+ * this fails closed); a blob git cannot read is skipped, as git-lfs skips it, keeping whatever git printed before it failed.
+ * Throws for a work-tree `.lfsconfig` that is a link, and for an include directive in the file read: git-lfs has git read `.lfsconfig` with
+ * `--includes`, so git would open the included file (on Windows a network path there sends the user's credentials).
+ * `deadline` bounds the work tree's lstat as it bounds the include checks.
+ */
+async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined): Promise<ConfigEntry[]> {
+  const top = await query(["rev-parse", "--show-toplevel"], { anyExit: true });
+  const worktree = top.code === 0 ? top.stdout.replace(/\r?\n$/, "") : "";
+  const file = worktree === "" ? undefined : join(worktree, ".lfsconfig");
+  const stats = file === undefined ? undefined : await statWithin(file, deadline, false);
+  if (stats?.isSymbolicLink() === true) throw new Error("Refusing to run git: the work tree's .lfsconfig is a link");
+  if (stats !== undefined && !stats.isFile()) throw new Error("Refusing to run git: the work tree's .lfsconfig is not a regular file");
+  const entries: ConfigEntry[] = [];
+  if (file !== undefined && stats !== undefined) {
+    const read = await query(["config", "--file", file, "-z", "--list"]);
+    if (read.code !== 0) throw new Error(`Cannot read the work tree's .lfsconfig (exit ${read.code})`);
+    entries.push(...configEntries(read.stdout));
+  } else {
+    for (const blob of [":.lfsconfig", "HEAD:.lfsconfig"]) {
+      const read = await query(["config", "--blob", blob, "-z", "--list"], { anyExit: true });
+      entries.push(...configEntries(read.stdout));
+      if (read.code === 0) break;
+    }
+  }
+  if (entries.some(({ key }) => ANY_INCLUDE_KEY.test(key))) {
+    throw new Error("Refusing to run git: the repository's .lfsconfig includes another file, which git-lfs would have git read");
+  }
+  return entries;
 }
 
 /** The user's own configuration locations, which plain git honours (git-tools strips every other GIT_* variable). */
@@ -496,13 +742,16 @@ export async function repositoryDriverArgs(root: string, options: {
   const executable = options.executable ?? gitExecutable(workRootGuards(root));
   const env = driverListingEnvironment(options.env);
   const deadline = performance.now() + (options.timeoutMs ?? DEADLINE_MS);
-  const query: DriverQuery = async (args) => {
+  const query: DriverQuery = async (args, queryOptions) => {
     const remaining = deadline - performance.now();
     if (remaining <= 0) throw new Error(DRIVER_QUERY_TIMEOUT);
+    // The forwarding listing holds every setting (thousands of branch.* or submodule.* entries in a large repository).
     const result = await spawnBounded(executable, [...hardeningArgs(), ...(options.location ?? []), ...args], root,
-      { env, signal: options.signal, timeoutMs: remaining, maxBytes: 1024 * 1024 });
+      { env, signal: options.signal, timeoutMs: remaining, maxBytes: (options.forwardUser === true ? 8 : 1) * 1024 * 1024 });
     if (result.truncated) throw new Error("Git driver configuration exceeds its size bound");
-    if (result.code !== 0 && result.code !== 1) throw queryFailure("Cannot read the repository's driver configuration", result);
+    if (result.code !== 0 && result.code !== 1 && queryOptions?.anyExit !== true) {
+      throw queryFailure("Cannot read the repository's driver configuration", result);
+    }
     return { code: result.code, stdout: result.output.toString("utf8") };
   };
   return collectRepositoryDriverArgs(query, root, { required: options.required === true, forwardUser: options.forwardUser === true, deadline });

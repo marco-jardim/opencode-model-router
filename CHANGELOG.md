@@ -83,8 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   programs plain git runs, and a global Git LFS works without `git lfs install --local`. Those programs still run
   without the rest of the user's system and global configuration (`credential.helper`, `lfs.*`, a custom
   `core.attributesFile`, the system gitattributes), so a checkout whose LFS objects are not local and need
-  authentication fails with `E_GIT` instead of writing pointer files. A forwarded filter program (git-lfs) still reads
-  some repository configuration of its own (`lfs.extension.*`, `lfs.customtransfer.*`), tracked in #184.
+  authentication fails with `E_GIT` instead of writing pointer files. A forwarded filter program (git-lfs) also reads
+  the repository's configuration and `.lfsconfig` itself: see #184 under Security.
   A driver only the repository's own configuration sets (or sets differently) is still blanked, and nothing is taken
   from it. A user value `-c` cannot carry as git reads it (a line break, or a byte that is not UTF-8) is not passed
   on: that filter is blanked and marked required, so git refuses only where it is used. The verification snapshot and
@@ -176,6 +176,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **OpenCode v2: the plan executor's git-lfs no longer runs programs the repository or its `.lfsconfig` names (#184).**
+  A filter program the executor's git runs (git-lfs, forwarded since #162 or kept as a `git lfs install --local` copy)
+  reads the repository's configuration and `.lfsconfig` itself. An agent in a slot could
+  `git config lfs.extension.x.clean evil` and have the executor's next `add` run `evil`, and a committed `.lfsconfig`
+  could register a custom transfer agent that the LFS server it names then selects for a download. Before every
+  executor git call the executor now derives what git-lfs would read: every repository entry (local, worktree, include
+  targets of any condition) and the `.lfsconfig` present when the call starts (the work tree's, else the index's, else
+  `HEAD`'s, as git-lfs picks it; read only when a filter or merge program is configured) is rebuilt as the `key=value`
+  lines of `git config -l`, split at line breaks and each line at its first `=`, as git-lfs splits them. So a key
+  holding `=` or a value holding a line break cannot forge a setting. Every derived key that is an extension
+  `clean`/`smudge`, holds a custom transfer agent's path or args, names a standalone transfer agent, or is
+  `core.sshCommand`, `core.askPass` or `lfs.storage` is blanked with `-c`, matched after case folding as Go's
+  `strings.ToLower` or JavaScript would fold it; from `.lfsconfig`, an extension's `clean`/`smudge` is left alone, as
+  git-lfs ignores it there. A credential helper resets the helper list with `-c credential.helper=`. Nothing is kept
+  for also being in the user's configuration. A blanked extension makes git-lfs fail, so with `filter.lfs.required`
+  git refuses the write. An LFS download that needs a repository-configured credential helper now fails with `E_GIT`.
+  The call is refused (`E_GIT`) when a derived key cannot be passed with `-c` exactly (a CR, a byte that is not UTF-8,
+  a malformed name, a section or variable that is not lowercase); when the `.lfsconfig` is a link, is not a regular
+  file or includes another file (git would read the included file, perhaps from a network share); and when a
+  repository include target (any condition, existing or not) is inside a work tree of the repository, since the
+  call's own checkout may write it before git-lfs reads it: a tracked config included with
+  `include.path=../.gitconfig` (or similar) refuses every executor call. Not covered yet: a `.lfsconfig` the call's
+  own checkout, cherry-pick or rebase writes before git-lfs starts (a server it names could still select a custom
+  transfer agent). Config-based hooks (`hook.<name>.command` with `hook.<name>.event`, which git 2.56 runs whatever
+  `core.hooksPath` says) are refused too, whatever the git version and with or without forwarding: when the
+  repository's configuration (local, worktree, an include target of any condition) sets any `hook.<name>.command` or
+  `hook.<name>.event`, every executor git call fails with `E_GIT` ("repository config defines git hooks"). The
+  verification snapshot and reference (OpenCode v1 and v2), whose `worktree add` and index writes fire hook events
+  too, refuse the same way through one more `git config` pre-check listing; their own git commands are unchanged.
 - **Development dependencies: patched `toml`, `zod`, `effect` and `minimatch`.** The lockfile resolved vulnerable
   versions through the `@opencode-ai/plugin` peer (`effect` 4.0.0-beta.83 with `toml` 4.3.0, `zod` 4.1.8) and the
   `@opencode/plugin` dev dependency (`minimatch` 9 and 10). `package.json` now overrides them to `effect` ^4.1.0 (which
