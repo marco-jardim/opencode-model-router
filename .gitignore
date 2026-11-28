@@ -9,3 +9,6 @@ coverage/
 .env
 # QA-G-9 safety: Windows PowerShell's module analysis cache, written relative to its cwd without LocalAppData
 /Microsoft/
+
+# Local real-host probe artifacts (OpenCode smoke runs); never commit
+/.probe-*/
