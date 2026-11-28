@@ -410,15 +410,63 @@ describe("createExecutor assembly seams", () => {
     await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
     await h.compiler.git.run(["status"], prepared.toplevel);
     expect(run).toHaveBeenNthCalledWith(1, [...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
-      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000 });
+      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } });
     expect(listing).toHaveBeenCalledTimes(2); // read again for every call
     expect(listing.mock.calls[0]?.[0]).toBe(prepared.toplevel);
-    expect(listing.mock.calls[0]?.[1]).toMatchObject({ required: true, location: [], env: gitModule.hardenedEnvironment(undefined) });
+    expect(listing.mock.calls[0]?.[1]).toMatchObject({ required: true, location: [], env: gitModule.hardenedEnvironment({ GIT_LFS_SKIP_SMUDGE: "1" }) });
     // A listing that fails: E_GIT, and the call does not run.
     listing.mockRejectedValueOnce(new Error("Cannot read the repository's driver configuration (128): fatal"));
     run.mockClear();
     await expect(h.compiler.git.run(["status"], prepared.toplevel)).rejects.toMatchObject({ code: "E_GIT" });
     expect(run).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it("#208: every executor git call and its driver listing carry GIT_LFS_SKIP_SMUDGE=1, over a caller's own value and the inherited one", async () => {
+    const listing = vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue([]);
+    const inner = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "", stderr: "", truncated: false, durationMs: 0 }));
+    const runner = gitModule.withRepositoryDrivers({ run: inner }, prepared.toplevel);
+    const inherited = process.env.GIT_LFS_SKIP_SMUDGE;
+    process.env.GIT_LFS_SKIP_SMUDGE = "0";
+    try {
+      await runner.run(["checkout", "--detach", "--force", "c".repeat(40), "--"], { cwd: prepared.toplevel, timeoutMs: 1_000 });
+      await runner.run(["merge", "--ff-only", "c".repeat(40)], { cwd: prepared.toplevel, timeoutMs: 1_000, env: { KEEP: "yes", GIT_LFS_SKIP_SMUDGE: "0" } });
+      await runner.run(["rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 1_000 });
+      // Each work-tree call is followed by the local LFS restore's configuration read (here no Git LFS filter: nothing more,
+      // not even the listing); rev-parse is not. Every `lfs.*` key is read: extension keys are picked out after case folding (L1).
+      const lfsConfigRead = ["config", "-z", "--get-regexp", "^(filter\\.lfs\\.(process|clean|smudge)|lfs\\..+)$"];
+      expect(inner.mock.calls.map(call => [call[0][0], call[1].env])).toEqual([
+        ["checkout", { GIT_LFS_SKIP_SMUDGE: "1" }], ["config", { GIT_LFS_SKIP_SMUDGE: "1" }],
+        ["merge", { KEEP: "yes", GIT_LFS_SKIP_SMUDGE: "1" }], ["config", { KEEP: "yes", GIT_LFS_SKIP_SMUDGE: "1" }],
+        ["rev-parse", { GIT_LFS_SKIP_SMUDGE: "1" }],
+      ]);
+      expect(inner.mock.calls[1]?.[0]).toEqual(lfsConfigRead);
+      expect(listing.mock.calls.map(call => call[1]?.env?.GIT_LFS_SKIP_SMUDGE)).toEqual(["1", "1", "1", "1", "1"]);
+      // The hardened environment of the production runner keeps it: gitEnvironment strips only the inherited GIT_* variables.
+      expect(gitModule.hardenedEnvironment(gitModule.EXECUTOR_GIT_ENV).GIT_LFS_SKIP_SMUDGE).toBe("1");
+      expect(gitModule.hardenedEnvironment(undefined).GIT_LFS_SKIP_SMUDGE).toBeUndefined();
+    } finally {
+      if (inherited === undefined) delete process.env.GIT_LFS_SKIP_SMUDGE; else process.env.GIT_LFS_SKIP_SMUDGE = inherited;
+    }
+  }, 15_000);
+
+  it("#208 M3: a local LFS restore that fails never fails the call (a landed fast-forward stays landed); each warning once", async () => {
+    vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue([]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const answer = (stdout: string, code = 0) => ({ code, signal: null, stdout, stderr: code === 0 ? "" : "fatal: scripted", truncated: false, durationMs: 0 });
+    const inner = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async (args) => {
+      if (args[0] === "config") return answer("filter.lfs.process\ngit-lfs filter-process\0");
+      if (args[0] === "ls-files") return answer(`100644 ${"a".repeat(40)} 0\tdata.bin\0`);
+      if (args[0] === "rev-parse") return answer("", 128); // the restore cannot locate the work tree
+      return answer("merged\n");
+    });
+    const runner = gitModule.withRepositoryDrivers({ run: inner }, prepared.toplevel);
+    const owner = "D:\\git\\repo-m3-owner";
+    for (let n = 0; n < 2; n++) {
+      await expect(runner.run(["merge", "--ff-only", "--no-edit", "c".repeat(40)], { cwd: owner, timeoutMs: 1_000 }))
+        .resolves.toMatchObject({ code: 0, stdout: "merged\n" });
+    }
+    const messages = warn.mock.calls.map(call => String(call[0])).filter(m => m.includes("local LFS restore"));
+    expect(messages).toEqual([expect.stringMatching(new RegExp(`^\\[model-router\\] executor: local LFS restore in ${owner.replace(/\\/g, "\\\\")}: git rev-parse failed \\(exit 128\\).*\`git lfs checkout\` there restores them`))]);
   }, 15_000);
 
   // QA-5.1-20: copies refused by claims wait on process-wide sets per home. Registered after this describe's other hooks, so it
@@ -639,7 +687,7 @@ describe("createExecutor assembly seams", () => {
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
     expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output" });
-    expect(run).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000 });
+    expect(run).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     run.mockResolvedValue({ code: null, signal: "SIGTERM", stdout: "", stderr: "", truncated: false, durationMs: 0 });
     expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: -1, stdout: "" });
   }, 15_000);
@@ -654,7 +702,7 @@ describe("createExecutor assembly seams", () => {
       message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; recompile`,
     });
     expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "--verify", `refs/heads/${h.value.repo.baseBranch}^{commit}`],
-      { cwd: prepared.toplevel, timeoutMs: 5_000 });
+      { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     expect(h.raw.mock.calls.some(([args]) => args.includes("update-ref"))).toBe(false);
     expect(h.poolFactory).not.toHaveBeenCalled();
     expect(h.pool.acquireSpecial).not.toHaveBeenCalled();
@@ -968,7 +1016,7 @@ describe("createExecutor assembly seams", () => {
       stdout: "", stderr: "", truncated: false, durationMs: 0 }));
     await h.collab.queue.resume();
     expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "update-ref", `refs/heads/${h.value.integration.branch}`,
-      h.value.integration.head, "0".repeat(40)], { cwd: prepared.toplevel, timeoutMs: 5_000 });
+      h.value.integration.head, "0".repeat(40)], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     expect(await h.poolFactory.mock.calls[0]?.[0].integrationHead?.()).toBe(h.value.integration.head);
   }, 15_000);
 

@@ -84,6 +84,24 @@ const call = (env?: Record<string, string>) => ({ cwd: root, timeoutMs: 60_000, 
 const FORWARDED = ["-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"];
 const control = () => createGitRunner({ mode: "hardened", toplevel: root });
 const executor = () => withRepositoryDrivers(createGitRunner({ mode: "hardened", toplevel: root }), root);
+/** {@link executor}, recording in `seen` every argv its inner runner receives (the driver `-c` pairs, then the call's own). */
+function recordingExecutor(seen: string[][]) {
+  const inner = createGitRunner({ mode: "hardened", toplevel: root });
+  return withRepositoryDrivers({ run: (args, p) => { seen.push([...args]); return inner.run(args, p); } }, root);
+}
+/** The keys the executor blanked (`-c <key>=`) in front of the recorded call whose own arguments are `callArgs`, or undefined. */
+function blankedBy(seen: readonly string[][], callArgs: readonly string[]): string[] | undefined {
+  const argv = seen.find(a => a.length >= callArgs.length && a.slice(a.length - callArgs.length).every((arg, n) => arg === callArgs[n]));
+  if (argv === undefined) return undefined;
+  const drivers = argv.slice(0, argv.length - callArgs.length);
+  const keys: string[] = [];
+  for (let n = 0; n < drivers.length; n++) {
+    if (drivers[n] !== "-c") continue;
+    const setting = drivers[++n] ?? "";
+    if (setting.endsWith("=") && setting.indexOf("=") === setting.length - 1) keys.push(setting.slice(0, -1));
+  }
+  return keys;
+}
 /** An extension command; git-lfs splits it at spaces and runs it without a shell, so git itself writes the marker. */
 const writes = (marker: string) => `git config --file ${slash(marker)} omr.ran true`;
 const unstage = (name: string) => git("rm", "-q", "-f", "--cached", "--ignore-unmatch", name);
@@ -181,9 +199,10 @@ describe.skipIf(!HAS_GIT_LFS)("executor git-lfs neutralization (#184, real git-l
 
   it("finding 3: a .lfsconfig custom transfer agent (lfs.customtransfer.t.path.access) never runs", async () => {
     lfsRepository();
-    // A committed pointer whose object is not stored locally: the checkout's smudge downloads it.
+    // A committed pointer whose object is not stored locally: plain git's smudge downloads it.
     const content = "an object only the server has\n";
-    writeFileSync(join(root, "data.bin"), pointer(content));
+    const pointerText = pointer(content);
+    writeFileSync(join(root, "data.bin"), pointerText);
     git("add", "data.bin"); git("commit", "-qm", "pointer");
     const marker = join(outside, "AGENT_RAN");
     const agent = agentScript(marker);
@@ -193,19 +212,27 @@ describe.skipIf(!HAS_GIT_LFS)("executor git-lfs neutralization (#184, real git-l
       writeFileSync(join(root, ".lfsconfig"), `[lfs]\n\turl = ${server.url}\n[lfs "customtransfer.t.path"]\n\taccess = ${agent}\n`);
       // git-lfs 3.7.0 registers agent t from that key (its unanchored `lfs.customtransfer.([^.]+).path` match) and runs it.
       const env = await control().run([...hardeningArgs(), ...FORWARDED, "lfs", "env"], LOCAL());
-      if (controlled(/DownloadTransfers=[^\n]*\bt\b/.test(env.stdout), "git-lfs registers agent t from lfs.customtransfer.t.path.access")) {
-        rmSync(join(root, "data.bin"));
-        await control().run([...hardeningArgs(), ...FORWARDED, ...RETRIES, "checkout", "HEAD", "--", "data.bin"], LOCAL());
-        controlled(existsSync(marker) && server.offered.some(body => body.includes("\"t\"")), "git-lfs runs the .lfsconfig agent t");
-        rmSync(marker, { force: true });
-        git("checkout", "-q", "-f", "HEAD", "--", "data.bin"); // the pointer again (fixture git, no filter)
-      }
+      const registered = controlled(/DownloadTransfers=[^\n]*\bt\b/.test(env.stdout), "git-lfs registers agent t from lfs.customtransfer.t.path.access");
+      // Control, always run and never only recorded: plain git with the forwarded filter asks the trap server, whose answer
+      // selects agent t. A trap no request reaches would make the executor's assertions below vacuous, so this one fails.
       rmSync(join(root, "data.bin"));
+      await control().run([...hardeningArgs(), ...FORWARDED, ...RETRIES, "checkout", "HEAD", "--", "data.bin"], LOCAL());
+      expect(server.offered.length, "control: plain git asks the trap server").toBeGreaterThan(0);
+      if (registered) controlled(existsSync(marker) && server.offered.some(body => body.includes("\"t\"")), "git-lfs runs the .lfsconfig agent t");
+      rmSync(marker, { force: true });
+      rmSync(join(root, ".git", "lfs", "objects"), { recursive: true, force: true }); // nothing the control fetched is local
+      rmSync(join(root, "data.bin"), { force: true });
       server.offered.length = 0;
-      await executor().run([...hardeningArgs(), ...RETRIES, "checkout", "HEAD", "--", "data.bin"], LOCAL());
+      const seen: string[][] = [];
+      const checkoutArgs = [...hardeningArgs(), ...RETRIES, "checkout", "HEAD", "--", "data.bin"];
+      const checkout = await recordingExecutor(seen).run(checkoutArgs, LOCAL());
+      expect(checkout.code, checkout.stderr).toBe(0);
       expect(existsSync(marker), "executor: the agent never runs").toBe(false);
-      // Not vacuous: the executor's checkout did ask the server for the object.
-      expect(server.offered.length, "executor: the download reached the server").toBeGreaterThan(0);
+      // #208: the executor's git never downloads: no request reaches the server, and the file is the pointer, byte for byte.
+      expect(server.offered, "executor: no request reaches the server").toEqual([]);
+      expect(readFileSync(join(root, "data.bin"))).toEqual(Buffer.from(pointerText, "utf8"));
+      // #184 holds on that very call too: its argv blanks the agent key the .lfsconfig sets.
+      expect(blankedBy(seen, checkoutArgs)).toContain("lfs.customtransfer.t.path.access");
     } finally {
       await server.close();
     }
@@ -237,8 +264,11 @@ describe.skipIf(!HAS_GIT_LFS)("executor git-lfs neutralization (#184, real git-l
   }, 180_000);
 
   // OPEN (follow-up issue): the executor neutralizes the .lfsconfig present when the call starts, not one its own checkout,
-  // cherry-pick or rebase writes before the first smudge. This reproduction fails today (the agent runs); kept skipped for the
-  // follow-up. `-c lfs.basictransfersonly=true` was tried and does not help: git-lfs 3.7.0 still honours the server's `t`.
+  // cherry-pick or rebase writes before the first smudge. This reproduction failed before #208 (the agent ran); kept skipped for
+  // the follow-up. `-c lfs.basictransfersonly=true` was tried and does not help: git-lfs 3.7.0 still honours the server's `t`.
+  // Since #208 the executor's git asks no server at all (GIT_LFS_SKIP_SMUDGE=1), so the server cannot select `t`; this body
+  // still expects the executor's download to reach the server, which #208 removed, so it stays skipped until rewritten as
+  // finding 3 was (#208's integration test covers a .lfsconfig the same checkout writes).
   it.skip("re-review 2 (open): a .lfsconfig the call's own checkout writes before the smudge cannot select an agent", async () => {
     lfsRepository();
     const content = "an object only the server has\n";
@@ -265,23 +295,65 @@ describe.skipIf(!HAS_GIT_LFS)("executor git-lfs neutralization (#184, real git-l
     }
   }, 180_000);
 
-  it("a basic LFS download (the object from the repository's server) works under the executor", async () => {
+  it("#208: the executor never downloads an LFS object, not even a basic download from the repository's own server; the file stays a pointer", async () => {
     lfsRepository();
     const content = "an object only the server has\n";
-    writeFileSync(join(root, "data.bin"), pointer(content));
+    const pointerText = pointer(content);
+    writeFileSync(join(root, "data.bin"), pointerText);
     git("add", "data.bin"); git("commit", "-qm", "pointer");
     const server = await lfsServer(content, "basic");
     try {
       writeFileSync(join(root, ".lfsconfig"), `[lfs]\n\turl = ${server.url}\n`);
+      // Control: plain git with the forwarded filter does download the object from that server, so the setup is not inert.
       rmSync(join(root, "data.bin"));
-      const restored = await executor().run([...hardeningArgs(), ...RETRIES, "checkout", "HEAD", "--", "data.bin"], LOCAL());
-      expect(restored.code, restored.stderr).toBe(0);
-      expect(readFileSync(join(root, "data.bin"), "utf8")).toBe(content);
-      expect(server.offered.length).toBeGreaterThan(0);
+      const downloaded = await control().run([...hardeningArgs(), ...FORWARDED, ...RETRIES, "checkout", "HEAD", "--", "data.bin"], LOCAL());
+      expect(downloaded.code, downloaded.stderr).toBe(0);
+      expect(readFileSync(join(root, "data.bin"), "utf8"), "control: plain git downloads it").toBe(content);
+      expect(server.offered.length, "control: plain git asks the server").toBeGreaterThan(0);
+      // The control stored the object locally; without it, the executor has nothing to restore offline. (Restoring an object
+      // already in the local store is covered in test/integration/executor-git-lfs.test.ts.)
+      rmSync(join(root, ".git", "lfs", "objects"), { recursive: true, force: true });
+      rmSync(join(root, "data.bin"));
+      server.offered.length = 0;
+      const checkout = await executor().run([...hardeningArgs(), ...RETRIES, "checkout", "HEAD", "--", "data.bin"], LOCAL());
+      expect(checkout.code, checkout.stderr).toBe(0);
+      expect(server.offered, "executor: no request reaches the server").toEqual([]);
+      expect(readFileSync(join(root, "data.bin"))).toEqual(Buffer.from(pointerText, "utf8"));
     } finally {
       await server.close();
     }
   }, 180_000);
+
+  it("#184: the program keys of a .lfsconfig are blanked with -c on the executor's git argv; lfs.url and its extension commands are not", async () => {
+    lfsRepository();
+    // Every key #184 blanks when git-lfs could read it from a .lfsconfig, beside two it leaves alone: lfs.url (no program) and an
+    // extension command (git-lfs never takes one from a .lfsconfig, and a blank there would register an empty extension).
+    writeFileSync(join(root, ".lfsconfig"), [
+      "[lfs]", "\turl = http://127.0.0.1:9/lfs", "\tstandalonetransferagent = t", "\tstorage = elsewhere",
+      "[lfs \"customtransfer.t\"]", "\tpath = evil", "\targs = evil",
+      "[lfs \"customtransfer.u.path\"]", "\taccess = evil",
+      "[lfs \"https://h/\"]", "\tstandalonetransferagent = t",
+      "[lfs \"extension.x\"]", "\tclean = evil", "\tpriority = 0",
+      "[core]", "\tsshCommand = evil", "\taskPass = evil",
+      "",
+    ].join("\n"));
+    const seen: string[][] = [];
+    const statusArgs = [...hardeningArgs(), "status", "--porcelain"];
+    const status = await recordingExecutor(seen).run(statusArgs, call());
+    expect(status.code, status.stderr).toBe(0);
+    const blanked = blankedBy(seen, statusArgs);
+    for (const key of ["lfs.customtransfer.t.path", "lfs.customtransfer.t.args", "lfs.customtransfer.u.path.access",
+      "lfs.standalonetransferagent", "lfs.https://h/.standalonetransferagent", "lfs.storage", "core.sshcommand", "core.askpass"]) {
+      expect(blanked, key).toContain(key);
+    }
+    expect(blanked).not.toContain("lfs.url");
+    expect(blanked).not.toContain("lfs.extension.x.clean");
+    // Not from elsewhere: the repository's own configuration (lfsRepository) sets none of these keys, so the .lfsconfig did.
+    rmSync(join(root, ".lfsconfig"));
+    seen.length = 0;
+    expect((await recordingExecutor(seen).run(statusArgs, call())).code).toBe(0);
+    expect(blankedBy(seen, statusArgs)).toEqual([]);
+  }, 120_000);
 
   it("re-review 3: a forged key -c would canonicalize (lfs.customtransfer.t.path.X) refuses the call", async () => {
     lfsRepository();

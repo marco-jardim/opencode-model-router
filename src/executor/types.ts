@@ -1990,6 +1990,11 @@ export interface ProcOpts {
 /** No shell; a non-zero exit is a result; throws only spawn/ETIMEDOUT/EOUTPUT. Preparation adapters preserve `service`. */
 export interface GitRunner {
   run(args: readonly string[], o: ProcOpts): Promise<ProcessResult>;
+  /**
+   * #208: restores, in the work tree the global options `prefix` name, the LFS files whose object is in the local LFS store
+   * (the production runner, executor/git.ts `withRepositoryDrivers`). Never throws; a problem is a warning. Absent: no restore.
+   */
+  restoreLocalLfs?(prefix: readonly string[], cwd: string, o: { timeoutMs: number; signal?: AbortSignal }): Promise<void>;
 }
 /** Never a shell. `pid`/`hostname`/`isAlive` serve lock staleness (2.2.2.e). */
 export interface Spawner {
