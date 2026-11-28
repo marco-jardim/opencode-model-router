@@ -45,6 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same turn (seen on OpenCode 2.4.2). A user text that starts with a child report or a router verdict is now skipped,
   as the `Instructions from:` attachments already were; the 2.0.x `<subagent …>` report of a background child is
   skipped too. Requests without such an entry pick the same text as before. OpenCode v1 is unchanged.
+- **OpenCode v2: off Windows the executor-home deny for role agents no longer fails open (#192, QA-62C-15).** Off
+  Windows the router finds `<git common dir>/omr-executor` on disk, without git, and denies it to role agents. A bare
+  repository, or under WSL a `.git` or `commondir` naming a Windows drive path (`gitdir: D:/…`, as Git for Windows
+  writes it), resolved no common directory, so the home was not denied and nothing was logged. The lookup now walks up
+  in git's order (`.git`, then a bare repository with a `HEAD` git accepts, then the parent directory), goes on past a
+  bare repository to the repository around it (a bare shape can be committed to a checkout) and denies every home it
+  finds, and under WSL reads a drive path at its automount path (`/mnt/d/…`, or below the `[automount] root` of
+  `/etc/wsl.conf`). On a Windows drive, where letter case does not matter, every `external_directory` rule that could
+  reach a home in another case is not granted (one warning). When a repository is found but its executor home cannot
+  be denied (a linked or unparsable `.git`, a pointer to a network or device path, a drive path outside WSL or missing
+  there, or a home with no canonical form: a `.git` pointer naming no git directory, or a home path with a glob
+  character or a `~N` segment), the router logs one warning and role agents get no `external_directory` rule at all
+  (fail closed). Windows is unchanged. See docs/ROLES.md.
 - **OpenCode v2: the plan executor applies filters set only in system or global configuration (#162).** Its hardened
   git reads no system or global configuration, so a filter (or merge driver) set only there, such as a globally
   installed Git LFS or git-crypt, was not applied: executor commits stored the raw content and checkouts wrote LFS

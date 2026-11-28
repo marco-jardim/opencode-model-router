@@ -211,9 +211,19 @@ parent's directory.
   The plan executor is Windows only in this release: on other platforms it is inert, so role agents get no
   slots-root allowance and no executor-home lookup runs. The executor home in the git common directory (a Windows host
   runs the executor on a repository shared with, for example, WSL) is still denied, whether or not it exists yet: starting
-  at the listed worktree, else the directory OpenCode was started in, the router walks up to the nearest repository and
-  reads its `.git` (and its `commondir`; each at most 4 KiB, regular files only, a linked `.git` refused) to find
-  `<git common dir>/omr-executor` on disk, without running git. When no repository is found, nothing is denied.
+  at the listed worktree, else the directory OpenCode was started in, the router walks up in git's order (at each level
+  a `.git`, then a bare repository, then the parent directory) and reads the `.git` it finds (and the `commondir`; each
+  at most 4 KiB, regular files only, a linked `.git` refused) to find `<git common dir>/omr-executor` on disk, without
+  running git. A bare repository does not end the walk (its shape can be committed to a checkout): the repository
+  around it is found too, and every home found is denied. Under WSL a `.git` or `commondir` that names a Windows drive
+  path (`gitdir: D:/…`, as Git for Windows writes it) is read at the drive's automount path (`/mnt/d/…`, or below the
+  `[automount] root` of `/etc/wsl.conf`). Letter case does not matter on a Windows drive, but the deny matches
+  case-sensitively: every `external_directory` rule that could reach a home there in another case is not granted
+  (one warning). When no repository is found, nothing is denied. When a repository is found but its executor home
+  cannot be denied (a linked or unparsable `.git`, a pointer to a network or device path, a drive path outside WSL or
+  missing below the automount root, or a home with no canonical form: a `.git` pointer naming no git directory, or a
+  home path with a glob character (`[]{}?*`) or a `~N` segment), the router logs one warning and role agents get no
+  `external_directory` rule at all (fail closed).
 - **Canonical long form.** Write `routing.workRoots` entries in their canonical long spelling: an 8.3 short segment
   (`PROGRA~1`) is refused, because the host compares spellings and a short name can alias another directory.
 - **Over-match.** `*` crosses separators: `D:/git/omr-rta-*` allows every directory starting with `omr-rta-`, nested
