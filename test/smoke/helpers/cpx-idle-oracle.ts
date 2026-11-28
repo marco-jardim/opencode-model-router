@@ -48,7 +48,7 @@ const RAW_ACTIONS = new Set(["capacity-init", "provider", "lease-acquire", "leas
 const RUNTIME_ACTIONS = new Set(["route", "route-unavailable", "capacity-free", "capacity-reserve", "capacity-release",
   "lease-eligibility", "launch-gate", "launch-prepare", "launch", "launch-step-end", "orchestrator", "runtime-attach",
   "activation", "activation-end", "promote", "schedule", "abort", "dispose", "detach", "lease-released-notification",
-  "slot-admission", "idle-close"]);
+  "slot-admission", "idle-close", "close-wait-slow"]);
 
 function requireFact(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(`G8 observations: ${message}`);

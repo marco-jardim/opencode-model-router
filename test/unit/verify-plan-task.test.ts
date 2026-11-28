@@ -21,7 +21,7 @@ import * as configModule from "../../src/router/config";
 import { leaseHolderID, type Attempt, type SlotLease, type TaskNode } from "../../src/executor/types";
 import type { PlanTaskContext, PlanTaskVerifier } from "../../src/executor/runtime";
 import {
-  PLAN_TASK_CHECKS_MIN_MS, PLAN_TASK_FINDINGS_MAX, PLAN_TASK_GRADER_SLACK_MS, PLAN_TASK_RERUN_BACKOFF_MS, PLAN_TASK_RETURN_TEXT_MAX,
+  PLAN_TASK_ABORT_MS, PLAN_TASK_CHECKS_MIN_MS, PLAN_TASK_FINDINGS_MAX, PLAN_TASK_GRADER_SLACK_MS, PLAN_TASK_RERUN_BACKOFF_MS, PLAN_TASK_RETURN_TEXT_MAX,
   PLAN_TASK_TRANSIENT_RERUNS, planTaskReturnText,
   combineMixedPasses, createLeaseSelfExemptions, createPlanTaskVerifier as createRawPlanTaskVerifier, graderTierFor, isPlanTaskVerificationID, isTransientPlanTaskResult,
   planTaskChecksBudgetMs, planTaskDoD, planTaskGit, planTaskGraderBudgetMs, planTaskProducerTier, planTaskVerificationID,
@@ -1094,7 +1094,12 @@ describe("verifier arms", () => {
     acceptMock.mockImplementationOnce(async () => {
       (h.gateDepsCalls[0]![1] as Set<string>).add("grader-old");
       started();
-      return new Promise<GateResult>(() => {});
+      // Recovery-R1-m2 (#190): the gate honours its cut (it settles once its deadline aborts), which the cut drains; a gate
+      // that ignores the abort is released after PLAN_TASK_ABORT_MS (its own test below).
+      const { signal } = h.gateDepsCalls[0]![3] as { signal: AbortSignal };
+      return new Promise<GateResult>((resolve) => {
+        signal.addEventListener("abort", () => resolve(unverifiable("grader aborted")), { once: true });
+      });
     }).mockImplementation(async () => pass("checker"));
     await v.begin?.(t, slot(), attempt(), before);
     h.git.head = CANDIDATE;
@@ -1176,6 +1181,251 @@ describe("verifier arms", () => {
     expect(h.gateDepsCalls.map((args) => args[0])).toEqual(["orch-new"]);
     expect(h.verdicts).toEqual(["pass"]);
     expect(v.disposing).toBe(false);
+  });
+
+  /** A criteria task's verify under `ctx`, its first gate settling only once its deadline aborts; resolves when the gate runs. */
+  async function verifyingUntilCut(h: Harness, v: PlanTaskVerifier, ctx: PlanTaskContext, settled: Promise<void> = Promise.resolve()) {
+    const t = task({ text: "x\n[acceptance]\ncriteria: works\n[/acceptance]" });
+    const events: string[] = [];
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    acceptMock.mockImplementationOnce(async () => {
+      const { signal } = h.gateDepsCalls[0]![3] as { signal: AbortSignal };
+      started();
+      await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+      events.push("deadline aborted");
+      await settled;
+      events.push("gate settled");
+      return unverifiable("grader aborted");
+    }).mockImplementation(async () => pass("checker"));
+    await v.begin?.(t, slot(), attempt(), ctx);
+    await v.observe?.(t, slot(), attempt(), "DONE: implemented", ctx);
+    h.git.head = CANDIDATE;
+    h.git.branch = t.branch ?? "";
+    const pending = v.verify(t, slot(), attempt(), ctx).then((result) => { events.push("verify resolved"); return result; });
+    await running;
+    return { t, events, pending };
+  }
+
+  it("Recovery-R1-m2 (#190): an attachment cut resolves only after its gate settled; the lease exemptions go after the drain", async () => {
+    const h = harness();
+    const v = createPlanTaskVerifier(h.deps);
+    const attachment = new AbortController();
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    const { events, pending } = await verifyingUntilCut(h, v, { orchestratorSessionID: "orch-old", signal: attachment.signal }, settled);
+    // Plan-task opts its grader dispatches into the gate deadline (wiring: dispatchGrader's `cancel`).
+    expect((h.gateDepsCalls[0]![2] as PreparedVerification).cancelGradersWithDeadline).toBe(true);
+    attachment.abort();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toEqual(["deadline aborted"]);
+    expect(h.deps.exemptions.exemptFor(slotPath).has("child-1")).toBe(true);
+    settle();
+    expect(await pending).toMatchObject({ verdict: "unverifiable", cut: true });
+    expect(events).toEqual(["deadline aborted", "gate settled", "verify resolved"]);
+    expect(h.deps.exemptions.exemptFor(slotPath).size).toBe(0);
+    expect(h.logs.filter((line) => line.includes("did not settle"))).toEqual([]);
+    expect(h.verdicts).toEqual([]);
+  });
+
+  it("Recovery-R1-m2 (#190): a cut gate that ignores its abort is released after PLAN_TASK_ABORT_MS with one warning", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      const t = task({ text: "x\n[acceptance]\ncriteria: works\n[/acceptance]" });
+      const v = createPlanTaskVerifier(h.deps);
+      const attachment = new AbortController();
+      const ctx = { orchestratorSessionID: "orch-old", signal: attachment.signal };
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => { started = resolve; });
+      acceptMock.mockImplementation(async () => { started(); return new Promise<GateResult>(() => {}); });
+      await v.begin?.(t, slot(), attempt(), ctx);
+      await v.observe?.(t, slot(), attempt(), undefined, ctx);
+      h.git.head = CANDIDATE;
+      h.git.branch = t.branch ?? "";
+      let done = false;
+      const pending = v.verify(t, slot(), attempt(), ctx).then((result) => { done = true; return result; });
+      await running;
+      attachment.abort();
+      await vi.advanceTimersByTimeAsync(PLAN_TASK_ABORT_MS - 1);
+      expect(done).toBe(false);
+      expect(h.deps.exemptions.exemptFor(slotPath).has("child-1")).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ verdict: "unverifiable", cut: true });
+      expect(h.logs.filter((line) => line.includes("did not settle"))).toEqual([
+        `plan-task verification gate for t1#1 did not settle within ${PLAN_TASK_ABORT_MS} ms of its cut or timeout; its lease exemptions are released`,
+      ]);
+      expect(h.deps.exemptions.exemptFor(slotPath).size).toBe(0);
+      expect(acceptMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Recovery-R1-m2 (#190): the transient rerun of a timed-out gate starts its checks only after the first gate settled", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      const events: string[] = [];
+      let settle!: () => void;
+      const settled = new Promise<void>((resolve) => { settle = resolve; });
+      let calls = 0;
+      acceptMock.mockImplementation(async () => {
+        const n = ++calls;
+        events.push(`start ${n}`);
+        if (n > 1) return pass();
+        const { signal } = h.gateDepsCalls[0]![3] as { signal: AbortSignal };
+        await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+        await settled;
+        events.push("settled 1");
+        return unverifiable("late");
+      });
+      const v = createPlanTaskVerifier(h.deps);
+      await v.begin?.(task(), slot(), attempt());
+      await v.observe?.(task(), slot(), attempt());
+      h.git.head = CANDIDATE;
+      h.git.branch = "omr/p1/t/t1";
+      const pending = v.verify(task(), slot(), attempt());
+      await vi.advanceTimersByTimeAsync(planTaskChecksBudgetMs(configModule.resolveVerifyBudget(config()).gateBudgetMs));
+      // Timed out and its deadline aborted, yet the first gate still runs: no rerun starts over it.
+      expect(events).toEqual(["start 1"]);
+      expect(h.sleeps).toEqual([]);
+      settle();
+      expect((await pending).verdict).toBe("pass");
+      expect(events).toEqual(["start 1", "settled 1", "start 2"]);
+      expect(h.sleeps).toEqual([PLAN_TASK_RERUN_BACKOFF_MS[0]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Recovery-R1-m2 (#190): a timed-out gate that does not settle within PLAN_TASK_ABORT_MS is never re-run over", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      acceptMock.mockImplementation(async () => new Promise<GateResult>(() => {}));
+      const v = createPlanTaskVerifier(h.deps);
+      await v.begin?.(task(), slot(), attempt());
+      await v.observe?.(task(), slot(), attempt());
+      h.git.head = CANDIDATE;
+      h.git.branch = "omr/p1/t/t1";
+      let done = false;
+      const pending = v.verify(task(), slot(), attempt()).then((result) => { done = true; return result; });
+      await vi.advanceTimersByTimeAsync(planTaskChecksBudgetMs(configModule.resolveVerifyBudget(config()).gateBudgetMs));
+      await vi.advanceTimersByTimeAsync(PLAN_TASK_ABORT_MS);
+      // The timed-out gate may still run its checks in the slot: the transient result stands, no backoff, no second gate.
+      expect(h.sleeps).toEqual([]);
+      expect(acceptMock).toHaveBeenCalledTimes(1);
+      expect(done).toBe(true);
+      const result = await pending;
+      expect(result.verdict).toBe("unverifiable");
+      expect(result.findings).toMatch(/verification gate timed out/);
+      expect(h.logs.filter((line) => line.includes("did not settle"))).toHaveLength(1);
+      expect(h.logs.filter((line) => line.startsWith("plan-task verification retry"))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("phase-6.1 N2 (#190): a record kept across a cut whose slot was re-provisioned since is dropped; verify takes the restart fallback in the new slot", async () => {
+    const h = harness();
+    const v = createPlanTaskVerifier(h.deps);
+    const attachment = new AbortController();
+    const { t, pending } = await verifyingUntilCut(h, v, { orchestratorSessionID: "orch-old", signal: attachment.signal });
+    attachment.abort();
+    expect(await pending).toMatchObject({ cut: true });
+    expect(h.cleared).toEqual([]);
+    const moved = realpathSync.native(mkdtempSync(join(tmpdir(), "omr-plan-task-moved-")));
+    try {
+      const reprovisioned: SlotLease = { ...slot(), slot: "s2", path: moved };
+      const result = await v.verify(t, reprovisioned, attempt(), { orchestratorSessionID: "orch-new", signal: new AbortController().signal });
+      expect(result).toMatchObject({ verdict: "pass" });
+      // The old slot's record and ids went; the fallback observed the new slot from its restored head.
+      expect(h.cleared).toContain(planTaskVerificationID("orch-old", "p1", "t1", 1));
+      expect(h.prepareCalls).toHaveLength(2);
+      expect(h.prepareCalls[1]![3]).toBe(moved);
+      expect(h.prepareCalls[1]![6]).toMatchObject({ head: CANDIDATE });
+    } finally {
+      rmSync(moved, { recursive: true, force: true });
+    }
+  });
+
+  it("phase-6.1 N1 (#190): a later attachment's observe waits for the observation an earlier one started; its own cut ends the wait", async () => {
+    const h = harness();
+    const t = task({ text: "x\n[acceptance]\ncriteria: works\n[/acceptance]" });
+    const v = createPlanTaskVerifier(h.deps);
+    let observing!: () => void;
+    const started = new Promise<void>((resolve) => { observing = resolve; });
+    let release!: (p: PreparedVerification) => void;
+    h.deps.prepareVerification = (async (...args: unknown[]) => {
+      h.prepareCalls.push(args);
+      observing();
+      return new Promise<PreparedVerification>((resolve) => { release = resolve; });
+    }) as unknown as PlanTaskVerifierDeps["prepareVerification"];
+    const ctxOf = (signal: AbortSignal): PlanTaskContext => ({ orchestratorSessionID: "orch-1", signal });
+    const first = new AbortController();
+    await v.begin?.(t, slot(), attempt(), ctxOf(first.signal));
+    const observed1 = v.observe?.(t, slot(), attempt(), undefined, ctxOf(first.signal));
+    await started;
+    first.abort();
+    await observed1;
+    // Attachment 2 (its commit or cleanForChecks runs right after this observe) waits for the pending observation.
+    const second = new AbortController();
+    let done2 = false;
+    const observed2 = Promise.resolve(v.observe?.(t, slot(), attempt(), undefined, ctxOf(second.signal))).then(() => { done2 = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done2).toBe(false);
+    second.abort();
+    await observed2;
+    expect(done2).toBe(true);
+    // Attachment 3 returns once the shared observation settles; it never starts another one.
+    let done3 = false;
+    const observed3 = Promise.resolve(v.observe?.(t, slot(), attempt(), undefined, ctxOf(new AbortController().signal))).then(() => { done3 = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done3).toBe(false);
+    release(prepared());
+    await observed3;
+    expect(done3).toBe(true);
+    expect(h.prepareCalls).toHaveLength(1);
+  });
+
+  it("phase-6.1 N2 (#190): after an attachment cut the next attachment verifies the observed attempt without begin, also when the child committed itself", async () => {
+    const h = harness();
+    const v = createPlanTaskVerifier(h.deps);
+    const attachment = new AbortController();
+    // The child committed on its own under the router's commit: the restart fallback would be unverifiable here.
+    h.git.parent = OTHER;
+    const { t, pending } = await verifyingUntilCut(h, v, { orchestratorSessionID: "orch-old", signal: attachment.signal });
+    attachment.abort();
+    expect(await pending).toMatchObject({ verdict: "unverifiable", cut: true });
+    const id = planTaskVerificationID("orch-old", "p1", "t1", 1);
+    expect(h.cleared).toEqual([]);
+    // The next attachment drives it as the runtime does: observe, then verify; begin is never called again.
+    const after = { orchestratorSessionID: "orch-new", signal: new AbortController().signal };
+    await v.observe?.(t, slot(), attempt(), undefined, after);
+    const result = await v.verify(t, slot(), attempt(), after);
+    expect(result).toMatchObject({ verdict: "pass" });
+    expect(result.findings).not.toMatch(/lost in a restart/);
+    expect(h.deps.beginVerificationBounded).toHaveBeenCalledTimes(1);
+    expect(h.prepareCalls).toHaveLength(1);
+    expect(artefactOf(1).finalReturnText).toBe("DONE: implemented");
+    expect(h.gateDepsCalls.map((args) => args[0])).toEqual(["orch-old", "orch-new"]);
+    expect(h.verdicts).toEqual(["pass"]);
+    // The decided verdict clears the record and its ids.
+    expect(h.cleared).toEqual(expect.arrayContaining([id, "child-1"]));
+  });
+
+  it("phase-6.1 N2 (#190): a record kept across an attachment cut never outlives dispose", async () => {
+    const h = harness();
+    const v = createPlanTaskVerifier(h.deps);
+    const attachment = new AbortController();
+    const { t, pending } = await verifyingUntilCut(h, v, { orchestratorSessionID: "orch-old", signal: attachment.signal });
+    attachment.abort();
+    expect(await pending).toMatchObject({ cut: true });
+    expect(h.cleared).toEqual([]);
+    await v.dispose?.();
+    expect(h.cleared).toEqual([planTaskVerificationID("orch-old", "p1", "t1", 1)]);
+    expect(await v.verify(t, slot(), attempt(), { orchestratorSessionID: "orch-new" })).toMatchObject({ cut: true });
   });
 
   it("QA-5.1-4: dispose cancels a backoff sleep; the transient result is never re-run nor ingested", async () => {

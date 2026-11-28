@@ -876,7 +876,8 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(source).toContain("let reruns = 0;");
     expect([...source.matchAll(/\blet reruns =/g)]).toHaveLength(1);
     // QA-5.1-4: a disposing verifier re-runs nothing, and dispose cuts the backoff sleep (the transient result stands).
-    expect(source).toContain("if (disposing || !isTransientPlanTaskResult(res, cut) || reruns >= PLAN_TASK_TRANSIENT_RERUNS) return res;");
+    // Recovery-R1-m2 (#190): nor is a gate re-run over one that did not settle within its drain bound.
+    expect(source).toContain("if (disposing || !settled || !isTransientPlanTaskResult(res, cut) || reruns >= PLAN_TASK_TRANSIENT_RERUNS) return res;");
     expect(source).toContain("try { await untilShutdown(sleep(PLAN_TASK_RERUN_BACKOFF_MS[reruns])); } catch { return res; }");
     expect(source.indexOf("let reruns = 0;")).toBeLessThan(source.indexOf("const withReruns ="));
   });
@@ -901,8 +902,11 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(source).toContain("deps.buildGateDeps(parent, graders, prepared, deadline, false, parent)");
     expect(source).toContain("verifyNow(task, slot, attempt, orchestrator(ctx), (v) => { decided = v; })");
     expect(source).toMatch(/trivial: false,\s+mode: "modeA"/);
-    // QA-5.1-4: still awaited directly; only dispose (never a deferral) can cut the wait.
-    expect(source).toContain("await untilShutdown(withTimeout(accept(delegation, artefact, gateDeps), deadline.remaining(), \"verification gate\"))");
+    // QA-5.1-4: still awaited directly; only a cut (dispose or an attachment change), never a deferral, ends the wait.
+    // Recovery-R1-m2 (#190): the gate is kept so a cut or timed-out pass drains it before its exemptions go.
+    expect(source).toMatch(/gate = accept\(delegation, artefact, gateDeps\);\s*const res = await untilShutdown\(withTimeout\(gate, deadline\.remaining\(\), "verification gate"\)\);/);
+    // The drain is awaited (never `void drainGate`, never deferred); its result gates the transient re-run (pinned above).
+    expect(source).toContain("const [settled] = await Promise.all([drainGate(gate, `${task.id}#${attempt.n}`), Promise.all(aborts)]);");
     expect(source).not.toMatch(/\b(?:deferVerification|deferDispatch|registerPending)\s*\(/);
     const verification = sectionOf(doc, "## Verification of plan tasks").replace(/\s+/g, " ");
     expect(verification).toContain("**Plan-task verification is never deferred**, even with `VERIFY:deferred`");

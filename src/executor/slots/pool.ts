@@ -1253,45 +1253,73 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     }
   }
 
-  /** R2-3 (#189): the claim's base lookup, abandoned when the pool closes (rejected as closed); the original error otherwise. */
-  function lookupUntilClosed(baseLookup: Promise<string>): Promise<string> {
+  /**
+   * R2-3 (#189): the claim's base lookup, abandoned when the pool closes (rejected as closed) or, Recovery-R1-m1 (#190), when
+   * the claim's own `cancel` aborts (rejected as cancelled); the original error otherwise.
+   */
+  function lookupUntilClosed(baseLookup: Promise<string>, cancel?: AbortSignal): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const signal = abort.signal;
       const onClose = (): void => {
+        cancel?.removeEventListener("abort", onCancel);
         reject(new ExecutorError("E_PLAN_STATE", "the slot pool is closed", { planId: d.planId }));
+      };
+      const onCancel = (): void => {
+        signal.removeEventListener("abort", onClose);
+        reject(claimCancelled());
       };
       if (signal.aborted) {
         onClose();
         return;
       }
+      if (cancel?.aborted === true) {
+        onCancel();
+        return;
+      }
       signal.addEventListener("abort", onClose, { once: true });
+      cancel?.addEventListener("abort", onCancel, { once: true });
       baseLookup.then(
         (base) => {
           signal.removeEventListener("abort", onClose);
+          cancel?.removeEventListener("abort", onCancel);
           resolve(base);
         },
         (error: unknown) => {
           signal.removeEventListener("abort", onClose);
+          cancel?.removeEventListener("abort", onCancel);
           reject(error);
         },
       );
     });
   }
 
+  /** Recovery-R1-m1 (#190): the rejection of a claim its caller cancelled while it was still queued. */
+  function claimCancelled(): ExecutorError {
+    return new ExecutorError("E_PLAN_STATE", "the slot claim was cancelled before it started", { planId: d.planId });
+  }
+
   async function acquireSlot(
     claim: (base: string) => Promise<{ slot: string; mode: ClaimMode }>, spec: Omit<AcquireSpec, "base">,
-    baseLookup: Promise<string>,
+    baseLookup: Promise<string>, cancel?: AbortSignal,
   ): Promise<SlotAcquisition> {
     assertLive();
+    if (cancel?.aborted === true) throw claimCancelled();
     observe("slot-acquire-start", () => ({ kind: spec.kind, taskId: taskIdOf(spec.owner) }));
-    const scheduled = await poolLock.run(async () => {
+    // Recovery-R1-m1 (#190): `cancel` ends only a claim still queued (on the pool mutex or its base lookup). Once the claim
+    // starts (`claiming`), it runs to its end: a slot it claims is leased and returned, never abandoned half-provisioned.
+    const state: { phase: "queued" | "claiming" | "cancelled" } = { phase: "queued" };
+    const cancelled = (): boolean => state.phase === "cancelled";
+    const queued = poolLock.run(async () => {
       try {
         // Queued on the pool mutex before awaiting this caller's lookup, so lookup timing cannot reorder claims.
         // R2-3 (#189): once the pool closes, no claim waits on its lookup (the head one stops waiting, the queued ones
         // never start) and none claims a slot.
         assertLive();
-        const base = await lookupUntilClosed(baseLookup);
+        if (cancelled()) throw claimCancelled();
+        const base = await lookupUntilClosed(baseLookup, cancel);
         assertLive();
+        if (cancelled()) throw claimCancelled();
+        state.phase = "claiming";
         const { slot, mode } = await claim(base);
         observe("slot-claim", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode }));
         // Queued on the slot mutex before the pool mutex is released, so nothing runs on this slot ahead of the claim.
@@ -1301,6 +1329,25 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
           result: errorCode(error) === "E_SLOT_UNAVAILABLE" ? "unavailable" : "failed" }));
         throw error;
       }
+    });
+    if (cancel === undefined) return (await queued).run;
+    const scheduled = await new Promise<Awaited<typeof queued>>((resolve, reject) => {
+      const onCancel = (): void => {
+        if (state.phase !== "queued") return;
+        state.phase = "cancelled";
+        reject(claimCancelled());
+      };
+      cancel.addEventListener("abort", onCancel, { once: true });
+      queued.then(
+        (value) => {
+          cancel.removeEventListener("abort", onCancel);
+          resolve(value);
+        },
+        (error: unknown) => {
+          cancel.removeEventListener("abort", onCancel);
+          reject(error);
+        },
+      );
     });
     return scheduled.run;
   }
@@ -1565,7 +1612,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     open,
     close,
     removeEmptyDir,
-    async acquire(planId, owner, baseCommit) {
+    async acquire(planId, owner, baseCommit, opts) {
       if (planId !== d.planId) throw new ExecutorError("E_INVALID_INPUT", "plan id differs from the pool's plan", { planId: String(planId).slice(0, 80) });
       if (typeof baseCommit !== "string" || !GIT_ID_PATTERN.test(baseCommit)) {
         throw new ExecutorError("E_INVALID_INPUT", "baseCommit must be a full git object id", { baseCommit: String(baseCommit).slice(0, 80) });
@@ -1576,7 +1623,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       assertLive();
       const baseLookup = d.git.revParse(d.toplevel, baseCommit);
       void baseLookup.catch(() => {}); // A lookup can reject while its claim is still queued.
-      return acquireSlot(base => claimTask(owner, base), { kind: "task", owner }, baseLookup);
+      return acquireSlot(base => claimTask(owner, base), { kind: "task", owner }, baseLookup, opts?.signal);
     },
     async acquireSpecial(planId, kind) {
       if (planId !== d.planId) throw new ExecutorError("E_INVALID_INPUT", "plan id differs from the pool's plan", { planId: String(planId).slice(0, 80) });

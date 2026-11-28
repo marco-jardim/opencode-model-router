@@ -763,8 +763,11 @@ interface PlanRt {
   recovering: boolean;
   /** Attachment-local identities; waiting for context retains the task's slot and leases. */
   recoveredWork: Map<TaskId, RecoveredWork>;
-  /** Work that must observe an attachment cut before its writer closes (including already-decided verdicts). */
-  attachmentWork: Set<Promise<void>>;
+  /**
+   * Work that must observe an attachment cut before its writer closes (including already-decided verdicts), with the label
+   * `closePlan`'s watchdog names it by (Recovery-R1-m1, #190).
+   */
+  attachmentWork: Map<Promise<void>, string>;
   attachment: AbortController;
   /** §9: `queue.resume()` ran in this activation and did not halt; a user `resume` retries while false. */
   integrationResumed: boolean;
@@ -829,6 +832,12 @@ export const RESUME_PROMPT = "continue and finish";
 const LEASE_HELD_STATES: readonly TaskState[] = ["running", "completed", "verifying", "verified"];
 /** QA-4.2-3: how long closing a plan waits for its integration queue to dispose (a hung queue never blocks a close). */
 const QUEUE_DISPOSE_MS = 10_000;
+/**
+ * Recovery-R1-m1 (#190): after how long `closePlan`'s (unbounded) wait for the cut attachment's pipelines warns once. Equal to
+ * PLAN_TASK_ABORT_MS (verify/plan-task.ts), the bound of a cut gate's drain: a verification whose gate needed that whole bound
+ * (plus its own cleanup) can still be named by the warning; anything else named has outlived the drain bound.
+ */
+export const CLOSE_WAIT_WARN_MS = 5_000;
 /** QA-5.1-7: the first re-check of a finished plan that is not quiescent yet; it doubles up to COLLECT_RETRY_MAX_MS. */
 export const COLLECT_RETRY_BASE_MS = 100;
 /** QA-5.1-7: the cap of the finished-plan collection backoff. */
@@ -910,7 +919,9 @@ type ReprovisionFailure =
   | "lease invalid"
   | "lease error"
   | "journal failed"
-  | "task moved";
+  | "task moved"
+  /** Recovery-R1-m1 (#190): the attachment was cut after the slot was acquired; the caller raises no item for it. */
+  | "attachment cut";
 
 /**
  * #189 (QA-4.2-31): the outcome of R2's re-provisioning. `held`: the new slot is journaled and kept, but its leases are
@@ -979,6 +990,8 @@ function slotLostCause(why: SlotLostWhy): string {
       return `: journaling the new slot failed${detail}; ${retry}`;
     case "task moved":
       return ": the task moved on while it was re-provisioned; check its state, or abort the task";
+    case "attachment cut":
+      return `: its attachment was cut while it was re-provisioned; ${retry}`;
   }
 }
 
@@ -1120,8 +1133,17 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     );
   }
 
-  function holdAttachment(p: PlanRt, work: Promise<void>): Promise<void> {
-    p.attachmentWork.add(work);
+  /**
+   * Recovery-R1-m1 (#190): the attachment's work was cut: `closePlan` (adopt, dispose) or a user `abort`, which aborts the
+   * attachment without disposing the plan. A pipeline stops at its next checkpoint without an item or a journal row.
+   */
+  function attachmentCut(p: PlanRt): boolean {
+    return p.disposed || p.attachment.signal.aborted;
+  }
+
+  /** `label` names the work in `closePlan`'s slow-close warning (Recovery-R1-m1, #190). */
+  function holdAttachment(p: PlanRt, label: string, work: Promise<void>): Promise<void> {
+    p.attachmentWork.set(work, label);
     const done = (): void => { p.attachmentWork.delete(work); };
     void work.then(done, done);
     return work;
@@ -1506,7 +1528,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       }
       w.started = true; // synchronous reservation: repeated ticks/captures cannot queue a second pipeline
       w.parked = null;
-      holdAttachment(p, bg("recovered task work", () => withTask(p, w.taskId, async () => {
+      holdAttachment(p, `recovered ${w.work.kind} of ${w.taskId}#${w.n}`, bg("recovered task work", () => withTask(p, w.taskId, async () => {
         let parked: string | null = null;
         try {
           const t = own(p.writer.ledger, w.taskId);
@@ -3667,7 +3689,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   function verifyAttempt(p: PlanRt, taskId: TaskId, n: number, lease: SlotLease): Promise<void> {
     // QA-5.1-21: tracked on every path (a recovery re-verify too, not only an end's processing), so dispose's wait for running
     // work covers the journaling of a verdict that settles after the verifier was cut; `closePlan` runs after that wait.
-    return holdAttachment(p, track(verifyAttemptNow(p, taskId, n, lease)));
+    return holdAttachment(p, `verification of ${taskId}#${n}`, track(verifyAttemptNow(p, taskId, n, lease)));
   }
 
   async function verifyAttemptNow(p: PlanRt, taskId: TaskId, n: number, lease: SlotLease): Promise<void> {
@@ -3694,6 +3716,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       nonce = att.nonce;
       forgotten.delete(`${p.planId}/${taskId}#${n}`);
       if (d.verifier.observe !== undefined) await d.verifier.observe(cur, lease, att, await finalTextOf(p, taskId, att), planTaskContext(p));
+      // Recovery-R1-m1 (#190): an attachment cut during the observation cleans nothing (the next attachment re-verifies).
+      if (attachmentCut(p)) return;
       await slotsFor(p.planId).cleanForChecks(lease.slot);
       if (p.disposed || parkWithoutContext()) return;
       const v = await d.verifier.verify(cur, lease, att, planTaskContext(p));
@@ -4379,7 +4403,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       passive,
       recovering: false,
       recoveredWork: new Map(),
-      attachmentWork: new Set(),
+      attachmentWork: new Map(),
       attachment: new AbortController(),
       integrationResumed: false,
       unreconciled: false,
@@ -4990,7 +5014,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     let slot: SlotLease | null = null;
     const undo = async (reason: ReprovisionFailure, cause: unknown): Promise<Reprovision> => {
       const detail = errorText(cause);
-      d.log("warn", `re-provisioning ${taskId} from ${branch}: ${reason}`, detail);
+      // Recovery-R1-m1 (#190): an undo after the attachment's cut is expected (info); any other undo is a failure (warn).
+      d.log(attachmentCut(p) ? "info" : "warn", `re-provisioning ${taskId} from ${branch}: ${reason}`, detail);
       const s = slot;
       if (s !== null && !(await releaseSlotSaved(p, taskId, s.slot, "reprovision-undo"))) return failed(reason, detail);
       p.slotLeases.delete(taskId);
@@ -4999,9 +5024,13 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     // The step a throw below comes from (the item names it).
     let step: ReprovisionFailure = "slot unavailable";
     try {
-      const { verifiedResetBase, ...acquired } = await slotsFor(p.planId).acquire(p.planId, leaseHolderID(p.planId, taskId), tip);
+      // Recovery-R1-m1 (#190): an attachment cut aborts the claim while it is still queued (a running provisioning ends).
+      const { verifiedResetBase, ...acquired } = await slotsFor(p.planId).acquire(p.planId, leaseHolderID(p.planId, taskId), tip,
+        { signal: p.attachment.signal });
       slot = acquired;
       p.slotLeases.set(taskId, slot);
+      // Recovery-R1-m1 (#190): cut while the slot was acquired: it goes back to the pool and no item is raised.
+      if (attachmentCut(p)) return await undo("attachment cut", "the attachment was cut while its slot was acquired");
       step = "reset failed";
       if (verifiedResetBase === undefined) {
         const saved = await saveBeforeLaunchReset(p, t0, slot, slot.commit);
@@ -5071,8 +5100,10 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * are back. `vanished`: the slot was lost mid-run (`slotVanished`), not found invalid at a restart.
    */
   async function reprovisionOrRaise(p: PlanRt, t: TaskNode, vanished = false): Promise<boolean> {
+    // Recovery-R1-m1 (#190): an attachment cut re-provisions nothing and raises no item (the next attachment recovers it).
+    if (attachmentCut(p)) return false;
     const r = await reprovisionSlot(p, t.id);
-    if (r.kind === "failed") await raiseSlotLost(p, t, r, vanished);
+    if (r.kind === "failed" && !attachmentCut(p)) await raiseSlotLost(p, t, r, vanished);
     return r.kind === "ok";
   }
 
@@ -5193,8 +5224,12 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       // this attempt's own commit is known to exist. QA-4.2-13: none -> its work went with the slot: failed, retried.
       // git cannot tell -> the blocking item (a human decides).
       let tip: string | undefined;
+      // Recovery-R1-m1 (#190): every checkpoint below ends a pipeline its attachment cut without an item or a journal row;
+      // the next attachment recovers the task again.
       if (t0.state === "completed") {
+        if (attachmentCut(p)) return "done";
         const committed = await attemptCommitted(p, taskId, a);
+        if (attachmentCut(p)) return "done";
         if (committed.kind === "none") {
           await slotLostBeforeCommit(p, taskId, n);
           return "done";
@@ -5205,15 +5240,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         }
         tip = committed.tip; // QA-4.2-32 (#188): re-provisioned from the very tip whose history carries the commit
       }
+      if (attachmentCut(p)) return "done";
       const r = await reprovisionSlot(p, taskId, tip);
       // #189 (QA-4.2-31): held on its new slot (its hold item raised): the caller re-parks it (or `resumeHeldTask` resumes
       // it).
       if (r.kind === "held") return "held";
       if (r.kind === "failed") {
+        if (attachmentCut(p)) return "done"; // undone by the cut, not a lost slot
         await raiseSlotLost(p, t0, r, vanished);
         return "done";
       }
     }
+    if (attachmentCut(p)) return "done";
     // Re-read: a re-provisioned task has a new slot.
     const t = own(p.writer.ledger, taskId);
     if (t === null || t.slot === null) return "done";
@@ -5506,7 +5544,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     p.attachment.abort();
     dropRecoveredWork(p, false);
     // An adopt closes this writer only after old-attachment pipelines have observed their cut.
-    await Promise.allSettled([...p.attachmentWork]);
+    await waitForAttachmentWork(p);
     p.offSlotRelease?.();
     p.offSlotRelease = null;
     observe(p, "detach");
@@ -5536,6 +5574,29 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     await disposeQueue(p);
     detachSlotObservations(d.clock, p.writer);
     await p.writer.close();
+  }
+
+  /**
+   * Recovery-R1-m1 (#190): `closePlan`'s wait for the cut attachment's pipelines. It has no hard limit (a pipeline mid-commit
+   * or mid-provisioning must finish before the writer closes; each checks the cut at its next checkpoint). A wait longer than
+   * CLOSE_WAIT_WARN_MS on the injected clock logs one warning naming what is still pending and records `close-wait-slow`.
+   */
+  async function waitForAttachmentWork(p: PlanRt): Promise<void> {
+    const work = [...p.attachmentWork.keys()];
+    if (work.length === 0) return;
+    const started = d.clock.now();
+    const h = d.clock.setTimer(CLOSE_WAIT_WARN_MS, () => {
+      const pending = [...p.attachmentWork.values()].sort();
+      if (pending.length === 0) return;
+      const waitedMs = d.clock.now() - started;
+      d.log("warn", `closing plan ${p.planId} still waits after ${waitedMs} ms for: ${pending.join(", ")}`);
+      observe(p, "close-wait-slow", () => ({ waitedMs, pending }));
+    });
+    try {
+      await Promise.allSettled(work);
+    } finally {
+      d.clock.clearTimer(h);
+    }
   }
 
   /** #190: `dispose`'s wait for the starts in flight, bounded by QUEUE_DISPOSE_MS on the injected clock (one warning). */
@@ -6272,9 +6333,12 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         ev.push({ type: "status-changed", from: cur.status, to: "aborted", reason: "user-abort" });
         return ev;
       });
+      // Phase-6.1 N2 (#190): the cut verifications keep their plan-task records for a next attachment; an aborted plan has
+      // none, so the closed attempts are forgotten now, before any slot release below can throw or wait.
+      await forgetClosed(p);
       closeIdle(p);
       unpinPlan(p);
-      const attachmentWork = [...p.attachmentWork];
+      const attachmentWork = [...p.attachmentWork.keys()];
       const attachmentsSettled = Promise.allSettled(attachmentWork);
       // QA-4.2-23: the abort closed every attempt, the adopted children's bindings go with them.
       for (const id of [...p.rebound.keys()]) evictRebound(p, id, null);

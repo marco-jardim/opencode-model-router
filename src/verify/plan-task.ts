@@ -189,7 +189,10 @@ export function planTaskGit(): PlanTaskGit {
 
 /** QA-5.1-4: the reason of every verification cut by `dispose`. */
 export const PLAN_TASK_SHUTDOWN_REASON = "the plugin is shutting down";
-/** QA-5.1-4: how long `dispose` waits for the abort of one grader session. */
+/**
+ * QA-5.1-4: how long `dispose` waits for the abort of one grader session. Recovery-R1-m2 (#190): it also bounds each grader
+ * abort of a cut, timed-out or failed gate pass, and the drain of that gate before its lease exemptions go.
+ */
 export const PLAN_TASK_ABORT_MS = 5_000;
 
 /** QA-5.1-4: a wait cut by the verifier's `dispose`. */
@@ -397,10 +400,13 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     if (finalText !== undefined && finalText.trim() !== "") finalTexts.set(key, finalText);
     const record = records.get(key);
     // No begin record (a restart): verify takes the fail-closed fallback.
-    if (record === undefined || record.observed !== undefined) return;
+    if (record === undefined) return;
     // The cached observation is process-wide (it outlives an attachment): only its WAIT is bound to the attachment, never
     // the observation itself, so an attachment cut cannot cache a failed observation that the next attachment would grade.
-    record.observed = prepare(record, attempt);
+    record.observed ??= prepare(record, attempt);
+    // Phase-6.1 N1 (#190): every observe waits for the shared observation, also one an earlier attachment started, so the
+    // router's commit and cleanForChecks never run while its tree snapshot still reads the slot (bounded by the observation's
+    // own gate budget and by this attachment's signal).
     // QA-5.1-4: dispose never waits for an observation (its deadline is aborted; verify then cuts).
     try { await untilStopped(record.observed, ctx?.signal); } catch { /* cut by dispose or attachment change */ }
   }
@@ -466,10 +472,33 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     return { ok: true, record, prepared: { ...observed.prepared, changedFiles: [], changeBaseline: "available" }, trusted: false };
   }
 
+  /**
+   * Recovery-R1-m2 (#190): waits for a cut, timed-out or failed gate to settle (its deadline is already aborted), at most
+   * PLAN_TASK_ABORT_MS; a gate still running then is left behind with one warning. Absent gate (never started): no wait.
+   * Whether the gate settled (true for an absent gate).
+   */
+  async function drainGate(gate: Promise<GateResult> | undefined, label: string): Promise<boolean> {
+    if (gate === undefined) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<"bound">((resolve) => {
+      timer = setTimeout(() => resolve("bound"), PLAN_TASK_ABORT_MS);
+      timer.unref?.();
+    });
+    try {
+      const settled = gate.then(() => "settled" as const, () => "settled" as const);
+      if ((await Promise.race([settled, bound])) === "settled") return true;
+      const name = scrubText(label).replace(/\s+/g, " ").trim().slice(0, 200);
+      warn(`plan-task verification gate for ${name} did not settle within ${PLAN_TASK_ABORT_MS} ms of its cut or timeout; its lease exemptions are released`);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function runPass(
     passDoD: DoD, budgetMs: number, record: AttemptRecord, task: TaskNode, slot: SlotLease, attempt: Attempt,
     artefact: Artefact, prepared: PreparedVerification, parent: string, signal?: AbortSignal,
-  ): Promise<{ res: GateResult; cut: boolean }> {
+  ): Promise<{ res: GateResult; cut: boolean; settled: boolean }> {
     // Bind this pass's wait to its attachment as well as plugin shutdown; the gate remains directly awaited.
     const untilShutdown = <T>(work: Promise<T>): Promise<T> => untilStopped(work, signal);
     const cfg = deps.getConfig();
@@ -486,6 +515,8 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     const child = attempt.childSessionID ?? "";
     const tree = prepared.snapshot?.root ?? slot.path;
     const releases = [tree, slot.path].map((root) => deps.exemptions.exempt(root, [child, leaseHolderID(record.planId, task.id)]));
+    // Recovery-R1-m2 (#190): the gate itself, so a cut or timed-out pass drains it before its exemptions go.
+    let gate: Promise<GateResult> | undefined;
     try {
       // QA-5.1-14: the grader is parented to the plan's CURRENT orchestrator, as the runtime read it for this verify (an
       // adopt moves the plan; verify refused an unknown one before any gate ran).
@@ -503,27 +534,29 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
         ...(placement.refused !== undefined ? { refusedCheck: placement.refused } : {}),
       };
       if (disposing || signal?.aborted) throw new PlanTaskShutdownError();
-      const res = await untilShutdown(withTimeout(accept(delegation, artefact, gateDeps), deadline.remaining(), "verification gate"));
-      return { res, cut: false };
+      gate = accept(delegation, artefact, gateDeps);
+      const res = await untilShutdown(withTimeout(gate, deadline.remaining(), "verification gate"));
+      return { res, cut: false, settled: true };
     } catch (error) {
-      if (error instanceof PlanTaskShutdownError || disposing || signal?.aborted) {
-        // QA-5.1-4: dispose aborted the deadline and owns the grader aborts; the pass judged nothing and is never re-run.
-        deadline.abort(PLAN_TASK_SHUTDOWN_REASON);
-        if (signal?.aborted && !disposing) await Promise.allSettled([...graders].map((sessionID) =>
-          withTimeout(deps.abortSession(sessionID), PLAN_TASK_ABORT_MS, "grader abort")));
-        return { res: unverifiableGateResult(PLAN_TASK_SHUTDOWN_REASON, passDoD.source, strict), cut: false };
-      }
-      const timedOut = error instanceof RouterTimeoutError;
-      deadline.abort(timedOut ? "verification gate timed out" : "verification gate failed");
-      for (const sessionID of graders) {
-        try { await deps.abortSession(sessionID); } catch { /* best effort: the gate result stands either way */ }
-      }
+      const cut = error instanceof PlanTaskShutdownError || disposing || signal?.aborted === true;
+      const timedOut = !cut && error instanceof RouterTimeoutError;
+      // Recovery-R1-m2 (#190): the deadline goes first; it cancels the gate's checks and every grader dispatch linked to it
+      // (buildGateDeps, `cancelGradersWithDeadline`), also one whose session is created only after this point.
+      deadline.abort(cut ? PLAN_TASK_SHUTDOWN_REASON : timedOut ? "verification gate timed out" : "verification gate failed");
+      // QA-5.1-4: dispose owns the grader aborts of its own cut. Every other cut, timeout or failure aborts the graders this
+      // pass knows (best effort, each bounded) while the gate drains: a rerun or the next attachment starts only after it.
+      const aborts = cut && disposing ? [] : [...graders].map((sessionID) =>
+        withTimeout(deps.abortSession(sessionID), PLAN_TASK_ABORT_MS, "grader abort").catch(() => undefined));
+      const [settled] = await Promise.all([drainGate(gate, `${task.id}#${attempt.n}`), Promise.all(aborts)]);
+      // The pass judged nothing and is never re-run.
+      if (cut) return { res: unverifiableGateResult(PLAN_TASK_SHUTDOWN_REASON, passDoD.source, strict), cut: false, settled };
       return {
         res: unverifiableGateResult(
           timedOut ? `verification gate timed out after ${budgetMs}ms` : `verification unavailable: ${scrubText(String(error))}`,
           passDoD.source, strict, completedFailures,
         ),
         cut: timedOut,
+        settled,
       };
     } finally {
       live.delete(entry);
@@ -538,6 +571,16 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     const untilShutdown = <T>(work: Promise<T>): Promise<T> => untilStopped(work, signal);
     const key = keyOf(slot.planId, task.id, attempt.n);
     let record = records.get(key);
+    // Phase-6.1 N2 (#190): a record kept across a cut observed another slot when the task was re-provisioned since: it
+    // describes no tree of this slot, so it goes (its ids too) and this verification takes the restart fallback.
+    if (record !== undefined && planTreeKey(record.slotPath) !== planTreeKey(slot.path)) {
+      clearIds(record.id, null);
+      records.delete(key);
+      record = undefined;
+    }
+    // Phase-6.1 N2 (#190): the begin record this pipeline graded (null: the restart fallback's), and whether it decided.
+    const begun = record?.observed !== undefined ? record : null;
+    let decidedHere = false;
     let prepared: PreparedVerification;
     try {
       if (record?.observed !== undefined) {
@@ -599,6 +642,8 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
       const gatePrepared: PreparedVerification = {
         ...prepared,
         graderDispatchLabel: `${task.id}#${attempt.n}`,
+        // Recovery-R1-m2 (#190): a grader dispatch ends with its pass's deadline (cut, timeout), never outlives the gate.
+        cancelGradersWithDeadline: true,
         ...(boundService === undefined ? {} : { service: boundService }),
         changedFiles,
         // The union is complete: the observed files and every path the candidate commits over the reset commit.
@@ -633,9 +678,11 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
       const current = record;
       const withReruns = async (passDoD: DoD, budgetMs: number): Promise<GateResult> => {
         for (;;) {
-          const { res, cut } = await runPass(passDoD, budgetMs, current, task, slot, attempt, artefact, gatePrepared, parent, signal);
+          const { res, cut, settled } = await runPass(passDoD, budgetMs, current, task, slot, attempt, artefact, gatePrepared, parent, signal);
           if (signal?.aborted) return res;
-          if (disposing || !isTransientPlanTaskResult(res, cut) || reruns >= PLAN_TASK_TRANSIENT_RERUNS) return res;
+          // Recovery-R1-m2 (#190): a gate that did not settle within its drain bound may still run checks or a grader in the
+          // slot: never re-run over it (the transient result stands).
+          if (disposing || !settled || !isTransientPlanTaskResult(res, cut) || reruns >= PLAN_TASK_TRANSIENT_RERUNS) return res;
           const reason = scrubText([...new Set([...res.verdict.reasons, ...(res.verdict.caveats ?? [])])].join("; "))
             .replace(/\s+/g, " ").trim().slice(0, 200);
           const label = scrubText(`${task.id}#${attempt.n}`).replace(/\s+/g, " ").trim().slice(0, 200);
@@ -670,6 +717,7 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
       res = applyDispatchCaveats(res, gatePrepared);
       // QA-5.1-21: from here the verdict is decided: `verify` returns it even when dispose cuts its wait afterwards.
       const decided = slotVerdictOf(res);
+      decidedHere = true;
       onDecided(decided);
       if (child !== "" && res.verdict.skipped !== true) {
         try { deps.onVerdict?.(child, res.verdict); } catch (error) { warn("plan-task verdict not ingested", error); }
@@ -678,9 +726,15 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     } catch (error) {
       return unverifiable(`verification unavailable: ${scrubText(error instanceof Error ? error.message : String(error))}`, record?.dod);
     } finally {
-      records.delete(key);
-      finalTexts.delete(key);
-      if (record !== undefined) clearIds(record.id, attempt.childSessionID);
+      // Phase-6.1 N2 (#190): an attachment cut that decided nothing keeps the begin record, the child's final text and the
+      // store ids, so the next same-process attachment grades the observed attempt (the runtime never calls begin again)
+      // instead of the restart fallback. A decided verdict, any other result, a fallback record and dispose clear them.
+      const keep = begun !== null && signal?.aborted === true && !disposing && !decidedHere && records.get(key) === begun;
+      if (!keep) {
+        records.delete(key);
+        finalTexts.delete(key);
+        if (record !== undefined) clearIds(record.id, attempt.childSessionID);
+      }
     }
   }
 
@@ -711,6 +765,10 @@ export function createPlanTaskVerifier(deps: PlanTaskVerifierDeps): PlanTaskVeri
     if (disposing) return;
     disposing = true;
     shutdown.abort();
+    // Phase-6.1 N2 (#190): records kept across an attachment cut never outlive the plugin.
+    for (const record of records.values()) clearIds(record.id, null);
+    records.clear();
+    finalTexts.clear();
     const sessions = new Set<string>();
     for (const entry of live) {
       entry.deadline.abort(PLAN_TASK_SHUTDOWN_REASON);

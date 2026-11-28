@@ -182,6 +182,12 @@ export interface PreparedVerification {
   /** Plan-task identity for v2 grader-dispatch failure logs, including when observations are off. */
   graderDispatchLabel?: string;
   /**
+   * Recovery-R1-m2 (#190): buildGateDeps links each grader dispatch to the gate's deadline (`dispatchGrader`'s `cancel`), so
+   * a cut or timed-out gate also cancels a grader still starting. Plan-task gates opt in; v2 host runner only (the v1
+   * `client.session` path ignores it).
+   */
+  cancelGradersWithDeadline?: true;
+  /**
    * The producer's changed files: the tool-observed paths of every attempt judged against this
    * dispatch (QA-2.1-1), the paths the current snapshot added since dispatch, and the paths dirty
    * or untracked at dispatch whose content digest changed or which left the listing (QA-2.1-2);
@@ -1519,12 +1525,18 @@ export function createVerificationWiring(deps: {
     creatorSessionID: string | null = parentSessionID ?? null,
     service?: ServiceObservation,
     graderDispatchLabel?: string,
+    /**
+     * Recovery-R1-m2 (#190): ends the dispatch with its caller's gate (buildGateDeps passes the deadline's signal when the
+     * prepared verification opts in). Already aborted: no session is created. v2 host runner only; v1 ignores it.
+     */
+    cancel?: AbortSignal,
   ): Promise<{ sessionID: string; text: string; model: string | null }> => {
     // #84 P3.3 fix 2: the model the grader is dispatched on travels with its answer (checker.ts GraderResult.model → the
     // verdict's `grader`), so the outcome signals can check its independence (plan §2.6). Null: the host's default model.
     const modelRef = (model: { providerID: string; modelID: string } | null): string | null =>
       model === null ? null : `${model.providerID}/${model.modelID}`;
     if (deps.childRunner) {
+      cancel?.throwIfAborted();
       const cfg = getConfig();
       const controller = new AbortController();
       const model = tierModel(cfg, req.tier);
@@ -1537,7 +1549,7 @@ export function createVerificationWiring(deps: {
           model: model ?? undefined,
           system: req.system,
           prompt: req.prompt,
-          signal: controller.signal,
+          signal: cancel === undefined ? controller.signal : AbortSignal.any([controller.signal, cancel]),
           ...(service === undefined ? {} : { service, onServiceStart: () => preparation?.end("completed") }),
           async onCreated(sessionID) {
             sid = sessionID;
@@ -1776,8 +1788,10 @@ export function createVerificationWiring(deps: {
         ...(prepared?.dispatchStartedAt !== undefined ? { dispatchStartedAt: prepared.dispatchStartedAt } : {}),
       },
       checker: {
+        // Recovery-R1-m2 (#190): an opted-in gate (plan-task) cancels its graders with its deadline (cut, timeout, expiry).
         dispatchGrader: (req: GraderRequest) =>
-          dispatchGrader(req, parentSessionID, inFlight, creatorSessionID, service, prepared?.graderDispatchLabel),
+          dispatchGrader(req, parentSessionID, inFlight, creatorSessionID, service, prepared?.graderDispatchLabel,
+            prepared?.cancelGradersWithDeadline === true ? deadline?.signal : undefined),
         ladder: ["fast", "medium", "heavy"],
         minGraderTier: cfg.enforcement?.verify?.minGraderTier ?? null,
       },
