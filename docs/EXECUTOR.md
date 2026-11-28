@@ -229,7 +229,7 @@ answer text of `/plan answer` is taken as typed, apostrophes included.
 | `adopt` | `planId` | Takes over a running or paused plan whose session is gone; never a plan awaiting approval. |
 | `gc` | none | Removes the slots of finished plans; reports the ones it did not remove. |
 | `export` | `planId` | Returns the plan's ledger as text. |
-| `purge` | `planId` | Removes a completed or aborted plan: slots, `omr/<planId>/` refs and ledger. |
+| `purge` | `planId` | Removes a completed or aborted plan: slots, `omr/<planId>/` refs and ledger. Refused (`E_PLAN_STATE`), with refs and ledger kept, while the gc leaves a slot of the plan behind; the error names each slot and the way out (see [Interrupted attempts](#interrupted-attempts)). |
 
 ## Task routing and write footprints
 
@@ -375,6 +375,16 @@ Unsaved-slot holds survive restarts: gc and purge retry their saves and refuse w
 fails. Purge waits up to 30 seconds for pending abort cleanup before refusing. A missing slot directory has nothing
 left to save; an existing directory without `.git` is moved to `<executorHome>\quarantine\<plan>\<slot>-<ts>` and
 gets one blocking item, never treated as clean. Pool gc also preserves uncommitted work unless explicitly marked saved.
+
+Purge also refuses with `E_PLAN_STATE`, keeping the `omr/<planId>/` refs and the ledger, while the gc leaves a slot of
+the plan behind (#187); the error names each slot and how to clear it, and the next purge collects the rest:
+- A slot whose files are in use (`EBUSY`, a folder still present after removal): close the program that holds them,
+  then purge again. Once the gc's unsaved-work check passed and it began deleting a slot, its marker says so
+  (`removing`), and a later gc finishes what is left without that check.
+- A folder git does not list as a worktree locked by the executor, or an unmarked entry (a folder or a file without a
+  slot marker): the executor never deletes it. Check it for work you want to keep; if `git worktree list` shows it,
+  run `git worktree unlock <path>` (when it is locked) and `git worktree remove --force <path>` (deleting only the
+  folder leaves git's worktree entry, which the next gc refuses to drop); otherwise delete it. Then purge again.
 
 A cap written in the plan does not reach the child: executor launches neutralise the task's own directive tokens,
 including any explicit `CAP:`, and directive tokens in shared context are neutralised at compile time, so the shared

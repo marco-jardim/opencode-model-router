@@ -1197,6 +1197,134 @@ describe("runtime liveness and purge guards", () => {
     await expect(h.store.read(PLAN_ID)).resolves.toMatchObject({ status: "aborted" });
     expect(h.git.calls.slice(before)).toEqual([]);
   });
+
+  it.each([
+    ["EBUSY", "EBUSY: resource busy or locked, rmdir", /A slot whose files are in use: close the program that holds them, then purge again/],
+    ["lock mismatch", "git does not list the folder as a worktree locked by the executor for this slot; nothing was deleted",
+      /A folder git does not list as locked by the executor is never deleted by it: check it for work you want to keep; .*`git worktree unlock <path>`.*`git worktree remove --force <path>`/],
+    ["unmarked", "unmarked", /An unmarked entry \(a folder or a file without a slot marker\) is never deleted by the executor: check it for work you want to keep; .*`git worktree remove --force <path>`.*otherwise delete it/],
+  ])("QA-5.1-28 (#187): purge keeps the ledger and refs while the gc reports a slot of the plan it could not remove (%s)", async (kind, why, wayOut) => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    const remove = vi.spyOn(h.store, "remove");
+    const note = `${need(h.ledger().config.slotsDir, "the plan's slotsDir")}/slot-1: ${why}`;
+    h.deps.purgeSlots = vi.fn<NonNullable<RuntimeDeps["purgeSlots"]>>().mockResolvedValue({ removed: [], reported: [note] });
+    const before = h.git.calls.length;
+    const refused = await h.runtime.purge(PLAN_ID, ORCH).then(() => null, (e: unknown) => e);
+    expect(refused).toMatchObject({
+      code: "E_PLAN_STATE", message: expect.stringContaining(note), detail: { planId: PLAN_ID, reported: [note] },
+    });
+    // The error gives the way out for that kind of slot only: git's commands are never offered for a slot in use.
+    expect(refused).toMatchObject({ message: expect.stringMatching(/purge refused, the refs and the ledger are kept/) });
+    expect(refused).toMatchObject({ message: expect.stringMatching(wayOut) });
+    if (kind === "EBUSY") expect(refused).not.toMatchObject({ message: expect.stringMatching(/git worktree remove/) });
+    else expect(refused).not.toMatchObject({ message: expect.stringMatching(/close the program/) });
+    expect(remove).not.toHaveBeenCalled();
+    await expect(h.store.read(PLAN_ID)).resolves.toMatchObject({ status: "aborted" });
+    expect(h.git.calls.slice(before)).toEqual([]);
+  });
+
+  it("QA-5.1-28 (#187): purge goes on past notes about a removed slot or another plan's slots directory", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    const remove = vi.spyOn(h.store, "remove");
+    const dir = need(h.ledger().config.slotsDir, "the plan's slotsDir");
+    const removed = `${dir}/slot-2`;
+    h.deps.purgeSlots = vi.fn<NonNullable<RuntimeDeps["purgeSlots"]>>().mockResolvedValue({
+      removed: [removed],
+      reported: [
+        `${removed}: git pointers were invalid (gone); the worktree entry was dropped by path and lock reason`,
+        `${dir}-other-plan/slot-1: EBUSY: resource busy or locked, rmdir`,
+      ],
+    });
+    await h.runtime.purge(PLAN_ID, ORCH);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(PLAN_ID);
+  });
+
+  it("N-3 (#187): a park whose slot lookup fails does not release the slot on a guess (the release gate fails closed)", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    const run = await h.running("T1", 1, "ses-c1");
+    const slot = need(h.task("T1").slot, "T1 slot");
+    const get = vi.spyOn(h.slots, "get").mockRejectedValue(new Error("marker unreadable"));
+    run.complete("ESCALATE: need a decision");
+    await until(() => h.logs.some((l) => l.includes(`slot lookup of ${slot} failed; the slot is kept, not released`)), "the failed lookup");
+    await h.settled();
+    expect(h.state("T1")).toBe("parked");
+    expect(get).toHaveBeenCalledWith(slot);
+    // The policy's park released it once (the double); the runtime's own gate released nothing more.
+    expect(h.slots.released).toEqual([slot]);
+  });
+
+  /** The pool's record of `slot-1`: leased to T1 unless `rec` says otherwise. */
+  const slotOne = (rec: Partial<SlotRecord> = {}): SlotRecord => ({
+    schema: 1, slot: "slot-1", path: slotPathOf("slot-1"), kind: "task", planId: PLAN_ID, repoKey: "repo-key", state: "leased",
+    owner: `plan:${PLAN_ID}:T1`, commit: SHA, managers: [], manifests: {}, createdAt: T0, updatedAt: T0, ...rec,
+  });
+
+  /** An aborted plan (its task T1 cancelled) whose pool still has `slot-1`. */
+  async function abortedWithSlot(rec: Partial<SlotRecord> = {}): Promise<Harness> {
+    const draft = planOf([task("T1", { state: "cancelled" })]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    h.slots.records.set("slot-1", slotOne(rec));
+    return h;
+  }
+
+  it("N-3 (#187): a manual gc's save retry does not release a held slot whose second pool lookup fails; the next gc does", async () => {
+    const h = await abortedWithSlot();
+    const real = h.slots.get.bind(h.slots);
+    let lookups = 0;
+    const get = vi.spyOn(h.slots, "get").mockImplementation(async (slot) => {
+      lookups += 1;
+      if (lookups > 1) throw new Error("marker unreadable");
+      return real(slot);
+    });
+    // retryHeldSave: its own lookup finds T1's lease, T1 saves (nothing to save here), then the release gate's lookup fails.
+    await h.runtime.gc();
+    expect(lookups).toBeGreaterThanOrEqual(2);
+    expect(h.slots.released).toEqual([]);
+    expect(h.logs.some((l) => l.includes("slot lookup of slot-1 failed; the slot is kept, not released"))).toBe(true);
+    get.mockRestore();
+    await h.runtime.gc();
+    expect(h.slots.released).toEqual(["slot-1"]);
+  });
+
+  it("#187: a gc does not try to save a slot the pool's gc already began deleting (its marker says `removing`)", async () => {
+    const h = await abortedWithSlot({ state: "retired", owner: null, removing: true });
+    const get = vi.spyOn(h.slots, "get");
+    await h.runtime.gc();
+    expect(get).not.toHaveBeenCalledWith("slot-1");
+    // The same marker without `removing` (a slot retired before its deletion began) is still saved first.
+    h.slots.records.set("slot-1", slotOne({ state: "retired", owner: null }));
+    await h.runtime.gc();
+    expect(get).toHaveBeenCalledWith("slot-1");
+  });
+
+  it("QA-5.1-28 (#187): purge, refused while a slot is in use, purges once the gc removes the slot", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    const path = `${need(h.ledger().config.slotsDir, "the plan's slotsDir")}/slot-1`;
+    h.deps.purgeSlots = vi.fn<NonNullable<RuntimeDeps["purgeSlots"]>>()
+      .mockResolvedValueOnce({ removed: [], reported: [`${path}: EBUSY: resource busy or locked, rmdir`] })
+      .mockResolvedValueOnce({ removed: [path], reported: [] });
+    const remove = vi.spyOn(h.store, "remove");
+    await expect(h.runtime.purge(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE", message: expect.stringContaining("close the program") });
+    expect(remove).not.toHaveBeenCalled();
+    await h.runtime.purge(PLAN_ID, ORCH);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(PLAN_ID);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------

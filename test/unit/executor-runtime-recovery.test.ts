@@ -478,10 +478,13 @@ class GitDouble implements GitRunner {
   trailerCommit = "";
   /** QA-4.2-32: the trailer commit is reachable from another ref only: the task-branch search misses it, `--all` finds it. */
   trailerOffBranch = false;
+  /** R2-pre-3 (#187): this verb exits 128 with `stderr` (as git does when it cannot do the work). */
+  failOn: { verb: string; stderr: string } | null = null;
   async run(args: readonly string[], o: ProcOpts): Promise<ProcessResult> {
     this.calls.push({ args: [...args], cwd: o.cwd });
     const verb = args[0] ?? "";
     const ok = (stdout = ""): ProcessResult => ({ code: 0, signal: null, stdout, stderr: "", truncated: false, durationMs: 0 });
+    if (this.failOn !== null && this.failOn.verb === verb) return { ...ok(), code: 128, stderr: this.failOn.stderr };
     if (verb === "worktree") return ok(`worktree ${REPO}\nHEAD ${SHA}\nbranch refs/heads/main\n`);
     if (verb === "config") return { ...ok(), code: 1 };
     if (verb === "status") return ok(this.dirty(o.cwd) ? " M src/a.ts\n" : "");
@@ -2464,6 +2467,46 @@ describe("launcher identity and immediate restart recovery (v2)", () => {
     expect(timers.mock.calls.filter(([ms]) => ms === POLL_MS)).toEqual([]);
     if (kind === "own pid reused") expect(isAlive).not.toHaveBeenCalled();
     else expect(isAlive).toHaveBeenCalledWith(oldSelf.pid);
+  });
+
+  /** R2-pre-3 (#187): T1 runs in a slot, the process dies, and a new one recovers it with its restart reset failing. */
+  async function failedRestartReset(): Promise<{ h: Harness; slot: string; mark: number }> {
+    const h = await mk(planOf([task("T1")]));
+    h.deps.self = oldSelf;
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const slot = need(h.task("T1").slot, "T1 slot");
+    await h.crash();
+    h.deps.self = newSelf;
+    h.engine(REPO, { self: newSelf, isAlive: () => false });
+    h.git.failOn = { verb: "reset", stderr: "fatal: Unable to create index.lock: File exists." };
+    return { h, slot, mark: h.log.length };
+  }
+
+  it("R2-pre-3 (#187): a failed restart reset is logged with its slot; the relaunch resets the slot through the pool first", async () => {
+    const { h, slot, mark } = await failedRestartReset();
+    await h.runtime.start();
+    await h.runOf("T1", 2);
+    expect(h.logs.some((l) => l.includes(`slot reset of T1 (${slot}) failed`) && l.includes("git reset --hard HEAD exited 128"))).toBe(true);
+    expect(h.git.verbsSince(0)).toContain("clean -fd"); // the clean still ran after the failed reset
+    const calls = h.log.slice(mark);
+    const reset = calls.indexOf(`slots.reset:${slot}`);
+    expect(reset).toBeGreaterThanOrEqual(0);
+    expect(reset).toBeLessThan(calls.indexOf("launcher.launch:T1#2"));
+  });
+
+  it("R2-pre-3 (#187): after a failed restart reset, a failed pool reset skips the relaunch (no attempt starts in that slot)", async () => {
+    const { h, slot } = await failedRestartReset();
+    const reset = vi.spyOn(h.slots, "reset").mockRejectedValue(new Error(`files in ${slot} are held by a running process`));
+    await h.runtime.start();
+    await until(() => h.logs.some((l) => l.includes(`slot reset of T1 (${slot}) failed`)), "the failed restart reset");
+    await until(() => reset.mock.calls.length > 0, "the launch's pool reset");
+    await h.runtime.settled();
+    expect(reset).toHaveBeenCalledWith(slot, expect.any(String));
+    expect(h.launcher.runs.filter((r) => r.req.taskId === "T1" && r.req.attempt === 2)).toEqual([]);
+    expect(h.task("T1").attempts).toHaveLength(1);
+    expect(h.state("T1")).toBe("ready");
+    expect(h.task("T1").slot).toBe(slot);
   });
 
   it("a dead launcher with a tool in flight keeps probation: no reset or relaunch before the deadline and interrupt", async () => {

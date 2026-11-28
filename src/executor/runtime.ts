@@ -407,6 +407,46 @@ export async function commitTaskInSlot(
   return { changed: true, commit: head };
 }
 
+/**
+ * QA-5.1-28 (#187): the notes of a gc report (`<path>: <why>`) about an entry of the plan's slots directory that the gc did
+ * not remove (EBUSY, a lock mismatch, an unmarked folder, ...). `slotsDir` null (unresolvable): every note that is not
+ * about a removed slot counts (fail closed).
+ */
+function slotsLeftBehind(slotsDir: string | null, report: { removed: readonly string[]; reported: readonly string[] }): string[] {
+  const win = process.platform === "win32";
+  const norm = (s: string): string => (win ? s.replace(/\//g, "\\").toLowerCase() : s);
+  const gone = report.removed.map((path) => `${norm(path)}: `);
+  const dir = slotsDir === null ? null : `${norm(slotsDir).replace(/[\\/]+$/, "")}${win ? "\\" : "/"}`;
+  return report.reported.filter((note) => {
+    const n = norm(note);
+    return !gone.some((prefix) => n.startsWith(prefix)) && (dir === null || n.startsWith(dir));
+  });
+}
+
+/**
+ * QA-5.1-28 (#187): what the user does about the slots `slotsLeftBehind` found, by kind of note. A held file: close what
+ * holds it and purge again (the gc finishes a removal it began). A folder git does not list as locked by the executor, or
+ * an entry without a slot marker: the executor never deletes it; git's own commands remove it with its worktree entry
+ * (deleting only the folder leaves an entry the next gc refuses to drop).
+ */
+function purgeWayOut(left: readonly string[]): string {
+  const steps: string[] = [];
+  if (left.some((note) => /\b(EBUSY|EPERM|EACCES|ENOTEMPTY)\b|still present after removal/.test(note))) {
+    steps.push("A slot whose files are in use: close the program that holds them, then purge again (the gc finishes a removal it began)");
+  }
+  const byHand = "check it for work you want to keep; if `git worktree list` shows it, run `git worktree unlock <path>` (when it is "
+    + "locked) and `git worktree remove --force <path>` (deleting only the folder would leave git's worktree entry, which the next gc "
+    + "refuses to drop); otherwise delete it; then purge again";
+  if (left.some((note) => note.includes("git does not list the folder as a worktree locked by the executor"))) {
+    steps.push(`A folder git does not list as locked by the executor is never deleted by it: ${byHand}`);
+  }
+  if (left.some((note) => note.endsWith(": unmarked"))) {
+    steps.push(`An unmarked entry (a folder or a file without a slot marker) is never deleted by the executor: ${byHand}`);
+  }
+  if (steps.length === 0) steps.push("Fix those slots, then purge again");
+  return `${steps.join(". ")}.`;
+}
+
 // ---- runtime
 
 export interface PlanCollaborators {
@@ -1528,6 +1568,15 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
   }
 
+  /** The plan's slots directory as its pool resolves it (create.ts `makePool`); null when it cannot be resolved. */
+  function planSlotsDirOf(p: PlanRt): string | null {
+    try {
+      return p.writer.ledger.config.slotsDir ?? defaultSlotsDir(p.writer.ledger.repo.toplevel, p.planId);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Only a missing slot directory is gone. Missing repository metadata is not evidence that its files are disposable.
    */
@@ -1541,13 +1590,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
   }
 
-  /** Whether the pool still leases `slotName` to `taskId` (a policy that already returned it leaves nothing to do). */
-  async function slotHeldBy(p: PlanRt, taskId: TaskId, slotName: string): Promise<boolean> {
+  /**
+   * Whether the pool still leases `slotName` to `taskId` (a policy that already returned it leaves nothing to do).
+   * N-3 (#187): a lookup that throws answers `unknown`: false by default, so a release gate fails closed (the slot is
+   * kept, never released on a guess); a caller for which "held" is the safe side passes true.
+   */
+  async function slotHeldBy(p: PlanRt, taskId: TaskId, slotName: string, unknown = false): Promise<boolean> {
     try {
       const rec = await slotsFor(p.planId).get(slotName);
       return rec !== null && rec.owner === leaseHolderID(p.planId, taskId) && rec.state === "leased";
-    } catch {
-      return true;
+    } catch (e) {
+      d.log("warn", `slot lookup of ${slotName} failed; ${unknown ? "treated as held" : "the slot is kept, not released"}`, errorText(e));
+      return unknown;
     }
   }
 
@@ -1729,7 +1783,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       counter(p, "wip-foreign-slot", { taskId, slot: slotName }, deferredMetrics);
       return "clean";
     }
-    if (t === null || a === undefined || !(await slotHeldBy(p, taskId, slotName))) return snapshotOrphan(p, { slot: slotName, path: at.path }, deferredMetrics);
+    if (t === null || a === undefined || !(await slotHeldBy(p, taskId, slotName, true))) return snapshotOrphan(p, { slot: slotName, path: at.path }, deferredMetrics);
     return snapshotWip(p, { slot: slotName, path: at.path, base: at.base }, taskId, a.n, a.nonce, outcome, deferredMetrics);
   }
 
@@ -1790,6 +1844,9 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     try { markers = await slotsFor(p.planId).list(); }
     catch (error) { throw new ExecutorError("E_PLAN_STATE", `plan ${p.planId}: unsaved slot markers could not be read (${errorText(error)})`, { planId: p.planId }); }
     for (const marker of markers) {
+      // #187: a slot the gc began deleting after its unsaved-work check passed holds nothing to save (and what is left of
+      // it, without its `.git` link, would be quarantined instead of collected).
+      if (marker.removing === true) continue;
       if (marker.planId === p.planId && (terminal || marker.state === "leased")) wipFailRaised.add(`${p.planId}/${marker.slot}`);
     }
   }
@@ -3704,7 +3761,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       if (sweep.stop === "cut") return;
       if (sweep.stop === "held") {
         // The slot stays leased to the task under its hold; the sweep raised it when it knew the slot.
-        if (sweep.slot === null && sweep.child !== null && (await slotHeldBy(p, taskId, slot))) {
+        if (sweep.slot === null && sweep.child !== null && (await slotHeldBy(p, taskId, slot, true))) {
           sweep.slot = slot;
           await holdAdoptedSlot(p, taskId, slot, sweep.child, "dep-reverted");
         }
@@ -4921,7 +4978,11 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     });
   }
 
-  /** R4: `reset --hard HEAD` + `clean -fd` in the task's slot (ignored files kept); idempotent, never throws. */
+  /**
+   * R4: `reset --hard HEAD` + `clean -fd` in the task's slot (ignored files kept); idempotent, never throws.
+   * R2-pre-3 (#187): a git exit other than 0 is a failure too, logged with the slot. The next launch into the slot never
+   * relies on this reset: `launchStep` resets the slot through the pool first, and a failed pool reset skips the launch.
+   */
   async function resetSlotContents(p: PlanRt, t: TaskNode): Promise<void> {
     // pdf2-1 (b): the slot's work is saved at the task's WIP ref before the reset. QA-PDF21-3: a failed save keeps the
     // slot as it is (no reset) and raises the item that names it.
@@ -4932,10 +4993,14 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     try {
       const lease = await slotLeaseOf(p, t);
       const o = { cwd: lease.path, timeoutMs: GIT_TIMEOUT_MS };
-      await d.git.run(["reset", "--hard", "HEAD"], o);
-      await d.git.run(["clean", "-fd"], o);
+      const failed: string[] = [];
+      for (const args of [["reset", "--hard", "HEAD"], ["clean", "-fd"]]) {
+        const r = await d.git.run(args, o);
+        if (r.code !== 0) failed.push(`git ${args.join(" ")} exited ${String(r.code)}: ${r.stderr.trim().slice(0, 200)}`);
+      }
+      if (failed.length > 0) throw new Error(failed.join("; "));
     } catch (e) {
-      d.log("warn", `slot reset of ${t.id} failed`, errorText(e));
+      d.log("warn", `slot reset of ${t.id} (${t.slot ?? "no slot"}) failed; its next launch resets it through the pool first`, errorText(e));
     }
   }
 
@@ -6278,6 +6343,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       // before anything is removed (its worktree would go with the work).
       await refuseUnsaved(p, "purge");
       const toplevel = p.writer.ledger.repo.toplevel;
+      const slotsDir = planSlotsDirOf(p);
       await closePlan(p);
       // QA-5.1-11: the full gc runs before the ledger is removed; a pool that collection already closed still answers it
       // through a gc-only handle (create.ts PlanSlotPools), so a slot a partial gc could not remove is retried here.
@@ -6286,6 +6352,17 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       const report = d.purgeSlots !== undefined ? await d.purgeSlots(planId, purged) : await slotsFor(planId).gc(purged);
       if (report.reported.some((note) => /uncommitted changes|unsaved work/.test(note))) {
         throw new ExecutorError("E_PLAN_STATE", `plan ${planId}: pool refused unsaved work; purge refused`, { planId, reported: report.reported });
+      }
+      // QA-5.1-28 (#187): a slot of this plan the gc reported and did not remove (EBUSY, lock mismatch, ...) keeps the refs
+      // and the ledger, so the slot can still be found, saved and collected by the next purge.
+      const left = slotsLeftBehind(slotsDir, report);
+      if (left.length > 0) {
+        throw new ExecutorError(
+          "E_PLAN_STATE",
+          `plan ${planId}: the gc could not remove ${left.length} slot(s): ${left.slice(0, 5).join("; ")}${left.length > 5 ? "; …" : ""}; `
+            + `purge refused, the refs and the ledger are kept. ${purgeWayOut(left)}`,
+          { planId, reported: left },
+        );
       }
       for (const ns of ["heads", "tags"]) {
         const prefix = `refs/${ns}/omr/${planId}/`;

@@ -67,6 +67,8 @@ export const PREEMPT_LIMIT = 3, LOCK_HEARTBEAT_MS = 30_000, LOCK_STALE_MS = 600_
 export const LOCK_WAIT_REPORT_MS = 300_000;
 /** QA-62C-7: a failed repo-lock heartbeat is retried after at most this long; this many failures in a row are warned once. */
 export const LOCK_HEARTBEAT_RETRY_MS = 1_000, LOCK_HEARTBEAT_WARN_FAILURES = 3;
+/** 3.2-m3 (#187): background retries of a release's failed compare-and-delete (heartbeat retry delay, doubling). */
+export const LOCK_RELEASE_RETRIES = 5;
 /** QA-3.2-30: retries of a tag entry of a completed plan (after its 3 tries), with doubling delays from TAG_RETRY_BASE_MS. */
 export const TAG_RETRY_LIMIT = 3, TAG_RETRY_BASE_MS = 60_000;
 
@@ -669,6 +671,35 @@ export function createRepoLockFactory(o: {
         void p.finally(() => { if (beating === p) beating = null; });
       };
       let timer = o.clock.setTimer(heartbeatMs, beat);
+      const report = (text: string): void => {
+        try {
+          o.logger?.warn(text);
+        } catch {
+          // A reporting failure never blocks a release.
+        }
+      };
+      /**
+       * 3.2-m3 (#187): retry `n` of a release's failed compare-and-delete, after heartbeatRetryMs·2^(n-1). It removes only
+       * the file this lock wrote (`ours` compares the token): once the file is gone, or holds a newer lock (this process's
+       * next acquire or another holder writes a new token), nothing of ours is left and the retries stop.
+       */
+      const retryRemoval = (n: number): void => {
+        o.clock.setTimer(heartbeatRetryMs * 2 ** (n - 1), () => {
+          void (async () => {
+            try {
+              const raw = await readRaw(file);
+              if (raw !== null && ours(raw)) await removeIfSame(file, raw);
+            } catch (e) {
+              if (n < LOCK_RELEASE_RETRIES) {
+                retryRemoval(n + 1);
+                return;
+              }
+              report(`integration queue: gave up removing the repo lock ${file} after ${n} retries (${message(e)}); other `
+                + "processes on this host wait for it until this process exits or the file is removed");
+            }
+          })();
+        });
+      };
       const lock: RepoLockWithTakeover = {
         lost: lost.signal,
         takeover,
@@ -688,10 +719,15 @@ export function createRepoLockFactory(o: {
           o.clock.clearTimer(timer);
           try {
             if (beating !== null) await beating;
+            // Already gone (null) or replaced by a takeover (not ours): nothing of ours to remove.
             const raw = await readRaw(file);
             if (raw !== null && ours(raw)) await removeIfSame(file, raw);
-          } catch {
-            // Already gone or replaced by a takeover: nothing of ours to remove.
+          } catch (e) {
+            // 3.2-m3 (#187): a failed read or compare-and-delete leaves our lock file, which another process on this host
+            // would wait for until this one exits. Reported, and retried in the background a bounded number of times.
+            report(`integration queue: could not remove the repo lock ${file} on release (${message(e)}); retrying up to `
+              + `${LOCK_RELEASE_RETRIES} times`);
+            retryRemoval(1);
           } finally {
             freeMutex();
           }
