@@ -2057,7 +2057,8 @@ export async function registerV2Hooks(
   };
   // ---------------------------------------------------------------------------------------------------------------------
   // Phase 2.1 startup (memo §4.1). Everything below is v2-only (this module is loaded by server.ts alone) and inert under
-  // `routing.background.mode: "off"` + `routing.leases.mode: "off"` except the timing rows (telemetry, not visible to the user).
+  // `routing.background.mode: "off"` + `routing.leases.mode: "off"` except the timing rows (telemetry, not visible to the user)
+  // and, #191, the hold and verification of a verifying call the host runs in the background anyway (OpenCode 2.3+).
   // ---------------------------------------------------------------------------------------------------------------------
   const startRouting = resolveRouting(loadConfig(ctx.location.directory), "v2", ingestLogger);
   const outcomesDir = resolveOutcomesDir(startRouting.outcomes.path, { tmpdir: tmpdir(), homedir: homedir() });
@@ -2140,9 +2141,10 @@ export async function registerV2Hooks(
   /**
    * The kind of a session WITHOUT a host call (`session.created` and the `prompt` hook record it): an unknown session is a root,
    * as in the lease guard (memo §14.1). The dispatch path adds no host call of its own (a static session stays silent, §1.2),
-   * with one exception: DF-1-9 / QA-DF1-23, never for the background decision — while background routing is active
-   * (`bgActive()`), an unrecorded parent is resolved once with `dispatchSessionKindOf` (one `session.get`, bounded by
-   * SESSION_KIND_DISPATCH_TIMEOUT_MS, cached once answered; `unknown` is no root).
+   * with one exception: DF-1-9 / QA-DF1-23, never for the background decision — for a call the background path tracks
+   * (`bgActive()`; under `off` only a verifying call, #191), an unrecorded parent is resolved once with
+   * `dispatchSessionKindOf` (one `session.get`, bounded by SESSION_KIND_DISPATCH_TIMEOUT_MS, cached once answered; `unknown`
+   * is no root).
    */
   const knownKindOf = (sessionID: string): "root" | "child" => sessionKinds.get(sessionID) ?? "root";
   /** The in-flight registry and held results exist whatever the mode; they hold nothing until a background dispatch is acknowledged. */
@@ -2281,22 +2283,31 @@ export async function registerV2Hooks(
   /**
    * #174: the children of the `subagent` calls this adapter's tool hooks saw (orchestrator and role dispatches, in every mode).
    * The runner's own native calls reach no tool hook, so a child in here is never given the runner-description fallback above.
-   * Bounded, oldest first out.
+   * Child -> the session whose call dispatched it (#191, the latest). Bounded, oldest first out.
    */
-  const dispatchedChildren = new Set<string>();
-  const noteDispatchedChild = (child: string): void => {
+  const dispatchedChildren = new Map<string, string>();
+  const noteDispatchedChild = (parent: string, child: string): void => {
     dispatchedChildren.delete(child);
-    dispatchedChildren.add(child);
-    for (const old of dispatchedChildren) {
+    dispatchedChildren.set(child, parent);
+    for (const old of dispatchedChildren.keys()) {
       if (dispatchedChildren.size <= MAX_DISPATCHED_CHILDREN) break;
       dispatchedChildren.delete(old);
     }
   };
+  /**
+   * #191: under `off` a child this process dispatched from `session` without tracking it (no verification and no role, so never
+   * held) can never be a held result of that session. The fail-closed state of a journal that is not reloaded (memo §12) neither
+   * withholds its report from that session nor refuses that session's resume of it; a child another session dispatched, or one
+   * this process never dispatched (a previous process's), is still withheld and refused.
+   */
+  const untrackedUnderOff = (session: string, child: string): boolean =>
+    bgMode === "off" && dispatchedChildren.get(child) === session && inflight.byChild(child) === undefined;
   /** The held store, for the compaction hook registered before it exists. */
   let heldRef: HeldResults | undefined;
   /**
-   * Memo §4.4 step 5: the compaction hook runs the same matcher over the messages being summarised (C15) when mode ≠ off.
+   * Memo §4.4 step 5: the compaction hook runs the same matcher over the messages being summarised (C15).
    * #174: it is registered in every mode, for the runner-child rewrite the context hook also makes in every mode.
+   * #191: the matcher runs in every mode too: under `off` a verifying call the host backgrounds anyway is held.
    */
   let compactionRegistered = false;
   try {
@@ -2321,12 +2332,15 @@ export async function registerV2Hooks(
           if (touched) messages[index] = Object.assign(Object.create(Object.getPrototypeOf(source)), source, { content: next });
         });
       };
-      if (bgMode !== "off" && heldRef !== undefined) {
+      // #191: in every mode (without the finish API the adoption, the redaction and the matcher have nothing to act on).
+      if (heldRef !== undefined) {
         adoptSession(String(event.sessionID));
         if (finishApi !== undefined && reloadFailed) {
           // QA-2.1-8: fail closed exactly like the context hook (memo §12): a summary must not carry a completion this process
-          // cannot prove processed while the journal is not reloaded.
+          // cannot prove processed while the journal is not reloaded. #191: an untracked child under `off` is never held.
+          const summarised = String(event.sessionID);
           const isProcessed = (child: string): boolean => {
+            if (untrackedUnderOff(summarised, child)) return true;
             const attempt = inflight.byChild(child);
             return attempt !== undefined && journal.hasProcessed(attempt.key);
           };
@@ -2343,10 +2357,10 @@ export async function registerV2Hooks(
       // #174: a summary never carries the raw text of one of the router's own children (the same lookup and line as the context hook).
       rewriteTexts((text) => rewriteRunnerChildReports(text, isRunnerReport));
     }));
-    compactionRegistered = bgMode !== "off";
+    compactionRegistered = true;
   } catch (error) {
-    // Under `off` nothing depends on it but the #174 rewrite of summaries; as before #174, a failure there is not logged.
-    if (bgMode !== "off") ingestLogger.warn("[router] background: the compaction hook could not be registered; held results are unavailable", { error: String(error) });
+    // #191: held results depend on it in every mode (under `off`, for a verifying call the host backgrounds anyway).
+    ingestLogger.warn("[router] background: the compaction hook could not be registered; held results are unavailable", { error: String(error) });
   }
   const held: HeldResults = createHeldResults({
     observations: options.observations,
@@ -2354,7 +2368,7 @@ export async function registerV2Hooks(
     journal, available: syntheticOk && compactionRegistered, logger: ingestLogger,
   });
   heldRef = held;
-  /** The legacy plugin's finish API (2.1.4). Absent (or `off`): no background processing, the guarantees behave as `off`. */
+  /** The legacy plugin's finish API (2.1.4), attached in every mode (#191). Absent: no background processing at all. */
   let finishApi: FinishApi | undefined;
   /**
    * Memo §12: the journal reload failed or timed out, or the journal vanished under this process (QA-2.1-8). Holding is off,
@@ -2515,8 +2529,14 @@ export async function registerV2Hooks(
   const restoredDispatches = new Map<string, RestoredDispatch>();
   /** QA-2.1-29: restored holds of sessions adopted before the processor existed, waiting for the start-up recovery. */
   const deferredRestores = new Map<string, RestoredHolds>();
-  /** Background guarantees apply: mode ≠ off AND the finish API attached. Otherwise every code path below behaves as `off`. */
-  const bgActive = (): boolean => bgMode !== "off" && finishApi !== undefined;
+  /**
+   * Background guarantees apply: the finish API attached. Otherwise no call is tracked and nothing is held or processed.
+   * #191: in every mode, because OpenCode 2.3+ runs every native child in the background whatever `background` says. Under
+   * `off` the router never asks for the background and tracks only verifying and role-routed calls (`execute.before`), so a
+   * verifying call the host backgrounds anyway is held and verified like one `auto` did not select, and a role call keeps its
+   * binding and notices; every other call stays untracked (`untrackedUnderOff`).
+   */
+  const bgActive = (): boolean => finishApi !== undefined;
   /** `router_run` contamination notes from `execute.before`, appended in `execute.after` (bounded). */
   const runNotes = new Map<string, string>();
   /** 1.3: the process-wide lease registry and the guard over it (every v2 child; roots take none). */
@@ -2590,7 +2610,9 @@ export async function registerV2Hooks(
   }
   // Memo §4.1 steps 3-4: the finish API is attached once (with the lease gate when leases are enforced), then the pending journal
   // is reloaded, AWAITED with a 5 s bound before the context hook registers. A failure falls back to fail-closed redaction (§12).
-  if (bgMode !== "off") {
+  // #191: attached in every mode, so a verifying call the host backgrounds under `off` is still verified. Under `off` only a
+  // held gate waits for the lease gate (`leaseGateScope: "held"`): a foreground check (OpenCode 2.0.x) keeps its timing and result.
+  {
     const attachFinish = (hooks as unknown as Record<PropertyKey, unknown>)[ROUTER_FINISH_ATTACH];
     if (typeof attachFinish === "function") {
       try {
@@ -2603,7 +2625,10 @@ export async function registerV2Hooks(
             return posting;
           },
         };
-        finishApi = (attachFinish as FinishAttach)({ host: "v2", held: trackedHeld, ...(leaseGuard === undefined ? {} : { leaseGate: leaseGuard }) });
+        finishApi = (attachFinish as FinishAttach)({
+          host: "v2", held: trackedHeld,
+          ...(leaseGuard === undefined ? {} : { leaseGate: leaseGuard, ...(bgMode === "off" ? { leaseGateScope: "held" as const } : {}) }),
+        });
         // QA-2.1-33: a recreation of the shared journal by another plugin instance of this process writes these records too.
         finishApi?.setAdapterSnapshot?.(adapterRecords);
       } catch (error) {
@@ -3260,6 +3285,13 @@ export async function registerV2Hooks(
     const defangMessages = (messages: readonly ContextMessage[]): ContextMessage[] | undefined =>
       rewriteTextParts(messages, (text) => defangSubagentBodies(text, defangRouterLines));
     /**
+     * #191, `off`: only the completion element bodies of role children (their tracked attempt names a role) are defanged, as the
+     * foreground path defangs a role child's result (`defangChildResult`); every other report stays as the host sent it.
+     */
+    const defangRoleMessages = (messages: readonly ContextMessage[]): ContextMessage[] | undefined =>
+      rewriteTextParts(messages, (text) => rewriteChildReportBodies(text, (report) =>
+        inflight.byChild(report.child)?.role === undefined ? undefined : defangRouterLines(report.body)));
+    /**
      * #174: since OpenCode 2.3.0 the host reports every finished child to its parent, the router's own children too: their raw
      * text (a grader's JSON, a producer's answer) is not for the orchestrator. Their element bodies become one neutral line in
      * this request snapshot only (the stored history keeps them); the envelope stays.
@@ -3325,8 +3357,9 @@ export async function registerV2Hooks(
             const attempt = inflight.byChild(element.child);
             if (attempt === undefined || attempt.parentSessionID !== sid) {
               // #174: the host reports the router's own children too (nothing to process, nothing to say); any other child is
-              // warned about once, not on every request whose history still holds its element.
-              if (!isRunnerReport(element) && !warnedCompletionChildren.has(element.child)) {
+              // warned about once, not on every request whose history still holds its element. #191: under `off` only verifying
+              // calls are tracked, so a report of any other dispatch is expected and never warned about.
+              if (bgMode !== "off" && !isRunnerReport(element) && !warnedCompletionChildren.has(element.child)) {
                 warnedCompletionChildren.add(element.child);
                 for (const old of warnedCompletionChildren) {
                   if (warnedCompletionChildren.size <= MAX_WARNED_COMPLETION_CHILDREN) break;
@@ -3387,14 +3420,17 @@ export async function registerV2Hooks(
     /** The context hook's body (QA-P23-B5: declared before the hook that calls it). */
     async function buildContext(event: SessionContext, role: string | undefined): Promise<void> {
       // Phase 2.1 (memo §4.4 step 1-2): FIRST, before `chat.params` and before the augmenter reads `event.messages`: no held output
-      // reaches the request, and (auto/model) child text cannot pose as a router line. Mode `off`: no matcher, no defang.
+      // reaches the request, and (auto/model) child text cannot pose as a router line. Mode `off`: the matcher (#191), and the
+      // defang of role children's reports only.
       const rawMessages = event.messages;
       if (bgActive() && event.messages !== undefined) {
         const sid = String(event.sessionID);
         adoptSession(sid);
         if (reloadFailed) {
           // Memo §12: without a reloaded journal every completion not known as processed is redacted (fail closed).
+          // #191: an untracked child this session dispatched under `off` is never held, so its report is not withheld.
           const isProcessed = (child: string): boolean => {
+            if (untrackedUnderOff(sid, child)) return true;
             const attempt = inflight.byChild(child);
             return attempt !== undefined && journal.hasProcessed(attempt.key);
           };
@@ -3413,7 +3449,7 @@ export async function registerV2Hooks(
         }
         const hidden = applyHeldTo(sid, event.messages);
         if (hidden !== undefined) event.messages = hidden;
-        const defanged = defangMessages(event.messages);
+        const defanged = bgMode === "off" ? defangRoleMessages(event.messages) : defangMessages(event.messages);
         if (defanged !== undefined) event.messages = defanged;
       }
       // #174: in every mode, after the defang (its neutral line is the router's own). `rawMessages` keeps the original for the scan.
@@ -3654,7 +3690,10 @@ export async function registerV2Hooks(
           // QA-2.1-16: the refusal promises a retry; each refused attempt starts one (bounded by PENDING_RELOAD_RETRY_MS).
           retryReload();
           for (const target of resumeTargetsOf(event.tool, heldArgs, String(event.sessionID))) {
-            if (inflight.byChild(target) === undefined) throw refused(reloadFailedResumeText(target), callerRole);
+            // #191: an untracked child this session dispatched under `off` was never held; its resume is not refused.
+            if (inflight.byChild(target) === undefined && !untrackedUnderOff(String(event.sessionID), target)) {
+              throw refused(reloadFailedResumeText(target), callerRole);
+            }
           }
         }
       }
@@ -3825,7 +3864,10 @@ export async function registerV2Hooks(
         let background: boolean | undefined = verifying || roleForeground ? false : undefined;
         /** QA-PDF12-6: another copy of the plugin in this process claimed the call first; its background flag stands. */
         let lostClaim = false;
-        if (event.tool === "subagent" && bgActive() && finishApi !== undefined) {
+        // #191: under `off` a verifying or role-routed call is tracked too (its decision is the `off` row: the same `background`
+        // value as above), so a running acknowledgement from a host that backgrounds every child (OpenCode 2.3+) holds and
+        // verifies a verifying call, and keeps a role call's binding and its budget and authority notices until it completes.
+        if (event.tool === "subagent" && bgActive() && finishApi !== undefined && (bgMode !== "off" || verifying || roleForeground)) {
           const parent = String(event.sessionID);
           // DF-1-9: a parent the plugin never recorded (a reload, past the bound) is resolved, never assumed a root: an
           // unrecorded child must not reach the `auto` rows (A-2.1-1, root parents only). A lookup that fails stays foreground;
@@ -4183,7 +4225,9 @@ export async function registerV2Hooks(
         }
       }
     }
-    // Phase 2.1 (memo §13): the three turn-state providers. They render nothing (and are not registered) under `off`.
+    // Phase 2.1 (memo §13): the three turn-state providers. #191: registered in every mode; under `off` they can only list the
+    // verifying calls the host ran in the background anyway (nothing else is tracked there): on 2.0.x, only one the user
+    // backgrounded, so a foreground result leaves them empty.
     if (bgActive() && processor !== undefined) {
       const completing = processor;
       const unregisters = [
@@ -4448,7 +4492,7 @@ export async function registerV2Hooks(
       let ackText: string | undefined;
       if (event.tool === "subagent") {
         // #174: in every mode, so the runner-description fallback never takes this dispatch's report for the runner's.
-        if (resultChild !== null) noteDispatchedChild(resultChild);
+        if (resultChild !== null) noteDispatchedChild(String(event.sessionID), resultChild);
         const running = resultChild !== null && ((event as { result?: { output?: { status?: unknown } } }).result)?.output?.status === "running";
         if (timings !== undefined) {
           try {
@@ -4462,7 +4506,8 @@ export async function registerV2Hooks(
           }
         }
         if (resultChild === null) inflight.cancel(event.id);
-        // A running result under mode ≠ off with a root parent: register the attempt (and its hold) BEFORE anything can render a completion.
+        // A running result of a tracked call (under `off`: a verifying or role-routed one, #191) with a root parent: register the
+        // attempt (and its hold) BEFORE anything can render a completion.
         const parent = String(event.sessionID);
         const rec = running && bgActive() && finishApi !== undefined ? inflight.byCall(event.id) : undefined;
         if (rec !== undefined && resultChild !== null && knownKindOf(parent) === "root") {
@@ -4811,7 +4856,8 @@ export async function registerV2Hooks(
                   // QA-2.1-21: tracked, so `dispose` and the settled seam wait for the completion it starts.
                   // DF-1-4: a `child-ended` attempt met an end before its turn had an answer to read: this end delivers it.
                   if (attempt.state === "acknowledged" || attempt.state === "child-ended") trackBackground(processor.process(sid, { kind: "end-event", outcome, eventID: event.id, at }));
-                  else ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
+                  // A foreground attempt was finished in-line at its completed result: its end event is expected, not a stray one.
+                  else if (attempt.state !== "foreground") ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
                 } else if (sessionKinds.get(sid) !== "root") {
                   // A session whose kind is not yet known may be a child whose acknowledgement is still to come (bounded, TTL).
                   inflight.noteEarlyEnd(sid, { outcome, eventID: event.id, at });

@@ -160,10 +160,12 @@ An explicit `background: false` is always honored by the router's policy, which 
 that call to the background; the host may still do so: since OpenCode 2.3.0 it runs every
 native `subagent` child in the background whatever `background` says. On those hosts the
 router waits for its own children (#167, #172) and handles held results and the host's child
-reports (#174, #178). A child session never gets the router's background policy (only a root
-orchestrator session does), and neither does a call made while 1000 attempts are already in
-flight; both keep the `off` behavior. When the call needs required verification but a held
-result cannot be offered (see below), the router does not background it: an `auto` selection
+reports (#174, #178), in every mode: under `off` a root orchestrator's verifying call is still
+held and verified, and a role-routed call still tracked (#191, see **`off` and v1** below). A
+child session never gets the router's background policy (only a root orchestrator session
+does), and neither does a call made while 1000 attempts are already in flight; both keep the
+`off` behavior. When the call needs required verification but a held result cannot be offered
+(see below), the router does not background it: an `auto` selection
 falls back to the foreground, and an explicit `background: true` is turned into
 `background: false`.
 
@@ -211,9 +213,13 @@ placeholder or verdict. Role dispatches get the same rewrite in every mode (see
 [ROLES.md](ROLES.md#observability)).
 
 **Calls a child session backgrounds.** The running notice, holds and completion guarantees
-apply to a root orchestrator's calls only. When the user backgrounds a call that a child
-session made, the router registers nothing and adds no notice: the child sees the host's
-running result as it is, and no hold or completion guarantee applies to that call.
+apply to a root orchestrator's calls only. A call that a child session made and that runs in
+the background (every such call on OpenCode 2.3 and later, in any `routing.background.mode`;
+on 2.0.x one the user backgrounds) is not registered: the child sees the host's running result,
+with only `[router] This subagent is still running. Its result has not been verified;
+automatic acceptance requires a completed foreground return.` appended when the call needed
+verification. No hold, verification or completion guarantee applies to that call: a verified
+dispatch from a child session is not verified on those hosts.
 
 **Restarts.** The in-flight dispatches, the pending verification entries and the holds are
 written to `pending.jsonl` in a per-user state directory, so a held result is still held and
@@ -224,9 +230,24 @@ seen processed until a retry succeeds; a `<background-result>` element is redact
 
 **`off` and v1.** `routing.background.mode: "off"` reproduces the previous request, system
 prompt, running-ack text and results byte for byte, and renders none of the three sections,
-with one exception: the host's reports about the router's own children carry one neutral line
+with two exceptions. The host's reports about the router's own children carry one neutral line
 in place of the child's text in every mode (see
-[Child sessions](#child-sessions-cancellation-and-verification)).
+[Child sessions](#child-sessions-cancellation-and-verification)). And a root orchestrator's call
+that the host runs in the background anyway (every call on OpenCode 2.3 and later, or one the
+user backgrounds) is still handled when it has verification or is routed to a role (#191). The
+router still asks for the foreground, but a verified call is held and verified as above: its
+running acknowledgement says the result is held, the child's report shows the placeholder until
+the `<router-verdict>` entry, and the sections list it. The check of such a background
+completion waits for the file leases of its tree, also when its result could not be held. A
+role call is tracked without a hold (`… Router guarantees apply when it completes.`), so it
+keeps its binding, its budget and authority notices reach the `Completed since your last turn`
+section, its child's report has its `[router` line starts shown as `(router` (as a foreground
+role result has), and after a restart a role call lost with it wakes the orchestrator once.
+Every other call is left as before: its acknowledgement and its report are untouched. While
+`pending.jsonl` cannot be read, the report of such a call dispatched by this process and
+session is not withheld and its resume from that session is not refused; any other session,
+and a child this process did not dispatch, stay fail closed. A foreground result is verified
+in-line as before, without waiting for file leases, and the protocol has no background block.
 It does not turn off file leases (`routing.leases.mode`) or the restart persistence. OpenCode
 v1 is unchanged: none of this runs there, its protocol has no background block, and the
 `routing.background` and `routing.leases` keys have no effect (see
@@ -240,8 +261,9 @@ held handle and whether it is verifying or waiting for a file lease), and `In fl
 (background)` (the count, each dispatch with its role, description, session and minutes
 running, and the line `Do not report the task done while dispatches are listed here.`). A
 section with nothing to list is left out, and under `routing.background.mode: "off"` none
-of the three is rendered. Like the rest of the state they exist only on a root orchestrator
-session and are never written to its history.
+of the three is rendered, unless a call with verification or a role call ran in the background
+anyway (#191, see **`off` and v1** above). Like the rest of the state they exist only on a root
+orchestrator session and are never written to its history.
 
 ## Child sessions, cancellation and verification
 
@@ -290,14 +312,16 @@ it overrides `background: true` as it always did. A backgrounded call that is no
 verified passes through as before. The router's configured deferred and background
 verification operate on completed artifacts as before.
 
-If a user backgrounds an already-running verified native job, the router takes it over
-when it completes: it reads the child's final text, runs the same required-verification
-gate as a foreground call and, where the result can be held, holds it until the verdict
-and posts the verdict as above. Where it cannot hold (a child parent, or no holding
+If a user backgrounds an already-running verified native job of a root orchestrator, the
+router takes it over when it completes: it reads the child's final text, runs the same
+required-verification gate as a foreground call and, where the result can be held, holds it
+until the verdict and posts the verdict as above. Where it cannot hold (no holding
 available), the completion is visible, the gate still runs, and the verdict appears in
-the `Completed since your last turn` section and as a late notice. Under
-`routing.background.mode: "off"` the job is only marked unverified, as before; it is never
-sent to the acceptance gate as if it were a completed artifact.
+the `Completed since your last turn` section and as a late notice. A job that a child
+session dispatched is not taken over and is not verified (see **Calls a child session
+backgrounds** above). Under `routing.background.mode: "off"` the same takeover happens (#191;
+before, the job was only marked unverified); its running acknowledgement is never sent to the
+acceptance gate as if it were a completed artifact.
 
 Router-annotated/verified `subagent` results now keep the host's
 `<subagent sessionID=…>` envelope part in `content`, preserving the resume handle,

@@ -71,6 +71,8 @@ export interface BgHost {
   setBusy(sessionID: string, busy: boolean): void;
   /** The held store the plugin's gate posts verdicts through (the sink the adapter attached). */
   heldSink: HeldResults;
+  /** #191: what the adapter passed to the plugin's finish attach (`undefined` when it never attached). */
+  attachInput: Readonly<Record<string, unknown>> | undefined;
   sessionHooks: Record<string, (event: never) => Promise<void>>;
   toolHooks: Record<string, (event: never) => Promise<void>>;
   hooks: Hooks;
@@ -296,14 +298,16 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   // The sink the adapter hands the plugin's finish API: the gate's verdicts reach the held store through it.
   const attachFinish: unknown = Reflect.get(hooks, ROUTER_FINISH_ATTACH);
   let captured: HeldResults | undefined;
+  let attachInput: Readonly<Record<string, unknown>> | undefined;
   // The attach slot is read-only on the plugin's hooks object, so the adapter gets a copy whose slot records the sink.
   const descriptors = Object.getOwnPropertyDescriptors(hooks);
   Reflect.deleteProperty(descriptors, ROUTER_FINISH_ATTACH);
   const seen: Hooks = Object.create(Object.getPrototypeOf(hooks), descriptors);
   if (typeof attachFinish === "function") {
     Object.defineProperty(seen, ROUTER_FINISH_ATTACH, {
-      value: (input: { held: HeldResults }): unknown => {
+      value: (input: { held: HeldResults } & Record<string, unknown>): unknown => {
         captured = input.held;
+        attachInput = { ...input };
         return Reflect.apply(attachFinish, hooks, [input]);
       },
     });
@@ -351,6 +355,9 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
     get heldSink(): HeldResults {
       if (captured === undefined) throw new Error("the plugin did not attach the finish API");
       return captured;
+    },
+    get attachInput(): Readonly<Record<string, unknown>> | undefined {
+      return attachInput;
     },
     sessionHooks,
     toolHooks,
