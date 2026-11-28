@@ -334,7 +334,7 @@ describe.skipIf(!HAS_GIT_LFS)("executor git-lfs neutralization (#184, real git-l
     writeFileSync(included, "[lfs]\n\turl = https://included.invalid/lfs\n");
     writeFileSync(join(root, ".lfsconfig"), `[include]\n\tpath = ${slash(included)}\n`);
     const env = await control().run([...hardeningArgs(), ...FORWARDED, "lfs", "env"], call());
-    controlled(env.stdout.includes("https://included.invalid/lfs"), "git follows a .lfsconfig include for git-lfs");
+    controlled(/^Endpoint=https:\/\/included\.invalid\/lfs\b/m.test(env.stdout), "git follows a .lfsconfig include for git-lfs");
     await expect(executor().run([...hardeningArgs(), "lfs", "env"], call())).rejects.toThrow(/\.lfsconfig.*include/);
   }, 120_000);
 
