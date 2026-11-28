@@ -102,7 +102,7 @@ import { REFERENCE_NONE } from "./baseline";
 import { scrubText } from "../guard/scrub";
 import { displaySafe } from "../routing/roles/read-set";
 import type { DoD } from "./dod";
-import type { ArgvSeam, CheckPlacement, Deadline, ExecOptions, ExecResult as SeamResult, ExecSeam, ReferenceState, TestsPassHook, Verdict } from "./types";
+import type { ArgvSeam, CheckPlacement, Deadline, ExecOptions, ExecResult as SeamResult, ExecSeam, ProcessJournal, ReferenceState, TestsPassHook, Verdict } from "./types";
 import { planScopedRun, planStaticScoping, type ChangedPath, type RunnerFs, type StaticScoping, type StaticScopingInput, type TestSearchSeam } from "./runner";
 import {
   DEFAULT_GATE_BUDGET_MS,
@@ -234,6 +234,44 @@ export interface PreparedVerification {
    * (DeterministicDeps.dispatchStartedAt): only W's ignored modules modified since are cross-link inputs. Absent: none are.
    */
   dispatchStartedAt?: number;
+  /**
+   * #189 R2-pre-2 (v2 plan tasks only): the attempt's process journal. With it, buildGateDeps records every root its check
+   * seams spawn (ExecOptions.onSpawn/onSettle), so a restart can end the trees a dead server left running. Absent (v1,
+   * dispatches): the seams are the plain ones.
+   */
+  processJournal?: ProcessJournal;
+}
+
+/** #189 R2-pre-2: the spawn hooks of `opts`, forwarded only when set (the plain seams pass nothing new). */
+function spawnHooksOf(opts: ExecOptions | undefined): Pick<ExecOptions, "onSpawn" | "onExit" | "onSettle"> {
+  return {
+    ...(opts?.onSpawn === undefined ? {} : { onSpawn: opts.onSpawn }),
+    ...(opts?.onExit === undefined ? {} : { onExit: opts.onExit }),
+    ...(opts?.onSettle === undefined ? {} : { onSettle: opts.onSettle }),
+  };
+}
+
+/**
+ * #189 R2-pre-2: `opts` with spawn hooks that record each root in `journal` under `command` (text its command line
+ * contains), after any hooks `opts` already carries. A throwing hook never stops the other.
+ */
+export function journaledOptions(opts: ExecOptions | undefined, journal: ProcessJournal, command: string): ExecOptions {
+  const outer = spawnHooksOf(opts);
+  return {
+    ...opts,
+    onSpawn: (root) => {
+      try { outer.onSpawn?.(root); } catch { /* the journal still records the root */ }
+      journal.spawned(root, command);
+    },
+    onExit: (root, exitedAtMs) => {
+      try { outer.onExit?.(root, exitedAtMs); } catch { /* the journal still records the exit */ }
+      journal.exited(root, exitedAtMs);
+    },
+    onSettle: (root) => {
+      try { outer.onSettle?.(root); } catch { /* the journal still drops the root */ }
+      journal.settled(root);
+    },
+  };
 }
 
 /**
@@ -1347,6 +1385,7 @@ export function createVerificationWiring(deps: {
   const abs = (p: string): string => (isAbsolute(p) ? p : join(directory, p));
 
   // QA-1.2-13: lowPriority and env reach the process; no per-call maxBuffer (QA-1.5-25).
+  // #189 R2-pre-2: the spawn hooks reach it too (set only by a plan-task gate's journaled seams, see buildGateDeps).
   const execSeam: ExecSeam = (command: string, opts?: ExecOptions): Promise<ExecResult> =>
     runShell(command, {
       cwd: opts?.cwd ?? directory,
@@ -1355,6 +1394,7 @@ export function createVerificationWiring(deps: {
       lowPriority: opts?.lowPriority,
       env: opts?.env,
       ...(opts?.service === undefined ? {} : { service: opts.service }),
+      ...spawnHooksOf(opts),
     });
 
   const argvSeam: ArgvSeam = (file, args, opts) =>
@@ -1365,6 +1405,7 @@ export function createVerificationWiring(deps: {
       lowPriority: opts?.lowPriority,
       env: opts?.env,
       ...(opts?.service === undefined ? {} : { service: opts.service }),
+      ...spawnHooksOf(opts),
     });
 
   // T9 1.3: PlannerFs + unlink over fs.promises. realpath is the native one; fileExists accepts
@@ -1680,15 +1721,20 @@ export function createVerificationWiring(deps: {
     // 2.4.5 (section 1.5-19): background runs are low priority whatever `lowPriority` says.
     // QA-2.4-5: and they never wait for the slot (waitMs 0): busy means back off and retry later.
     const budget: VerifyBudget = forceLowPriority ? { ...resolved, lowPriority: true, slotWaitMs: 0 } : resolved;
+    // #189 R2-pre-2 (v2 plan tasks): with a process journal, every root the check seams spawn is recorded in it (the
+    // shell command or the executable as the text its command line contains); without one, the plain seams.
+    const journal = prepared?.processJournal;
+    const gateExec: ExecSeam = journal === undefined ? execSeam : (command, opts) => execSeam(command, journaledOptions(opts, journal, command));
+    const gateArgv: ArgvSeam = journal === undefined ? argvSeam : (file, args, opts) => argvSeam(file, args, journaledOptions(opts, journal, file));
     // QA-2.1-5: the recheck's git processes (GC, materialize, dispose) run at the configured
     // priority too, like the capture and the start-up GC (QA-1.2-13).
-    const referenceArgv: ArgvSeam = (file, args, opts) => argvSeam(file, args, { ...opts, lowPriority: budget.lowPriority });
+    const referenceArgv: ArgvSeam = (file, args, opts) => gateArgv(file, args, { ...opts, lowPriority: budget.lowPriority });
     // QA-2 nit: materialize pins a link target as this gate's dispatch admitted it (its pins' admission); without pins, none.
     const gatePins = prepared?.reference?.kind === "captured" ? prepared.reference.reference.pins : undefined;
     const pinNow = pinNowFor(gatePins !== undefined ? pinAdmissions.get(gatePins) : undefined);
     const openScope = createScopeOpener({
       service,
-      argv: argvSeam, exec: execSeam, fs: fsSeam, budget, checkTimeoutMs: CHECK_TIMEOUT_MS,
+      argv: gateArgv, exec: gateExec, fs: fsSeam, budget, checkTimeoutMs: CHECK_TIMEOUT_MS,
       reference: { argv: referenceArgv, pinNow },
     });
     const currentTree = prepared?.snapshot !== undefined ? { currentTree: prepared.snapshot } : {};
@@ -1772,11 +1818,11 @@ export function createVerificationWiring(deps: {
     return {
       deterministic: {
         ...(service === undefined ? {} : { service }),
-        exec: execSeam,
+        exec: gateExec,
         fs: fsSeam,
         cwd: directory,
         mutex,
-        argv: argvSeam,
+        argv: gateArgv,
         budget,
         openScope,
         testsPass,

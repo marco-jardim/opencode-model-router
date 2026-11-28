@@ -14,6 +14,7 @@ import {
 import { createGitRunner, gitStderrTail, readCommitIdentity, slotCommitIdentityArgs, orphanRefName, restoreSlotWork, snapshotSlotWork, taskBranchName, wipRefName, wipTrailer } from "../../src/executor/git";
 import { hardeningArgs } from "../../src/router/git-tools";
 import { createLedgerStore, createNodeClock } from "../../src/executor/ledger";
+import type { ReconcileFeed } from "../../src/executor/recovery";
 import { createCapacityController } from "../../src/executor/capacity";
 import { createScheduler } from "../../src/executor/schedule";
 import {
@@ -745,6 +746,40 @@ describe("QA-PDF21 snapshot safety", () => {
     // G-17: the git save comes before the park, but the release still follows the parked state (A3), so wait for it as -4
     // below does.
     await until(() => { expect(h.pool.release).toHaveBeenCalled(); });
+  }, TEST_MS);
+
+  it("#189 L7: a restart's slot reset removes index.lock at most once, the snapshot's removal included", async () => {
+    const LOCKED = "fatal: Unable to create 'index.lock': File exists.";
+    let failReset = false;
+    let lockPaths = 0;
+    const g: GitRunner = {
+      run: async (args, o) => {
+        if (args.join(" ") === "rev-parse --git-path index.lock") lockPaths += 1;
+        if (failReset && args.join(" ") === "reset --hard HEAD") return { code: 128, signal: null, stdout: "", stderr: LOCKED, truncated: false, durationMs: 0 };
+        return runGit(args, o.cwd);
+      },
+    };
+    const h = await rig({ git: g });
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    await writeFile(join(h.r.slot, "b.txt"), "unsaved\n");
+    // The restart's recovery finds T1's child lost: requeue-lost resets its slot (R4), saving its work first.
+    const feed: ReconcileFeed = {
+      taskId: "T1", from: "running", evidence: "lost", action: "requeue-lost", n: 1, childSessionID: "ses-1",
+      context: null, probation: null, mismatch: false, orphans: [], slotValid: true,
+    };
+    h.deps.recovery = { recover: async () => [], adopt: async () => {}, reconcile: async () => [feed] };
+    const next = await h.restart();
+    await lockIndex(h.r.slot); // the snapshot's `add -A` meets it and removes it (removal 1)
+    lockPaths = 0;
+    failReset = true; // then the reset meets a lock again: no second removal
+    await next.start();
+    await vi.waitFor(() => {
+      expect(h.journal.some((e) => e.type === "metric" && e.metric.name === "counter" && e.metric.key === "slot-reset-failed")).toBe(true);
+    }, { timeout: WAIT_MS, interval: 20 });
+    expect(lockPaths).toBe(1);
+    expect(await sh(h.r.top, "show", `refs/heads/${wipRef}:b.txt`)).toBe("unsaved\n");
   }, TEST_MS);
 
   it("-4. the pool's acquire resets a ready slot, and the released attempt's work still comes back", async () => {

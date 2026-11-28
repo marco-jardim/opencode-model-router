@@ -558,6 +558,22 @@ owning root, requesting the launch gate's wake (awaiting the first router call, 
 The verification fallback after a restart remains [fail closed](#verification-of-plan-tasks), so a lost observation
 can cost a counted attempt rather than grant an unchecked pass.
 
+A server killed by a signal skips the hook that ends its verification process trees, so each plan-task verification
+records its process trees at spawn, with their start, deadline and exit
+(`<executor home>/verify-trees/<planId>/<taskId>#<n>.json`). Before recovered work runs, one sweep per activation
+(bounded to 60 s, aborted when the plan closes) kills the trees whose server is dead, and only these processes. On
+Windows: a recorded root still running whose creation time lies in its spawn window (and before the process now
+holding the dead server's PID was created, and before the sweep's process snapshot), whose parent is the dead server
+and whose command line names its command or the slot; and a child of a recorded root that exited, created before that
+root's run ended (its exit, else its deadline plus the kill grace, and at most 5 s after the dead server's last journal
+heartbeat: a journal with roots in flight has its modification time refreshed every 2 s) and naming the slot on its
+command line; each with its tree. On POSIX: a recorded process group whose leader has the start ticks recorded at spawn. Any other process
+found where a recorded tree would be (a later owner of a root's PID, a process not naming the slot) is reported, never
+killed. A kill that cannot be confirmed parks the slot's recovered work as `verify-tree-alive` (counted as
+`recovered-work-parked`) with one blocking `F-` item naming the PIDs; a journal that cannot be read, or that fails
+validation (its slot is not the plan's, its name is not its attempt), parks its task and is kept. This parks work, it
+does not pause the plan; `/plan resume` sweeps again (and nothing else) and closes the items of slots it finds clear.
+
 `/plan adopt <planId>` explicitly transfers a running or paused plan when its owning session is gone. It never adopts
 a plan awaiting approval. Recovery and adoption do not turn a compile/run request into approval.
 
@@ -615,6 +631,8 @@ for durable evidence. Do not repair the journal or markers by hand.
 | Phase paused: `qa-cap`; gate `awaiting-qa`, critical `R-` says `phase <phaseId> QA round <round> of <max> still has blocking findings:` | Review the listed findings, then `/plan answer --plan <planId> <id> accept` to defer them and pass, or `fix` for another fix/re-review round (only `accept` at round 999). This clears the phase pause only if no other open critical item belongs to the phase; `/plan resume` is not the cap decision. |
 | Quiet `running` child after restart | D16 uses launcher liveness plus stored tool history: a provably dead same-host launcher with no tool in flight requeues immediately. An open tool call keeps the 60 s probation because its process tree may survive; do not reset its slot yourself. |
 | Recovery or re-verification cannot progress | Supply a fresh context with a root `router_plan action=status` call in the owning session; recovered verification waits without spending grader retries. If the owning session is gone, the owner runs `router_plan action=adopt` from their session so the plan gets a live root. If it still cannot progress, preserve the export and host error evidence; never force a task to passed. |
+| Recovered work parked as `verify-tree-alive`; blocking `F-` says a dead server's verification in a slot `may still be running` and names PIDs | Check those PIDs; end the ones that run the slot's checks (or let them exit), then `/plan resume <planId>`: the resume sweeps again and admits the work once nothing is left. PIDs the item lists as started after the dead server's run could still start processes may be your own (an editor or a shell on the slot): check them before ending them. Under Constrained Language Mode the Windows sweep cannot run, so end them yourself first. Do not delete the journal file to skip the sweep; only a refused journal (next row) is removed by hand. |
+| Recovered work parked as `verify-tree-alive`; blocking `F-` says a verification process journal `could not be swept` because it `was refused` | The journal failed validation (its slot is not the plan's slot, its file name is not its attempt, or its server started after its own roots), so the sweep killed nothing and never will act on it. Check it: open the file the item names under `<executor home>/verify-trees/<planId>/` and end any process it lists that still runs the slot's checks. Then remove that file and `/plan resume <planId>`. A journal recorded on another platform is reported, not parked; leave it to a sweep on that platform. |
 | Landing or GC refused | Clean/resolve the owner's checkout without discarding work; landing is fast-forward only. GC requires a finished, non-live plan; paused plans deliberately retain slots. |
 
 ## Metrics and observations

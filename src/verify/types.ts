@@ -62,6 +62,22 @@ export interface ExecResult {
   timedOut?: boolean;
 }
 
+/**
+ * #189 R2-pre-2: the root of one spawned process tree, as the process layer (exec.ts) reports it to `onSpawn`/`onSettle`.
+ */
+export interface SpawnedProcess {
+  readonly pid: number;
+  /** Date.now() taken just before the spawn: the root's creation time is at or after it. */
+  readonly startedAtMs: number;
+  /** POSIX: the process group the root leads (it is spawned detached), so pgid === pid; null on Windows. */
+  readonly pgid: number | null;
+  /**
+   * The run's deadline in ms after `startedAtMs` (exec.ts `deadlineOf`); null without one (a signal-only run). A process
+   * the root started is created before `startedAtMs + deadlineMs + KILL_GRACE_MS`: by then the run killed its tree.
+   */
+  readonly deadlineMs: number | null;
+}
+
 /** Options shared by every verification process seam (shell string or argv). */
 export interface ExecOptions {
   /** Optional v2 diagnostics; process adapters split preparation from the actual spawn/child lifetime. */
@@ -76,6 +92,34 @@ export interface ExecOptions {
   env?: Record<string, string>;
   /** `replace` uses only env (empty when omitted), without process.env or automatic slot-environment injection. */
   envMode?: "merge" | "replace";
+  /**
+   * #189 R2-pre-2 (v2 plan tasks only): called once, synchronously, right after a spawn that produced a pid. A throw is
+   * ignored: the hook never affects spawning, cancellation or settlement. Absent (v1, dispatches): nothing is reported.
+   */
+  onSpawn?: (root: SpawnedProcess) => void;
+  /**
+   * #189 R2-pre-2: called once when the root (the direct child) exits, with the time it was seen exiting; nothing it
+   * started can be created after that. A throw is ignored.
+   */
+  onExit?: (root: SpawnedProcess, exitedAtMs: number) => void;
+  /** #189 R2-pre-2: called once when the run whose spawn `onSpawn` reported settles; a throw is ignored. */
+  onSettle?: (root: SpawnedProcess) => void;
+}
+
+/**
+ * #189 R2-pre-2: where a plan-task verification records the process trees it spawns (one journal per attempt, written by
+ * the executor), so a restart can end the trees a dead server left running before it verifies again. Never throws.
+ */
+export interface ProcessJournal {
+  /**
+   * A root was spawned. `command` is text the root's command line contains: the shell command of a shell run, the
+   * executable of an argv run.
+   */
+  spawned(root: SpawnedProcess, command: string): void;
+  /** `root` exited at `exitedAtMs` (its run may still be pending: a descendant can hold the pipes). */
+  exited(root: SpawnedProcess, exitedAtMs: number): void;
+  /** The run of `root` settled. */
+  settled(root: SpawnedProcess): void;
 }
 
 /** Execution-only seam; an adapter doing preparation must forward `service` to the instrumented process layer. */

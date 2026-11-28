@@ -23,6 +23,7 @@ import {
   phaseTagName,
   planRefPrefix,
   restoreSlotWork,
+  STALE_INDEX_LOCK_PATTERN,
   sanitizeGitDiagnostic,
   snapshotSlotWork,
   slotCommitIdentityArgs,
@@ -35,6 +36,8 @@ import {
 import { dependentPhases } from "./integrate/queue";
 import type { PlanRoleBindings } from "./launch";
 import type { ProcessIdentity } from "./process-identity";
+import type { ProcessJournal } from "../verify/types";
+import type { AliveVerifyTree, VerifyTrees, VerifyTreeSweep } from "./verify-trees";
 import { createQaLoop } from "./qa-loop";
 import {
   RECOVER_TAKEOVER_REASON,
@@ -338,8 +341,8 @@ function gitDiagnostic(e: unknown): { message: string; gitExitCode: string; stde
   return { message: `${message}${gitExitCode === "unknown" || message.includes("exit ") ? "" : ` (git exit ${gitExitCode})`}${stderr === "" || message.includes(stderr) ? "" : `; stderr: ${stderr}`}`, gitExitCode, stderr };
 }
 
-/** A git step that failed on a leftover `index.lock` (a git killed mid-commit, D11). */
-const INDEX_LOCK_PATTERN = /index\.lock/i;
+/** A git step that failed on a leftover `index.lock` (a git killed mid-commit, D11); #189 L7: git's own wording only. */
+const INDEX_LOCK_PATTERN = STALE_INDEX_LOCK_PATTERN;
 
 /** D11: the trailer line of attempt `n` (nonce `nonce`) of `taskId`. */
 export function attemptTrailer(planId: PlanId, taskId: TaskId, n: number, nonce: string): string {
@@ -463,6 +466,11 @@ export interface PlanTaskContext {
   orchestratorSessionID: string;
   /** An attachment change cuts old work without disposing the process-wide verifier. */
   signal?: AbortSignal;
+  /**
+   * #189 R2-pre-2 (`verify` only, with `RuntimeDeps.verifyTrees`): the attempt's process journal; the verifier's check
+   * seams record every root they spawn in it, so a restart can end what a dead server left running.
+   */
+  processJournal?: ProcessJournal;
 }
 
 /**
@@ -498,6 +506,13 @@ export interface RuntimeDeps {
   store: LedgerStore;
   /** Executor storage root; metadata-less slot directories are preserved here, outside the pool. */
   executorHome?: string;
+  /**
+   * #189 R2-pre-2 (v2 assembly): the process journal of plan-task verifications. Each `verify` gets the attempt's journal
+   * (`PlanTaskContext.processJournal`), and every activation sweeps the plan's journals of dead servers before recovered
+   * work runs; a kill that cannot be confirmed parks the slot's recovered work (`verify-tree-alive`) with one blocking item
+   * per slot until a resume sweeps again. Absent: nothing is journaled or swept.
+   */
+  verifyTrees?: VerifyTrees;
   compiler: PlanCompiler;
   slots: SlotPool;
   /** Per-plan pools; legacy callers keep using `slots`. */
@@ -776,6 +791,12 @@ interface PlanRt {
    * feeds); the user's `resume` runs the activation, and so the recovery, again.
    */
   unreconciled: boolean;
+  /**
+   * #189 R2-pre-2: the slots (by name; VERIFY_TREES_ANY when the journal could not be read) whose dead server's
+   * verification trees the last sweep could not prove gone. Their recovered work stays parked (`verify-tree-alive`)
+   * until a resume (or the next activation) sweeps again.
+   */
+  treesAlive: Map<string, AliveVerifyTree>;
   /** R1a: children adopted on probation, keyed by child session id. */
   probation: Map<string, ProbationWatch>;
   /** R1a: the poll timer of the probation watch (one per plan), null when no child is on probation. */
@@ -830,6 +851,15 @@ const ATTEMPT_TRAILER = "Omr-Attempt";
 export const RESUME_PROMPT = "continue and finish";
 /** QA-4.2-16: states a failed lease rebuild holds (no commit, verify or enqueue until the leases are back). */
 const LEASE_HELD_STATES: readonly TaskState[] = ["running", "completed", "verifying", "verified"];
+/** #189 R2-pre-2: the park reason (`recovered-work-parked`) of recovered work whose slot may still run a dead server's checks. */
+export const VERIFY_TREE_ALIVE = "verify-tree-alive";
+/**
+ * #189 R2-pre-2: the `treesAlive` key when the plan's journal could not be read (every recovered work waits); followed by
+ * a task id, the key of one attempt's journal whose slot is not known.
+ */
+const VERIFY_TREES_ANY = "*";
+/** L6: the answer journaled on a verification-tree item once a sweep confirmed its slot clear. */
+export const VERIFY_TREE_RESOLVED = "resolved: the sweep found nothing of the dead server left running";
 /** QA-4.2-3: how long closing a plan waits for its integration queue to dispose (a hung queue never blocks a close). */
 const QUEUE_DISPOSE_MS = 10_000;
 /**
@@ -1202,6 +1232,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     return { orchestratorSessionID: p.writer.ledger.orchestrator.sessionID, signal: p.attachment.signal };
   }
 
+  /** #189 R2-pre-2: `verify`'s context also carries the attempt's process journal (with `verifyTrees`). */
+  function verifyContext(p: PlanRt, taskId: TaskId, n: number, lease: SlotLease): PlanTaskContext {
+    const ctx = planTaskContext(p);
+    if (d.verifyTrees === undefined) return ctx;
+    try {
+      return { ...ctx, processJournal: d.verifyTrees.journal(p.planId, taskId, n, { name: lease.slot, path: lease.path }) };
+    } catch (e) {
+      d.log("warn", `the verification of ${taskId}#${n} is not journaled`, errorText(e));
+      return ctx;
+    }
+  }
+
   /**
    * QA-PDF21-15: the abort's releases still running, by plan: a cancelled child's settled launch is followed by its slot's save,
    * then its reset and release, or its hold when the save fails. Until that ends the slot is neither collectable nor known held.
@@ -1500,30 +1542,50 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     return p.leaseHeld.has(w.taskId) && (w.work.kind === "reverify" ? w.work.slotValid !== false : w.work.end.kind === "completed");
   }
 
+  /**
+   * #189 R2-pre-2: the task's slot (or the task itself) may still run a dead server's verification trees: its recovered work
+   * (any kind: a re-verify, a commit-and-verify, an end whose retry would reuse the slot) waits for a sweep to prove them gone.
+   */
+  function verifyTreeAlive(p: PlanRt, w: RecoveredWork): boolean {
+    if (p.treesAlive.size === 0) return false;
+    if (p.treesAlive.has(VERIFY_TREES_ANY)) return true;
+    const slot = own(p.writer.ledger, w.taskId)?.slot ?? null;
+    for (const [name, alive] of p.treesAlive) if (name === slot || alive.taskId === w.taskId) return true;
+    return false;
+  }
+
+  /** Why unadmitted recovered work waits besides the root's context: its leases, a live tree of a dead server, or nothing. */
+  function recoveredWorkParkReason(p: PlanRt, w: RecoveredWork): string | null {
+    if (recoveredWorkHeld(p, w)) return "lease-held";
+    return verifyTreeAlive(p, w) ? VERIFY_TREE_ALIVE : null;
+  }
+
   /** Recovery-R1-n2 (#189): recovered work admission would start now; lease-held work requests no wake. */
   function recoveredWorkWaiting(p: PlanRt): boolean {
-    return [...p.recoveredWork.values()].some((w) => !w.started && !recoveredWorkHeld(p, w));
+    return [...p.recoveredWork.values()].some((w) => !w.started && recoveredWorkParkReason(p, w) === null);
   }
 
   /** The launcher's live context gate is also the admission gate for recovered verification (D14). */
   function admitRecoveredWork(p: PlanRt): void {
     if (p.recovering || p.disposed || disposed || p.passive) return;
     for (const w of p.recoveredWork.values()) {
-      const held = (): boolean => recoveredWorkHeld(p, w);
+      // Leases held elsewhere, or (#189 R2-pre-2) a dead server's verification tree that may still run in its slot.
+      const held = (): string | null => recoveredWorkParkReason(p, w);
       // The gate's reason, or null when it is open.
       const closed = (): string | null => {
         const g = d.launcher.gate(p.writer.ledger.orchestrator.sessionID);
         return g.ok ? null : g.reason;
       };
       if (w.started) continue;
-      if (held()) {
-        noteParked(p, w, "lease-held");
+      const heldBy = held();
+      if (heldBy !== null) {
+        noteParked(p, w, heldBy);
         continue;
       }
       const gateClosed = closed();
       if (gateClosed !== null) {
         // Nothing is admitted without the root's context: every waiting work is parked (#194).
-        for (const r of p.recoveredWork.values()) if (!r.started) noteParked(p, r, recoveredWorkHeld(p, r) ? "lease-held" : gateClosed);
+        for (const r of p.recoveredWork.values()) if (!r.started) noteParked(p, r, recoveredWorkParkReason(p, r) ?? gateClosed);
         return;
       }
       w.started = true; // synchronous reservation: repeated ticks/captures cannot queue a second pipeline
@@ -1538,7 +1600,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           // A re-verify of a task that moved on has nothing left to do.
           if (moved && w.work.kind === "reverify") return;
           // Context/leases may have changed while this task waited for its mutex. Never spend a grader rerun on admission.
-          parked = held() ? "lease-held" : closed();
+          parked = held() ?? closed();
           if (parked !== null) return;
           if (w.work.kind === "reverify") {
             // #189 (QA-4.2-31): re-provisioned, but held on the new slot: the work waits again as a re-verify of a valid
@@ -1856,7 +1918,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         timeoutMs: GIT_TIMEOUT_MS,
         ...(slot.base === undefined || slot.base === null ? {} : { base: slot.base }),
         fallbackRef: orphanRefName(p.planId, slot.slot, d.clock.now(), orphanTag()),
-        removeIndexLock: () => removeIndexLock(d.git, o),
+        removeIndexLock: () => removeSlotIndexLock(p, slot.slot, o),
         ...(d.commitIdentity === undefined ? {} : { identity: d.commitIdentity }),
       });
       wipFailRaised.delete(`${p.planId}/${slot.slot}`);
@@ -3720,7 +3782,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       if (attachmentCut(p)) return;
       await slotsFor(p.planId).cleanForChecks(lease.slot);
       if (p.disposed || parkWithoutContext()) return;
-      const v = await d.verifier.verify(cur, lease, att, planTaskContext(p));
+      const v = await d.verifier.verify(cur, lease, att, verifyContext(p, taskId, n, lease));
       verdict = v.verdict;
       findings = v.findings;
       ref = v.ref;
@@ -4407,6 +4469,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       attachment: new AbortController(),
       integrationResumed: false,
       unreconciled: false,
+      treesAlive: new Map(),
       probation: new Map(),
       probationTimer: null,
       interrupting: new Set(),
@@ -4589,6 +4652,9 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     for (const f of feeds) for (const s of f.orphans) await interruptQuiet(s);
     // (4) the integration queue, before any dequeue (D7)
     await resumeIntegration(p);
+    // #189 R2-pre-2: the verification trees a dead server left running are ended before any recovered work can verify
+    // (or clean) in their slots; a slot whose kill is not confirmed parks its recovered work.
+    await sweepVerifyTrees(p);
     // (5) the matrix, in task-id order
     for (const f of feeds) {
       try {
@@ -4620,6 +4686,102 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       await p.collab.policy.unblock();
     } catch (e) {
       d.log("warn", "unblock after recovery failed", errorText(e));
+    }
+  }
+
+  /**
+   * #189 R2-pre-2: sweeps the plan's process journals of dead servers (`VerifyTrees.sweep`) and rebuilds `treesAlive` from
+   * the result: a slot whose trees could not be proven gone parks its recovered work (`verify-tree-alive`) and raises one
+   * blocking item naming the PIDs (deduplicated on its text); a resume sweeps again. Never throws.
+   */
+  async function sweepVerifyTrees(p: PlanRt): Promise<void> {
+    if (d.verifyTrees === undefined) return;
+    const signal = p.attachment.signal;
+    const l = p.writer.ledger;
+    let swept: VerifyTreeSweep;
+    try {
+      // L8: each journal's slot must be the pool's path of a slot in the plan's slots directory. M2: the attachment's
+      // signal (closePlan, dispose) aborts the sweep.
+      swept = await d.verifyTrees.sweep(p.planId, { slotsDir: l.config.slotsDir ?? defaultSlotsDir(l.repo.toplevel, p.planId), signal });
+    } catch (e) {
+      swept = { alive: [{ slot: "", taskId: null, n: null, serverPid: null, pids: [], reason: errorText(e) }], killed: [], cleared: 0, refused: [] };
+    }
+    // A sweep cut by the attachment closing decided nothing: the next activation sweeps again.
+    if (p.disposed || disposed || signal.aborted) return;
+    if (swept.killed.length > 0) counter(p, "verify-tree-killed", { pids: swept.killed.join(",") });
+    for (const r of swept.refused) {
+      counter(p, "verify-tree-refused", { file: r.file });
+      d.log("warn", `plan ${p.planId}: verification journal ${r.file} refused, never acted on`, r.reason);
+    }
+    const bySlot = new Map<string, AliveVerifyTree>();
+    for (const a of swept.alive) {
+      const key = verifyTreeKey(a);
+      const seen = bySlot.get(key);
+      bySlot.set(key, seen === undefined ? a : {
+        ...seen,
+        pids: [...new Set([...seen.pids, ...a.pids])],
+        reason: seen.reason === a.reason ? seen.reason : `${seen.reason}; ${a.reason}`,
+      });
+    }
+    p.treesAlive = bySlot;
+    for (const [key, a] of bySlot) {
+      const pids = a.pids.length === 0 ? "" : ` (pid ${a.pids.join(", ")})`;
+      counter(p, "verify-tree-alive", { slot: key, taskId: a.taskId ?? "", pids: a.pids.join(",") });
+      d.log("warn", `plan ${p.planId}: verification processes a dead server left in slot ${key} may still run${pids}`, a.reason);
+      await raiseSafe(p, { kind: "failure", severity: "blocking", taskId: key === VERIFY_TREES_ANY ? null : a.taskId, text: verifyTreeItemText(p, key, a), options: [] });
+    }
+    await closeClearedTreeItems(p);
+  }
+
+  /** The `treesAlive` key of an unconfirmed journal: its slot, else its attempt's task, else the whole plan. */
+  function verifyTreeKey(a: AliveVerifyTree): string {
+    if (a.slot !== "") return a.slot;
+    return a.taskId === null ? VERIFY_TREES_ANY : `${VERIFY_TREES_ANY}${a.taskId}`;
+  }
+
+  /** The blocking item of one `treesAlive` key; `treeItemKey` reads the key back from it. */
+  function verifyTreeItemText(p: PlanRt, key: string, a: AliveVerifyTree): string {
+    const resume = `/plan resume ${p.planId} (the resume sweeps again)`;
+    if (key === VERIFY_TREES_ANY) {
+      return `the verification process journal of plan ${p.planId} could not be swept (${a.reason}); every recovered verification of the plan waits so it cannot overlap a dead server's checks: fix the cause, then ${resume}`;
+    }
+    if (a.slot === "") {
+      return `the verification process journal of ${a.taskId ?? "a task"}${a.n === null ? "" : `#${a.n}`} in plan ${p.planId} could not be swept (${a.reason}); its recovered work waits so it cannot overlap a dead server's checks: fix the cause, then ${resume}`;
+    }
+    // Re-review 5: a `late` process was started after the recorded run could still start processes, so it may be the
+    // user's own (an editor or a shell on the slot); it is listed apart from the ones the kill failed on.
+    const late = new Set(a.late ?? []);
+    const failed = a.pids.filter((pid) => !late.has(pid));
+    const pids = failed.length === 0 ? "" : ` (pid ${failed.join(", ")})`;
+    const lateText = late.size === 0
+      ? ""
+      : `; pid ${[...late].join(", ")} started after the dead server's run could still start processes, so they may be your own processes (an editor or a shell on the slot): check them before ending them`;
+    return `the verification of ${a.taskId ?? "a task"}${a.n === null ? "" : `#${a.n}`} that a dead server${a.serverPid === null ? "" : ` (pid ${a.serverPid})`} ran in slot ${key} may still be running${pids}: ${a.reason}${lateText}; the slot's recovered work waits so it cannot overlap those processes: end them, then ${resume}`;
+  }
+
+  /** The `treesAlive` key an open item of `verifyTreeItemText` names, or null for any other item. */
+  function treeItemKey(p: PlanRt, text: string): string | null {
+    if (text.startsWith(`the verification process journal of plan ${p.planId} could not be swept (`)) return VERIFY_TREES_ANY;
+    const task = /^the verification process journal of (\S+?)(?:#\d+)? in plan (\S+) could not be swept \(/.exec(text);
+    if (task !== null) return task[2] === p.planId ? `${VERIFY_TREES_ANY}${task[1]}` : null;
+    const slot = /^the verification of \S+ that a dead server.*? ran in slot (\S+) may still be running/.exec(text);
+    return slot?.[1] ?? null;
+  }
+
+  /** L6: an open item of a key the last sweep confirmed clear is closed (journaled as answered). Never throws. */
+  async function closeClearedTreeItems(p: PlanRt): Promise<void> {
+    const cleared = p.writer.ledger.inbox.filter((i) => {
+      if (i.answer !== null || i.kind !== "failure") return false;
+      const key = treeItemKey(p, i.text);
+      return key !== null && !p.treesAlive.has(key);
+    }).map((i) => i.id);
+    if (cleared.length === 0) return;
+    try {
+      await appendIf(p, (cur) => cleared
+        .filter((id) => cur.inbox.some((i) => i.id === id && i.answer === null))
+        .map((id): ExecutorEventInput => ({ type: "inbox-answered", id, answer: VERIFY_TREE_RESOLVED })));
+    } catch (e) {
+      d.log("warn", "closing the verification-tree items failed", errorText(e));
     }
   }
 
@@ -5188,24 +5350,67 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * relies on this reset: `launchStep` resets the slot through the pool first, and a failed pool reset skips the launch.
    */
   async function resetSlotContents(p: PlanRt, t: TaskNode): Promise<void> {
-    // pdf2-1 (b): the slot's work is saved at the task's WIP ref before the reset. QA-PDF21-3: a failed save keeps the
-    // slot as it is (no reset) and raises the item that names it.
-    if (t.slot !== null && (await snapshotTaskSlot(p, t.id, t.slot, "restart")) === "failed") {
-      await wipHold(p, t.id, t.slot, "its reset (restart)");
-      return;
-    }
+    // #189 L7: one `index.lock` removal for the whole reset, the snapshot's included (`removeSlotIndexLock`).
+    const budgetKey = t.slot === null ? null : `${p.planId}/${t.slot}`;
+    const budget = { used: false };
+    if (budgetKey !== null) lockBudgets.set(budgetKey, budget);
     try {
+      // pdf2-1 (b): the slot's work is saved at the task's WIP ref before the reset. QA-PDF21-3: a failed save keeps the
+      // slot as it is (no reset) and raises the item that names it.
+      if (t.slot !== null && (await snapshotTaskSlot(p, t.id, t.slot, "restart")) === "failed") {
+        await wipHold(p, t.id, t.slot, "its reset (restart)");
+        return;
+      }
       const lease = await slotLeaseOf(p, t);
       const o = { cwd: lease.path, timeoutMs: GIT_TIMEOUT_MS };
+      // #189 (R2-pre-2 / R2-pre-3): a git killed with its server, or by the restart sweep of its verification tree, can leave
+      // a stale `index.lock`: a step that fails on it (git's own wording) removes it, within the reset's one removal and
+      // never in a slot a dead server's verification may still run in, and is retried (the caller holds the plan's lock,
+      // as for commitTaskInSlot). R2-pre-3 (#187): a step that still exits non-zero is a failure, counted, and logged with
+      // the slot once both steps ran; it is never taken as a reset.
       const failed: string[] = [];
       for (const args of [["reset", "--hard", "HEAD"], ["clean", "-fd"]]) {
-        const r = await d.git.run(args, o);
-        if (r.code !== 0) failed.push(`git ${args.join(" ")} exited ${String(r.code)}: ${r.stderr.trim().slice(0, 200)}`);
+        let r = await d.git.run(args, o);
+        if (r.code !== 0 && INDEX_LOCK_PATTERN.test(`${r.stderr}\n${r.stdout}`) && (await removeSlotIndexLock(p, lease.slot, o))) {
+          r = await d.git.run(args, o);
+        }
+        if (r.code === 0) continue;
+        counter(p, "slot-reset-failed", { taskId: t.id, op: args[0] ?? "" });
+        failed.push(`git ${args.join(" ")} exited ${String(r.code)}: ${r.stderr.trim().slice(0, 200)}`);
       }
       if (failed.length > 0) throw new Error(failed.join("; "));
     } catch (e) {
       d.log("warn", `slot reset of ${t.id} (${t.slot ?? "no slot"}) failed; its next launch resets it through the pool first`, errorText(e));
+    } finally {
+      if (budgetKey !== null && lockBudgets.get(budgetKey) === budget) lockBudgets.delete(budgetKey);
     }
+  }
+
+  /** #189 L7: `<plan>/<slot>` -> the one `index.lock` removal of the reset running there (`resetSlotContents`). */
+  const lockBudgets = new Map<string, { used: boolean }>();
+
+  /** Whether `slotName` may still run a dead server's verification trees (`treesAlive`). */
+  function slotTreesAlive(p: PlanRt, slotName: string): boolean {
+    if (p.treesAlive.has(VERIFY_TREES_ANY) || p.treesAlive.has(slotName)) return true;
+    for (const a of p.treesAlive.values()) if (a.taskId !== null && own(p.writer.ledger, a.taskId)?.slot === slotName) return true;
+    return false;
+  }
+
+  /**
+   * #189 L7: removes the stale `index.lock` of `slotName`: never in a slot a dead server's verification may still run in
+   * (its git may hold the lock), and at most once per reset of the slot (its snapshot's removal included). Never throws.
+   */
+  async function removeSlotIndexLock(p: PlanRt, slotName: string, o: { cwd: string; timeoutMs: number }): Promise<boolean> {
+    if (slotTreesAlive(p, slotName)) {
+      d.log("warn", `the index.lock of slot ${slotName} is kept: a dead server's verification may still run there`);
+      return false;
+    }
+    const budget = lockBudgets.get(`${p.planId}/${slotName}`);
+    if (budget !== undefined) {
+      if (budget.used) return false;
+      budget.used = true;
+    }
+    return removeIndexLock(d.git, o);
   }
 
   /**
@@ -6241,6 +6446,13 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         const other = reserve(planId);
         if (other !== null) await refuseSecondPlan(p.writer, other);
       }
+      // #189 R2-pre-2 (L6): a running plan whose only open matter is a dead server's verification trees: the resume sweeps
+      // again and nothing else (no streak, backoff, phase or queue reset); what the sweep proves gone is admitted.
+      if (!promote && !p.unreconciled && p.writer.ledger.status === "running" && p.integrationResumed && p.treesAlive.size > 0) {
+        await sweepVerifyTrees(p);
+        schedule(p);
+        return;
+      }
       // QA-4.2-6: a running plan whose integration resume failed (or halted) is resumed again by the user's `resume`.
       const retryOnly = !promote && p.writer.ledger.status === "running" && !p.integrationResumed;
       try {
@@ -6253,9 +6465,11 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           // #189: the activation whose `reconcile` threw runs again (leases, recovery, integration resume).
           await activate(p, true);
           if (p.unreconciled) return;
-        } else if (!p.integrationResumed) {
+        } else {
           // §9: a halted (or failed) integration resume is retried by the user's resume.
-          await resumeIntegration(p);
+          if (!p.integrationResumed) await resumeIntegration(p);
+          // #189 R2-pre-2: what the sweep proves gone now releases its parked recovered work (the tick below admits it).
+          if (p.treesAlive.size > 0) await sweepVerifyTrees(p);
         }
       } finally {
         if (promote) unreserve(planId);
@@ -6639,6 +6853,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           await d.git.run(["update-ref", "-d", ref], { cwd: toplevel, timeoutMs: GIT_TIMEOUT_MS });
         }
       }
+      // #189 R2-pre-2: the plan's verification process journals go with it (never rejects).
+      await d.verifyTrees?.purge(planId);
       await d.store.remove(planId);
     },
 
@@ -6700,6 +6916,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
 
     async dispose() {
       disposed = true;
+      // #189 re-review 1: the verification journals' heartbeat stops with the runtime; the journals stay for the next sweep.
+      d.verifyTrees?.dispose?.();
       // QA-5.1-4: the verifier is cut FIRST (gate deadlines, grader sessions, backoff sleeps), so no pending verify keeps the
       // wait for running work below (and the process claim) for the length of a gate. Its synchronous part runs now; it is
       // awaited after the plans are detached. A cut verdict is never journaled (`verifyAttempt`); QA-5.1-21: a real verdict

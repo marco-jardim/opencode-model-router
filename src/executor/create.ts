@@ -31,6 +31,7 @@ import type { V2Observations } from "../compat/v2-observations";
 import { createScheduler } from "./schedule";
 import { countPlanMarkers, createSlotPool, defaultSlotsDir, type SlotPoolOpenOptions } from "./slots/pool";
 import { createProvisioner } from "./slots/provision";
+import { createVerifyTrees } from "./verify-trees";
 import { ExecutorError, type ExecutorRuntime, type LedgerStore, type LedgerV1, type PlanId, type SlotPool, type Spawner } from "./types";
 
 /** Process adapter over the router's bounded, no-shell runner. */
@@ -541,6 +542,8 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
     };
     const self = processIdentity();
     runtime = createExecutorRuntime({ store, compiler, self, executorHome: home,
+      // #189 R2-pre-2: plan-task verifications journal their process trees; activation ends what a dead server left.
+      verifyTrees: createVerifyTrees({ home, self, isAlive: spawner.isAlive, log }),
       observations: options.observations,
       slots: planPools.facade, slotsFor: (id) => planPools.of(id), purgeSlots: (id, finished) => planPools.purge(id, finished),
       forgetSlots: (id) => planPools.forget(id),
