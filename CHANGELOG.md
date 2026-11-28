@@ -47,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored blob id to git. Under a role's guard profile an expansion is a read: `redundant_read` refuses an identical
   repeat, `read_budget` applies to producers, and the read-only cap banner counts it. Tiers mode, the root session and
   OpenCode v1 are unchanged. See docs/ROLES.md and docs/ENFORCEMENT.md.
+- **OpenCode v2 roles mode: a repeated identical answer is a one-line stub; `force: true` gives it in full (#108).**
+  `router_git_diff`, `router_git_status`, `router_git_show`, `router_git_log` and `router_run` declare `force`. When a
+  role agent repeats a call (same tool, repository and arguments, defaults filled in; for a `gd_` expansion the same
+  handle, `lines` and `side`) and the answer is byte-identical to the last one that call got in full, the answer
+  names the earlier call and its size instead. The guards still see every call as before. `router_run` still
+  runs and is recorded, keeps its status line and ignores the duration in it. Only answers above 512 bytes are
+  compared; errors, aborted calls and refusals never are, and make the next identical call answer in full. A stub is
+  given only within 20 completed tool calls of the full answer it names. The SHA-256 and length of the last answer per
+  call stay in memory (128 calls per session, 4096 in all) until the session is compacted, reverted or deleted; without
+  the host's compaction hook dedup is off (one warning). Other sessions, tiers mode and OpenCode v1 are unchanged, and
+  no tool description changes. See docs/ROLES.md.
 
 ### Fixed
 

@@ -243,7 +243,8 @@ parent's directory.
   agent's `router_git_diff` without `path` in mode `patch` (the default) or `cached`, in its work root or with `root`,
   changes in two ways, and the lines it lists carry handles that `router_git_show` expands (below). Tiers mode, the
   root session and OpenCode v1 keep the plain patch and today's schemas: only roles mode's `router_git_show` declares
-  `handle`, `lines` and `side`, and no tool's description changes.
+  `handle`, `lines` and `side` (and `force`, see **Repeated identical answers** below), and no tool's description
+  changes.
   - **Excluded content.** Lockfiles (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`,
     `bun.lock`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `composer.lock`, `Gemfile.lock`,
     `go.sum`, at any depth), snapshots (`**/__snapshots__/**`, `*.snap`), goldens (`test/golden/**`) and fixtures
@@ -299,6 +300,34 @@ parent's directory.
     is another read. `router_git_diff`, `router_git_status`, every call without `handle` and a malformed one (refused
     before git runs) are not reads; tier agents and OpenCode v1 are unchanged
     ([guard table](./ENFORCEMENT.md#guard-evaluation-evaluateguards)).
+- **Repeated identical answers (#108).** With roles mode selected at start (OpenCode v2), `router_git_diff`,
+  `router_git_status`, `router_git_show` and `router_git_log` declare `force` (`router_git_blame` and
+  `router_git_ls_files` do not). When a role agent repeats a call (same tool, same work root or `root`, same arguments
+  once the defaults are filled in: `mode` `patch`, `limit` 20, `ref` `HEAD` for show; for a handle expansion the same
+  `handle`, `lines` and `side`) and the answer is byte-identical to the last one that call got in full, the answer is
+  one line instead:
+  `[router_git] unchanged: this router_git_diff call returns exactly the answer of your previous identical call in this session (1834 bytes). Pass force: true to get it again.`
+  `force: true` returns the full answer, byte-identical. Only answers above 512 bytes are compared. An error, a
+  shorter answer, or an answer given after the call was aborted is always given in full, and the next identical call
+  then answers in full too; a refusal before the call reached a repository (the work root could not be resolved, or
+  `root` was refused) does the same for every call of that tool in the session.
+  - **Window.** A stub is given only while fewer than 20 tool calls of the session have completed since the full
+    answer it names (the host may prune old tool outputs from the context). After that the answer is given in full
+    again and starts a new window; a stub never extends it.
+  - **Forgotten.** A session's entries are dropped when it is compacted (the compaction hook, or the
+    `session.compaction.ended` event), reverted (`session.revert.staged`, `session.revert.committed`,
+    `session.revert.cleared`) or deleted; a resume keeps them. When the host does not let the router register its
+    compaction hook, dedup is off for the whole process (one warning) and every answer is given in full.
+  - **Memory.** The router keeps, per call, the SHA-256 of its key and the SHA-256 and length of the last full answer,
+    in memory (at most 128 calls per session and 4096 in all, least recently used first), lost on restart.
+  - **Guards.** A stub changes only the answer: the guards decide before the tool runs and count after it, as for a
+    full answer. An expansion still counts as one read, stub or not. With the default
+    `enforcement.guard.sameOpRetryCap` of 1, an identical expansion is refused by `redundant_read` in `enforced` mode
+    before any answer is built, so a stub for one is seen in `advisory` mode (flagged) or with a higher cap.
+    `force: true` is part of an expansion's guard fingerprint: the forced expansion is another read, counted once, and
+    repeating it is a redundant read again.
+  Banners added after the tool ran (the cap banner, the `[⚠ REDUNDANT]` flag, the lease note of `router_run`) are never
+  compared. Other sessions, tiers mode and OpenCode v1 are unchanged, and no tool's description changes.
 - The `git worktree list` runs that validate work roots inherit the user's system and global `safe.directory` values
   (only those), so a repository trusted that way does not fail with "dubious ownership".
 - **Acceptance checks run in the work root.** The deterministic checks of a role dispatch's `[acceptance]` block run in
@@ -858,7 +887,7 @@ practice a `general` dispatch classed `review` whose grant holds no `edit`.
 
 ## `router_run`
 
-`router_run({ script, args?, cwd, summary? })` runs **one** allowlisted entry in the dispatch's work root and returns
+`router_run({ script, args?, cwd, summary?, force? })` runs **one** allowlisted entry in the dispatch's work root and returns
 its exit code. It never spawns a shell itself (fixed argv, `shell: false`).
 
 - **Entries.** A `package.json` script named in `routing.run.scripts` (exact names; default
@@ -916,6 +945,13 @@ its exit code. It never spawns a shell itself (fixed argv, `shell: false`).
   failure, the answer gives the reason and the output's last lines instead. Any other entry, a caller or fixed
   `--reporter`, `--reporters`, `--outputFile` or `--output-file` argument, and a caller or extra fixed `--`, are
   refused before anything runs. Without `summary`, and for the plan executor's checks, nothing changes.
+- **Repeated identical runs (#108).** A run always executes and feeds the `run` signal, but when its answer, with
+  `; duration <x>` removed from the status line, is byte-identical to the last one the same call (entry, `args` and
+  `summary`) got in full, the answer is the run's own status line followed by
+  `[router_run] unchanged: the output is exactly that of your previous identical run in this session. Pass force: true to see it again.`
+  A different exit code or output gives the full answer, and `force: true` always does. Otherwise the rules of
+  **Repeated identical answers** under [Work roots](#work-roots) apply: only answers above 512 bytes, within 20
+  completed tool calls of the full answer, until the session is compacted, reverted or deleted.
 
 ## Background dispatches
 

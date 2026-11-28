@@ -73,6 +73,7 @@ import {
 } from "./router/protocol";
 import { resolveRoles, type RoleSpec } from "./router/roles";
 import { routerRunTool, type RunRecord } from "./router/run-tools";
+import { forgetAnswers, noteToolCall } from "./router/answer-dedup";
 import type { WorkRootAnswer } from "./router/git-tools";
 import { GUARD_CUMULATIVE_MULTIPLIER, roleGuardProfile, type GuardProfile } from "./router/guard-profile";
 import { currentBinding } from "./routing/roles/binding";
@@ -1995,10 +1996,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       } } : {}),
       // QA-G-A2-2: a role session's work root must belong to the repository its dispatch listed the worktrees in (this directory's).
       // #108: roles mode at start implies OpenCode v2 (`startedInRoles`); a role session's router_git_diff is then stat-first,
-      // its summary lines carry gd_ handles and router_git_show expands them (slice 3).
+      // its summary lines carry gd_ handles and router_git_show expands them (slice 3), and its identical repeated answer of
+      // diff/status/show/log (an expansion too) becomes a stub unless `force` is passed (slice 4).
       ...gitTools(rolesAtStart ? {
         resolveWorkRoot: resolveWorkRootFor("router_git"), ...(ctx.directory ? { dispatchRepository: ctx.directory } : {}),
-        ...(crossRepoAtStart ? { resolveRoot: resolveGitRootFor } : {}), summarizeDiffs: true, handles: true,
+        ...(crossRepoAtStart ? { resolveRoot: resolveGitRootFor } : {}), summarizeDiffs: true, handles: true, dedupe: true,
       } : {}),
       // #84 P2.1 (handoffs 11, 13): roles mode only. `router_run` runs in the bound work root; each run feeds the `run` signal.
       ...(rolesAtStart ? {
@@ -2006,6 +2008,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
           config: () => resolveRolesRouting(cfg, "v2").run,
           resolveWorkRoot: resolveWorkRootFor("router_run"),
           recordRun: (run) => pushBounded(roleRuns, run.sessionID, run),
+          dedupe: true,
         }),
       } : {}),
       // #84 P2.1: the authority ladder (P1.6) for dynamic roles (`general`).
@@ -3051,7 +3054,10 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     // treats them as ground truth rather than advisory system noise.
     // -----------------------------------------------------------------------
     "tool.execute.after": async (input: any, output: any) => {
-      if (typeof input?.sessionID === "string") consumeExecutorChildRound(input.sessionID);
+      if (typeof input?.sessionID === "string") {
+        consumeExecutorChildRound(input.sessionID);
+        noteToolCall(input.sessionID); // #108 slice 4: the window of the session's deduplicated answers (a no-op without any)
+      }
       if (input?.tool === "grep" && typeof output.output === "string") {
         const tier = input.agent ?? pluginAgentSessions.get(input.sessionID) ?? sessionStore.getTier(input.sessionID);
         const definition = tier && getActiveTiers(cfg)[tier];
@@ -3210,6 +3216,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
             lateBuffer?.forget(id);
             forgetRoleSession(id); // #84 P2.1 (the binding and authority registries are evicted by the v2 adapter)
             forgetWorkingSet(id); // cross-repo P1.4: the orchestrator's bound repository locations
+            forgetAnswers(id); // #108 slice 4: its deduplicated answers
             // 2.4.2b: a deleted orchestrator's handles, tombstones and lineage records go with it.
             // 2.4.5: so do its background requests and late notices; its run in flight is aborted.
             background?.forgetSession(id);

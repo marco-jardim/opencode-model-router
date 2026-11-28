@@ -67,6 +67,9 @@ import { tool } from "@opencode-ai/plugin";
 import { applySlotEnv, slotEnvFor, type SlotBin, type SlotEnv } from "../executor/slots/env";
 import type { RunConfig } from "./roles";
 import {
+  canonicalArgs, dedupeAnswer, forgetAnswer, forgetToolAnswers, FORCE_ARG_DESCRIPTION, RUN_UNCHANGED_NOTE, withoutRunDuration, type AnswerKey,
+} from "./answer-dedup";
+import {
   checkWorkRootAnswer, dropPartialCredential, envLookup, errorMessage, firstOutside, isFullPath, readBoundedRegularFile as readBounded,
   realFileOrUndefined, spawnBounded, stripUrlUserinfo, workRootGuards, type BoundedLabel, type BoundedResult, type WorkRootAnswer,
 } from "./git-tools";
@@ -160,6 +163,12 @@ export interface RunToolDeps {
   platform?: NodeJS.Platform;
   /** Test seam: the environment the run inherits (hardened). Default: process.env at call time. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * #108 slice 4 (OpenCode v2, roles mode at start): declare `force`, and answer a run whose output (status line without its
+   * duration, then the output or summary) equals the previous identical run's with a stub (answer-dedup.ts). The run still
+   * executes and is recorded. Absent: schema and behaviour are unchanged.
+   */
+  dedupe?: boolean;
 }
 
 export interface RunInput { script: string; args?: readonly string[]; cwd: string }
@@ -1022,12 +1031,16 @@ function failuresAnswer(report: RunReport, cwd: string, run: { result: BoundedRe
  * is a normal result.
  */
 export function routerRunTool(deps: RunToolDeps) {
-  const inputSchema = tool.schema.object({
+  const shape = {
     script: tool.schema.string().min(1).max(200),
     args: tool.schema.array(tool.schema.string().max(200)).max(RUN_MAX_ARGS).optional(),
     cwd: tool.schema.string().min(1).max(4096),
     summary: tool.schema.enum(["failures"]).optional(),
-  }).strict();
+  };
+  // #108 slice 4: `force` is accepted only where it is declared (answers deduplicated).
+  const inputSchema = deps.dedupe === true
+    ? tool.schema.object({ ...shape, force: tool.schema.boolean().optional() }).strict()
+    : tool.schema.object(shape).strict();
   return tool({
     description: "Run one allowlisted package.json script or configured command in this dispatch's work root and report its exit code. "
       + "No shell is spawned by the tool; arguments are accepted only when the entry declares them, each 1-200 characters of [A-Za-z0-9_./:=@+-], never a path outside the work root. "
@@ -1042,8 +1055,12 @@ export function routerRunTool(deps: RunToolDeps) {
       cwd: tool.schema.string().describe("Absolute path of the dispatch's work root"),
       summary: tool.schema.enum(["failures"]).optional()
         .describe("failures: for an entry running a vitest npm script, return the counts and each failing test (first error block) instead of the raw output"),
+      ...(deps.dedupe === true ? { force: tool.schema.boolean().optional().describe(FORCE_ARG_DESCRIPTION) } : {}),
     },
     async execute(input, context) {
+      // #108 slice 4: the call's dedup key, once known; an error answer forgets it, a refusal before it is known forgets the
+      // session's router_run entries.
+      let dedupKey: AnswerKey | undefined;
       try {
         const platform = deps.platform ?? process.platform;
         // Authority first (P-10, I9, QA-P13-2-8): nothing else is looked at for an unbound session.
@@ -1052,6 +1069,10 @@ export function routerRunTool(deps: RunToolDeps) {
         if (answer.root === null) throw refuse("this session has no bound work root (I9); router_run only runs in a dispatch's work root");
         const root = authorizeCwd(answer.root, (input as { cwd?: unknown } | undefined)?.cwd, platform);
         const parsed = inputSchema.parse(input);
+        if (deps.dedupe === true) {
+          // `cwd` names `root` (authorizeCwd), whose real path is in the key already; however it was spelled, it is the same call.
+          dedupKey = { sessionID: context.sessionID, tool: RUN_TOOL_NAME, via: { kind: "workRoot" }, root, args: canonicalArgs(parsed, { args: [] }, ["cwd"]) };
+        }
         // #108: opt-in; the report path is router-named in the OS temp directory (read once) and deleted once the run settles. A path
         // the guard would not admit (a relative TEMP/TMPDIR) is refused before planning, so no report can land in the work root.
         let report: RunReport | undefined;
@@ -1073,13 +1094,21 @@ export function routerRunTool(deps: RunToolDeps) {
           try { deps.recordRun?.({ sessionID: context.sessionID, script: plan.name, exitCode, at }); } catch (error) {
             console.warn(`[model-router] router_run: could not record the run (${errorMessage(error)})`);
           }
-          return report === undefined ? run.text : failuresAnswer(report, plan.cwd, run);
+          const text = report === undefined ? run.text : failuresAnswer(report, plan.cwd, run);
+          // #108 slice 4: compared without the status line's duration; the stub keeps this run's status line. An answer given after
+          // the call was aborted may never reach the model: it is not stored.
+          return dedupKey === undefined ? text : dedupeAnswer(dedupKey, text, {
+            force: "force" in parsed && parsed.force === true, compared: withoutRunDuration(text), stub: () => `${run.status}\n${RUN_UNCHANGED_NOTE}\n`,
+            aborted: context.abort?.aborted === true,
+          });
         } finally {
           if (report !== undefined && runReportPathAllowed(report.path, report.tmp)) {
             try { unlinkSync(report.path); } catch { /* missing (no report written) or already gone */ }
           }
         }
       } catch (error) {
+        if (dedupKey !== undefined) forgetAnswer(dedupKey);
+        else if (deps.dedupe === true) forgetToolAnswers(context.sessionID, RUN_TOOL_NAME);
         const prefix = error instanceof RunRefused ? "refused: " : "";
         return `[router_run] error: ${prefix}${stripUrlUserinfo(errorMessage(error))}`;
       }

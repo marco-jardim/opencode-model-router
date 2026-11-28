@@ -2,7 +2,8 @@
  * Golden (3b.3, SD-3b-1, SD-3b-10): the router_git_* tool schemas. Without a `root` resolver every tool's argument keys,
  * argument descriptions and description are today's, byte for byte (v1 freeze, I9); with one, `root` is declared (the host
  * strips undeclared keys) and the description gains one fixed sentence. With the roles options of OpenCode v2 (#108 slice 3:
- * `summarizeDiffs` and `handles`), router_git_show also declares `handle`, `lines` and `side`; no description changes.
+ * `summarizeDiffs` and `handles`), router_git_show also declares `handle`, `lines` and `side`; no description changes. In roles
+ * mode (#108 slice 4, `dedupe`) diff, status, show and log also declare `force`, last, and no description changes.
  */
 import { describe, expect, it } from "vitest";
 import { GIT_OPERATIONS, gitTools, type GitRootResolver } from "../../src/router/git-tools";
@@ -48,15 +49,21 @@ function shape(tools: Tools) {
   }]));
 }
 
-function expected(configured: boolean) {
+/** #108 slice 4: the tools that declare `force` in roles mode, and its fixed argument description. */
+const FORCED = ["router_git_diff", "router_git_status", "router_git_show", "router_git_log"];
+const FORCE = "Return the full answer even when it is identical to your previous identical call";
+
+function expected(configured: boolean, deduped = false) {
   return Object.fromEntries(GIT_OPERATIONS.map(operation => {
     const name = `router_git_${operation}`;
-    const keys = [...KEYS[name]!, ...(configured ? ["root"] : [])];
+    const forced = deduped && FORCED.includes(name);
+    const keys = [...KEYS[name]!, ...(configured ? ["root"] : []), ...(forced ? ["force"] : [])];
     const described: Record<string, string | null> = { path: PATH };
     if (keys.includes("ref")) described.ref = operation === "show" ? SHOW_REF : REF;
     if (keys.includes("limit")) described.limit = null;
     if (keys.includes("mode")) described.mode = null;
     if (configured) described.root = ROOT;
+    if (forced) described.force = FORCE;
     return [name, { description: `${DESCRIPTIONS[name]!}${configured ? SUFFIX : ""}`, keys, described }];
   }));
 }
@@ -109,5 +116,33 @@ describe("router_git_* schema golden (3b.3)", () => {
     expect(Object.keys(local.router_git_show!.args)).toEqual(["path", "ref", "handle", "lines", "side"]);
     // summarizeDiffs alone (slice 1) changes no schema.
     expect(shape(gitTools({ resolveWorkRoot: () => ({ role: false }), summarizeDiffs: true }) as unknown as Tools)).toEqual(expected(false));
+  });
+
+  it("roles mode (#108 slice 4): force is declared last on diff, status, show and log only; descriptions are unchanged", () => {
+    const roles = gitTools({ resolveWorkRoot: () => ({ role: false }), resolveRoot, summarizeDiffs: true, dedupe: true }) as unknown as Tools;
+    expect(shape(roles)).toEqual(expected(true, true));
+    // Without a root resolver (cross-repo off), force alone.
+    expect(shape(gitTools({ resolveWorkRoot: () => ({ role: false }), summarizeDiffs: true, dedupe: true }) as unknown as Tools)).toEqual(expected(false, true));
+    for (const [name, definition] of Object.entries(roles)) {
+      if (!FORCED.includes(name)) { expect(definition.args).not.toHaveProperty("force"); continue; }
+      for (const value of [undefined, true, false]) expect(definition.args.force!.safeParse(value).success).toBe(true);
+      expect(definition.args.force!.safeParse("true").success).toBe(false);
+    }
+    // summarizeDiffs alone (slice 1) changes no schema.
+    expect(shape(gitTools({ resolveWorkRoot: () => ({ role: false }), summarizeDiffs: true }) as unknown as Tools)).toEqual(expected(false));
+  });
+
+  it("#108 slices 3+4, the roles options of index.ts: router_git_show declares root, handle, lines, side and force, in that order", () => {
+    const roles = gitTools({
+      resolveWorkRoot: () => ({ role: false }), resolveRoot, dispatchRepository: process.cwd(), summarizeDiffs: true, handles: true, dedupe: true,
+    }) as unknown as Tools;
+    const want = expected(true, true);
+    want.router_git_show = { ...want.router_git_show!, keys: ["path", "ref", "root", "handle", "lines", "side", "force"],
+      described: { ...want.router_git_show!.described, handle: HANDLE, lines: LINES, side: SIDE } };
+    expect(shape(roles)).toEqual(want);
+    // Without a root resolver: the same after ref.
+    const local = gitTools({ resolveWorkRoot: () => ({ role: false }), summarizeDiffs: true, handles: true, dedupe: true }) as unknown as Tools;
+    expect(Object.keys(local.router_git_show!.args)).toEqual(["path", "ref", "handle", "lines", "side", "force"]);
+    expect(Object.keys(local.router_git_blame!.args)).toEqual(["path", "ref"]);
   });
 });
