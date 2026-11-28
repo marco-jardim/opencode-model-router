@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, posix, win32 } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  createProvisioner, detectManagers, managerLockPath, needsProvision, planProvision, PROVISION_MANIFESTS, SLOT_SWEEP_MAX_ENTRIES,
+  corepackEntry, createProvisioner, detectManagers, entryBesideLauncher, linkedNodeScript, managerLockPath, needsProvision,
+  pipVenvPosixHint, planProvision, PROVISION_MANIFESTS, SLOT_SWEEP_MAX_ENTRIES,
   type Detection, type ProvisionHost,
 } from "../../src/executor/slots/provision";
 import { CLEANUP_RETRIES, CLEANUP_RETRY_BASE_MS, TRANSIENT_FS_CODES } from "../../src/verify/reference";
@@ -758,6 +759,24 @@ describe("planProvision: node package managers", () => {
       .toThrow(/is missing or outside/);
   });
 
+  it("#192: names the host's layouts when pnpm or yarn is missing (the Windows wording unchanged)", () => {
+    const attempt = (manager: "pnpm" | "yarn"): string => {
+      try {
+        planProvision(SLOT, det([manager]), hostWith(emptyBin, bareNode), AUTO);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      return "";
+    };
+    if (WIN) {
+      expect(attempt("pnpm")).toBe("pnpm was not found (pnpm.exe on PATH, pnpm.cmd beside node_modules\\pnpm, or corepack in the node install); install pnpm or enable corepack, or set executor.provision");
+      expect(attempt("yarn")).toBe("yarn was not found (yarn.cmd on PATH with its yarn.js, or corepack in the node install); install yarn or enable corepack, or set executor.provision");
+    } else {
+      expect(attempt("pnpm")).toBe("pnpm was not found (pnpm on PATH, or corepack in the node install, as <prefix>/lib/node_modules/corepack); install pnpm or enable corepack, or set executor.provision");
+      expect(attempt("yarn")).toBe("yarn was not found (yarn on PATH linking to its yarn.js, or corepack in the node install, as <prefix>/lib/node_modules/corepack); install yarn or enable corepack, or set executor.provision");
+    }
+  });
+
   it("refuses yarn that is neither beside a launcher nor in corepack", () => {
     expect(() => planProvision(SLOT, det(["yarn"]), hostWith(emptyBin, bareNode), AUTO)).toThrow(/yarn was not found/);
     expect(() => planProvision(slotDir, det(["yarn"], { yarnBerry: true }), hostWith(emptyBin, bareNode), AUTO)).toThrow(/yarn was not found/);
@@ -774,6 +793,102 @@ describe("planProvision: node package managers", () => {
   it("runs a `node` override with the resolved node and the slot as cwd", () => {
     const [step] = planProvision(SLOT, det(["pnpm"]), hostWith(emptyBin, withCorepack), { provision: { pnpm: [["node", "scripts/x.js"]] }, python: "auto" });
     expect(step).toMatchObject({ command: withCorepack, args: ["scripts/x.js"], cwd: SLOT, label: "pnpm override 1" });
+  });
+
+  // Real links need a POSIX host (planning also needs its /bin/sh); the injected layouts below run everywhere.
+  it.skipIf(WIN)("#192: plans yarn classic and pnpm through the node script their npm-global launchers link to", () => {
+    const prefix = join(root, "posix-prefix");
+    touch(join(prefix, "lib", "node_modules", "yarn", "bin", "yarn.js"));
+    touch(join(prefix, "lib", "node_modules", "pnpm", "bin", "pnpm.cjs"));
+    mkdirSync(join(prefix, "bin"), { recursive: true });
+    symlinkSync("../lib/node_modules/yarn/bin/yarn.js", join(prefix, "bin", "yarn"));
+    symlinkSync("../lib/node_modules/pnpm/bin/pnpm.cjs", join(prefix, "bin", "pnpm"));
+    const host = hostWith(join(prefix, "bin"), withCorepack);
+    const [yarn] = planProvision(SLOT, det(["yarn"]), host, AUTO);
+    expect(yarn).toMatchObject({ manager: "yarn", command: withCorepack, label: "yarn install" });
+    expect(yarn?.args).toEqual([realpathSync.native(join(prefix, "lib", "node_modules", "yarn", "bin", "yarn.js")),
+      "--cwd", SLOT, "install", "--frozen-lockfile", "--non-interactive"]);
+    const [pnpm] = planProvision(SLOT, det(["pnpm"]), host, AUTO);
+    expect(pnpm).toMatchObject({ manager: "pnpm", command: withCorepack, label: "pnpm install" });
+    expect(pnpm?.args[0]).toBe(realpathSync.native(join(prefix, "lib", "node_modules", "pnpm", "bin", "pnpm.cjs")));
+    expect(pnpm?.args.slice(1, 3)).toEqual(["--dir", SLOT]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// #192: POSIX node layouts, through the injected file lookup (so they run on every host)
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("POSIX node layouts (injected file system)", () => {
+  /** Virtual files: the path as found -> its real path. */
+  const FILES: Readonly<Record<string, string>> = {
+    // npm's global layout under a node prefix: bin/ links into lib/node_modules.
+    "/opt/node/bin/node": "/opt/node/bin/node",
+    "/opt/node/bin/yarn": "/opt/node/lib/node_modules/yarn/bin/yarn.js",
+    "/opt/node/lib/node_modules/yarn/bin/yarn.js": "/opt/node/lib/node_modules/yarn/bin/yarn.js",
+    "/opt/node/bin/pnpm": "/opt/node/lib/node_modules/pnpm/bin/pnpm.cjs",
+    "/opt/node/lib/node_modules/pnpm/bin/pnpm.cjs": "/opt/node/lib/node_modules/pnpm/bin/pnpm.cjs",
+    "/opt/node/lib/node_modules/corepack/dist/yarn.js": "/opt/node/lib/node_modules/corepack/dist/yarn.js",
+    // Homebrew: bin/node links into the Cellar, whose lib holds corepack.
+    "/usr/local/bin/node": "/usr/local/Cellar/node/22.1.0/bin/node",
+    "/usr/local/Cellar/node/22.1.0/lib/node_modules/corepack/dist/pnpm.js": "/usr/local/Cellar/node/22.1.0/lib/node_modules/corepack/dist/pnpm.js",
+    // A distribution's yarn: a shell script, not a node script.
+    "/usr/bin/yarn": "/usr/share/yarn/bin/yarn",
+    // A pnpm that links to an ES module (not run as `node <script>`).
+    "/srv/bin/pnpm": "/srv/lib/pnpm.mjs",
+  };
+  const posixHost = (path: string, guards: readonly string[] = []): ProvisionHost => ({
+    env: { PATH: path }, platform: "linux", guards, realFile: (p) => FILES[p],
+  });
+  const YARN_ENTRIES = ["yarn.js", "node_modules/yarn/bin/yarn.js"];
+
+  it("finds corepack under <prefix>/lib/node_modules beside the node as found", () => {
+    expect(corepackEntry("yarn.js", "/opt/node/bin/node", posixHost("/opt/node/bin"))).toBe("/opt/node/lib/node_modules/corepack/dist/yarn.js");
+    expect(corepackEntry("pnpm.js", "/opt/node/bin/node", posixHost("/opt/node/bin"))).toBeUndefined();
+  });
+
+  it("finds corepack beside the node's real path (a Homebrew link into the Cellar)", () => {
+    expect(corepackEntry("pnpm.js", "/usr/local/bin/node", posixHost("/usr/local/bin")))
+      .toBe("/usr/local/Cellar/node/22.1.0/lib/node_modules/corepack/dist/pnpm.js");
+  });
+
+  it("refuses corepack inside the guards", () => {
+    expect(corepackEntry("yarn.js", "/opt/node/bin/node", posixHost("/opt/node/bin", ["/opt/node/lib"]))).toBeUndefined();
+  });
+
+  it("follows the yarn launcher's link to yarn.js, skipping a launcher that is not a node script", () => {
+    expect(entryBesideLauncher("yarn", YARN_ENTRIES, posixHost("/opt/node/bin"))).toBe("/opt/node/lib/node_modules/yarn/bin/yarn.js");
+    expect(entryBesideLauncher("yarn", YARN_ENTRIES, posixHost("/usr/bin:/opt/node/bin"))).toBe("/opt/node/lib/node_modules/yarn/bin/yarn.js");
+    expect(entryBesideLauncher("yarn", YARN_ENTRIES, posixHost("/usr/bin"))).toBeUndefined();
+    expect(entryBesideLauncher("yarn", YARN_ENTRIES, posixHost("/opt/node/bin", ["/opt/node/lib"]))).toBeUndefined();
+  });
+
+  it("takes a .js or .cjs link target as a node script, never on win32", () => {
+    expect(linkedNodeScript("/opt/node/bin/pnpm", posixHost("/opt/node/bin"))).toBe("/opt/node/lib/node_modules/pnpm/bin/pnpm.cjs");
+    expect(linkedNodeScript("/opt/node/bin/yarn", posixHost("/opt/node/bin"))).toBe("/opt/node/lib/node_modules/yarn/bin/yarn.js");
+    expect(linkedNodeScript("/usr/bin/yarn", posixHost("/usr/bin"))).toBeUndefined();
+    expect(linkedNodeScript("/srv/bin/pnpm", posixHost("/srv/bin"))).toBeUndefined();
+    expect(linkedNodeScript("/opt/node/bin/missing", posixHost("/opt/node/bin"))).toBeUndefined();
+    expect(linkedNodeScript("/opt/node/bin/pnpm", posixHost("/opt/node/bin", ["/opt/node/lib"]))).toBeUndefined();
+    expect(linkedNodeScript("/opt/node/bin/pnpm", posixHost("/opt/node/bin", ["/opt/node/bin"]))).toBeUndefined();
+    expect(linkedNodeScript("/opt/node/bin/pnpm", { ...posixHost("/opt/node/bin"), platform: "win32" })).toBeUndefined();
+  });
+
+  it("keeps the Windows layouts: corepack only beside the node as found, yarn.js beside yarn.cmd", () => {
+    const WIN_FILES: Readonly<Record<string, string>> = {
+      "C:\\nvm\\node.exe": "C:\\real\\node.exe",
+      "C:\\real\\node_modules\\corepack\\dist\\yarn.js": "C:\\real\\node_modules\\corepack\\dist\\yarn.js",
+      "C:\\lib\\node_modules\\corepack\\dist\\yarn.js": "C:\\lib\\node_modules\\corepack\\dist\\yarn.js",
+      "C:\\node\\node.exe": "C:\\node\\node.exe",
+      "C:\\node\\node_modules\\corepack\\dist\\pnpm.js": "C:\\node\\node_modules\\corepack\\dist\\pnpm.js",
+      "C:\\npm\\yarn.cmd": "C:\\npm\\yarn.cmd",
+      "C:\\npm\\node_modules\\yarn\\bin\\yarn.js": "C:\\npm\\node_modules\\yarn\\bin\\yarn.js",
+    };
+    const winHost = (path: string): ProvisionHost => ({ env: { PATH: path }, platform: "win32", guards: [], realFile: (p) => WIN_FILES[p] });
+    expect(corepackEntry("yarn.js", "C:\\nvm\\node.exe", winHost("C:\\nvm"))).toBeUndefined();
+    expect(corepackEntry("pnpm.js", "C:\\node\\node.exe", winHost("C:\\node"))).toBe("C:\\node\\node_modules\\corepack\\dist\\pnpm.js");
+    expect(entryBesideLauncher("yarn", ["yarn.js", win32.join("node_modules", "yarn", "bin", "yarn.js")], winHost("C:\\npm")))
+      .toBe("C:\\npm\\node_modules\\yarn\\bin\\yarn.js");
   });
 });
 
@@ -909,6 +1024,68 @@ describe("createProvisioner", () => {
     expect([...fs.nodes.keys()].some(k => k.endsWith(".lock"))).toBe(false);
     expect(spawner.calls).toEqual([]);
   }, 120_000);
+
+  it("#192: a failed venv step names python3-venv on POSIX only, and the lock directory is created 0700 on POSIX only", async () => {
+    // The hint is a structured field of the planned step, naming the interpreter that runs it; none on win32.
+    const [venvStep] = planProvision(slot(1), detection(["pip"]), host(), AUTO);
+    expect(venvStep?.label).toBe("pip venv");
+    expect(venvStep?.hint).toBe(WIN ? undefined : pipVenvPosixHint(join(bin, "python3")));
+    const { spawner, provisioner, fs } = setup();
+    const mkdirs: Array<{ mode?: number } | undefined> = [];
+    const realMkdir = fs.mkdir.bind(fs);
+    fs.mkdir = async (p, o) => {
+      mkdirs.push(o);
+      await realMkdir(p);
+    };
+    spawner.hold = false;
+    spawner.reply = () => ({ code: 1, stderr: "The virtual environment was not created successfully because ensurepip is not available." });
+    const error: unknown = await provisioner.provision(slot(1), detection(["pip"]), { fresh: false }).then(() => null, (e: unknown) => e);
+    expect(error).toMatchObject({ code: "E_PROVISION" });
+    const message = error instanceof Error ? error.message : "";
+    expect(message).toContain("pip venv failed in");
+    if (WIN) {
+      expect(message).toContain("check requirements*.txt and the Python version, or set executor.python or executor.provision");
+      expect(message).not.toContain("python3-venv");
+    } else {
+      expect(message).toContain(pipVenvPosixHint(join(bin, "python3")));
+      expect(message).toContain(`${join(bin, "python3")} -m venv needs the venv module`);
+    }
+    expect(mkdirs.length).toBeGreaterThan(0);
+    expect(mkdirs).toEqual(mkdirs.map(() => (WIN ? undefined : { mode: 0o700 })));
+  });
+
+  it("#192: the hint names the interpreter it is given", () => {
+    expect(pipVenvPosixHint("/opt/py/bin/python3.12")).toMatch(/^\/opt\/py\/bin\/python3\.12 -m venv needs the venv module and ensurepip .*python3-venv/);
+  });
+
+  // Planning a POSIX step needs a POSIX host (/bin/sh); the ownership rule itself is covered with an injected port in
+  // executor-slots-root.test.ts.
+  it.skipIf(WIN)("#192: an existing lock directory must be ours: another user's is refused, an open one of ours is made 0700", async () => {
+    const lockDir = posix.dirname(managerLockPath("uv", host().env, "linux"));
+    const run = async (stat: { uid: number; mode: number }) => {
+      const fs = memFs();
+      const chmods: string[] = [];
+      const lstat = fs.lstat.bind(fs);
+      fs.lstat = async (p) => {
+        const st = await lstat(p);
+        return st !== null && p === lockDir ? { ...st, ...stat } : st;
+      };
+      fs.chmod = async (p, mode) => { chmods.push(`${p}:${mode.toString(8)}`); };
+      const spawner = fakeSpawner();
+      spawner.hold = false;
+      const provisioner = createProvisioner({ spawner, fs, clock: fakeClock(), host: { ...host(), uid: 1000 }, config: AUTO });
+      const outcome: unknown = await provisioner.provision(slot(1), detection(["uv"]), { fresh: false }).then(() => null, (e: unknown) => e);
+      return { outcome, chmods, spawned: spawner.calls.length };
+    };
+    const foreign = await run({ uid: 2000, mode: 0o40777 });
+    expect(foreign.outcome).toMatchObject({
+      code: "E_PROVISION", message: `the uv install lock directory ${lockDir} is owned by another user (uid 2000, not 1000); use a directory you own`,
+    });
+    expect(foreign.spawned).toBe(0);
+    const open = await run({ uid: 1000, mode: 0o40755 });
+    expect(open.outcome).toBeNull();
+    expect(open.chmods).toEqual([`${lockDir}:700`]);
+  });
 
   describe("fresh installs clear the old environment", () => {
     const sep = WIN ? "\\" : "/";

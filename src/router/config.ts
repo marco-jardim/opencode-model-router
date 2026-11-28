@@ -1974,11 +1974,13 @@ function tolerantRange(
 }
 
 /**
- * Repo-independent rules for `routing.executor.slotsDir`: an absolute drive path (`C:\…`), not a
- * drive root, not UNC / device, and free of `*`. Returns the problem, or `undefined` when valid.
- * The repository-relative rules are {@link validateSlotsDir}.
+ * Repo-independent rules for `routing.executor.slotsDir` on `platform`. win32: an absolute drive path
+ * (`C:\…`), not a drive root, not UNC / device, and free of `*`. POSIX (#192): an absolute path, not `/`,
+ * without `//`, `*`, a `.`/`..` segment or a control character. Returns the problem, or `undefined`
+ * when valid. The repository-relative rules are {@link validateSlotsDir}.
  */
-export function slotsDirProblem(value: string): string | undefined {
+export function slotsDirProblem(value: string, platform: NodeJS.Platform): string | undefined {
+  if (platform !== "win32") return posixSlotsDirProblem(value);
   if (value.includes("*")) return "must not contain '*'";
   if (/^[\\/]{2}/.test(value)) return "must not be a UNC or device path";
   if (!/^[A-Za-z]:[\\/]/.test(value)) return "must be an absolute path on a drive (like C:\\.omr-slots)";
@@ -1988,6 +1990,22 @@ export function slotsDirProblem(value: string): string | undefined {
   const segments = value.slice(2).split(/[\\/]+/).filter((s) => s !== "");
   if (segments.some((s) => s.endsWith(".") || s.endsWith(" "))) return "must not have a path segment ending in '.' or a space";
   if (segments.some((s) => /~[0-9]+(\.[^.]*)?$/.test(s))) return "must not use an 8.3 short name (a '~N' segment)";
+  return undefined;
+}
+
+/** #192: the stored text of a `slotsDir`: on POSIX without a trailing `/` (`/` itself is kept); win32 as written. */
+export function slotsDirText(value: string, platform: NodeJS.Platform): string {
+  return platform === "win32" ? value : value.replace(/^(.+?)\/+$/, "$1");
+}
+
+/** The POSIX rules of {@link slotsDirProblem} (as the text rules of a work root, `rootTextProblem`). */
+function posixSlotsDirProblem(value: string): string | undefined {
+  if (value.includes("*")) return "must not contain '*'";
+  if (/[\u0000-\u001f\u007f]/.test(value)) return "must not contain a control character";
+  if (!value.startsWith("/")) return "must be an absolute path (like /home/me/.omr-slots)";
+  if (value.includes("//")) return "must not contain '//'";
+  if (value === "/") return "must not be the filesystem root";
+  if (value.split("/").some((s) => s === "." || s === "..")) return "must not have a '.' or '..' segment";
   return undefined;
 }
 
@@ -2020,7 +2038,7 @@ export type SlotsDirCheck = { readonly ok: true } | { readonly ok: false; readon
  * realpaths (junctions, 8.3 names resolved) are compared, case-insensitively on win32.
  */
 export function validateSlotsDir(slotsDir: string, toplevel: string): SlotsDirCheck {
-  const base = slotsDirProblem(slotsDir);
+  const base = slotsDirProblem(slotsDir, process.platform);
   if (base !== undefined) return { ok: false, reason: base };
   const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
   const pathApi = process.platform === "win32" ? win32 : posix;
@@ -2095,11 +2113,13 @@ function sanitizeExecutor(value: unknown): TolerantBlock<ExecutorOverrides> {
   const land = tolerantEnum(value, "land", p, EXECUTOR_LAND_MODES, d.land, issues);
   if (land !== undefined) out.land = land;
 
-  const slotsDir = value.slotsDir;
-  if (slotsDir !== undefined) {
-    const problem = slotsDir === null ? undefined : typeof slotsDir !== "string" ? "must be a string or null" : slotsDirProblem(slotsDir);
+  const rawSlotsDir = value.slotsDir;
+  if (rawSlotsDir !== undefined) {
+    // #192: on POSIX a trailing `/` is dropped before the rules and storage, so the pool and the role-agent grant see one name.
+    const slotsDir = typeof rawSlotsDir === "string" ? slotsDirText(rawSlotsDir, process.platform) : rawSlotsDir;
+    const problem = slotsDir === null ? undefined : typeof slotsDir !== "string" ? "must be a string or null" : slotsDirProblem(slotsDir, process.platform);
     if (problem === undefined) out.slotsDir = slotsDir as string | null;
-    else issues.push(`${p}.slotsDir ${problem} (got ${showTolerant(slotsDir)}); using ${d.slotsDir}`);
+    else issues.push(`${p}.slotsDir ${problem} (got ${showTolerant(rawSlotsDir)}); using ${d.slotsDir}`);
   }
 
   const checks = value.integrationChecks;

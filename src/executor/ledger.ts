@@ -2128,6 +2128,16 @@ function fsErrorCode(e: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * The error codes the node FileSystem's `fsyncDir` ignores. Windows cannot open a directory for fsync (EPERM, EACCES,
+ * EISDIR); NTFS journals the directory entry itself. POSIX (#192): some file systems cannot fsync a directory (EINVAL,
+ * ENOTSUP, macOS EOPNOTSUPP); the rename itself has landed. Never ENOENT.
+ */
+export function fsyncDirIgnorable(code: string | undefined, platform: NodeJS.Platform): boolean {
+  if (platform === "win32") return code === "EPERM" || code === "EACCES" || code === "EISDIR";
+  return code === "EINVAL" || code === "ENOTSUP" || code === "EOPNOTSUPP";
+}
+
 /** Production `FileSystem` over node:fs. Nothing runs at module load; every call is made on demand. */
 export function createNodeFileSystem(): FileSystem {
   return {
@@ -2163,14 +2173,16 @@ export function createNodeFileSystem(): FileSystem {
         await nodeFsp.rmdir(p);
       }
     },
-    async mkdir(p) {
-      await nodeFsp.mkdir(p, { recursive: true });
+    async mkdir(p, o) {
+      await nodeFsp.mkdir(p, o?.mode === undefined ? { recursive: true } : { recursive: true, mode: o.mode });
     },
     readdir: (p) => nodeFsp.readdir(p),
     async lstat(p): Promise<FsStat | null> {
       try {
         const s = await nodeFsp.lstat(p);
         const kind: FsStat["kind"] = s.isSymbolicLink() ? "symlink" : s.isDirectory() ? "dir" : s.isFile() ? "file" : "other";
+        // POSIX (#192): owner and mode, for the private slots root and lock directory checks.
+        if (process.platform !== "win32") return { kind, size: s.size, mtimeMs: s.mtimeMs, uid: s.uid, mode: s.mode };
         return { kind, size: s.size, mtimeMs: s.mtimeMs };
       } catch (e) {
         if (fsErrorCode(e) === "ENOENT") return null;
@@ -2178,13 +2190,9 @@ export function createNodeFileSystem(): FileSystem {
       }
     },
     realpath: (p) => nodeFsp.realpath(p),
+    chmod: (p, mode) => nodeFsp.chmod(p, mode),
     async fsyncDir(p) {
-      // Windows cannot open a directory for fsync (EPERM/EACCES/EISDIR); NTFS journals the directory entry itself.
-      const ignorable = (e: unknown): boolean => {
-        if (process.platform !== "win32") return false;
-        const c = fsErrorCode(e);
-        return c === "EPERM" || c === "EACCES" || c === "EISDIR";
-      };
+      const ignorable = (e: unknown): boolean => fsyncDirIgnorable(fsErrorCode(e), process.platform);
       let fh: nodeFsp.FileHandle;
       try {
         fh = await nodeFsp.open(p, "r");

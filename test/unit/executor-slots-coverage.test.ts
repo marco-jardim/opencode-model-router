@@ -290,7 +290,7 @@ describe("pure helpers: POSIX shapes", () => {
 
   it("defaultSlotsDir needs a drive letter", () => {
     expect(defaultSlotsDir("E:\\work\\repo", PLAN)).toBe(`E:\\.omr-slots\\${PLAN}`);
-    expect(() => defaultSlotsDir("/work/repo", PLAN)).toThrow(/not on a drive-letter path/);
+    expect(() => defaultSlotsDir("/work/repo", PLAN, { platform: "win32" })).toThrow(/not on a drive-letter path/);
   });
 });
 
@@ -317,6 +317,23 @@ describe("gcSlots edges", () => {
       `${markerFile("slot-4")}: not a slot record`,
     ]));
     expect(r.reported.some(line => line.includes("notes.txt"))).toBe(false);
+  });
+
+  it("#192: on POSIX it trusts each plan's default slots directory under the canonical home", async () => {
+    const fs = memFs({ posix: true });
+    const other = "p-20261010-other1";
+    const path = `/home/a/.omr-slots/${other}/slot-1`;
+    fs.put(`/omr-home/markers/${other}/slot-1.json`, JSON.stringify(record("slot-1", { planId: other, path })));
+    const deps = {
+      repoKey: "repo-key", toplevel: "/repo/main", slotsDir: `/omr-slots/${PLAN}`, markersDir: "/omr-home/markers",
+      executorHome: "/omr-home", git: fakeGit(fs), fs, clock: autoClock(), platform: "linux" as const,
+    };
+    expect(await gcSlots({ ...deps, homedir: "/home/a" }, async () => false)).toEqual({ removed: [], reported: [] });
+    const elsewhere = await gcSlots({ ...deps, homedir: "/home/b" }, async () => false);
+    expect(elsewhere.reported).toEqual([expect.stringContaining("parent is not a known slots directory")]);
+    // A repository that holds the home has no default: only the explicitly trusted directories apply.
+    const holding = await gcSlots({ ...deps, toplevel: "/home", homedir: "/home/a" }, async () => false);
+    expect(holding.reported).toEqual([expect.stringContaining("parent is not a known slots directory")]);
   });
 
   it("uses the host platform when none is given", async () => {
@@ -402,6 +419,73 @@ describe("SlotPool on a POSIX host", () => {
     expect(lease.path).toBe(`/omr-slots/${PLAN}/slot-1`);
     const bins = JSON.parse(fs.text(`/omr-home/markers/${PLAN}/slot-1.bins`) ?? "null") as Array<{ path: string }>;
     expect(bins.map(b => b.path).sort()).toEqual([`${lease.path}/.venv/bin/python`, `${lease.path}/node_modules/.bin/vitest`]);
+  });
+});
+
+describe("#192 SlotPool on POSIX: a private slots root and slotsDir", () => {
+  const ME = 1000;
+  /** A POSIX memFs whose directories carry an owner and mode (`owners`: path -> uid/mode), recording chmod calls. */
+  function ownedFs(owners: Map<string, { uid: number; mode: number }>) {
+    const fs = memFs({ posix: true });
+    const chmods: Array<[string, number]> = [];
+    const lstat = fs.lstat.bind(fs);
+    const mkdir = fs.mkdir.bind(fs);
+    fs.mkdir = async (p, o) => {
+      await mkdir(p);
+      owners.set(p, { uid: ME, mode: 0o40000 | (o?.mode ?? 0o755) });
+    };
+    fs.lstat = async (p) => {
+      const st = await lstat(p);
+      const own = owners.get(p);
+      return st === null || own === undefined ? st : { ...st, ...own };
+    };
+    fs.chmod = async (p, mode) => {
+      chmods.push([p, mode]);
+      const own = owners.get(p);
+      if (own !== undefined) own.mode = (own.mode & ~0o777) | mode;
+    };
+    return { fs, chmods };
+  }
+  const poolOn = (fs: MemFs) => createSlotPool({
+    planId: PLAN, repoKey: "repo-key", toplevel: "/repo/main", slotsDir: `/omr-slots/${PLAN}`, markersDir: "/omr-home/markers",
+    executorHome: "/omr-home", maxParallel: 2, git: fakeGit(fs), fs, clock: autoClock(), provisioner: fakeProvisioner(fs), platform: "linux", uid: ME,
+  });
+
+  it("refuses a slots root owned by another user (a pre-created /tmp-style directory), creating nothing in it", async () => {
+    const owners = new Map([["/omr-slots", { uid: 2000, mode: 0o40777 }]]);
+    const { fs, chmods } = ownedFs(owners);
+    fs.dir("/omr-slots");
+    await expect(poolOn(fs).open()).rejects.toMatchObject({
+      code: "E_SLOT_UNAVAILABLE", message: "slots directory /omr-slots is owned by another user (uid 2000, not 1000); use a directory you own",
+    });
+    expect(chmods).toEqual([]);
+  });
+
+  it("refuses a slotsDir owned by another user inside our root", async () => {
+    const owners = new Map([["/omr-slots", { uid: ME, mode: 0o40700 }], [`/omr-slots/${PLAN}`, { uid: 2000, mode: 0o40700 }]]);
+    const { fs } = ownedFs(owners);
+    fs.dir(`/omr-slots/${PLAN}`);
+    await expect(poolOn(fs).open()).rejects.toMatchObject({ code: "E_SLOT_UNAVAILABLE", message: expect.stringContaining(`slots directory /omr-slots/${PLAN} is owned by another user`) });
+  });
+
+  it("makes an existing 0755 root of ours private (0700); slotsDir is created 0700 and left alone", async () => {
+    const owners = new Map([["/omr-slots", { uid: ME, mode: 0o40755 }]]);
+    const { fs, chmods } = ownedFs(owners);
+    fs.dir("/omr-slots");
+    await poolOn(fs).open();
+    expect(chmods).toEqual([["/omr-slots", 0o700]]);
+    expect(owners.get("/omr-slots")?.mode).toBe(0o40700);
+    expect(owners.get(`/omr-slots/${PLAN}`)?.mode).toBe(0o40700);
+  });
+
+  it("a gc-only handle checks the owner but changes no mode", async () => {
+    const owners = new Map([["/omr-slots", { uid: ME, mode: 0o40755 }], [`/omr-slots/${PLAN}`, { uid: ME, mode: 0o40755 }]]);
+    const { fs, chmods } = ownedFs(owners);
+    fs.dir(`/omr-slots/${PLAN}`);
+    await poolOn(fs).open({ create: false });
+    expect(chmods).toEqual([]);
+    owners.set("/omr-slots", { uid: 2000, mode: 0o40755 });
+    await expect(poolOn(fs).open({ create: false })).rejects.toMatchObject({ code: "E_SLOT_UNAVAILABLE" });
   });
 });
 

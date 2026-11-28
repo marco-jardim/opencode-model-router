@@ -1993,6 +1993,9 @@ export interface FsStat {
   kind: "file" | "dir" | "symlink" | "junction" | "other";
   size: number;
   mtimeMs: number;
+  /** POSIX only (#192): the owner's uid and the mode bits; absent on win32 and from ports that do not know them. */
+  uid?: number;
+  mode?: number;
 }
 /** Errors carry `.code` (ENOENT, EEXIST, EPERM, EBUSY...); the 2 s EPERM/EBUSY retry belongs to the caller. */
 export interface FileSystem {
@@ -2001,11 +2004,14 @@ export interface FileSystem {
   appendText(p: string, data: string, o: { fsync: boolean }): Promise<void>;
   rename(a: string, b: string): Promise<void>;
   rm(p: string, o: { recursive: boolean }): Promise<void>;
-  mkdir(p: string): Promise<void>;
+  /** `o.mode`: the permission bits of the created directories (POSIX; callers pass none on win32). */
+  mkdir(p: string, o?: { mode?: number }): Promise<void>;
   readdir(p: string): Promise<string[]>;
   lstat(p: string): Promise<FsStat | null>;
   realpath(p: string): Promise<string>;
   fsyncDir(p: string): Promise<void>;
+  /** POSIX only (#192): set the permission bits of `p` (a private slots root or lock directory). */
+  chmod?(p: string, mode: number): Promise<void>;
 }
 
 export interface HostSessionContext {

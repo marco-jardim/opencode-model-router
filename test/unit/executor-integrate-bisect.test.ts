@@ -57,6 +57,13 @@ vi.mock("../../src/verify/runner", async importOriginal => {
     readResult: (...a: Parameters<RunnerModule["readResult"]>) => (runnerHooks.readResult ?? actual.readResult)(...a),
   };
 });
+/**
+ * #192: the interpreter `python: "auto"` picks outside a slot's virtual environment when it resolves: `python3` on POSIX,
+ * `python` on win32 (inside a slot venv it is `python` everywhere). Its pytest label follows it.
+ */
+const AUTO_PY = process.platform === "win32" ? "python" : "python3";
+const PY_LABEL = `${AUTO_PY} -m pytest`;
+
 // These planner unit tests do not require an installed Python. The security regressions below restore the real resolver.
 beforeEach(() => {
   vi.spyOn(runTools, "resolveCommandExecutable").mockImplementation(program => nodePath.resolve("/trusted-tools", program));
@@ -1153,13 +1160,38 @@ describe("integration checks: prepare and select", () => {
     const labels: string[] = [];
     const auto = checksEnv({ files: { "pytest.ini": "" }, allowCommand: l => { labels.push(l); return true; } });
     const sel = await auto.checks.select("/slot", "cand");
-    expect(sel.tests).toEqual([{ framework: "pytest", full: { label: "python -m pytest", file: nodePath.resolve("/trusted-tools", "python"),
+    expect(sel.tests).toEqual([{ framework: "pytest", full: { label: PY_LABEL, file: nodePath.resolve("/trusted-tools", AUTO_PY),
       args: ["-m", "pytest"], source: "pytest", ref: null, resolution: { cwd: "/slot", env: expect.any(Object) } } }]);
-    expect(labels).toEqual(["python -m pytest"]);
+    expect(labels).toEqual([PY_LABEL]);
     const custom = checksEnv({ files: { "conftest.py": "" }, config: { python: "py3" } });
     expect((await custom.checks.select("/slot", "cand")).tests[0]?.full).toMatchObject({ label: "py3 -m pytest", file: nodePath.resolve("/trusted-tools", "py3") });
     const denied = checksEnv({ files: { "pytest.ini": "" }, allowCommand: () => false });
     expect((await denied.checks.select("/slot", "cand")).tests).toEqual([]);
+  });
+
+  it("#192: \"auto\" outside a slot venv is python3 on POSIX when it resolves, else python; always python on win32", async () => {
+    vi.mocked(runTools.resolveCommandExecutable).mockImplementation(program => {
+      if (program === "python3") throw new Error("command executable not found: python3");
+      return nodePath.resolve("/trusted-tools", program);
+    });
+    const labels: string[] = [];
+    const auto = checksEnv({ files: { "pytest.ini": "" }, allowCommand: l => { labels.push(l); return true; } });
+    // Without a usable python3 both platforms run the bare python, and the label names it.
+    const sel = await auto.checks.select("/slot", "cand");
+    expect(labels).toEqual(["python -m pytest"]);
+    expect(sel.tests[0]?.full).toMatchObject({ label: "python -m pytest", file: nodePath.resolve("/trusted-tools", "python") });
+    // With python3 resolving (the default mock), POSIX picks it first.
+    vi.mocked(runTools.resolveCommandExecutable).mockImplementation(program => nodePath.resolve("/trusted-tools", program));
+    const first = (await checksEnv({ files: { "pytest.ini": "" } }).checks.select("/slot", "cand")).tests[0]?.full;
+    expect(first).toMatchObject({ label: PY_LABEL, file: nodePath.resolve("/trusted-tools", AUTO_PY) });
+  });
+
+  it("#192: a configured pytest command moved to another slot gets the label of the interpreter it runs there", async () => {
+    const { checks, spawned } = checksEnv();
+    const stale: ResolvedCommand = { label: "stale -m pytest", file: "stale", args: ["-m", "pytest"], source: "pytest", ref: null };
+    expect(await checks.runCommands({ slot, commit: "cand", commands: [stale], mode: "full", priority: "foreground",
+      signal: new AbortController().signal, prepare: false })).toMatchObject({ verdict: "pass" });
+    expect(spawned.map(s => [s.c.label, s.c.file])).toEqual([[PY_LABEL, nodePath.resolve("/trusted-tools", AUTO_PY)]]);
   });
 
   it("select resolves the configured extra checks", async () => {
@@ -1405,7 +1437,7 @@ describe("integration checks: run", () => {
     runnerHooks.planScopedRun = async input => { command = input.command; return noAffected; };
     const { checks } = checksEnv({ files: { "pytest.ini": "" } });
     expect(await checks.run(checkReq())).toMatchObject({ verdict: "pass" });
-    expect(command).toBe("python -m pytest");
+    expect(command).toBe(PY_LABEL);
   });
 
   it("a failing typecheck fails fast with the output tail and runs nothing else", async () => {
@@ -1499,13 +1531,13 @@ describe("integration checks: revert regression (QA-3.2-6)", () => {
     const detectedFor: string[] = [];
     runnerHooks.detectRunner = async command => { detectedFor.push(command); return detected; };
     runnerHooks.planRerun = async () => noAffected;
-    const py: ResolvedCommand = { label: "python -m pytest", file: "python", args: ["-m", "pytest"], source: "pytest", ref: null };
+    const py: ResolvedCommand = { label: PY_LABEL, file: AUTO_PY, args: ["-m", "pytest"], source: "pytest", ref: null };
     // The files are gone (reverted away, or not re-rootable): nothing is planned, the whole commands run and pass.
     const gone = checksEnv({ exists: () => false });
     expect(await gone.checks.run(checkReq(extra({ commands: [cmd, py] })))).toMatchObject({
-      verdict: "pass", components: [{ name: "regression", label: "npm test", scope: "full" }, { name: "regression", label: "python -m pytest", scope: "full" }],
+      verdict: "pass", components: [{ name: "regression", label: "npm test", scope: "full" }, { name: "regression", label: PY_LABEL, scope: "full" }],
     });
-    expect(gone.spawned.map(s => s.c.label)).toEqual(["npm test", "python -m pytest"]);
+    expect(gone.spawned.map(s => s.c.label)).toEqual(["npm test", PY_LABEL]);
     expect(detectedFor).toEqual([]);
     // No file at all: the whole command, failing with a regression id, fails.
     const none = checksEnv({ spawn: () => noneOut(1, { stdout: ` FAIL  ${X}\n Tests  1 failed (1)\n` }) });
@@ -1515,8 +1547,8 @@ describe("integration checks: revert regression (QA-3.2-6)", () => {
     // Present files the planner maps to no test: the whole command too (never "no affected tests" -> pass).
     const unmapped = checksEnv({ spawn: () => noneOut(1, { stdout: "boom" }) });
     expect(await unmapped.checks.run(checkReq(extra({ commands: [py, cmd] })))).toMatchObject({ verdict: "fail", failingIds: [X] });
-    expect(detectedFor).toEqual(["python -m pytest"]);
-    expect(unmapped.spawned.map(s => s.c.label)).toEqual(["python -m pytest"]);
+    expect(detectedFor).toEqual([PY_LABEL]);
+    expect(unmapped.spawned.map(s => s.c.label)).toEqual([PY_LABEL]);
     runnerHooks.detectRunner = async () => unverifiable;
     const blind = checksEnv({ spawn: () => noneOut(1, { stdout: ` FAIL  ${OTHER}\n Tests  1 failed (1)\n` }) });
     expect(await blind.checks.run(checkReq(extra()))).toMatchObject({ verdict: "fail", failingIds: [X], components: [{ name: "regression", scope: "full" }] });
@@ -1939,7 +1971,8 @@ describe("integration checks: test search and filesystem seams", () => {
   it("G-4: fake spawns receive absolute guarded git and Python, hardened argv and no credentials", async () => {
     vi.mocked(runTools.resolveCommandExecutable).mockRestore();
     const { cwd, tools } = await securityFixture();
-    const python = nodePath.join(tools, process.platform === "win32" ? "python.exe" : "python");
+    // The interpreter "auto" picks outside a slot venv (#192: python3 on POSIX).
+    const python = nodePath.join(tools, process.platform === "win32" ? "python.exe" : AUTO_PY);
     await writeFile(python, "fixture interpreter; never executed");
     await writeFile(nodePath.join(cwd, nodePath.basename(python)), "untrusted interpreter");
     const pathKey = Object.keys(process.env).find(k => k.toUpperCase() === "PATH") ?? "PATH";
@@ -1954,7 +1987,7 @@ describe("integration checks: test search and filesystem seams", () => {
     };
     const { checks, spawned } = checksEnv({ files: { "pytest.ini": "" } });
     expect(await checks.run(checkReq({ slot: { ...slot, path: cwd } }))).toMatchObject({ verdict: "pass" });
-    expect(spawned.map(s => s.c.label)).toEqual(["git", "git", "python -m pytest"]);
+    expect(spawned.map(s => s.c.label)).toEqual(["git", "git", PY_LABEL]);
     for (const { c } of spawned) {
       expect(nodePath.isAbsolute(c.file)).toBe(true);
       expect(nodePath.relative(cwd, c.file).startsWith("..")).toBe(true);
@@ -2021,6 +2054,9 @@ describe("integration checks: test search and filesystem seams", () => {
     const hostPython = nodePath.join(tools, PYTHON_EXE);
     await writeFile(hostPython, "fixture host interpreter; never executed");
     await writeFile(nodePath.join(cwd, PYTHON_EXE), "untrusted interpreter");
+    // #192: outside a slot venv "auto" asks for python3 first on POSIX; the host has one too.
+    const hostAutoPython = WIN ? hostPython : nodePath.join(tools, AUTO_PY);
+    if (!WIN) await writeFile(hostAutoPython, "fixture host python3; never executed");
     const root = realpathSync.native(cwd);
     const scripts = nodePath.join(root, ".venv", WIN ? "Scripts" : "bin");
     await mkdir(scripts, { recursive: true });
@@ -2032,7 +2068,7 @@ describe("integration checks: test search and filesystem seams", () => {
     vi.stubEnv("PYTHONPATH", nodePath.join(tools, "foreign-site"));
     vi.stubEnv("PYTHONHOME", tools);
     vi.stubEnv("VIRTUAL_ENV", nodePath.join(tools, "foreign-venv"));
-    return { cwd, tools, root, scripts, hostPython };
+    return { cwd, tools, root, scripts, hostPython, hostAutoPython };
   }
 
   function register(root: string, managers: readonly string[], bins: Array<{ path: string; size: number; mtimeMs: number }>): void {
@@ -2066,11 +2102,12 @@ describe("integration checks: test search and filesystem seams", () => {
     return { env, entries };
   }
 
-  async function pytestRun(cwd: string): Promise<ResolvedCommand> {
+  /** `label`: `python -m pytest` in a slot with a virtual environment, {@link PY_LABEL} outside one. */
+  async function pytestRun(cwd: string, label = "python -m pytest"): Promise<ResolvedCommand> {
     runnerHooks.planScopedRun = async () => unverifiable;
     const { checks, spawned } = checksEnv({ files: { "pytest.ini": "" } });
     expect(await checks.run(checkReq({ slot: { ...slot, path: cwd } }))).toMatchObject({ verdict: "pass" });
-    expect(spawned.map(s => s.c.label)).toEqual(["python -m pytest"]);
+    expect(spawned.map(s => s.c.label)).toEqual([label]);
     const c = spawned[0]?.c;
     if (c === undefined) throw new Error("no pytest spawn");
     return c;
@@ -2113,8 +2150,9 @@ describe("integration checks: test search and filesystem seams", () => {
     const f = await venvFixture();
     register(f.cwd, managers, []);
     await writeFile(nodePath.join(f.scripts, PYTHON_EXE), "written after provisioning; never executed");
-    const c = await pytestRun(f.cwd);
-    expect(c.file).toBe(f.hostPython);
+    // With a Python manager the slot's venv decides (`python`); without one "auto" is the host's python3 first (#192).
+    const c = await pytestRun(f.cwd, python ? "python -m pytest" : PY_LABEL);
+    expect(c.file).toBe(python ? f.hostPython : f.hostAutoPython);
     const { env, entries } = strippedEnv(c, f.cwd);
     if (python) {
       expect(env.VIRTUAL_ENV).toBe(nodePath.join(f.root, ".venv"));
@@ -2286,7 +2324,7 @@ describe("integration checks: test search and filesystem seams", () => {
 describe("integration checks: runCommands", () => {
   const testCmd: ResolvedCommand = { label: "npm test", file: "npm", args: ["test"], source: "package-script", ref: { script: "test", args: [] } };
   const lintCmd: ResolvedCommand = { label: "lint", file: "npm", args: ["run", "lint"], source: "package-script", ref: { script: "lint", args: [] } };
-  const pyCmd: ResolvedCommand = { label: "python -m pytest", file: "python", args: ["-m", "pytest"], source: "pytest", ref: null };
+  const pyCmd: ResolvedCommand = { label: PY_LABEL, file: AUTO_PY, args: ["-m", "pytest"], source: "pytest", ref: null };
   function cmdReq(o: Partial<CommandRunRequest> = {}): CommandRunRequest {
     return { slot, commit: "cand", commands: [testCmd], mode: "full", priority: "foreground", signal: new AbortController().signal, prepare: true, ...o };
   }
@@ -2306,7 +2344,7 @@ describe("integration checks: runCommands", () => {
     const { checks, spawned } = checksEnv();
     const r = await checks.runCommands(cmdReq({ commands: [lintCmd, testCmd, pyCmd] }));
     expect(r).toMatchObject({ verdict: "pass", ids: [], files: [], idsUnparsed: false, scope: "full", error: null });
-    expect(spawned.map(s => s.c.label)).toEqual(["lint", "npm test", "python -m pytest"]);
+    expect(spawned.map(s => s.c.label)).toEqual(["lint", "npm test", PY_LABEL]);
   });
 
   it("the first failing command stops the run: unparsed, with its output tail", async () => {
@@ -2339,8 +2377,8 @@ describe("integration checks: runCommands", () => {
     const { checks, spawned } = checksEnv();
     const r = await checks.runCommands(cmdReq({ commands: [pyCmd, lintCmd], mode: { rerun: ["t.py::T::t"] } }));
     expect(r).toMatchObject({ verdict: "pass", ids: [], files: [], idsUnparsed: false, scope: "full" });
-    expect(detectedFor).toEqual(["python -m pytest"]);
-    expect(spawned.map(s => s.c.label)).toEqual(["python -m pytest", "lint"]);
+    expect(detectedFor).toEqual([PY_LABEL]);
+    expect(spawned.map(s => s.c.label)).toEqual([PY_LABEL, "lint"]);
   });
 
   it.each([false, true])("a passing full command makes mixed failure evidence unscoped (full first=%s)", async fullFirst => {

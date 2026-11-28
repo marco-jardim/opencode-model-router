@@ -12,6 +12,7 @@ import {
   type RunHost,
 } from "../../router/run-tools";
 import { CLEANUP_RETRIES, CLEANUP_RETRY_BASE_MS, DEPENDENCY_FILES, TRANSIENT_FS_CODES } from "../../verify/reference";
+import { privateDirProblem } from "./root";
 import {
   ExecutorError, type Clock, type ExecutorConfig, type FileSystem, type ProcessResult, type SlotRecord, type Spawner,
 } from "../types";
@@ -229,6 +230,8 @@ export interface ProvisionStep {
   label: string;
   /** Run the step only when `command <condition>` (same env and cwd) exits 0. */
   condition?: string[];
+  /** The remedy named when the step fails, instead of the manager's (POSIX venv step, #192). */
+  hint?: string;
 }
 
 export interface ProvisionHost {
@@ -237,6 +240,13 @@ export interface ProvisionHost {
   nodeExecPath?: string;
   /** workRootGuards(slot): no tool binary may live inside these (G4). */
   guards: readonly string[];
+  /**
+   * Test seam for the tool lookups (PATH entries, launchers, corepack): the real path of an existing regular file, or
+   * undefined. Default: the host file system (`realFileOrUndefined`).
+   */
+  realFile?: (path: string) => string | undefined;
+  /** POSIX: the uid the manager lock directory must belong to (default: `process.getuid()`). */
+  uid?: number;
 }
 
 type Provision = Pick<ExecutorConfig, "provision" | "python">;
@@ -260,10 +270,14 @@ function pathDirs(host: ProvisionHost): string[] {
     .filter((entry) => entry !== "" && isFullPath(entry, host.platform));
 }
 
+function realFileOf(path: string, host: ProvisionHost): string | undefined {
+  return (host.realFile ?? realFileOrUndefined)(path);
+}
+
 /** An existing regular file, as found, with the found path and its real path both outside the guards. */
 function locate(path: string, host: ProvisionHost): string | undefined {
   if (!isFullPath(path, host.platform)) return undefined;
-  const real = realFileOrUndefined(path);
+  const real = realFileOf(path, host);
   if (real === undefined) return undefined;
   const found = api(host.platform).normalize(path);
   if (firstOutside([found], host.guards) === undefined || firstOutside([real], host.guards) === undefined) return undefined;
@@ -289,12 +303,32 @@ function requireTool(manager: Manager, host: ProvisionHost, hint: string): strin
     { manager });
 }
 
-/** A node entry script beside a package manager's launcher, run as `node <entry>`. */
-function entryBesideLauncher(launcher: string, entries: readonly string[], host: ProvisionHost): string | undefined {
+/**
+ * POSIX (#192): the node script a launcher links to (npm's global layout: `<prefix>/bin/yarn` ->
+ * `../lib/node_modules/yarn/bin/yarn.js`), so the step runs `node <script>` with the resolved node instead of the
+ * launcher's `#!/usr/bin/env node`. The real path of a `.js`/`.cjs` target, the launcher and the target both outside the
+ * guards; undefined on win32 and for any other target (a native binary, a shell script).
+ */
+export function linkedNodeScript(launcher: string, host: ProvisionHost): string | undefined {
+  if (host.platform === "win32") return undefined;
+  const real = realFileOf(launcher, host);
+  if (real === undefined || !/\.c?js$/.test(real)) return undefined;
+  if (firstOutside([launcher], host.guards) === undefined || firstOutside([real], host.guards) === undefined) return undefined;
+  return real;
+}
+
+/**
+ * A node entry script for a package manager's launcher on PATH, run as `node <entry>`: on POSIX first the script the
+ * launcher links to ({@link linkedNodeScript}), then `entries` beside the launcher (the Windows npm global layout:
+ * `yarn.cmd` next to `node_modules\yarn\bin\yarn.js`).
+ */
+export function entryBesideLauncher(launcher: string, entries: readonly string[], host: ProvisionHost): string | undefined {
   const p = api(host.platform);
   for (const dir of pathDirs(host)) {
     const launchers = host.platform === "win32" ? [`${launcher}.cmd`, `${launcher}.exe`] : [launcher];
-    if (!launchers.some((name) => realFileOrUndefined(p.join(dir, name)) !== undefined)) continue;
+    if (!launchers.some((name) => realFileOf(p.join(dir, name), host) !== undefined)) continue;
+    const linked = linkedNodeScript(p.join(dir, launcher), host);
+    if (linked !== undefined) return linked;
     for (const entry of entries) {
       const found = locate(p.join(dir, entry), host);
       if (found !== undefined) return found;
@@ -310,9 +344,25 @@ function nodeTools(host: ProvisionHost): NodeTools {
   return { node: resolving("node executable", () => resolveNodeExecutable(runHost, host.guards)), runHost };
 }
 
-function corepackEntry(name: string, node: string, host: ProvisionHost): string | undefined {
+/**
+ * corepack's `dist/<name>` in the node install: `<node dir>\node_modules\corepack` (Windows). On POSIX (#192) also
+ * `<node dir>/../lib/node_modules/corepack`, and both beside the node's real path too (Homebrew, nvm: `bin/node` links
+ * into the install), as resolveNpmCli looks for npm-cli.js.
+ */
+export function corepackEntry(name: string, node: string, host: ProvisionHost): string | undefined {
   const p = api(host.platform);
-  return locate(p.join(p.dirname(node), "node_modules", "corepack", "dist", name), host);
+  const dirs = [p.dirname(node)];
+  if (host.platform !== "win32") {
+    const real = realFileOf(node, host);
+    if (real !== undefined && !dirs.includes(p.dirname(real))) dirs.push(p.dirname(real));
+  }
+  const candidates = dirs.flatMap((dir) => [p.join(dir, "node_modules", "corepack", "dist", name),
+    ...(host.platform === "win32" ? [] : [p.join(dir, "..", "lib", "node_modules", "corepack", "dist", name)])]);
+  for (const candidate of candidates) {
+    const found = locate(candidate, host);
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }
 
 interface Resolved { command: string; prefix: string[] }
@@ -445,13 +495,18 @@ export function planProvision(slot: string, d: Detection, host: ProvisionHost, c
           "--frozen-lockfile", "--prefer-offline", "--config.confirm-modules-purge=false"];
         const exe = findExecutable("pnpm", host);
         if (exe !== undefined) {
-          steps.push(step("pnpm", exe, args, "pnpm install"));
+          // POSIX (#192): an npm-installed pnpm links to pnpm.cjs: run it with the resolved node, not through its shebang.
+          const script = linkedNodeScript(exe, host);
+          steps.push(script === undefined ? step("pnpm", exe, args, "pnpm install") : step("pnpm", node().node, [script, ...args], "pnpm install"));
           break;
         }
         const entry = entryBesideLauncher("pnpm", [p.join("node_modules", "pnpm", "bin", "pnpm.cjs")], host)
           ?? corepackEntry("pnpm.js", node().node, host);
         if (entry === undefined) {
-          throw fail("pnpm was not found (pnpm.exe on PATH, pnpm.cmd beside node_modules\\pnpm, or corepack in the node install); install pnpm or enable corepack, or set executor.provision", { manager });
+          throw fail(host.platform === "win32"
+            ? "pnpm was not found (pnpm.exe on PATH, pnpm.cmd beside node_modules\\pnpm, or corepack in the node install); install pnpm or enable corepack, or set executor.provision"
+            : "pnpm was not found (pnpm on PATH, or corepack in the node install, as <prefix>/lib/node_modules/corepack); install pnpm or enable corepack, or set executor.provision",
+          { manager });
         }
         steps.push(step("pnpm", node().node, [entry, ...args], "pnpm install"));
         break;
@@ -472,7 +527,10 @@ export function planProvision(slot: string, d: Detection, host: ProvisionHost, c
         }
         entry ??= corepackEntry("yarn.js", node().node, host);
         if (entry === undefined) {
-          throw fail("yarn was not found (yarn.cmd on PATH with its yarn.js, or corepack in the node install); install yarn or enable corepack, or set executor.provision", { manager });
+          throw fail(host.platform === "win32"
+            ? "yarn was not found (yarn.cmd on PATH with its yarn.js, or corepack in the node install); install yarn or enable corepack, or set executor.provision"
+            : "yarn was not found (yarn on PATH linking to its yarn.js, or corepack in the node install, as <prefix>/lib/node_modules/corepack); install yarn or enable corepack, or set executor.provision",
+          { manager });
         }
         steps.push(step("yarn", node().node, [entry, ...args], "yarn install"));
         break;
@@ -491,7 +549,8 @@ export function planProvision(slot: string, d: Detection, host: ProvisionHost, c
       case "pip": {
         const python = resolvePython(d, config, host);
         const venv = venvPython(slot, host.platform);
-        steps.push(step("pip", python.command, [...python.prefix, "-m", "venv", ".venv"], "pip venv"));
+        const venvStep = step("pip", python.command, [...python.prefix, "-m", "venv", ".venv"], "pip venv");
+        steps.push(host.platform === "win32" ? venvStep : { ...venvStep, hint: pipVenvPosixHint(python.command) });
         const requirements = ["requirements.txt", "requirements-dev.txt"].filter((file) => file in d.manifests);
         if (requirements.length > 0) {
           steps.push(step("pip", venv, ["-m", "pip", "install", "--disable-pip-version-check", "--no-input",
@@ -558,6 +617,14 @@ const HINTS: Readonly<Record<Manager, string>> = {
   pip: "check requirements*.txt and the Python version, or set executor.python or executor.provision",
 };
 
+/**
+ * #192: the hint of a failed venv step on POSIX, naming the interpreter that ran it. Most often Debian/Ubuntu's Python
+ * without its separately packaged venv module.
+ */
+export function pipVenvPosixHint(python: string): string {
+  return `${python} -m venv needs the venv module and ensurepip (on Debian or Ubuntu, install the python3-venv package, or pythonX.Y-venv for that version), or set executor.python or executor.provision`;
+}
+
 /** In-process chain per lock path: waiters in this process queue here, so they never poll the file against each other. */
 const CHAINS = new Map<string, Promise<void>>();
 
@@ -578,8 +645,11 @@ export function createProvisioner(deps: {
     if (signal?.aborted) throw fail(`provisioning of ${slot} was aborted`, { slot });
   };
 
-  /** Creates `path` and every missing parent (the FileSystem port's mkdir is not recursive). */
-  async function ensureDir(path: string): Promise<void> {
+  /**
+   * Creates `path` and every missing parent (the FileSystem port's mkdir is not recursive). `mode`: the permission bits of
+   * the created directories, passed on POSIX only.
+   */
+  async function ensureDir(path: string, mode?: number): Promise<void> {
     const missing: string[] = [];
     let cur = path;
     for (;;) {
@@ -591,7 +661,8 @@ export function createProvisioner(deps: {
     }
     for (const dir of missing.reverse()) {
       try {
-        await fs.mkdir(dir);
+        if (mode === undefined || host.platform === "win32") await fs.mkdir(dir);
+        else await fs.mkdir(dir, { mode });
       } catch (error) {
         if (errorCode(error) !== "EEXIST") throw error;
       }
@@ -678,7 +749,14 @@ export function createProvisioner(deps: {
     try {
       await previous;
       const deadline = clock.now() + PROVISION_STEP_TIMEOUT_MS;
-      await ensureDir(p.dirname(lockPath));
+      // POSIX (#192): the machine-wide lock directory (`~/.cache/omr-executor/locks`) is private to the user, also when
+      // it already existed: another user's is refused, one of ours open to others is made 0700.
+      await ensureDir(p.dirname(lockPath), 0o700);
+      if (host.platform !== "win32") {
+        const lockDir = p.dirname(lockPath);
+        const problem = await privateDirProblem(fs, lockDir, { uid: host.uid ?? process.getuid?.(), makePrivate: true });
+        if (problem !== undefined) throw fail(`the ${manager} install lock directory ${lockDir} ${problem}`, { manager, slot });
+      }
       const body = await acquireFileLock(manager, slot, lockPath, deadline, signal);
       let beat: { readonly id: number } | undefined;
       let stopped = false;
@@ -828,7 +906,8 @@ export function createProvisioner(deps: {
       const result = await spawner.run(step.command, step.args, { ...common, timeoutMs: step.timeoutMs });
       if (result.code === 0 && result.signal === null) return;
       const how = result.code === null ? `signal ${result.signal ?? "unknown"}` : `exit ${result.code}`;
-      throw fail(`${step.label} failed in ${slot} (${how}): ${tailOf(result)} — ${HINTS[step.manager]}`,
+      const hint = step.hint ?? HINTS[step.manager];
+      throw fail(`${step.label} failed in ${slot} (${how}): ${tailOf(result)} — ${hint}`,
         { manager: step.manager, slot, label: step.label });
     } catch (error) {
       if (error instanceof ExecutorError) throw error;

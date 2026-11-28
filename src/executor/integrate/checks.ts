@@ -540,10 +540,27 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
       ...(c.cwd === undefined ? {} : { cwd: c.cwd }), ...(c.env === undefined ? {} : { env: c.env }) };
   }
 
-  /** The configured pytest interpreter (`python`: a bare name or an absolute path; "auto" is the bare `python`). */
-  function configuredPython(): string {
+  /**
+   * The configured pytest interpreter for `cwd` and its command label, the one place both are chosen: a selection, a
+   * command moved to another slot and each spawn ask it, so the label always names the interpreter that runs. `python`
+   * is a bare name or an absolute path; "auto" is the bare `python`. POSIX (#192): outside a slot with a virtual
+   * environment (which always has `python`), "auto" is `python3` when it resolves (Debian and Ubuntu ship only
+   * `python3`), else `python`.
+   */
+  function pytestInterpreter(cwd: string): { program: string; label: string } {
+    const pick = (program: string) => ({ program, label: `${program} -m pytest` });
     const python = d.ledger().config.python;
-    return python === "auto" ? "python" : python;
+    if (python !== "auto") return pick(python);
+    const platform = process.platform;
+    if (platform === "win32" || slotEnvFor(cwd, platform)?.set.VIRTUAL_ENV !== undefined) return pick("python");
+    const guards = workRootGuards(cwd);
+    try {
+      resolveCommandExecutable("python3", { platform, env: runEnvironment(process.env, platform, undefined, { guards }) }, guards);
+      return pick("python3");
+    } catch {
+      // No usable python3 on PATH: the bare `python` (resolution then reports it when it is missing too).
+      return pick("python");
+    }
   }
 
   /**
@@ -563,7 +580,8 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
    * never a bare name resolved from the cwd. `configured`: argv[0] is the configured interpreter (N-A-1), else the
    * planner's (a scoped or rerun spec planned in this cwd).
    */
-  function resolvePython(c: ResolvedCommand, cwd: string, configured: boolean): ResolvedCommand {
+  function resolvePython(c: ResolvedCommand, cwd: string, configured: boolean,
+    chosen: { program: string; label: string } | undefined = configured ? pytestInterpreter(cwd) : undefined): ResolvedCommand {
     const platform = process.platform;
     const guards = workRootGuards(cwd);
     let shell: string | undefined;
@@ -575,11 +593,11 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
     const slotEnv = slotEnvFor(cwd, platform);
     try {
       const host = { platform, env: base };
-      const program = configured ? configuredPython() : c.file;
+      const program = chosen?.program ?? c.file;
       const file = slotToolExecutable(program, slotEnv, host, () => guards) ?? resolveCommandExecutable(program, host, guards);
       const env = applySlotEnv(base, slotEnv, platform);
-      const resolved: ResolvedCommand = { ...c, file, resolution: { cwd, env: Object.fromEntries(Object.entries(env)
-        .filter((entry): entry is [string, string] => entry[1] !== undefined)) } };
+      const resolved: ResolvedCommand = { ...c, ...(chosen === undefined ? {} : { label: chosen.label }), file,
+        resolution: { cwd, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)) } };
       if (configured) fromConfig.add(resolved);
       return resolved;
     } catch (e) {
@@ -602,10 +620,10 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
     const tests: TestComponent[] = [];
     if (sel.node) tests.push({ framework: "node", full: await resolveRef({ script: "test", args: [] }, cwd) });
     if (sel.pytest) {
-      const python = configuredPython();
-      const label = `${python} -m pytest`;
-      if (d.allowCommand === undefined || d.allowCommand(label)) {
-        tests.push({ framework: "pytest", full: resolvePython({ label, file: python, args: ["-m", "pytest"], source: "pytest", ref: null }, cwd, true) });
+      const chosen = pytestInterpreter(cwd);
+      if (d.allowCommand === undefined || d.allowCommand(chosen.label)) {
+        tests.push({ framework: "pytest", full: resolvePython(
+          { label: chosen.label, file: chosen.program, args: ["-m", "pytest"], source: "pytest", ref: null }, cwd, true, chosen) });
       }
     }
     const extras: ResolvedCommand[] = [];

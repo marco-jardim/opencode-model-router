@@ -16,6 +16,7 @@ import {
   resetRoutingWarnings,
   resolveRouting,
   slotsDirProblem,
+  slotsDirText,
   validateConfig,
   validateSlotsDir,
   type RouterConfig,
@@ -42,6 +43,21 @@ function cfgWith(executor: unknown): RouterConfig {
 
 function executorOf(executor: unknown, host: "v1" | "v2" = "v2") {
   return resolveRouting(cfgWith(executor), host).executor;
+}
+
+/**
+ * Runs `fn` with `process.platform` reading `platform` (#192: the slotsDir rules follow the host, so the drive-path cases
+ * pin win32 and still run on every OS).
+ */
+function onPlatform<T>(platform: NodeJS.Platform, fn: () => T): T {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+  if (descriptor === undefined) throw new Error("process.platform has no property descriptor");
+  Object.defineProperty(process, "platform", { ...descriptor, value: platform });
+  try {
+    return fn();
+  } finally {
+    Object.defineProperty(process, "platform", descriptor);
+  }
 }
 
 /** The Appendix C defaults, written out independently of ROUTING_DEFAULTS. */
@@ -195,8 +211,33 @@ describe("routing.executor — enums", () => {
 describe("routing.executor — slotsDir", () => {
   it("accepts null and an absolute drive path", () => {
     expect(executorOf({ slotsDir: null }).slotsDir).toBeNull();
-    expect(executorOf({ slotsDir: "D:\\.omr-slots" }).slotsDir).toBe("D:\\.omr-slots");
-    expect(executorOf({ slotsDir: "D:/work/slots" }).slotsDir).toBe("D:/work/slots");
+    onPlatform("win32", () => {
+      expect(executorOf({ slotsDir: "D:\\.omr-slots" }).slotsDir).toBe("D:\\.omr-slots");
+      expect(executorOf({ slotsDir: "D:/work/slots" }).slotsDir).toBe("D:/work/slots");
+      // A POSIX path is not a Windows slots root.
+      expect(executorOf({ slotsDir: "/srv/slots" }).slotsDir).toBeNull();
+    });
+  });
+
+  it("#192: accepts an absolute POSIX path on POSIX and refuses a drive path there", () => {
+    onPlatform("linux", () => {
+      expect(executorOf({ slotsDir: "/srv/slots" }).slotsDir).toBe("/srv/slots");
+      expect(executorOf({ slotsDir: "D:\\.omr-slots" }).slotsDir).toBeNull();
+      expect(executorOf({ slotsDir: "/" }).slotsDir).toBeNull();
+    });
+  });
+
+  it("#192: drops a POSIX slotsDir's trailing '/' before the rules and storage; win32 keeps the text as written", () => {
+    onPlatform("linux", () => {
+      expect(executorOf({ slotsDir: "/home/me/.omr-slots/" }).slotsDir).toBe("/home/me/.omr-slots");
+      expect(executorOf({ slotsDir: "/home/me/.omr-slots///" }).slotsDir).toBe("/home/me/.omr-slots");
+      expect(executorOf({ slotsDir: "//" }).slotsDir).toBeNull();
+      expect(executorOf({ slotsDir: "relative/" }).slotsDir).toBeNull();
+    });
+    expect(slotsDirText("/srv/slots/", "linux")).toBe("/srv/slots");
+    expect(slotsDirText("/", "darwin")).toBe("/");
+    expect(slotsDirText("C:\\work\\slots\\", "win32")).toBe("C:\\work\\slots\\");
+    expect(onPlatform("win32", () => executorOf({ slotsDir: "C:\\work\\slots\\" }).slotsDir)).toBe("C:\\work\\slots\\");
   });
 
   it.each([
@@ -213,15 +254,57 @@ describe("routing.executor — slotsDir", () => {
     ["a number", 5],
     ["an empty string", ""],
   ])("falls back to null for %s", (_label, bad) => {
-    expect(executorOf({ slotsDir: bad }).slotsDir).toBeNull();
+    expect(onPlatform("win32", () => executorOf({ slotsDir: bad }).slotsDir)).toBeNull();
+    expect(onPlatform("linux", () => executorOf({ slotsDir: bad }).slotsDir)).toBeNull();
   });
 
   it("names the broken rule in slotsDirProblem", () => {
-    expect(slotsDirProblem("C:\\.omr-slots\\p1")).toBeUndefined();
-    expect(slotsDirProblem("C:\\a*")).toContain("'*'");
-    expect(slotsDirProblem("\\\\srv\\sh\\x")).toContain("UNC");
-    expect(slotsDirProblem("C:\\")).toContain("drive root");
-    expect(slotsDirProblem("rel")).toContain("absolute");
+    expect(slotsDirProblem("C:\\.omr-slots\\p1", "win32")).toBeUndefined();
+    expect(slotsDirProblem("C:\\a*", "win32")).toContain("'*'");
+    expect(slotsDirProblem("\\\\srv\\sh\\x", "win32")).toContain("UNC");
+    expect(slotsDirProblem("C:\\", "win32")).toContain("drive root");
+    expect(slotsDirProblem("rel", "win32")).toContain("absolute");
+  });
+
+  it("#192: keeps the win32 rule texts byte-identical", () => {
+    expect([
+      slotsDirProblem("C:\\a*", "win32"),
+      slotsDirProblem("//srv/sh/x", "win32"),
+      slotsDirProblem("/srv/slots", "win32"),
+      slotsDirProblem("C:/", "win32"),
+      slotsDirProblem("C:\\work\\slots.", "win32"),
+      slotsDirProblem("C:\\PROGRA~1\\slots", "win32"),
+    ]).toEqual([
+      "must not contain '*'",
+      "must not be a UNC or device path",
+      "must be an absolute path on a drive (like C:\\.omr-slots)",
+      "must not be a drive root",
+      "must not have a path segment ending in '.' or a space",
+      "must not use an 8.3 short name (a '~N' segment)",
+    ]);
+  });
+
+  it.each([
+    ["/home/me/.omr-slots", undefined],
+    ["/srv/slots/", undefined],
+    ["/srv/a~1/slots.", undefined],
+    ["/srv/sl ots", undefined],
+    ["/srv/*/slots", "must not contain '*'"],
+    ["/srv/slo\u0007ts", "must not contain a control character"],
+    ["/srv/slots\n", "must not contain a control character"],
+    ["/srv/\u007fslots", "must not contain a control character"],
+    ["srv/slots", "must be an absolute path (like /home/me/.omr-slots)"],
+    ["C:\\.omr-slots", "must be an absolute path (like /home/me/.omr-slots)"],
+    ["", "must be an absolute path (like /home/me/.omr-slots)"],
+    ["//srv/slots", "must not contain '//'"],
+    ["/srv//slots", "must not contain '//'"],
+    ["/", "must not be the filesystem root"],
+    ["/srv/./slots", "must not have a '.' or '..' segment"],
+    ["/srv/..", "must not have a '.' or '..' segment"],
+    ["/srv/slots/.", "must not have a '.' or '..' segment"],
+  ])("#192: on POSIX slotsDirProblem(%j) is %j", (value, problem) => {
+    expect(slotsDirProblem(value, "linux")).toBe(problem);
+    expect(slotsDirProblem(value, "darwin")).toBe(problem);
   });
 });
 
@@ -293,13 +376,15 @@ describe("validateSlotsDir — repository-relative rules", () => {
     expect(validateSlotsDir(join(real, "repo.wt", "slots"), top)).toEqual({ ok: true });
   });
 
-  it("QA-4.1-4: compares forward-slash drive paths with the host's path rules, on every OS", () => {
-    // On win32 these are paths on the working directory's drive; on posix the posix branch compares them as relative names.
-    const drive = isWin ? parse(process.cwd()).root.slice(0, 2) : "C:";
-    const top = `${drive}/omr-qa-4-1-4-missing/repo`;
+  it("QA-4.1-4: compares forward-slash paths with the host's path rules, on every OS", () => {
+    // On win32 these are paths on the working directory's drive; on POSIX (#192) a drive path is refused by the base rules,
+    // so the same relations are checked on absolute POSIX paths.
+    const base = isWin ? `${parse(process.cwd()).root.slice(0, 2)}/omr-qa-4-1-4-missing` : "/omr-qa-4-1-4-missing";
+    const top = `${base}/repo`;
     expect(validateSlotsDir(`${top}/slots`, top)).toEqual({ ok: false, reason: "must not be inside the repository" });
-    expect(validateSlotsDir(`${drive}/omr-qa-4-1-4-missing`, top)).toEqual({ ok: false, reason: "must not be an ancestor of the repository" });
-    expect(validateSlotsDir(`${drive}/omr-qa-4-1-4-missing/repo-wt`, top)).toEqual({ ok: true });
+    expect(validateSlotsDir(base, top)).toEqual({ ok: false, reason: "must not be an ancestor of the repository" });
+    expect(validateSlotsDir(`${base}/repo-wt`, top)).toEqual({ ok: true });
+    if (!isWin) expect(validateSlotsDir("C:/omr-qa-4-1-4-missing/repo-wt", top).ok).toBe(false);
   });
 
   it.each([
@@ -312,17 +397,17 @@ describe("validateSlotsDir — repository-relative rules", () => {
     ["an 8.3 short name with an extension", "C:\\work\\SLOTS~12.DIR"],
     ["a forward-slash short name", "C:/work/REPO~2/slots"],
   ])("QA-4.1-4: refuses %s, in slotsDirProblem, the config and validateSlotsDir alike", (_label, bad) => {
-    expect(slotsDirProblem(bad), bad).toBeDefined();
-    expect(executorOf({ slotsDir: bad }).slotsDir, bad).toBeNull();
+    expect(slotsDirProblem(bad, "win32"), bad).toBeDefined();
+    expect(onPlatform("win32", () => executorOf({ slotsDir: bad }).slotsDir), bad).toBeNull();
     expect(validateSlotsDir(bad, repo).ok, bad).toBe(false);
   });
 
   it("QA-4.1-4: names the trailing-character and short-name rules, and keeps a plain '~' or dot", () => {
-    expect(slotsDirProblem("C:\\work\\slots.")).toContain("ending in '.' or a space");
-    expect(slotsDirProblem("C:\\work\\slots ")).toContain("ending in '.' or a space");
-    expect(slotsDirProblem("C:\\PROGRA~1\\slots")).toContain("8.3 short name");
+    expect(slotsDirProblem("C:\\work\\slots.", "win32")).toContain("ending in '.' or a space");
+    expect(slotsDirProblem("C:\\work\\slots ", "win32")).toContain("ending in '.' or a space");
+    expect(slotsDirProblem("C:\\PROGRA~1\\slots", "win32")).toContain("8.3 short name");
     for (const ok of ["C:\\work\\a~b", "C:\\work\\~slots", "C:\\work\\.omr-slots", "C:\\work\\slots.d", "C:\\work\\slots\\"]) {
-      expect(slotsDirProblem(ok), ok).toBeUndefined();
+      expect(slotsDirProblem(ok, "win32"), ok).toBeUndefined();
     }
   });
 });
@@ -401,29 +486,35 @@ describe("routing.executor — warnings and notices", () => {
 
   it("QA-62C-2 off Windows (seam false) invalid executor values warn nowhere and still fall back to their defaults", () => {
     vi.mocked(platformModule.executorPlatformSupported).mockReturnValue(false);
-    const logger = { warn: vi.fn() };
-    const routing: unknown = { executor: { maxParallel: 99, approve: "x", slotsDir: "/srv/slots" } };
-    const raw = { ...cfgWith({}), routing } as RouterConfig;
-    const executor = resolveRouting(raw, "v2", logger).executor;
-    expect(executor.maxParallel).toBe(4);
-    expect(executor.approve).toBe("ask");
-    expect(executor.slotsDir).toBeNull();
-    expect(logger.warn).not.toHaveBeenCalled();
-    const rawRouting = { executor: { wakeDebounceMs: 5, slotsDir: "/srv/slots" } };
-    expect(collectRoutingNotices(rawRouting, cfgWith(rawRouting.executor)).filter((m) => m.includes("routing.executor"))).toEqual([]);
-    expect(collectRoutingNotices({ executor: "fast" }, cfgWith({})).filter((m) => m.includes("routing.executor"))).toEqual([]);
+    // Off Windows (#192: the POSIX slotsDir rules apply there), with a slots root invalid on every platform.
+    onPlatform("linux", () => {
+      const logger = { warn: vi.fn() };
+      const routing: unknown = { executor: { maxParallel: 99, approve: "x", slotsDir: "relative/slots" } };
+      const raw = { ...cfgWith({}), routing } as RouterConfig;
+      const executor = resolveRouting(raw, "v2", logger).executor;
+      expect(executor.maxParallel).toBe(4);
+      expect(executor.approve).toBe("ask");
+      expect(executor.slotsDir).toBeNull();
+      expect(logger.warn).not.toHaveBeenCalled();
+      const rawRouting = { executor: { wakeDebounceMs: 5, slotsDir: "relative/slots" } };
+      expect(collectRoutingNotices(rawRouting, cfgWith(rawRouting.executor)).filter((m) => m.includes("routing.executor"))).toEqual([]);
+      expect(collectRoutingNotices({ executor: "fast" }, cfgWith({})).filter((m) => m.includes("routing.executor"))).toEqual([]);
+    });
   });
 
   it("QA-62C-2 on Windows (seam true) the same invalid executor values still warn, once each", () => {
-    const logger = { warn: vi.fn() };
-    const routing: unknown = { executor: { maxParallel: 99, slotsDir: "/srv/slots" } };
-    const raw = { ...cfgWith({}), routing } as RouterConfig;
-    expect(resolveRouting(raw, "v2", logger).executor.slotsDir).toBeNull();
-    const messages = logger.warn.mock.calls.map((call) => String(call[0]));
-    expect(messages).toContain("routing.executor.maxParallel must be an integer from 1 to 8 (got 99); using 4");
-    expect(messages.filter((m) => m.startsWith("routing.executor.slotsDir"))).toHaveLength(1);
-    expect(collectRoutingNotices({ executor: { slotsDir: "/srv/slots" } }, cfgWith({})).filter((m) => m.startsWith("routing.executor.slotsDir")))
-      .toHaveLength(1);
+    // #192: `/srv/slots` is a valid slots root on POSIX, so the Windows rules are pinned here.
+    onPlatform("win32", () => {
+      const logger = { warn: vi.fn() };
+      const routing: unknown = { executor: { maxParallel: 99, slotsDir: "/srv/slots" } };
+      const raw = { ...cfgWith({}), routing } as RouterConfig;
+      expect(resolveRouting(raw, "v2", logger).executor.slotsDir).toBeNull();
+      const messages = logger.warn.mock.calls.map((call) => String(call[0]));
+      expect(messages).toContain("routing.executor.maxParallel must be an integer from 1 to 8 (got 99); using 4");
+      expect(messages.filter((m) => m.startsWith("routing.executor.slotsDir"))).toHaveLength(1);
+      expect(collectRoutingNotices({ executor: { slotsDir: "/srv/slots" } }, cfgWith({})).filter((m) => m.startsWith("routing.executor.slotsDir")))
+        .toHaveLength(1);
+    });
   });
 
   it("resolveRouting warns once per invalid entry on v2 and applies the default", () => {
@@ -589,10 +680,12 @@ describe("routing.executor — trust (D18): project-local override", () => {
 
   it("honours the trusted keys from the global layer, and the project layer cannot replace them", () => {
     const python = TRUSTED.python;
+    // #192: a slots root valid on this host (a drive path on win32, an absolute path on POSIX).
+    const globalSlots = process.platform === "win32" ? "D:\\global-slots" : "/global-slots";
     writeGlobal({
       routing: {
         executor: {
-          slotsDir: "D:\\global-slots",
+          slotsDir: globalSlots,
           integrationChecks: [{ script: "test", args: [] }],
           phaseSuite: "off",
           provision: { npm: [["npm", "ci"]] },
@@ -603,7 +696,7 @@ describe("routing.executor — trust (D18): project-local override", () => {
     writeProject({ routing: { executor: { ...TRUSTED, land: "manual" } } });
     const executor = resolveRouting(loadConfig(project), "v2").executor;
     expect(executor).toMatchObject({
-      slotsDir: "D:\\global-slots",
+      slotsDir: globalSlots,
       integrationChecks: [{ script: "test", args: [] }],
       phaseSuite: "off",
       provision: { npm: [["npm", "ci"]] },
