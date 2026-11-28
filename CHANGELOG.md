@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenCode v2: the advise route hint is no longer lost after a dispatch (#191).** The hint is classified from the
+  latest user text. OpenCode 2.3+ reports every child to the orchestrator as a user-role entry after the tool result,
+  so the hint classified that entry (the host's `<background-result>`, the router's held placeholder or its
+  `<router-verdict>`) instead of the user's ask, and the turn-state tail lost the hint or got another one within the
+  same turn (seen on OpenCode 2.4.2). A user text that starts with a child report or a router verdict is now skipped,
+  as the `Instructions from:` attachments already were; the 2.0.x `<subagent …>` report of a background child is
+  skipped too. Requests without such an entry pick the same text as before. OpenCode v1 is unchanged.
 - **OpenCode v2: the plan executor applies filters set only in system or global configuration (#162).** Its hardened
   git reads no system or global configuration, so a filter (or merge driver) set only there, such as a globally
   installed Git LFS or git-crypt, was not applied: executor commits stored the raw content and checkouts wrote LFS

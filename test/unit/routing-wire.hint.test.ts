@@ -10,7 +10,7 @@ import { validateConfig, type RouterConfig } from "../../src/router/config";
 import { assembleSystemPrompt } from "../../src/router/protocol";
 import { resetIngestState } from "../../src/routing/outcomes/ingest";
 import { legacyPresets } from "../helpers/legacy-presets";
-import { buildHint, createSystemAugmenter, TAXONOMY_TTL_MS } from "../../src/routing/wire/hint";
+import { buildHint, createSystemAugmenter, latestUserText, TAXONOMY_TTL_MS } from "../../src/routing/wire/hint";
 import { acquireOutcomes, DEFAULT_OUTCOME_TUNING } from "../../src/routing/outcomes";
 import { createEngineRuntime } from "../../src/routing/wire/runtime";
 import type { Candidate, Decision } from "../../src/routing/engine/types";
@@ -83,6 +83,50 @@ const OPUS = "anthropic/claude-opus-5-5";
 const SONNET = "anthropic/claude-sonnet-5-5";
 const ROLES_TEXT = "## Role Delegation Protocol (MANDATORY)\nroles protocol stand-in";
 
+// #191: the history the context hook gets on OpenCode 2.4.2 after a dispatch (cpx-cache-prefix run `c91f728a` request #4; DF-1-6
+// requests #5 and #6 of the same run), after the router's held matcher, ids replaced. The host answers `subagent` at once and
+// reports the child as a user-role entry after the tool result: the router's held placeholder, then its verdict entry; unheld,
+// the host's `<background-result>` (the shape of test/unit/child-report.test.ts `PROBE`).
+const CHILD = "ses_child191";
+const HANDLE = "vrf_191";
+const HELD_ENTRY = `<subagent sessionID="${CHILD}" state="held">held — verdict pending (${HANDLE})</subagent>`;
+const VERDICT_ENTRY = `<router-verdict handle="${HANDLE}" sessionID="${CHILD}" verdict="PASS">\ntask_id: ${CHILD} (for resuming to continue this task if needed)\n\n<task_result>\n\nCHILD_OK\n\n</task_result>\n\n[router ✓ verified: deterministic]\n</router-verdict>`;
+const HOST_REPORT = `<background-result kind="subagent" sessionID="${CHILD}" state="completed" description="Find usages">\nCHILD_OK\n</background-result>\nFind usages`;
+const LEGACY_REPORT = `<subagent sessionID="${CHILD}" state="completed">\nCHILD_OK\n</subagent>`;
+const userMessage = (...texts: string[]) => ({ role: "user", content: texts.map((text) => ({ type: "text", text })) });
+const assistantText = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+/** An earlier turn, the search ask, its `subagent` call and tool result, then one user message per harness entry. */
+function dispatchTurn(...entries: string[]): unknown[] {
+  return [
+    userMessage(OTHER_ASK),
+    assistantText("Listed."),
+    userMessage(SEARCH_ASK),
+    { role: "assistant", content: [{ type: "tool-call", id: "call_1" }] },
+    { role: "tool", content: [{ type: "tool-result", id: "call_1" }] },
+    ...entries.map((entry) => userMessage(entry)),
+  ];
+}
+
+describe("latestUserText (#191)", () => {
+  it("skips the harness entries that follow a dispatch on OpenCode 2.3+ and returns the user's ask", () => {
+    expect(latestUserText(dispatchTurn(HELD_ENTRY)), "held placeholder (cpx-cache-prefix #4)").toBe(SEARCH_ASK);
+    expect(latestUserText(dispatchTurn(HELD_ENTRY, VERDICT_ENTRY)), "verdict entry (DF-1-6 #6)").toBe(SEARCH_ASK);
+    expect(latestUserText(dispatchTurn(HOST_REPORT)), "unheld 2.3+ report").toBe(SEARCH_ASK);
+    expect(latestUserText(dispatchTurn(`  ${LEGACY_REPORT}`)), "2.0.x report, leading blanks").toBe(SEARCH_ASK);
+    expect(latestUserText([userMessage(SEARCH_ASK, HELD_ENTRY)]), "an entry part next to the ask").toBe(SEARCH_ASK);
+    expect(latestUserText([userMessage(HELD_ENTRY), userMessage(VERDICT_ENTRY)]), "no ask at all").toBeNull();
+  });
+
+  it("older shapes are unchanged", () => {
+    expect(latestUserText(dispatchTurn()), "a request ending in the tool result (2.0.x, O12)").toBe(SEARCH_ASK);
+    expect(latestUserText([...dispatchTurn(HELD_ENTRY), assistantText("Waiting."), userMessage(OTHER_ASK)]), "a later ask").toBe(OTHER_ASK);
+    expect(latestUserText([userMessage(SEARCH_ASK), userMessage("Instructions from: D:/repo/AGENTS.md\n# Rules")])).toBe(SEARCH_ASK);
+    const quoting = `Why did ${LEGACY_REPORT} fail?`;
+    expect(latestUserText([userMessage(SEARCH_ASK), userMessage(quoting)]), "a report quoted inside the ask").toBe(quoting);
+    expect(latestUserText([userMessage("<subagents> are slow")]), "another tag name").toBe("<subagents> are slow");
+  });
+});
+
 const SEED_KEYS = {
   searchFast: makeKey("search", { origin: "router", id: "fast" }, "anthropic", "claude-sonnet-5-5", "low"),
   searchExplore: makeKey("search", { origin: "host", id: "explore" }, "anthropic", "claude-haiku-4-5", "default"),
@@ -122,6 +166,8 @@ interface RunOptions {
   /** Replaces the orchestrator's protocol part (and registers it as router-added unless `added` says otherwise). */
   readonly system?: string[];
   readonly added?: string[];
+  /** The request's whole history (replaces the single user message built from `text`). */
+  readonly messages?: readonly unknown[];
 }
 interface Rig {
   readonly registry: TurnStateRegistry;
@@ -192,7 +238,7 @@ async function makeRig(withRegistry: boolean): Promise<Rig> {
         agent: options.agent ?? "build",
         parentModel: options.parentModel ?? OPUS,
         cfg,
-        messages: [{ role: "user", content: [{ type: "text", text: options.text ?? SEARCH_ASK }] }],
+        messages: options.messages ?? [{ role: "user", content: [{ type: "text", text: options.text ?? SEARCH_ASK }] }],
       }, system, added);
       return { system, added };
     },
@@ -226,6 +272,20 @@ describe("createSystemAugmenter with a turn-state registry (QA-1.2-6)", () => {
     expect(system).toHaveLength(2);
     expect(system[1]).toMatch(/^Route hint: for \w+ work like this turn, prefer @explore /);
     expect(rig.registry.buildTurnState("root")).toBeUndefined();
+  });
+
+  it("#191: the turn's hint stays in the tail on the 2.4.2 requests that end in the child's report, its held placeholder or the verdict", async () => {
+    const rig = await makeRig(true);
+    rig.seedEvidence();
+    const cfg = rig.configOf();
+    await rig.run(cfg, { messages: dispatchTurn() });
+    const hint = rig.registry.buildTurnState("root");
+    expect(hint).toMatch(HINT_TEXT);
+    for (const entries of [[HELD_ENTRY], [HELD_ENTRY, VERDICT_ENTRY], [HOST_REPORT], [LEGACY_REPORT]]) {
+      await rig.run(cfg, { messages: dispatchTurn(...entries) });
+      expect(rig.registry.buildTurnState("root"), entries.join(" + ")).toBe(hint);
+    }
+    expect(rig.warn).not.toHaveBeenCalled();
   });
 
   it("clears the hint of an earlier request when roles, static or shadow mode, or a non-orchestrator request returns early", async () => {
