@@ -1,0 +1,22 @@
+npm notice run opencode-model-router@2.10.0 npx
+npm notice run vitest run --config vitest.smoke.config.ts test/smoke/cpx-cache-prefix.smoke.test.ts --reporter=default --reporter=json --outputFile.json=C:\Users\Marquinho\AppData\Local\Temp\omr-191c\cache-prefix.json
+
+ RUN  v5.1.1 C:/Users/Marquinho/.local/share/opencode/worktree/8ff69f/probe-191-host
+
+stdout | test/smoke/cpx-cache-prefix.smoke.test.ts > cpx cache prefix: the turn-state tail never touches the cached prefix > consecutive root requests share their prefix byte for byte; one breakpoint on the last real message, never on the tail
+[cpx-cache-prefix] observation written to C:\Users\Marquinho\AppData\Local\Temp\omr-191c\cpx\omr-cpx-probe\c680b8ba\cache-prefix.json
+
+stdout | test/smoke/cpx-cache-prefix.smoke.test.ts > cpx cache prefix: the turn-state tail never touches the cached prefix > DF-1-6 background tail
+[cpx-cache-prefix] observation written to C:\Users\Marquinho\AppData\Local\Temp\omr-191c\cpx\omr-cpx-probe\c680b8ba\cache-prefix-df16.json
+
+ ✓ test/smoke/cpx-cache-prefix.smoke.test.ts (2 tests) 51338ms
+   ✓ cpx cache prefix: the turn-state tail never touches the cached prefix (2)
+     ✓ consecutive root requests share their prefix byte for byte; one breakpoint on the last real message, never on the tail 23626ms
+     ✓ DF-1-6 background tail 27711ms
+
+ Test Files  1 passed (1)
+      Tests  2 passed (2)
+   Start at  15:25:39
+   Duration  51.66s (tests 100%)
+
+JSON report written to C:/Users/Marquinho/AppData/Local/Temp/omr-191c/cache-prefix.json

@@ -262,9 +262,11 @@ export class RoutingProvider {
       const scripted = grader || subagentCall || delegateCall || multi ? undefined : this.childScript(messages);
       // `loopProbe` (off by default): once any tool result is in the history (even if the last message is no longer one, e.g. the host's max-steps note), keep emitting the READ_ONLY_PROBE call found in the earlier user text, so a
       // child never finishes by itself and only the host's step limit can stop it.
+      // #191: a report about a child in a parent's history (OpenCode 2.3+ `<background-result>`, the router's `<router-verdict>` or held
+      // `<subagent>` placeholder) is never the probe source either, so a parent woken by a delivery does not start reading in a loop.
       const hadToolResult = toolResult || messages.some(m => m.type === "function_call_output" || this.blocks(m.content).some(b => b.type === "tool_result"));
       const loopSource = this.loopProbe && hadToolResult && !grader && !scripted
-        ? /READ_ONLY_PROBE=(\{[^\n]*\})/.exec(messages.flatMap(m => this.blocks(m.content)).filter(b => b.type === "text" || b.type === "input_text").map(b => String(b.text ?? "")).filter(text => !/SPIKE_(CALLS?|DELEGATE)=/.test(text)).join("\n"))?.[1]
+        ? /READ_ONLY_PROBE=(\{[^\n]*\})/.exec(messages.flatMap(m => this.blocks(m.content)).filter(b => b.type === "text" || b.type === "input_text").map(b => String(b.text ?? "")).filter(text => !/SPIKE_(CALLS?|DELEGATE)=/.test(text) && !/<(background-result|router-verdict|subagent)\b/.test(text)).join("\n"))?.[1]
         : undefined;
       // Issue #77: intentionally emit even an unadvertised tool to prove that
       // the HOST rejects it, rather than a cooperative model merely abstaining.

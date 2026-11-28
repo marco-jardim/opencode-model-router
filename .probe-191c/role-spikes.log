@@ -1,0 +1,108 @@
+npm notice run opencode-model-router@2.10.0 npx
+npm notice run vitest run --config vitest.smoke.config.ts test/smoke/role-spikes.smoke.test.ts --reporter=default --reporter=json --outputFile.json=C:\Users\Marquinho\AppData\Local\Temp\omr-191c\role-spikes.json
+
+ RUN  v5.1.1 C:/Users/Marquinho/.local/share/opencode/worktree/8ff69f/probe-191-host
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S1 agent registered without a model: the per-call model and variant reach the provider (Anthropic and OpenAI Responses)
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S1.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S2 serialised samples: child session as seen from the first context build and first permission evaluation (parentID / agent / title / model), session.created order
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S2.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S2 siblings spawned by ONE parent turn with their first requests held in flight: overlap, creation/context order, nonce binding
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S2-overlap.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S4 how the parent sees a child that hits its step limit (agent steps) and a child whose tool call a plugin guard denies
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S4.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S7 resuming a child with a different per-call model and variant (twice): which model and effort reach the provider
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S7.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S3 per-session narrowing: evaluate and context hooks keyed by event.sessionID affect ONE child of an agent only
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S3.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S3 edge: a plugin hook that throws (evaluate / context) - the host's reaction
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S3-throw.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S6 tool.hook execute.after on the parent's subagent call appends text the PARENT model sees on its next request
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S6.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S6 order against the router's own after-hook, and a background-flagged dispatch with verification on and off
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S6-order-background.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S6C auto with a thin store: a role-spike dispatch without a background argument gets no background key
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S6C-auto-thin-store.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S8 Code Mode execute: inner tools.* calls bypass the permission evaluate hook and the per-session context filter
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S8.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S9 rewriting args.agent explore -> explorer in tool.hook execute.before: the child runs as the rewritten agent
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S9.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S10 the router's verification gate treats a non-tier custom agent exactly like fast/medium (it is gated by tool + mode, not by agent name)
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S10.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S11 work root in a sibling worktree (agents defined in the HOST's opencode.json): external_directory defaults, per-path allowance, glob over-match, spelling variants, later worktrees, plugin tool cwd, tool catalog
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S11.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S11 work root in a sibling worktree (agents defined in the HOST's opencode.json): external_directory defaults, per-path allowance, glob over-match, spelling variants, later worktrees, plugin tool cwd, tool catalog
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S11-applicability.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S11 repeated with agents defined in the ROUTER override (the production registration path)
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S11-router.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S12 the router override's agents block changed WITHOUT restarting the host: when the host agent list and the orchestrator's subagent catalog follow
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S12.json
+
+stdout | test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S12 beyond a description: dispatch a new agent, tighten a permission, remove an agent, resume an old child - all without restarting the host
+[role-spikes] observations written to C:\Users\Marquinho\AppData\Local\Temp\omr-role-spikes\S12-beyond.json
+
+ ❯ test/smoke/role-spikes.smoke.test.ts (17 tests | 1 failed) 526041ms
+   ❯ role spikes on the real OpenCode v2 host (issue #84, P0.1) (17)
+     ✓ S1 agent registered without a model: the per-call model and variant reach the provider (Anthropic and OpenAI Responses) 14744ms
+     ✓ S2 serialised samples: child session as seen from the first context build and first permission evaluation (parentID / agent / title / model), session.created order 15667ms
+     ✓ S2 siblings spawned by ONE parent turn with their first requests held in flight: overlap, creation/context order, nonce binding 25388ms
+     ✓ S4 how the parent sees a child that hits its step limit (agent steps) and a child whose tool call a plugin guard denies 16205ms
+     ✓ S7 resuming a child with a different per-call model and variant (twice): which model and effort reach the provider 17743ms
+     ✓ S3 per-session narrowing: evaluate and context hooks keyed by event.sessionID affect ONE child of an agent only 13955ms
+     ✓ S3 edge: a plugin hook that throws (evaluate / context) - the host's reaction 29397ms
+     ✓ S6 tool.hook execute.after on the parent's subagent call appends text the PARENT model sees on its next request 13905ms
+     ✓ S6 order against the router's own after-hook, and a background-flagged dispatch with verification on and off 53026ms
+     ✓ S6C auto with a thin store: a role-spike dispatch without a background argument gets no background key 12396ms
+     × S8 Code Mode execute: inner tools.* calls bypass the permission evaluate hook and the per-session context filter 19470ms
+     ✓ S9 rewriting args.agent explore -> explorer in tool.hook execute.before: the child runs as the rewritten agent 16553ms
+     ✓ S10 the router's verification gate treats a non-tier custom agent exactly like fast/medium (it is gated by tool + mode, not by agent name) 60934ms
+     ✓ S11 work root in a sibling worktree (agents defined in the HOST's opencode.json): external_directory defaults, per-path allowance, glob over-match, spelling variants, later worktrees, plugin tool cwd, tool catalog 61883ms
+     ✓ S11 repeated with agents defined in the ROUTER override (the production registration path) 42759ms
+     ✓ S12 the router override's agents block changed WITHOUT restarting the host: when the host agent list and the orchestrator's subagent catalog follow 94715ms
+     ✓ S12 beyond a description: dispatch a new agent, tighten a permission, remove an agent, resume an old child - all without restarting the host 17298ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  test/smoke/role-spikes.smoke.test.ts > role spikes on the real OpenCode v2 host (issue #84, P0.1) > S8 Code Mode execute: inner tools.* calls bypass the permission evaluate hook and the per-session context filter
+AssertionError: expected 'Tool \'browser.tabs\' is not callable…' to be 'Tool \'browser.tabs\' is not callable.' // Object.is equality
+
+- Expected
++ Received
+
+- Tool 'browser.tabs' is not callable.
++ Tool 'browser.tabs' is not callable, it is a namespace. Did you mean tools.browser.tabs.list, tools.browser.tabs.focus, or tools.browser.tabs.close?
++ 1 more under 'browser.tabs'. Use search({ namespace: "browser.tabs" }) to list them.
+
+ ❯ test/smoke/role-spikes.smoke.test.ts:1031:34
+    1029|       }
+    1030|       // the browser namespace is listed but its operations are not ca…
+    1031|       expect(text(plainBrowser)).toBe("Tool 'browser.tabs' is not call…
+       |                                  ^
+    1032|       // search() sees the inner catalog (and only the inner catalog):…
+    1033|       // not agent tools.
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 16 passed (17)
+   Start at  15:26:32
+   Duration  526.34s (tests 100%)
+
+JSON report written to C:/Users/Marquinho/AppData/Local/Temp/omr-191c/role-spikes.json

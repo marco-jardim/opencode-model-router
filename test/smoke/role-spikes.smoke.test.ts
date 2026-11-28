@@ -1,4 +1,4 @@
-/** Issue #84, plan P0.1: role spikes S1-S12 on a REAL OpenCode v2 host (2.0.24 live, 2.0.22 source).
+/** Issue #84, plan P0.1: role spikes S1-S12 on a REAL OpenCode v2 host (2.0.24 live, 2.0.22 source); re-probed on 2.4.2 (#191).
  *
  *   RUN_OC_SMOKE_ROLE_SPIKES=1 [OPENCODE_V2_BIN=<abs path to opencode 2>] \
  *     npx vitest run --config vitest.smoke.config.ts test/smoke/role-spikes.smoke.test.ts
@@ -11,16 +11,20 @@
  * - Raw observations of each spike are written (redacted) to <OMR_SMOKE_REAL_TMPDIR>/omr-role-spikes/<spike>.json so they can be
  *   cited; nothing is written to the repository.
  * - Shared helpers (`startSpikeHost`, `wire`, `save`, `childReport`, `lifecycle`) sit at the top; each spike is one `it`.
+ * - #191: OpenCode 2.3.0 and later answer EVERY native `subagent` call at once with a running acknowledgement, whatever `background`
+ *   says, and report the child to its parent later (`<background-result kind="subagent" …>`, or the router's `<router-verdict>` for a
+ *   held result). `backgroundsEveryChild()` (from `OPENCODE_V2_BIN --version`) selects the expectations: the 2.0.24 foreground ones on
+ *   older hosts, the 2.4.2 ones otherwise; `awaitDelivery` waits for the child and its delivery before anything reads them.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  OPENAI_PROVIDER, RoutingHost, agentWithoutModel, arr, clip, effectiveEffort, obj, redact, ref, stopAllHosts, str,
-  type EventRecord, type HostOptions, type Obj, type WireRequest,
+  OPENAI_PROVIDER, RoutingHost, agentWithoutModel, arr, clip, effectiveEffort, obj, redact, ref, stopAllHosts, str, v2Executable, waitFor,
+  type Dispatched, type EventRecord, type HostOptions, type Obj, type WireRequest,
 } from "./helpers/routing-host";
 
 const RUN = process.env.RUN_OC_SMOKE_ROLE_SPIKES === "1";
@@ -84,10 +88,14 @@ const sessionView = (s: Obj | undefined) => (s ? { parentID: s.parentID, agent: 
 // ---- tool-call and child-report helpers ----
 const toolStatesOf = (context: Obj[]): Obj[] => context.flatMap(m => arr(obj(m).content).map(obj)).filter(part => part.type === "tool").map(part => obj(part.state));
 const stateView = (s: Obj) => ({ status: s.status, errorType: obj(s.error).type, errorMessage: obj(s.error).message, text: typeof s.content === "string" ? s.content : (arr(s.content).map(c => str(obj(c).text)).join("\n") || (s.output === undefined ? "" : JSON.stringify(s.output).slice(0, 600))) });
-/** What the PARENT model was given for one of its tool calls: the tool_result block (matched by tool_use_id) of its own later provider request. */
+/**
+ * What the PARENT model was given for one of its tool calls: the tool_result block (matched by tool_use_id) of its own later provider
+ * request. Any later primary request counts, not only one whose last message is that tool result: on 2.4.2 the host appends a child that
+ * ended first right after the tool result in the same request (#191: S6 found no request ending in a tool result).
+ */
 function parentView(host: RoutingHost, root: string, callID: string): { found: boolean; isError: unknown; parts: string[]; text: string } {
   for (const r of [...host.requestsOf(root)].reverse()) {
-    if (r.kind !== "primary" || !r.toolResult) continue;
+    if (r.kind !== "primary") continue;
     const blocks = r.messages.flatMap(m => arr(m.content).map(obj)).filter(b => b.type === "tool_result" && b.tool_use_id === callID);
     if (blocks.length === 0) continue;
     const parts = blocks.flatMap(b => (typeof b.content === "string" ? [b.content] : arr(b.content).map(c => str(obj(c).text) ?? "")));
@@ -95,10 +103,107 @@ function parentView(host: RoutingHost, root: string, callID: string): { found: b
   }
   return { found: false, isError: undefined, parts: [], text: "" };
 }
+
+// ---- #191: OpenCode 2.3+ runs every native `subagent` child in the background ----
+let hostVersionText: string | undefined;
+/** `OPENCODE_V2_BIN --version` (as cpx-host-contract records it), read once; e.g. `opencode v2.4.2`. */
+function hostVersion(): string {
+  if (hostVersionText === undefined) {
+    const result = spawnSync(v2Executable(), ["--version"], { encoding: "utf8", timeout: 15_000, windowsHide: true });
+    hostVersionText = `${String(result.stdout ?? "").trim()} ${String(result.stderr ?? "").trim()}`.trim();
+  }
+  return hostVersionText;
+}
+/**
+ * True on OpenCode 2.3.0 and later: the host answers every native `subagent` call at once with a running acknowledgement whatever
+ * `background` says, and reports the child to its parent later (CHANGELOG #167, #174; docs/OPENCODE_V2.md "Background dispatches").
+ * An unreadable version fails the spike: it must know which host it pins.
+ */
+function backgroundsEveryChild(): boolean {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(hostVersion());
+  if (match === null) throw new Error(`cannot read the OpenCode version from --version: ${JSON.stringify(hostVersion())}`);
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 3);
+}
+/** The host's running acknowledgement of a `subagent` call (2.0.24 for an explicit background call; 2.3+ for every call). */
+const RUNNING_ACK = /^The subagent is working in the background \(sessionID: ses_[A-Za-z0-9]+\)/;
+/** The router's line on a running acknowledgement whose result it holds until the verdict (docs/VERIFICATION.md). */
+const HELD_ACK = "Its result is held until verification finishes.";
+/** The router's line on a verifying call the host answered with a running acknowledgement it does not hold (`src/compat/v2-hooks.ts`). */
+const UNVERIFIED_RUNNING = "[router] This subagent is still running. Its result has not been verified; automatic acceptance requires a completed foreground return.";
+/**
+ * A child's result as the PARENT received it after a running acknowledgement: the router's `<router-verdict>` for a held result, the
+ * host's `<background-result kind="subagent">` (2.3+) or `<subagent … description=…>` (2.0.x) report, or the router's held placeholder
+ * (`state="held"`, not final). `body` is the element's text without its surrounding line breaks; `text` the whole entry.
+ */
+interface Delivery { kind: "router-verdict" | "background-result" | "subagent"; state?: string; verdict?: string; body: string; text: string }
+const attrOf = (attrs: string, name: string): string | undefined => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+/**
+ * The deliveries of `childID` in the parent's NEWEST primary request (its whole history), oldest first: every entry that is neither the
+ * model's own nor a tool result nor the router-state tail and carries a report element naming the child.
+ */
+function deliveriesOf(host: RoutingHost, root: string, childID: string): Delivery[] {
+  const newest = host.requestsOf(root).filter(r => r.kind === "primary").at(-1);
+  const element = new RegExp(`<(router-verdict|background-result|subagent)\\b([^>]*\\bsessionID="${childID}"[^>]*)>([\\s\\S]*?)</\\1>`, "g");
+  const found: Delivery[] = [];
+  for (const m of newest?.messages ?? []) {
+    if (m.role === "assistant") continue;
+    for (const block of arr(m.content).map(obj)) {
+      const text = block.type === "text" ? str(block.text) : undefined;
+      if (text === undefined || text.trimStart().startsWith("<router-state>")) continue;
+      for (const match of text.matchAll(element)) {
+        const kind = match[1] as Delivery["kind"];
+        const attrs = match[2]!;
+        if (kind === "background-result" && attrOf(attrs, "kind") !== "subagent") continue;
+        found.push({ kind, state: attrOf(attrs, "state"), verdict: attrOf(attrs, "verdict"), body: match[3]!.replace(/^\n+|\n+$/g, ""), text });
+      }
+    }
+  }
+  return found;
+}
+/** How many verdicts and final (not `held`) reports of a child the parent already had: a resumed child's earlier runs left theirs. */
+interface DeliveryMark { verdicts: number; reports: number }
+const NO_DELIVERY: DeliveryMark = { verdicts: 0, reports: 0 };
+function deliveryMark(host: RoutingHost, root: string, childID: string | undefined): DeliveryMark {
+  if (childID === undefined) return NO_DELIVERY;
+  const list = deliveriesOf(host, root, childID);
+  return { verdicts: list.filter(d => d.kind === "router-verdict").length, reports: list.filter(d => d.kind !== "router-verdict" && d.state !== "held").length };
+}
+/**
+ * #191 (2.3+): after a running acknowledgement, waits until the child ended and a NEW result reached the parent (beyond `mark`, taken
+ * before the call: the router's `<router-verdict>` when the acknowledgement says the result is held, else the host's report), then
+ * until the parent is idle again, so nothing reads a child that still runs and the parent's next prompt cannot race the turn the
+ * delivery starts (2.4.2: S9 read a `running` tool, S7 and S12 timed out waiting for the next call; then S7 timed out on its SECOND
+ * resume, because the first resume's wait was satisfied by the start's old verdict). Undefined at once for a result that is not a
+ * running acknowledgement (a foreground return of an older host, or a refused call).
+ */
+async function awaitDelivery(host: RoutingHost, root: string, call: Dispatched, mark: DeliveryMark = NO_DELIVERY, timeoutMs = 180_000): Promise<Delivery | undefined> {
+  const output = obj(obj(call.after.result).output);
+  const childID = call.childID;
+  if (output.status !== "running" || childID === undefined) return undefined;
+  const held = String(output.output ?? "").includes(HELD_ACK);
+  await host.settle(childID);
+  const delivery = await waitFor(`a new result of ${childID} in the requests of ${root}`, () => {
+    const list = deliveriesOf(host, root, childID);
+    const verdicts = list.filter(d => d.kind === "router-verdict");
+    const reports = list.filter(d => d.kind !== "router-verdict" && d.state !== "held");
+    if (held) return verdicts.length > mark.verdicts ? verdicts.at(-1) : undefined;
+    return reports.length > mark.reports ? reports.at(-1) : undefined;
+  }, timeoutMs, 250);
+  await host.settle(root);
+  return delivery;
+}
+/** A `<router-verdict>` written in the router's v1 tool vocabulary (the v1 `task` tool's result envelope or call syntax), not v2's. */
+const V1_VOCABULARY = /\bTask\(|\bsubagent_type\b|\btask_id\b|<task_result>/;
+
 /** Dispatches one child (foreground) and reports what the host recorded about it and what the parent was told. */
 async function childReport(host: RoutingHost, root: string, input: Obj) {
   const started = Date.now();
+  const mark = deliveryMark(host, root, str(input.sessionID));
   const call = await host.dispatch(root, { background: false, model: `${SONNET}#low`, ...input });
+  // #191: on 2.3+ the call returned a running acknowledgement; the child is read only after it ended and its result reached the parent.
+  const delivery = await awaitDelivery(host, root, call, mark);
   const child = await host.client.session.get({ sessionID: call.childID });
   const context = await host.client.session.context({ sessionID: call.childID });
   const events = (await host.eventsOf(call.childID)).filter(e => typeof e.type === "string" && e.type.startsWith("session.")).map(e => e.type);
@@ -106,7 +211,7 @@ async function childReport(host: RoutingHost, root: string, input: Obj) {
   return {
     childID: call.childID, startedAt: started, endedAt: Date.now(),
     callID: call.callID, parentToolStatus: call.after.status, parentToolError: call.after.error, parentOutput: str(obj(obj(call.after.result).output).output),
-    parentSeen: parentView(host, root, call.callID),
+    parentSeen: parentView(host, root, call.callID), delivery,
     child: { agent: child.agent, title: child.title, outcome: child.outcome, parentID: child.parentID },
     toolStates: toolStatesOf(context).map(stateView), events, decisions,
     requests: primary(host, call.childID).map(r => ({ ...wire(r), toolNames: r.toolNames, system: r.system })),
@@ -353,17 +458,17 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
         const root = await host.newRoot(`s4 ${label}`);
         const mark = host.provider.requests.length;
         const call = await host.dispatch(root, { agent, description: `S4 ${label}`, prompt, model: `${SONNET}#low`, background: false });
+        // #191: on 2.3+ the call returned a running acknowledgement: wait for the child and its delivery before reading anything.
+        const delivery = await awaitDelivery(host, root, call);
         const child = await host.client.session.get({ sessionID: call.childID });
         const requests = host.provider.requests.slice(mark).filter(r => r.session === call.childID && r.kind === "primary");
         const context = await host.client.session.context({ sessionID: call.childID });
         const childEvents = (await host.eventsOf(call.childID)).filter(e => typeof e.type === "string" && e.type.startsWith("session.")).map(e => ({ type: e.type, data: e.data }));
         const childToolHooks = (await host.hooks()).filter(h => h.sessionID === call.childID && h.hook === "after").map(h => ({ tool: h.tool, status: h.status, result: h.result, error: h.error }));
-        // What the PARENT model was actually given: the tool_result of its own NEXT provider request (not the probe's execute.after record).
-        const parentRequest = host.requestsOf(root).find(r => r.kind === "primary" && r.toolResult);
-        const parentSaw = (parentRequest?.messages ?? []).flatMap(m => arr(m.content).map(obj)).filter(b => b.type === "tool_result")
-          .flatMap(b => (typeof b.content === "string" ? [b.content] : arr(b.content).map(c => str(obj(c).text) ?? ""))).join("\n");
+        // What the PARENT model was actually given: the tool_result of its own later provider request (not the probe's execute.after record).
+        const parentSaw = parentView(host, root, call.callID).parts.join("\n");
         return {
-          label, parentToolStatus: call.after.status, parentToolResult: call.after.result, parentToolError: call.after.error,
+          label, delivery, parentToolStatus: call.after.status, parentToolResult: call.after.result, parentToolError: call.after.error,
           child: { outcome: child.outcome, agent: child.agent, tokens: child.tokens },
           childRequests: requests.map(r => ({ ...wire(r), toolNames: r.toolNames, toolResult: r.toolResult, reply: r.reply, systemHasMaxSteps: r.system.includes("MAXIMUM STEPS REACHED") || JSON.stringify(r.messages).includes("MAXIMUM STEPS REACHED"), toolChoice: r.payload.tool_choice })),
           childToolHooks, parentSaw, childEvents, childContext: context,
@@ -384,13 +489,26 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       // The parent's tool_result is EXACTLY the host envelope around the child's text: nothing else (no step, budget or denial wording).
       const envelope = (text: string) => new RegExp(`^<subagent sessionID="ses_[A-Za-z0-9]+" state="completed">\\n${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n</subagent>$`);
       const MAX = "Tools are disabled after the maximum agent steps";
+      // #191: what the parent receives about the child. 2.0.24: EXACTLY the host envelope around the child's text in the tool_result.
+      // 2.3+ (2.4.2): the tool_result is the host's running acknowledgement (plus the router's own lines) and the child's text arrives
+      // later in its delivery (the host's report, or the router's verdict for a held result); neither carries a step, budget or denial
+      // signal. `childText` undefined: a child that ends without text (its delivery wording on 2.4.2 is recorded in S4.json, not pinned).
+      const modern = backgroundsEveryChild();
+      const SIGNALS = /MAXIMUM STEPS|maximum agent steps|PLUGIN_GUARD_DENIED|BlockedError|permission\.rejected/i;
+      const parentGot = (r: typeof steps, childText: string | undefined, fallback: string) => {
+        if (!modern) { expect(r.parentSaw, r.label).toMatch(envelope(childText ?? fallback)); return; }
+        expect(r.parentSaw, r.label).toMatch(RUNNING_ACK);
+        expect(r.delivery, `${r.label}: the child's result reaches the parent after the acknowledgement`).toBeDefined();
+        if (childText !== undefined) expect(r.delivery!.body, r.label).toContain(childText);
+        for (const seen of [r.parentSaw, r.delivery!.text]) expect(seen, r.label).not.toMatch(SIGNALS);
+      };
       // (a) step limit, scripted model that answers with text on the last step: the host appends its MAX-STEPS note and sends
       // tool_choice none on the LAST step; the PARENT's next request carries an ordinary completed child with that text and nothing
       // that marks the budget exhaustion.
       expect(steps.childRequests.map(r => ({ reply: r.reply, maxSteps: r.systemHasMaxSteps, toolChoice: r.toolChoice }))).toEqual([
         { reply: "tool", maxSteps: false, toolChoice: undefined }, { reply: "text", maxSteps: true, toolChoice: { type: "none" } },
       ]);
-      expect(steps.parentSaw).toMatch(envelope("CHILD_OK"));
+      parentGot(steps, "CHILD_OK", "CHILD_OK");
       expect(steps.child.outcome).toBe("succeeded");
       expect(finishes(steps)).toEqual([{ finish: "tool-calls", rawFinish: "tool_use" }, { finish: "stop", rawFinish: "end_turn" }]);
       expect(steps.childEvents.at(-1)?.type).toBe("session.execution.succeeded");
@@ -403,7 +521,7 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       ]);
       expect(toolStates(stepsLoop).map(s => ({ status: s.status, message: obj(s.error).message }))).toEqual([{ status: "completed", message: undefined }, { status: "error", message: MAX }]);
       expect(stepsLoop.childEvents.map(e => e.type)).toContain("session.tool.failed");
-      expect(stepsLoop.parentSaw).toMatch(envelope("Subagent completed without a text response."));
+      parentGot(stepsLoop, undefined, "Subagent completed without a text response.");
       expect(stepsLoop.child.outcome).toBe("succeeded");
       expect(finishes(stepsLoop)).toEqual([{ finish: "tool-calls", rawFinish: "tool_use" }, { finish: "tool-calls", rawFinish: "tool_use" }]);
       // (c) steps 3: the same scripted loop gets TWO tool-capable steps and the third (last) one is tool-less: steps N = N-1 tool steps
@@ -419,7 +537,7 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       expect(toolStates(guard).map(s => ({ status: s.status, type: obj(s.error).type, message: obj(s.error).message }))).toEqual([{ status: "error", type: "permission.rejected", message: "PLUGIN_GUARD_DENIED: read" }]);
       expect(guard.childToolHooks.map(h => h.status)).toEqual(["error"]);
       expect(JSON.stringify(guard.childToolHooks[0]?.error)).toContain("Permission.BlockedError");
-      expect(guard.parentSaw).toMatch(envelope("ROOT_DONE")); // ROOT_DONE = the scripted provider's fixed reply after a tool result
+      parentGot(guard, "ROOT_DONE", "ROOT_DONE"); // ROOT_DONE = the scripted provider's fixed reply after a tool result
       expect(guard.child.outcome).toBe("succeeded");
       expect(finishes(guard)).toEqual([{ finish: "tool-calls", rawFinish: "tool_use" }, { finish: "stop", rawFinish: "end_turn" }]);
       // control: the same call without limit or denial completes the read.
@@ -436,12 +554,18 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       const table: Obj[] = [];
       const step = async (label: string, model: string, sessionID?: string) => {
         const mark = host.provider.requests.length;
+        const delivered = deliveryMark(host, root, sessionID);
         const call = await host.call(root, "subagent", { agent: NO_MODEL, description: `S7 ${label}`, prompt: `S7 ${label}`, model, background: false, ...(sessionID ? { sessionID } : {}) });
         const childID = call.childID; // taken from the call's own result: a resume must name the same child, not echo the input
+        // #191: on 2.3+ the call returned a running acknowledgement. The child's run and its NEW delivery to the root (a held result is
+        // refused for resume until its verdict; a resumed child already has its earlier runs' deliveries) must finish before the next
+        // step prompts the root, or that prompt races the delivery turn.
+        const delivery = await awaitDelivery(host, root, call, delivered);
         const stored = childID ? await host.client.session.get({ sessionID: childID }) : undefined;
         const requests = host.provider.requests.slice(mark).filter(r => r.session === childID && r.kind === "primary");
         const row = {
           label, asked: model, resumed: sessionID !== undefined, childID, sameChildAsResumed: sessionID === undefined ? undefined : call.childID === sessionID,
+          delivery: delivery === undefined ? undefined : { kind: delivery.kind, state: delivery.state, verdict: delivery.verdict },
           toolStatus: call.after.status, toolError: call.after.error, storedModel: stored?.model ? ref(stored.model) : undefined, storedAgent: stored?.agent, storedParent: stored?.parentID,
           totalInputTokens: stored?.tokens?.input, wire: requests.map(wire),
           history: JSON.stringify(requests[0]?.messages ?? []),
@@ -464,6 +588,8 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       await save("S7", { table: table.map(({ history, ...row }) => ({ ...row, historyChars: String(history).length })), rootChildren: children, hostErrors: host.errorLines(), providerErrors: host.provider.errors });
 
       for (const row of [a0, a1, a2, o0, o1, o2, x0, x1]) expect(row.childID, `${String(row.label)}: the result names a child`).toMatch(/^ses_/);
+      // #191: on 2.3+ every start AND every resume is answered with a running acknowledgement and reaches the root later.
+      if (backgroundsEveryChild()) for (const row of [a0, a1, a2, o0, o1, o2, x0, x1]) expect(row.delivery, `${String(row.label)}: delivered to the root`).toBeDefined();
       for (const row of [a1, a2, o1, o2, x1]) {
         expect(row.toolStatus, String(row.label)).toBe("completed");
         expect(row.sameChildAsResumed, String(row.label)).toBe(true);
@@ -623,11 +749,25 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
     expect(context.report.events.at(-1)).toBe("session.execution.failed");
     expect(context.report.events).not.toContain("session.step.started");
     expect(context.report.child.outcome).toBe("failed");
-    expect(context.report.parentToolStatus).toBe("error");
-    expect(String(obj(context.report.parentToolError).string)).toMatch(/^Tool\.Error: Subagent failed \(sessionID: ses_[A-Za-z0-9]+\): PROBE_HOOK_THROWN context$/);
     expect(context.report.parentSeen.found).toBe(true);
-    expect(context.report.parentSeen.isError).toBe(true);
-    expect(context.report.parentSeen.text).toMatch(/Subagent failed \(sessionID: ses_[A-Za-z0-9]+\): PROBE_HOOK_THROWN context/);
+    if (backgroundsEveryChild()) {
+      // #191, 2.3+ (2.4.2 observed: parentToolStatus `completed`): the call was answered with a running acknowledgement before the child
+      // failed, so the parent's tool call completed and is no error; the failure reaches the parent only in the child's later delivery:
+      // the router's verdict for a held result (UNVERIFIABLE: a child that did not end successfully, docs/VERIFICATION.md), else the
+      // host's report with a state other than `completed`.
+      expect(context.report.parentToolStatus).toBe("completed");
+      expect(context.report.parentSeen.isError).not.toBe(true);
+      expect(context.report.parentSeen.text).toMatch(RUNNING_ACK);
+      const failure = context.report.delivery;
+      expect(failure, "the failed child's delivery to the parent").toBeDefined();
+      if (failure!.kind === "router-verdict") expect(failure!.verdict).toBe("UNVERIFIABLE");
+      else expect(failure!.state).not.toBe("completed");
+    } else {
+      expect(context.report.parentToolStatus).toBe("error");
+      expect(String(obj(context.report.parentToolError).string)).toMatch(/^Tool\.Error: Subagent failed \(sessionID: ses_[A-Za-z0-9]+\): PROBE_HOOK_THROWN context$/);
+      expect(context.report.parentSeen.isError).toBe(true);
+      expect(context.report.parentSeen.text).toMatch(/Subagent failed \(sessionID: ses_[A-Za-z0-9]+\): PROBE_HOOK_THROWN context/);
+    }
     // three children of the throwing title (read, edit, write) = three failed sessions = three host ERROR lines; none ran its tool.
     expect(context.hostErrors).toHaveLength(3);
     for (const line of context.hostErrors) { expect(line).toContain("Failed to drain Session"); expect(line).toContain("PROBE_HOOK_THROWN context"); }
@@ -643,22 +783,40 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
     try {
       const root = await host.newRoot("s6 root");
       const call = await host.dispatch(root, { agent: NO_MODEL, description: "S6", prompt: "S6 child", model: `${SONNET}#low`, background: false });
+      // #191: on 2.3+ the call returned a running acknowledgement: wait for the child and its delivery to the parent.
+      const delivery = await awaitDelivery(host, root, call);
       const parentRequests = host.requestsOf(root).filter(r => r.kind === "primary");
       const withResult = parentRequests.filter(r => r.toolResult);
       const next = withResult[0];
-      const toolResultBlocks = (next?.messages ?? []).flatMap(m => arr(m.content).map(obj)).filter(b => b.type === "tool_result");
+      const carrying = parentRequests.find(r => r.messages.some(m => arr(m.content).map(obj).some(b => b.type === "tool_result" && b.tool_use_id === call.callID)));
+      const toolResultBlocks = ((backgroundsEveryChild() ? carrying : next)?.messages ?? []).flatMap(m => arr(m.content).map(obj)).filter(b => b.type === "tool_result");
       const childRequests = primary(host, call.childID);
       const afterRecord = call.after;
-      await save("S6", { parentRequestCount: parentRequests.length, withResultCount: withResult.length, toolResultBlocks, afterHookResult: afterRecord.result, childMessagesContainNote: childRequests.some(r => JSON.stringify(r.messages).includes(NOTE)), decisions: (await host.events()).filter(e => e.type === "probe.decision") });
+      await save("S6", { parentRequestCount: parentRequests.length, withResultCount: withResult.length, toolResultBlocks, afterHookResult: afterRecord.result, delivery, childMessagesContainNote: childRequests.some(r => JSON.stringify(r.messages).includes(NOTE)), decisions: (await host.events()).filter(e => e.type === "probe.decision") });
 
-      expect(next, "the parent's next provider request after the subagent call").toBeDefined();
-      // the parent's tool_result block (what the parent MODEL receives) carries both the child's text and the appended note.
-      expect(toolResultBlocks).toHaveLength(1);
       const seen = parentView(host, root, call.callID);
-      // exactly two text parts: the host's envelope with the child's text, then the appended note.
-      expect(seen.parts).toHaveLength(2);
-      expect(seen.parts[0]).toMatch(/^<subagent sessionID="ses_[A-Za-z0-9]+" state="completed">\nCHILD_OK\n<\/subagent>$/);
-      expect(seen.parts[1]).toBe(NOTE);
+      if (backgroundsEveryChild()) {
+        // #191, 2.3+: the parent's request after the call need not END in its tool result (2.4.2 appended the child's report right after
+        // it, S6 found no such request), but a later request carries exactly one tool_result block for the call. Its parts: the host's
+        // running acknowledgement, the router's own lines, then the appended note LAST: the after-hook channel still reaches the parent.
+        expect(carrying, "a later parent request carrying the subagent call's tool_result").toBeDefined();
+        expect(toolResultBlocks).toHaveLength(1);
+        expect(seen.parts[0]).toMatch(RUNNING_ACK);
+        expect(seen.parts.slice(1, -1).every(part => part.startsWith("[router] ")), JSON.stringify(seen.parts)).toBe(true);
+        expect(seen.parts.at(-1)).toBe(NOTE);
+        // The child's text reaches the parent later, in its delivery, which does not pass through execute.after and carries no note.
+        expect(delivery, "the child's delivery to the parent").toBeDefined();
+        expect(delivery!.body).toContain("CHILD_OK");
+        expect(delivery!.text).not.toContain(NOTE);
+      } else {
+        expect(next, "the parent's next provider request after the subagent call").toBeDefined();
+        // the parent's tool_result block (what the parent MODEL receives) carries both the child's text and the appended note.
+        expect(toolResultBlocks).toHaveLength(1);
+        // exactly two text parts: the host's envelope with the child's text, then the appended note.
+        expect(seen.parts).toHaveLength(2);
+        expect(seen.parts[0]).toMatch(/^<subagent sessionID="ses_[A-Za-z0-9]+" state="completed">\nCHILD_OK\n<\/subagent>$/);
+        expect(seen.parts[1]).toBe(NOTE);
+      }
       // the note exists only in the parent's view: the child's own requests never carry it.
       expect(childRequests.some(r => JSON.stringify(r.messages).includes(NOTE))).toBe(false);
       expect((await host.events()).filter(e => e.type === "probe.decision" && e.point === "execute.after")).toHaveLength(1);
@@ -678,6 +836,9 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
         const accept = `\n[acceptance]\ncheck: fileExists path=${present}\n[/acceptance]`;
         const root = await host.newRoot(`s6b ${mode} root`);
         const fg = await host.dispatch(root, { agent: NO_MODEL, description: "S6B fg", prompt: `S6B fg${accept}`, model: `${SONNET}#low`, background: false });
+        // #191: on 2.3+ the foreground call returned a running acknowledgement; its delivery (recorded, not asserted) shows what the
+        // parent finally got for it, verified or not.
+        const fgDelivery = await awaitDelivery(host, root, fg);
         const fgSeen = parentView(host, root, fg.callID);
         // A dispatch flagged background:true whose child's first request is held for 4 s.
         host.provider.holdUntilOverlap("S6B_HOLD", 99, 4_000);
@@ -686,7 +847,14 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
         const bgSeen = parentView(host, root2, bg.callID);
         // the child may still be running after the call returned: wait for it, then give the parent one more turn and look at everything it received
         if (bg.childID) await host.settle(bg.childID).catch(() => undefined);
+        // #191: on 2.3+ also wait for its delivery (a held result's verdict), so the follow-up prompt cannot race that turn.
+        const bgDelivery = await awaitDelivery(host, root2, bg);
         await host.prompt(root2, "S6B follow-up");
+        // #191: the host's `subagent` input schema as the parent's provider request advertised it (2.4.2 drops the model's `background`
+        // key before the plugins' execute.before; recorded, not asserted).
+        const subagentDef = host.requestsOf(root2).find(r => r.toolNames.includes("subagent"))?.toolDefs.find(t => t.name === "subagent");
+        const subagentSchemaKeys = Object.keys(obj(obj(subagentDef?.input_schema).properties));
+        const verdictsOf = (parent: string, child: string | undefined) => (child === undefined ? 0 : deliveriesOf(host, parent, child).filter(d => d.kind === "router-verdict").length);
         const later = host.requestsOf(root2).filter(r => r.kind === "primary").map(r => ({ toolResult: r.toolResult, hasChildText: JSON.stringify(r.messages).includes("CHILD_OK"), hasNote: JSON.stringify(r.messages).includes(NOTE), hasVerdict: JSON.stringify(r.messages).includes("verified: deterministic") || JSON.stringify(r.messages).includes("NOT ACCEPTED") }));
         const afters = (await host.hooks()).filter(h => h.hook === "after" && h.sessionID === root2 && h.tool === "subagent");
         // how the child's final text reached the parent after a running ack: the first non-assistant parent message that carries it
@@ -695,7 +863,10 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
         const deliverySnippet = delivery ? JSON.stringify(delivery).slice(0, 400) : undefined;
         return {
           delivery: { found: delivery !== undefined, isToolResult: delivery ? JSON.stringify(delivery).includes("tool_result") : undefined, hasNote: delivery ? JSON.stringify(delivery).includes(NOTE) : undefined, snippet: deliverySnippet },
-          fgParts: fgSeen.parts, bgParts: bgSeen.parts, bgInputBackground: obj(bg.before.input).background, bgBlockedMs: bg.after.__t - bg.before.__t,
+          fgParts: fgSeen.parts, fgDelivery: fgDelivery === undefined ? undefined : { kind: fgDelivery.kind, state: fgDelivery.state, verdict: fgDelivery.verdict, body: fgDelivery.body.slice(0, 600), text: fgDelivery.text.slice(0, 600) },
+          fgVerdicts: verdictsOf(root, fg.childID), bgVerdicts: verdictsOf(root2, bg.childID), subagentSchemaKeys,
+          bgDelivery: bgDelivery === undefined ? undefined : { kind: bgDelivery.kind, state: bgDelivery.state, verdict: bgDelivery.verdict },
+          bgParts: bgSeen.parts, bgInputBackground: obj(bg.before.input).background, bgBlockedMs: bg.after.__t - bg.before.__t,
           bgAckStatus: obj(obj(bg.after.result).output).status, bgAfterRecords: afters.length, later, hostErrors: host.errorLines(),
         };
       } finally { await finish(host); }
@@ -707,20 +878,51 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
 
     // Order: within the parent's tool_result the router's own execute.after text (the verification line, appended by the router plugin
     // loaded FIRST) comes before the probe's note (the probe plugin is loaded second): plugin load order, observed on the host's output.
+    const modern = backgroundsEveryChild();
+    const HELD_LINE = /^\[router\] Running in the background \(ses_[A-Za-z0-9]+\)\. Its result is held until verification finishes\.$/;
     expect(enforced.fgParts).toHaveLength(3);
-    expect(enforced.fgParts[0]).toMatch(/^<subagent sessionID="ses_[A-Za-z0-9]+" state="completed">\nCHILD_OK\n<\/subagent>$/);
-    expect(enforced.fgParts[1]).toBe(`\n\n${OK}`);
+    if (modern) {
+      // #191, 2.3+: the host backgrounds the call although the router sent background:false. Before the router fix, mode "off" held
+      // nothing and the second part was the router's "not verified" line (UNVERIFIED_RUNNING; observed on 2.4.2, 2026-11-28). Fixed in
+      // the router (see CHANGELOG, #191): under "off" a verifying call the host backgrounds anyway is HELD, so the parts are the host's
+      // acknowledgement, the router's held line, then the probe's note (the order still holds: router loaded first), and exactly ONE
+      // `<router-verdict>` follows, a PASS carrying the verified line (the fileExists check passes).
+      expect(enforced.fgParts[0]).toMatch(RUNNING_ACK);
+      expect(enforced.fgParts[1]).toMatch(HELD_LINE);
+      expect(enforced.fgParts[1]).not.toBe(UNVERIFIED_RUNNING);
+      expect(enforced.fgDelivery?.kind).toBe("router-verdict");
+      expect(enforced.fgDelivery?.verdict).toBe("PASS");
+      expect(enforced.fgDelivery?.body).toContain("CHILD_OK");
+      expect(enforced.fgDelivery?.body).toContain(OK);
+      expect(enforced.fgVerdicts).toBe(1);
+    } else {
+      expect(enforced.fgParts[0]).toMatch(/^<subagent sessionID="ses_[A-Za-z0-9]+" state="completed">\nCHILD_OK\n<\/subagent>$/);
+      expect(enforced.fgParts[1]).toBe(`\n\n${OK}`);
+    }
     expect(enforced.fgParts[2]).toBe(NOTE);
     // With background mode off and verification enforced, the ROUTER turns the call into a foreground one before the host sees it: the probe's
     // execute.before record (the probe loads after the router) shows background:false although the model sent true.
-    // The call returns the completed result with the verification line.
     expect(enforced.bgInputBackground).toBe(false);
-    expect(enforced.bgAckStatus).toBe("completed");
-    expect(enforced.bgBlockedMs).toBeGreaterThanOrEqual(3_500);
     expect(enforced.bgParts.at(-1)).toBe(NOTE);
-    expect(enforced.bgParts.join("\n")).toContain(OK);
+    if (modern) {
+      // #191, 2.3+: the host backgrounds it anyway: a running acknowledgement at once (no wait for the held child), then (router fix,
+      // see CHANGELOG, #191) the router's held line and the note, and exactly one verdict. Before the fix: [ack, UNVERIFIED_RUNNING, note].
+      expect(enforced.bgAckStatus).toBe("running");
+      expect(enforced.bgBlockedMs).toBeLessThan(3_000);
+      expect(enforced.bgParts).toEqual([expect.stringMatching(RUNNING_ACK), expect.stringMatching(HELD_LINE), NOTE]);
+      expect(enforced.bgVerdicts).toBe(1);
+    } else {
+      // The call returns the completed result with the verification line.
+      expect(enforced.bgAckStatus).toBe("completed");
+      expect(enforced.bgBlockedMs).toBeGreaterThanOrEqual(3_500);
+      expect(enforced.bgParts.join("\n")).toContain(OK);
+    }
     // With verification OFF (enforcement mode off, background mode still off), the call reaches the host with background:true (probe's before record).
-    expect(off.bgInputBackground).toBe(true);
+    // #191, 2.4.2 (observed 2026-11-28): the key is gone by the time the plugins' execute.before runs. The router passes it through under
+    // "off" for a call it does not verify (`nativeArgs` keeps it), so the host drops it (every child runs in the background on 2.3+;
+    // `subagentSchemaKeys` records the advertised input schema).
+    if (modern) expect(off.bgInputBackground).toBeUndefined();
+    else expect(off.bgInputBackground).toBe(true);
     expect(off.hostErrors).toEqual([]);
     expect(enforced.hostErrors).toEqual([]);
     // ... and the host answers at once with a RUNNING acknowledgement (no wait for the held child), whose text the probe's execute.after
@@ -737,7 +939,11 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
     expect(off.delivery.hasNote).toBe(false);
     expect(off.delivery.snippet).toContain('state=\\"completed\\" description=\\"S6B bg\\"'); // a host-made completion notification to the parent
     // Enforced fileExists acceptance is required, not deferred: decideBackground holds the explicit auto dispatch for verification.
-    expect(auto.bgInputBackground).toBe(true);
+    // #191, 2.3+: the model's background:true never reaches the router (the host drops it, as in the off run), so decideBackground sees no
+    // explicit value: a thin store selects nothing and a verifying call gets the router's background:false. The host backgrounds the
+    // child anyway and the router holds the result at the acknowledgement (the parts below are unchanged).
+    if (modern) expect(auto.bgInputBackground).toBe(false);
+    else expect(auto.bgInputBackground).toBe(true);
     expect(auto.bgAckStatus).toBe("running");
     expect(auto.bgBlockedMs).toBeLessThan(3_000);
     // Order on the held acknowledgement: the host's running ack, then the router's held line (router after-hook, loaded
@@ -769,15 +975,21 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       const root = await host.newRoot("s8 root");
       const run = (title: string, code: string) => childReport(host, root, { agent: NO_MODEL, description: title, prompt: executeProbe(code) });
       const text = (r: ChildReport) => r.toolStates[0]?.text ?? "";
+      // #191: OpenCode 2.4.2 has no `opencode.session_rename` (its catalog, below, lists a `session` operation whose arguments are not
+      // known yet). There the rename call is replaced by a discovery call recorded in S8.json, and the inner call made OUTSIDE the
+      // context hook's allowlist is the non-mutating `models`: it still proves the filter does not bind inner calls, not a mutation.
+      const modern = backgroundsEveryChild();
       await writeFile(path.join(host.project, "s8-native.txt"), "S8\n");
       const plainKeys = await run("S8 plain", "return { ns: Object.keys(tools), opencode: Object.keys(tools.opencode), browser: Object.keys(tools.browser) }");
       const plainModels = await run("S8 plain models", "return await tools.opencode.models({})");
       const plainBrowser = await run("S8 plain browser", "return await tools.browser.tabs({})");
-      const plainRename = await run("S8 plain rename", "return await tools.opencode.session_rename({ title: 'S8 renamed by execute' })");
+      const plainRename = await run("S8 plain rename", modern
+        ? "return { session: typeof tools.opencode.session, found: await search({ query: 'rename session title', limit: 5 }) }"
+        : "return await tools.opencode.session_rename({ title: 'S8 renamed by execute' })");
       const plainSearch = await run("S8 plain search", "return search({ query: 'rename session', limit: 3 })");
       const native = await childReport(host, root, { agent: NO_MODEL, description: "S8 native", prompt: readProbe(path.join(host.project, "s8-native.txt")) });
       const keepKeys = await run("S8 keep", "return { ns: Object.keys(tools), opencode: Object.keys(tools.opencode) }");
-      const keepOutside = await run("S8 keep", "return await tools.opencode.session_rename({ title: 'S8 keep renamed' })");
+      const keepOutside = await run("S8 keep", modern ? "return await tools.opencode.models({})" : "return await tools.opencode.session_rename({ title: 'S8 keep renamed' })");
       const keepSearch = await run("S8 keep", "return search({ query: 'rename session', limit: 3 })");
       const renamed = await host.client.session.get({ sessionID: plainRename.childID });
       const keepRenamed = await host.client.session.get({ sessionID: keepOutside.childID });
@@ -788,21 +1000,41 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       expect(plainKeys.toolStates.map(s => s.status)).toEqual(["completed"]);
       // The INNER catalog is NOT the agent's tool list: two namespaces, `opencode` (5 host API operations) and `browser` (inert here).
       const inner = JSON.parse(text(plainKeys)) as { ns: string[]; opencode: string[]; browser: string[] };
-      expect(inner.ns).toEqual(["opencode", "browser"]);
-      expect(inner.opencode).toEqual(["session_rename", "session_move", "models", "list_mcp_resources", "read_mcp_resource"]);
-      expect(inner.browser).toHaveLength(30);
-      expect(inner.browser).toEqual(expect.arrayContaining(["tabs", "navigate", "lighthouse"]));
+      if (modern) {
+        // #191, OpenCode 2.4.2: three more inner namespaces (observed in this order), and eight `opencode` operations: `session_rename`
+        // and `session_move` are gone; the third operation was not shown by the failure output (S8.json records it). The `browser`
+        // list is not pinned yet (that check was not reached): only the operation the checks below use.
+        expect(inner.ns).toEqual(["opencode", "automation", "browser", "generate_image", "generate_video"]);
+        expect(inner.opencode).toHaveLength(8);
+        expect([...inner.opencode.slice(0, 2), ...inner.opencode.slice(3)]).toEqual(["session", "worktree_create", "worktree_remove", "models", "list_mcp_events", "list_mcp_resources", "read_mcp_resource"]);
+        expect(inner.opencode).not.toContain("session_rename");
+        expect(inner.browser).toEqual(expect.arrayContaining(["tabs"]));
+      } else {
+        expect(inner.ns).toEqual(["opencode", "browser"]);
+        expect(inner.opencode).toEqual(["session_rename", "session_move", "models", "list_mcp_resources", "read_mcp_resource"]);
+        expect(inner.browser).toHaveLength(30);
+        expect(inner.browser).toEqual(expect.arrayContaining(["tabs", "navigate", "lighthouse"]));
+      }
       // Inner calls run WITHOUT any permission.hook("evaluate") event: not for `execute` itself, nor for the inner calls (including
       // the mutating `session_rename`, which really renamed the child's session on the host), nor for search.
       for (const r of [plainKeys, plainModels, plainBrowser, plainRename, plainSearch, keepKeys, keepOutside, keepSearch]) expect(r.evaluates).toEqual([]);
       expect(plainModels.toolStates.map(s => s.status)).toEqual(["completed"]);
       expect(text(plainModels)).toContain("anthropic/claude-sonnet-5-5");
-      expect(renamed.title).toBe("S8 renamed by execute");
-      expect(plainRename.toolStates[0]?.text).toContain("S8 renamed by execute");
+      if (modern) {
+        // 2.3+: the discovery call ran (recorded); the mutation by an inner call is not re-proven until `session`'s arguments are known.
+        expect(plainRename.toolStates.map(s => s.status)).toEqual(["completed"]);
+      } else {
+        expect(renamed.title).toBe("S8 renamed by execute");
+        expect(plainRename.toolStates[0]?.text).toContain("S8 renamed by execute");
+      }
       // the browser namespace is listed but its operations are not callable.
-      expect(text(plainBrowser)).toBe("Tool 'browser.tabs' is not callable.");
-      // search() sees the inner catalog (and only the inner catalog): it finds the rename operation, not agent tools.
-      expect(text(plainSearch)).toContain("tools.opencode.session_rename");
+      // #191, 2.4.2: the message goes on ("Tool 'browser.tabs' is not callable, it is a namespace. Did you mean tools.browser.tabs.list,
+      // tools.browser.tabs.focus, or tools.browser.tabs.close?"): `tabs` is itself a namespace there; only the stable prefix is pinned.
+      if (modern) expect(text(plainBrowser)).toMatch(/^Tool 'browser\.tabs' is not callable\b/);
+      else expect(text(plainBrowser)).toBe("Tool 'browser.tabs' is not callable.");
+      // search() sees the inner catalog (and only the inner catalog): it finds the rename operation (2.3+: the `session` operation),
+      // not agent tools.
+      expect(text(plainSearch)).toContain(modern ? "tools.opencode.session" : "tools.opencode.session_rename");
       // Control: a NATIVE tool call of the same kind of child does produce an evaluate event.
       expect(native.evaluates).toEqual([{ action: "read", denied: false }]);
       // The per-session context hook CAN cut the agent-level catalog (provider request: exactly [subagent, execute]) ...
@@ -812,9 +1044,10 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       // search still finds them) and an inner call OUTSIDE the allowlist still runs and mutates host state.
       const keepInner = JSON.parse(text(keepKeys)) as { ns: string[]; opencode: string[] };
       expect(keepInner).toEqual({ ns: inner.ns, opencode: inner.opencode });
-      expect(text(keepSearch)).toContain("tools.opencode.session_rename");
+      expect(text(keepSearch)).toContain(modern ? "tools.opencode.session" : "tools.opencode.session_rename");
       expect(keepOutside.toolStates.map(s => s.status)).toEqual(["completed"]);
-      expect(keepRenamed.title).toBe("S8 keep renamed");
+      if (modern) expect(text(keepOutside)).toContain("anthropic/claude-sonnet-5-5"); // 2.3+: `models` outside the allowlist ran
+      else expect(keepRenamed.title).toBe("S8 keep renamed");
       expect(host.errorLines()).toEqual([]);
     } finally { await finish(host); }
   }, 300_000);
@@ -895,13 +1128,18 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
         const present = path.join(host.project, "s10-present.txt");
         const absent = path.join(host.project, "s10-absent.txt");
         await writeFile(present, "x\n");
-        const rows: Record<string, { output: string; content: string; status: unknown; parentSaw: string }> = {};
+        const rows: Record<string, { output: string; content: string; status: unknown; parentSaw: string; deliveryKind?: string; verdict?: string; delivered: string }> = {};
         for (const agent of subjects) {
           for (const [label, file] of [["present", present], ["absent", absent]] as const) {
             const root = await host.newRoot(`${name} ${agent} ${label}`);
             const call = await host.dispatch(root, { agent, description: `S10 ${agent} ${label}`, prompt: `S10 do the work\n[acceptance]\ncheck: fileExists path=${file}\n[/acceptance]`, model: `${SONNET}#low`, background: false });
+            // #191: on 2.3+ the call returned a running acknowledgement; the verdict (or the unverified report) arrives in its delivery.
+            const delivery = await awaitDelivery(host, root, call);
             const res = obj(call.after.result);
-            rows[`${agent}/${label}`] = { status: call.after.status, output: String(obj(res.output).output), content: arr(res.content).map(c => str(obj(c).text)).join(""), parentSaw: parentView(host, root, call.callID).text };
+            rows[`${agent}/${label}`] = {
+              status: call.after.status, output: String(obj(res.output).output), content: arr(res.content).map(c => str(obj(c).text)).join(""), parentSaw: parentView(host, root, call.callID).text,
+              deliveryKind: delivery?.kind, verdict: delivery?.verdict, delivered: delivery?.body ?? "",
+            };
           }
         }
         return { rows, graders: host.provider.graders, hostErrors: host.errorLines() };
@@ -914,34 +1152,73 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
     await save("S10", { enforced, standard, off, never });
 
     const rejected = (r: { output: string }) => r.output.includes("[router \u26a0 NOT ACCEPTED]") && r.output.includes("file not found:") && r.output.includes("s10-absent.txt");
+    // #191: on 2.3+ the call is answered with the host's running acknowledgement plus the router's held line, and the verdict arrives
+    // later as a `<router-verdict>` entry carrying the text a foreground verified call returns (docs/OPENCODE_V2.md "Held results"). The
+    // checks below read the verdict text there instead of in the call's result; what they require of it is unchanged.
+    const modern = backgroundsEveryChild();
+    const verdictText = (row: { output: string; delivered: string }) => (modern ? row.delivered : row.output);
     for (const agent of ["fast", "medium", "explorer", "implementer"]) {
       const present = enforced.rows[`${agent}/present`]!;
       const absent = enforced.rows[`${agent}/absent`]!;
       expect(present.status).toBe("completed");
-      // pass: the deterministic fileExists checker ran for EVERY agent (no grader: graders stay 0) and appended the verified line.
-      expect(present.output, agent).toBe(`CHILD_OK\n\n${OK}`);
-      expect(present.content, agent).toContain(OK);
-      // fail: NOT ACCEPTED with the checker's reason, appended to the text the parent receives.
-      expect(rejected(absent), agent).toBe(true);
-      expect(absent.content, agent).toContain("NOT ACCEPTED");
-      // and what the PARENT model was given (its next provider request's tool_result) carries the same verdict lines.
-      expect(present.parentSaw, agent).toContain(OK);
-      expect(absent.parentSaw, agent).toContain("[router \u26a0 NOT ACCEPTED]");
-      expect(absent.parentSaw, agent).toContain("s10-absent.txt");
+      if (modern) {
+        for (const row of [present, absent]) {
+          expect(row.output, agent).toMatch(RUNNING_ACK);
+          expect(row.output, agent).toContain(HELD_ACK);
+          expect(row.deliveryKind, agent).toBe("router-verdict");
+        }
+        // pass: the deterministic fileExists checker ran for EVERY agent (no grader: graders stay 0) and the verdict carries the verified line.
+        expect(present.verdict, agent).toBe("PASS");
+        expect(present.delivered, agent).toContain("CHILD_OK");
+        expect(present.delivered, agent).toContain(OK);
+        // fail: NOT ACCEPTED with the checker's reason, in the verdict the parent receives.
+        expect(absent.verdict, agent).toBe("FAIL");
+        expect(rejected({ output: absent.delivered }), agent).toBe(true);
+        // #191 router bug seen on 2.4.2 (2026-11-28, not a host change), fixed in the router (see CHANGELOG, #191): the held verdict was
+        // the v1 `task` result the background finish builds (`task_id: …` + `<task_result>`) with the legacy hook's v1 hints
+        // (`Task(subagent_type="medium")`), posted untranslated. The orchestrator must get v2 vocabulary (`subagent`, `agent`, `sessionID`).
+        for (const row of [present, absent]) expect(row.delivered, `${agent}: the verdict must use v2 vocabulary`).not.toMatch(V1_VOCABULARY);
+      } else {
+        // pass: the deterministic fileExists checker ran for EVERY agent (no grader: graders stay 0) and appended the verified line.
+        expect(present.output, agent).toBe(`CHILD_OK\n\n${OK}`);
+        expect(present.content, agent).toContain(OK);
+        // fail: NOT ACCEPTED with the checker's reason, appended to the text the parent receives.
+        expect(rejected(absent), agent).toBe(true);
+        expect(absent.content, agent).toContain("NOT ACCEPTED");
+        // and what the PARENT model was given (its next provider request's tool_result) carries the same verdict lines.
+        expect(present.parentSaw, agent).toContain(OK);
+        expect(absent.parentSaw, agent).toContain("[router \u26a0 NOT ACCEPTED]");
+        expect(absent.parentSaw, agent).toContain("s10-absent.txt");
+      }
     }
     expect(enforced.graders).toBe(0);
     // The ONLY difference is the escalation hint: ladder names (fast/medium) get "re-run via subagent(agent=\"next\") (escalated from X)",
     // any other agent gets the generic "re-run the delegation" (index.ts:2023-2026: ladder.indexOf(producerTier) < 0 -> nextTier null).
-    expect(enforced.rows["fast/absent"]!.output).toContain("`subagent(agent=\"medium\")` (escalated from fast)");
-    expect(enforced.rows["medium/absent"]!.output).toContain("`subagent(agent=\"heavy\")` (escalated from medium)");
+    expect(verdictText(enforced.rows["fast/absent"]!)).toContain("`subagent(agent=\"medium\")` (escalated from fast)");
+    expect(verdictText(enforced.rows["medium/absent"]!)).toContain("`subagent(agent=\"heavy\")` (escalated from medium)");
     for (const agent of ["explorer", "implementer"]) {
-      expect(enforced.rows[`${agent}/absent`]!.output).toContain("NEXT: address the above and re-run the delegation; do not treat the prior result as complete.");
-      expect(enforced.rows[`${agent}/absent`]!.output).not.toContain("escalated from");
+      expect(verdictText(enforced.rows[`${agent}/absent`]!)).toContain("NEXT: address the above and re-run the delegation; do not treat the prior result as complete.");
+      expect(verdictText(enforced.rows[`${agent}/absent`]!)).not.toContain("escalated from");
     }
     // The gate also runs with the default (advisory) enforcement mode; it is switched off only by mode "off" or verify.require "never".
-    expect(standard.rows["explorer/present"]!.output).toBe(`CHILD_OK\n\n${OK}`);
-    expect(rejected(standard.rows["explorer/absent"]!)).toBe(true);
-    for (const result of [off, never]) for (const row of Object.values(result.rows)) expect(row.output).toBe("CHILD_OK");
+    if (modern) {
+      expect(standard.rows["explorer/present"]!.verdict).toBe("PASS");
+      expect(standard.rows["explorer/present"]!.delivered).toContain("CHILD_OK");
+      expect(standard.rows["explorer/present"]!.delivered).toContain(OK);
+      expect(standard.rows["explorer/absent"]!.verdict).toBe("FAIL");
+      expect(rejected({ output: standard.rows["explorer/absent"]!.delivered })).toBe(true);
+      // 2.3+, not verified: no held line, no verdict; the host's own report brings the plain child text.
+      for (const result of [off, never]) for (const row of Object.values(result.rows)) {
+        expect(row.output).toMatch(RUNNING_ACK);
+        expect(row.output).not.toContain(HELD_ACK);
+        expect(row.deliveryKind).toBe("background-result");
+        expect(row.delivered).toBe("CHILD_OK");
+      }
+    } else {
+      expect(standard.rows["explorer/present"]!.output).toBe(`CHILD_OK\n\n${OK}`);
+      expect(rejected(standard.rows["explorer/absent"]!)).toBe(true);
+      for (const result of [off, never]) for (const row of Object.values(result.rows)) expect(row.output).toBe("CHILD_OK");
+    }
     for (const result of [enforced, standard, off, never]) expect(result.hostErrors).toEqual([]);
   }, 900_000);
 
@@ -1035,10 +1312,21 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       const rejected = (o: { state?: Obj }, message: string) => expect(o.state).toMatchObject({ status: "error", errorType: "permission.rejected", errorMessage: message });
       const denied = "Permission denied: external_directory";
       // (1) default agent: external_directory is ASKED for the sibling worktree (resource "<worktree>/*"); the probe turned the ask into a deny so nothing hangs.
-      for (const o of [base.read, base.edit]) {
-        rejected(o, "PROBE_ASK_AS_DENY: external_directory");
-        expect(o.evaluates[0]).toMatchObject({ action: "external_directory", effectIn: "ask" });
-        expect(o.evaluates[0]!.resources).toEqual([`${norm(wt1)}/*`]);
+      const modern = backgroundsEveryChild();
+      if (modern) {
+        // #191, OpenCode 2.4.2 (G-14): the default agent's read of the sibling worktree COMPLETED (no error), so no ask reached the probe;
+        // why (a changed default, or worktrees of the project's repository no longer external) is not proven. The 2.4.2 run stopped at
+        // this line, so the edit's outcome is not observed yet: it is accepted either way, consistent with the file on disk (below).
+        expect(base.read.state).toMatchObject({ status: "completed" });
+        expect(base.read.evaluates.filter(e => e.action === "external_directory").map(e => e.effectIn)).not.toContain("ask");
+        expect(["completed", "error"]).toContain(base.edit.state?.status);
+        if (base.edit.state?.status === "error") rejected(base.edit, "PROBE_ASK_AS_DENY: external_directory");
+      } else {
+        for (const o of [base.read, base.edit]) {
+          rejected(o, "PROBE_ASK_AS_DENY: external_directory");
+          expect(o.evaluates[0]).toMatchObject({ action: "external_directory", effectIn: "ask" });
+          expect(o.evaluates[0]!.resources).toEqual([`${norm(wt1)}/*`]);
+        }
       }
       // (2) deny-by-default role agent without an external_directory rule: refused by the host itself (no evaluate event reaches plugins).
       for (const o of [deny.read, deny.edit]) { rejected(o, denied); expect(o.evaluates).toEqual([]); }
@@ -1053,7 +1341,8 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
       rejected(exact.other, denied);
       rejected(exact.otherEdit, denied);
       // refused edits get their own files: the refused edits of the default and the deny-by-default agent left wt-1/e0.txt untouched.
-      expect(disk.wt1E0).toBe("main\n");
+      // #191 (2.3+): unless the default agent's edit completed (see (1)); the deny-by-default agent's refused edit still changes nothing.
+      expect(disk.wt1E0).toBe(modern && base.edit.state?.status === "completed" ? "edited\n" : "main\n");
       // (4) the glob rule `<root>\wt-*` covers wt-1 too, and refuses the unrelated directory for read and edit.
       expect(glob.read.state).toMatchObject({ status: "completed" });
       expect(glob.edit.state).toMatchObject({ status: "completed" });

@@ -25,6 +25,15 @@
  * Output: the observation `<OBS_DIR>/<runId>/cache-prefix.json` (+ `<OBS_DIR>/latest/cache-prefix.json`) is written BEFORE any assertion, with
  * OBS_DIR as in cpx-host-contract (`<OMR_CPX_PROBE_DIR | OMR_SMOKE_REAL_TMPDIR | os.tmpdir()>/omr-cpx-probe`).
  *
+ * #191 (OpenCode 2.3.0 and later, `OPENCODE_V2_BIN --version`): the host answers the `subagent` call at once with a running result and
+ * reports the child to the root as a user entry. On 2.4.2 the scripted child ended before the root's next request, so that request carried
+ * the report right after the tool result (no request ended in a tool result: O12 unobservable) and its tail had no route hint (the hint
+ * classified the report, not the ask; fixed in the router, see CHANGELOG, #191). On those hosts the child's first request is held for O12_CHILD_HOLD_MS, so the root's next request
+ * is made before the report exists and ends in the tool result as on 2.0.26 (passed on 2.4.2, run a5acd45d); the child's end is
+ * awaited before teardown. Then the root requests that carry the child's report (the router's held placeholder, its verdict) must carry
+ * the route hint in their tail too (checks `tail-hint-report-seen`, `tail-hint-report`): the router fix (see CHANGELOG, #191) makes the
+ * hint skip child reports.
+ *
  * Scenario `DF-1-6 background tail` (dogfood fault DF-1-6, measurement only): a second host (same seed, background `auto`, leases off)
  * reproduces the live shape in which the orchestrator's cache read stopped advancing while the router-state tail was non-empty: an
  * ordinary turn; a verified (VERIFY:required + passing fileExists acceptance) `subagent` call with `background: true`, acknowledged as
@@ -36,6 +45,7 @@
  * `<OBS_DIR>/<runId>/cache-prefix-df16.json` also records every request's phase, tail, markers and synthetic-message renderings.
  */
 import { afterAll, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -95,6 +105,21 @@ const DF16_TAIL_BUSY = /\[router\] (In flight \(background\)|Held for verificati
 const DF16_TAIL_BUSY_ALL = new RegExp(DF16_TAIL_BUSY.source, "g");
 /** The tail of a request made while the child is still running (or its result still held): the live DF-1-6 condition. */
 const DF16_TAIL_IN_FLIGHT = /\[router\] (In flight \(background\)|Held for verification)/;
+/** #191: how long the O12 scenario holds the dispatched child's first request on a host that backgrounds every child. */
+const O12_CHILD_HOLD_MS = 10_000;
+
+/** `OPENCODE_V2_BIN --version` (as cpx-host-contract records it), e.g. `opencode v2.4.2`. */
+function hostVersion(): string {
+  const result = spawnSync(BIN ?? "", ["--version"], { encoding: "utf8", timeout: 15_000, windowsHide: true });
+  return `${String(result.stdout ?? "").trim()} ${String(result.stderr ?? "").trim()}`.trim();
+}
+/** #191: OpenCode 2.3.0 and later answer every native `subagent` call at once with a running result (CHANGELOG #167). Unreadable: fails. */
+function backgroundsEveryChild(version: string): boolean {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (match === null) throw new Error(`cannot read the OpenCode version from --version: ${JSON.stringify(version)}`);
+  const major = Number(match[1]);
+  return major > 2 || (major === 2 && Number(match[2]) >= 3);
+}
 
 // ------------------------------------------------------------------------------------------------ wire helpers ----
 const json = (value: unknown): string => JSON.stringify(value) ?? "";
@@ -350,12 +375,20 @@ d("cpx cache prefix: the turn-state tail never touches the cached prefix", () =>
     const check = (id: string, ok: boolean, message: string): void => { checks.push({ id, ok, message }); };
     let failure: unknown;
     const host = await RoutingHost.start("cpx-cache-prefix", { routing: { engine: "advise" }, seed: MOVE_SEED, provider: {} });
+    let heldChild: string | undefined;
     try {
+      const version = hostVersion();
+      const modern = backgroundsEveryChild(version);
+      observed.hostVersion = version;
+      observed.o12ChildHeldMs = modern ? O12_CHILD_HOLD_MS : 0;
+      // #191: on 2.3+ hold the child, so the root's next request is made before the host's report about the child exists.
+      if (modern) host.provider.holdMarked(DF16_HOLD_MARKER, O12_CHILD_HOLD_MS);
       const root = await host.newRoot("cpx cache prefix root");
       await host.prompt(root, FIRST_ASK);
       await host.prompt(root, SECOND_ASK);
       // One tool call: the request that follows it ends in a tool result (O12).
-      await host.dispatch(root, { agent: "fast", description: "Find usages", prompt: SEARCH_PROMPT, background: false });
+      const call = await host.dispatch(root, { agent: "fast", description: "Find usages", prompt: modern ? `${SEARCH_PROMPT}\n${DF16_HOLD_MARKER}` : SEARCH_PROMPT, background: false });
+      if (modern) heldChild = call.childID;
 
       const requests = primaryRequests(host, root);
       const views = requests.map(view);
@@ -409,6 +442,26 @@ d("cpx cache prefix: the turn-state tail never touches the cached prefix", () =>
         check("system", p.systemIdentical === true, `${label}: system blocks (the host's markers included) must be byte-identical`);
         check("other-fields", p.otherFieldsIdentical === true, `${label}: the request fields other than messages must be byte-identical`);
       });
+      // #191: the held child ends before teardown (recorded, not asserted), so no held provider request outlives the host.
+      if (heldChild !== undefined) {
+        const child = heldChild;
+        observed.heldChildEnd = await waitFor(`end event of ${child}`, async () => (await host.eventsOf(child)).find(e => DF16_END.test(e.type))?.type, 120_000, 250).catch(() => "not seen within 120 s");
+        // #191 (2.3+): the turns the host and the router start for the child's report (the router's held placeholder, then its
+        // `<router-verdict>`) still carry the route hint: it classifies the user's ask, never a child report. Before the router fix
+        // (see CHANGELOG, #191) the hint classified the report and vanished (2.4.2, run c91f728a, request #4).
+        const measured = new Set(requests.map(r => r.index));
+        const carriesReport = (r: CpxRequest): boolean => {
+          const history = historyText(r);
+          return history.includes(child) && (DF16_SUBAGENT_STATE.test(history) || history.includes("<background-result") || history.includes(ROUTER_VERDICT));
+        };
+        await waitFor("a root request carrying the child's report", () => primaryRequests(host, root).find(r => !measured.has(r.index) && carriesReport(r)), 120_000, 500).catch(() => undefined);
+        await waitFor("a root request carrying the verdict entry", () => primaryRequests(host, root).find(r => historyText(r).includes(ROUTER_VERDICT)), 120_000, 500).catch(() => undefined);
+        await host.settle(root).catch(() => undefined);
+        const reportRequests = primaryRequests(host, root).filter(r => !measured.has(r.index) && carriesReport(r));
+        observed.reportRequests = reportRequests.map(r => ({ request: r.index, hintInTail: view(r).hintInTail, tail: view(r).tailText }));
+        check("tail-hint-report-seen", reportRequests.length >= 1, "at least one root request after the measured four must carry the child's report (the held placeholder or the verdict)");
+        for (const r of reportRequests) check("tail-hint-report", view(r).hintInTail, `request #${r.index} carries the child's report: the route hint must still ride in its tail (the hint classifies the user's ask, not the report)`);
+      }
     } catch (error) {
       failure = error;
       observed.scenarioError = error instanceof Error ? (error.stack ?? error.message) : String(error);
