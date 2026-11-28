@@ -21,10 +21,10 @@ vi.mock("node:child_process", async original => ({ ...await original<typeof impo
 const PLAN = "p-20261010-abc123";
 
 describe("executorGitArgs", () => {
-  const args = executorGitArgs({ hooksDir: "C:\\h\\no-hooks", excludesFile: "C:\\h\\ex", conversion: { autocrlf: null, eol: null } });
+  const args = executorGitArgs({ hooksPath: "C:\\h\\hooks-off", excludesFile: "C:\\h\\ex", conversion: { autocrlf: null, eol: null } });
   it("sets hooksPath after the hardening prefix so a later -c wins over the NUL hooksPath", () => {
     const nul = args.findIndex(a => /^core\.hooksPath=(NUL|\/dev\/null)$/i.test(a));
-    const ours = args.indexOf("core.hooksPath=C:\\h\\no-hooks");
+    const ours = args.indexOf("core.hooksPath=C:\\h\\hooks-off");
     expect(ours).toBeGreaterThan(-1);
     if (nul !== -1) expect(ours).toBeGreaterThan(nul);
   });
@@ -36,7 +36,7 @@ describe("executorGitArgs", () => {
   });
   it("adds line-ending settings only when the snapshot has them", () => {
     expect(args.some(a => a.startsWith("core.autocrlf="))).toBe(false);
-    const withConv = executorGitArgs({ hooksDir: "h", excludesFile: "e", conversion: { autocrlf: "true", eol: "lf" } });
+    const withConv = executorGitArgs({ hooksPath: "h", excludesFile: "e", conversion: { autocrlf: "true", eol: "lf" } });
     expect(withConv).toContain("core.autocrlf=true");
     expect(withConv).toContain("core.eol=lf");
   });
@@ -72,6 +72,10 @@ describe("executorGitArgs", () => {
   it("has the fixed excludes content", () => {
     expect(SLOT_EXCLUDES_CONTENT.split("\n")).toContain("node_modules/");
     expect(SLOT_EXCLUDES_CONTENT.endsWith("\n")).toBe(true);
+  });
+  it("#208 L2: ignores the local LFS restore's leftover temporary files at any depth, so a slot's add -A never stages one", () => {
+    // Unrooted and without a `/`: gitignore matches it in every directory, where the restore writes `.omr-lfs-<12 hex>`.
+    expect(SLOT_EXCLUDES_CONTENT.split("\n")).toContain(".omr-lfs-*");
   });
 });
 
@@ -336,16 +340,24 @@ describe("GitOps context and identity", () => {
     await expect(readCommitIdentity(flaky, TOP)).resolves.toMatchObject({ name: "user.name-value" });
   });
 
-  it("creates the hooks directory and the excludes file, and refuses a non-empty hooks directory", async () => {
+  it("creates the empty hooks-off file and the excludes file, and refuses a hooks path that is not an empty regular file (#215)", async () => {
     const fs = memoryFs();
     await makeOps(fakeRunner(), identityRunner(), fs).worktreeList();
-    expect(fs.entries.get(join(HOME, "git", "no-hooks"))).toBe("dir");
+    expect(fs.entries.get(join(HOME, "git", "hooks-off"))).toBe("");
+    expect(fs.entries.has(resolve(join(HOME, "git", "no-hooks")))).toBe(false);
     expect(fs.entries.get(join(HOME, "git", "slot-excludes"))).toBe(SLOT_EXCLUDES_CONTENT);
-    const dirty = memoryFs({ [join(HOME, "git", "no-hooks", "pre-commit")]: "x" });
-    dirty.entries.set(resolve(HOME), "dir");
-    dirty.entries.set(resolve(join(HOME, "git")), "dir");
-    dirty.entries.set(resolve(join(HOME, "git", "no-hooks")), "dir");
-    await expect(makeOps(fakeRunner(), identityRunner(), dirty).worktreeList()).rejects.toThrow(/not empty/);
+    for (const planted of ["#!/bin/sh", "dir", "junction"]) {
+      const dirty = memoryFs({ [HOME]: "dir", [join(HOME, "git")]: "dir", [join(HOME, "git", "hooks-off")]: planted });
+      const git = fakeRunner();
+      await expect(makeOps(git, identityRunner(), dirty).worktreeList()).rejects.toMatchObject({
+        code: "E_GIT", message: "hooks path is not an empty regular file", detail: { path: join(HOME, "git", "hooks-off") },
+      });
+      expect(git.calls).toHaveLength(0);
+    }
+    // An old home's `no-hooks` directory is left alone and unused.
+    const old = memoryFs({ [HOME]: "dir", [join(HOME, "git")]: "dir", [join(HOME, "git", "no-hooks")]: "dir" });
+    await makeOps(fakeRunner(), identityRunner(), old).worktreeList();
+    expect(old.entries.get(resolve(join(HOME, "git", "no-hooks")))).toBe("dir");
   });
 
   it("refuses a file where the executor git directory should be", async () => {
@@ -386,33 +398,39 @@ describe("GitOps context and identity", () => {
     expect(git.calls).toHaveLength(0);
   });
 
-  it("refuses a hooks directory missing after creation", async () => {
+  it("refuses a hooks path missing after creation; a concurrent creator of it is tolerated", async () => {
     const fs = memoryFs();
-    const hooks = join(HOME, "git", "no-hooks");
-    const mkdir = fs.mkdir.bind(fs);
-    fs.mkdir = async path => { if (path !== hooks) await mkdir(path); };
+    const hooks = join(HOME, "git", "hooks-off");
+    const writeText = fs.writeText.bind(fs);
+    fs.writeText = async (path, data, o) => { if (path !== hooks) await writeText(path, data, o); };
     const git = fakeRunner();
     await expect(makeOps(git, identityRunner(), fs).worktreeList()).rejects.toMatchObject({
-      code: "E_GIT", message: "hooks directory is not a real directory", detail: { path: hooks },
+      code: "E_GIT", message: "hooks path is not an empty regular file", detail: { path: hooks },
     });
     expect(git.calls).toHaveLength(0);
+    const racing = memoryFs();
+    racing.writeText = async (path, data) => {
+      racing.entries.set(resolve(path), data);
+      if (path === hooks) throw Object.assign(new Error("created concurrently"), { code: "EEXIST" });
+    };
+    await expect(makeOps(fakeRunner(), identityRunner(), racing).worktreeList()).resolves.toEqual([]);
   });
 
-  it("rechecks the hooks directory even after the context has been cached", async () => {
+  it("rechecks the hooks path even after the context has been cached", async () => {
     const fs = memoryFs();
     const git = fakeRunner();
     const ops = makeOps(git, identityRunner(), fs);
     await ops.worktreeList();
-    fs.entries.delete(resolve(join(HOME, "git", "no-hooks")));
-    await expect(ops.worktreeList()).rejects.toMatchObject({ code: "E_GIT", message: "hooks directory is not a real directory" });
+    fs.entries.delete(resolve(join(HOME, "git", "hooks-off")));
+    await expect(ops.worktreeList()).rejects.toMatchObject({ code: "E_GIT", message: "hooks path is not an empty regular file" });
     expect(git.calls).toHaveLength(1);
   });
 
-  it("every repository call starts with the hardening prefix and the hooks directory", async () => {
+  it("every repository call starts with the hardening prefix and the hooks path", async () => {
     const git = fakeRunner();
     await makeOps(git).worktreeList();
     const args = git.calls[0]?.args ?? [];
-    expect(args.indexOf(`core.hooksPath=${join(HOME, "git", "no-hooks")}`)).toBeGreaterThan(-1);
+    expect(args.indexOf(`core.hooksPath=${join(HOME, "git", "hooks-off")}`)).toBeGreaterThan(-1);
     expect(sub(args)).toEqual(["worktree", "list", "--porcelain"]);
     expect(git.calls[0]?.cwd).toBe(TOP);
     expect(args.some(a => a.startsWith("user.name="))).toBe(false);
@@ -524,6 +542,26 @@ describe("GitOps worktrees", () => {
     expect(git.calls[0]?.args).toEqual(["--version"]);
     expect(sub(git.calls[1]?.args ?? [])).toEqual(["worktree", "add", "--detach", "--lock", "--reason", LOCK, SLOT, OID_A]);
     expect(git.calls[1]?.cwd).toBe(TOP);
+  });
+
+  it("#208 L4: a new work tree whose pointers do not verify skips the local LFS restore with one warning", async () => {
+    const restored: string[] = [];
+    const git: FakeRunner = {
+      ...fakeRunner(args => (args[0] === "--version" ? { stdout: "git version 2.45.0" } : undefined)),
+      async restoreLocalLfs(_prefix, cwd) { restored.push(cwd); },
+    };
+    const slot = join(tmpdir(), "omr-slots-x", "slot-l4"); // no `.git` pointer: verifySlotPointers refuses it
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await makeOps(git).worktreeAdd(slot, OID_A, LOCK);
+      expect(restored).toEqual([]);
+      const warnings = warn.mock.calls.map(c => String(c[0]));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(`[model-router] executor: local LFS restore in ${slot}: skipped, its git pointers do not verify (`);
+      expect(warnings[0]).toContain("its LFS files stay pointer files");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("refuses a relative path, a short commit and a bad lock reason before running git", async () => {
@@ -990,7 +1028,7 @@ describe("GitOps in a slot", () => {
     const commit = subs(git).find(s => s[0] === "commit");
     expect(commit).toEqual(["commit", "--no-verify", "--no-gpg-sign", "--cleanup=verbatim", "-m", msg]);
     const callArgs = git.calls.find(c => sub(c.args)[0] === "commit")?.args ?? [];
-    expect(callArgs).toContain(`core.hooksPath=${join(HOME, "git", "no-hooks")}`);
+    expect(callArgs).toContain(`core.hooksPath=${join(HOME, "git", "hooks-off")}`);
     const before = git.calls.length;
     for (const bad of ["fix: nope", `${msg}\nSigned-off-by: x`, "", "feat(x): t [Plan:1]"]) {
       await expect(ops.commit(slot, bad)).rejects.toMatchObject({ code: "E_INVALID_INPUT" });
@@ -1100,17 +1138,19 @@ describe("GitOps in a slot", () => {
   });
 
   // QA-2.4-20
-  it("re-checks the hooks directory before every git call, not only when the context is built", async () => {
+  it("re-checks the hooks path before every git call, not only when the context is built", async () => {
     const { git, fs, ops } = slotOps();
     await ops.addAll(slot);
-    const hook = join(HOME, "git", "no-hooks", "pre-commit");
-    fs.entries.set(resolve(hook), "#!/bin/sh");
+    const hooks = resolve(join(HOME, "git", "hooks-off"));
+    fs.entries.set(hooks, "dir"); // replaced by a directory that could hold hooks
     const before = git.calls.length;
-    await expect(ops.addAll(slot)).rejects.toThrow(/hooks directory is not empty/);
-    await expect(ops.checkoutDetach(slot, OID_A)).rejects.toThrow(/hooks directory is not empty/);
-    await expect(ops.revParse(top, "HEAD")).rejects.toThrow(/hooks directory is not empty/);
+    await expect(ops.addAll(slot)).rejects.toThrow(/hooks path is not an empty regular file/);
+    await expect(ops.checkoutDetach(slot, OID_A)).rejects.toThrow(/hooks path is not an empty regular file/);
+    await expect(ops.revParse(top, "HEAD")).rejects.toThrow(/hooks path is not an empty regular file/);
+    fs.entries.set(hooks, "#!/bin/sh"); // no longer empty
+    await expect(ops.addAll(slot)).rejects.toThrow(/hooks path is not an empty regular file/);
     expect(git.calls.length).toBe(before);
-    fs.entries.delete(resolve(hook));
+    fs.entries.set(hooks, "");
     await ops.addAll(slot);
     expect(git.calls.length).toBe(before + 1);
   });

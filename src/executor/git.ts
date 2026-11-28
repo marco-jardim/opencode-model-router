@@ -1,7 +1,7 @@
 // src/executor/git.ts
 // Phase 2.4.2: hardened git operations for the executor (design memo 2.4.1 §2 in
 // docs/qa/critical-path-execution/phase-2.4.md). Every git call goes through an injected `GitRunner`, which never
-// spawns a shell; hooks never run (empty `core.hooksPath` directory), signing and editors are off, and an in-slot call
+// spawns a shell; hooks never run (`core.hooksPath` is an empty regular file), signing and editors are off, and an in-slot call
 // never trusts the slot's own `.git` (explicit `--git-dir`/`--work-tree` after `verifySlotPointers`).
 
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -9,6 +9,7 @@ import {
   gitEnvironment, gitExecutable, gitPointers, hardeningArgs, isNetworkOrDevicePath, repositoryDriverArgs,
   spawnBounded, stripUrlUserinfo, workRootGuards,
 } from "../router/git-tools";
+import { lfsRestoreTarget, restoreLocalLfsObjects, type LfsRestoreGit, type LfsRestoreTarget } from "./lfs-restore";
 import {
   ExecutorError, GIT_ID_PATTERN, PLAN_ID_PATTERN, WIP_TRAILER,
   type FileSystem, type GitRunner, type JsonValue, type PhaseId, type PlanId, type ProcessResult, type ProcOpts,
@@ -107,8 +108,11 @@ export function createGitRunner(o: { mode: "hardened" | "user"; toplevel: string
 }
 
 export interface GitContext {
-  /** `<home>\git\no-hooks`: an empty real directory created by the executor. */
-  hooksDir: string;
+  /**
+   * `<home>\git\hooks-off`: an empty regular file created by the executor. Git looks for `<file>/<hook>` and finds none, and
+   * Git LFS, which installs its hooks into `core.hooksPath` whenever it runs a filter, cannot create them under a file (#215).
+   */
+  hooksPath: string;
   /** `<home>\git\slot-excludes`. */
   excludesFile: string;
   /** DV6 snapshot of the user's line-ending configuration. */
@@ -124,7 +128,7 @@ export interface GitContext {
 export function executorGitArgs(c: GitContext): string[] {
   const args = [
     ...hardeningArgs(),
-    "-c", "core.longpaths=true", "-c", `core.hooksPath=${c.hooksDir}`, "-c", `core.excludesFile=${c.excludesFile}`,
+    "-c", "core.longpaths=true", "-c", `core.hooksPath=${c.hooksPath}`, "-c", `core.excludesFile=${c.excludesFile}`,
     "-c", "core.editor=:", "-c", "sequence.editor=:",
     "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "tag.forceSignAnnotated=false",
     "-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "-c", "rebase.autoSquash=false",
@@ -139,6 +143,23 @@ export function executorGitArgs(c: GitContext): string[] {
 
 /** Bound of one driver listing (its include reads included) before an executor git call. */
 const DRIVER_LISTING_TIMEOUT_MS = 15_000;
+
+/** #208: the local LFS restore's warnings, each distinct message once per process. */
+const lfsRestoreWarnings = new Set<string>();
+function warnOnce(message: string): void {
+  if (lfsRestoreWarnings.has(message)) return;
+  lfsRestoreWarnings.add(message);
+  console.warn(`[model-router] executor: ${message}`);
+}
+
+/**
+ * #208: set on every executor git call, over a caller's own value. Git LFS skips its smudge, so it never downloads an object:
+ * no endpoint is asked (not even one a `.lfsconfig` written by the same checkout names) and no transfer program the
+ * repository's configuration names (`lfs.customtransfer.*`) is started. Git writes every LFS file as its pointer file;
+ * {@link withRepositoryDrivers} then restores, offline, those whose object is in the local LFS store (executor/lfs-restore.ts).
+ * The clean filter (commit) is unchanged.
+ */
+export const EXECUTOR_GIT_ENV: Readonly<Record<string, string>> = Object.freeze({ GIT_LFS_SKIP_SMUDGE: "1" });
 
 /**
  * Where an executor git call runs: `cwd` after a leading `-C <dir>`, and the `--git-dir=`/`--work-tree=` options it passes
@@ -182,34 +203,65 @@ export function gitCallLocation(args: readonly string[], cwd: string): { cwd: st
  * blanked, and a credential helper resets the helper list (#184, git-tools `repositoryOnlyDriverArgs`). A configuration that
  * cannot be read, a user driver name with a `=`, such a key `-c` cannot name, a repository include target inside a work tree
  * (the call itself may write it before git-lfs reads it), a `.lfsconfig` that is a link, not a regular file or includes
- * another file, or a config-based hook (`hook.<name>.command|event`, which the empty `core.hooksPath` does not disable) in
- * the repository's configuration, is `E_GIT`, and the call does not run. Not covered: a `.lfsconfig` the call itself writes
- * (a checkout, cherry-pick or rebase) before git-lfs starts.
+ * another file, or a config-based hook (`hook.<name>.command|event`, which the hooks-off `core.hooksPath` does not disable)
+ * in the repository's configuration, is `E_GIT`, and the call does not run. Not covered: a `.lfsconfig` the call itself
+ * writes (a checkout, cherry-pick or rebase) before git-lfs starts, though under {@link EXECUTOR_GIT_ENV} that git-lfs asks
+ * no server it names. Every call (and its listing) carries {@link EXECUTOR_GIT_ENV} in its environment: Git LFS never
+ * smudges, so it never downloads (#208). After a successful call that can write a work tree (checkout, switch, restore,
+ * `reset --hard`, cherry-pick, rebase, revert, merge …), the LFS files whose object is in the local LFS store are restored
+ * there through this runner (`restoreLocalLfsObjects`; GitOps asks for the new work tree of `worktree add` with
+ * `restoreLocalLfs`), so the restore's own git calls get the same blanking and `hook.*` refusal. A restore never changes the
+ * call's result: what it leaves as pointer files is one warning (each distinct message once per process).
  */
 export function withRepositoryDrivers(inner: GitRunner, toplevel: string): GitRunner {
   let executable: string | undefined;
-  return {
+  const restore = async (target: LfsRestoreTarget, o: { timeoutMs: number; env?: Readonly<Record<string, string>>; signal?: AbortSignal }) => {
+    const call: LfsRestoreGit = (args, extra) => runner.run(args, {
+      cwd: target.cwd, timeoutMs: o.timeoutMs, ...(extra?.maxOutputBytes === undefined ? {} : { maxOutputBytes: extra.maxOutputBytes }),
+      ...(o.env === undefined ? {} : { env: o.env }), ...(o.signal === undefined ? {} : { signal: o.signal }),
+    });
+    let warning: string | undefined;
+    try {
+      warning = (await restoreLocalLfsObjects(call, target, o.signal === undefined ? {} : { signal: o.signal })).warning;
+    } catch (error) {
+      warning = `local LFS restore in ${target.cwd}: ${errorText(error)}`;
+    }
+    if (warning !== undefined) warnOnce(warning);
+  };
+  const runner: GitRunner = {
+    async restoreLocalLfs(prefix: readonly string[], cwd: string, o: { timeoutMs: number; signal?: AbortSignal }): Promise<void> {
+      await restore({ prefix: [...prefix], cwd }, o);
+    },
     async run(args: readonly string[], p: ProcOpts): Promise<ProcessResult> {
       const { cwd, location } = gitCallLocation(args, p.cwd);
+      const env = { ...(p.env ?? {}), ...EXECUTOR_GIT_ENV };
       let drivers: string[];
       try {
         executable ??= gitExecutable(workRootGuards(toplevel));
         drivers = await repositoryDriverArgs(cwd, {
-          executable, env: hardenedEnvironment(p.env), required: true, forwardUser: true, location,
+          executable, env: hardenedEnvironment(env), required: true, forwardUser: true, location,
           timeoutMs: Math.min(p.timeoutMs, DRIVER_LISTING_TIMEOUT_MS), ...(p.signal === undefined ? {} : { signal: p.signal }),
         });
       } catch (error) {
         throw new ExecutorError("E_GIT", `git driver configuration could not be read: ${stripUrlUserinfo(errorText(error)).slice(0, 300)}`,
           { op: "config", code: null, stderr: "" });
       }
-      return inner.run([...drivers, ...args], p);
+      const result = await inner.run([...drivers, ...args], { ...p, env });
+      const target = result.code === 0 ? lfsRestoreTarget(args, p.cwd) : undefined;
+      if (target !== undefined) await restore(target, p);
+      return result;
     },
   };
+  return runner;
 }
 
-/** Fixed content of `slot-excludes` (DV5): ignore rules never affect tracked files. */
+/**
+ * Fixed content of `slot-excludes` (DV5): ignore rules never affect tracked files. `.omr-lfs-*` (#208): a temporary or
+ * pointer backup file the local LFS restore could not remove is never staged by a slot's `add -A`.
+ */
 export const SLOT_EXCLUDES_CONTENT = [
   "node_modules/", "/.venv/", "/.yarn/cache/", "/.yarn/unplugged/", "/.yarn/install-state.gz", "/.pnp.*", "*.egg-info/",
+  ".omr-lfs-*",
 ].join("\n") + "\n";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -756,14 +808,15 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   const timeoutMs = d.timeoutMs ?? GIT_OP_TIMEOUT_MS;
   const toplevel = d.toplevel;
   const gitHome = join(d.executorHome, "git");
-  const hooksDir = join(gitHome, "no-hooks");
+  // #215: a regular file, not the former `no-hooks` directory (an old home keeps that one, unused).
+  const hooksPath = join(gitHome, "hooks-off");
   const excludesFile = join(gitHome, "slot-excludes");
   const refFormatCache = new Map<string, boolean>();
   let versionCache: string | undefined;
   let contextPromise: Promise<OpsContext> | undefined;
   let commonCache: string | undefined;
 
-  // ---- context: hooks directory, excludes file, identity and conversion snapshot ----
+  // ---- context: hooks path, excludes file, identity and conversion snapshot ----
 
   async function ensureDir(p: string): Promise<void> {
     const st = await d.fs.lstat(p);
@@ -779,10 +832,12 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   async function prepareFiles(): Promise<void> {
     await ensureDir(d.executorHome);
     await ensureDir(gitHome);
-    await ensureDir(hooksDir);
-    const hooks = await d.fs.lstat(hooksDir);
-    if (hooks === null || hooks.kind !== "dir") throw new ExecutorError("E_GIT", "hooks directory is not a real directory", { path: hooksDir });
-    if ((await d.fs.readdir(hooksDir)).length !== 0) throw new ExecutorError("E_GIT", "hooks directory is not empty", { path: hooksDir });
+    if ((await d.fs.lstat(hooksPath)) === null) {
+      try { await d.fs.writeText(hooksPath, "", { exclusive: true, fsync: true }); } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+      }
+    }
+    await assertHooksOff();
     const existing = await d.fs.lstat(excludesFile);
     if (existing !== null && existing.kind !== "file") throw new ExecutorError("E_GIT", "slot excludes path is not a file", { path: excludesFile });
     if (existing === null || (await d.fs.readText(excludesFile)) !== SLOT_EXCLUDES_CONTENT) {
@@ -795,7 +850,7 @@ export function createGitOps(d: GitOpsDeps): GitOps {
     const pending = (async (): Promise<OpsContext> => {
       await prepareFiles();
       const { conversion, ...identity } = await readCommitIdentity(d.userGit, toplevel);
-      return { args: executorGitArgs({ hooksDir, excludesFile, conversion }), identity };
+      return { args: executorGitArgs({ hooksPath, excludesFile, conversion }), identity };
     })();
     contextPromise = pending;
     pending.catch(() => { if (contextPromise === pending) contextPromise = undefined; });
@@ -832,17 +887,19 @@ export function createGitOps(d: GitOpsDeps): GitOps {
     return wanted === true ? commitIdentityArgs(x.identity) : [];
   }
 
-  /** The hooks directory is re-checked before every call: an op can run a hook only from a non-empty directory. */
-  async function assertHooksEmpty(): Promise<void> {
-    const st = await d.fs.lstat(hooksDir);
-    if (st === null || st.kind !== "dir") throw new ExecutorError("E_GIT", "hooks directory is not a real directory", { path: hooksDir });
-    if ((await d.fs.readdir(hooksDir)).length !== 0) throw new ExecutorError("E_GIT", "hooks directory is not empty", { path: hooksDir });
+  /**
+   * The hooks path is re-checked before every call: an op could run a hook only if it were replaced by a directory. Not a link,
+   * not a directory, zero bytes.
+   */
+  async function assertHooksOff(): Promise<void> {
+    const st = await d.fs.lstat(hooksPath);
+    if (st === null || st.kind !== "file" || st.size !== 0) throw new ExecutorError("E_GIT", "hooks path is not an empty regular file", { path: hooksPath });
   }
 
   /** cwd = toplevel. */
   async function inRepo(c: Call): Promise<ProcessResult> {
     const x = await context();
-    await assertHooksEmpty();
+    await assertHooksOff();
     return exec(c.op, toplevel, [...x.args, ...identityArgs(x, c.identity), ...c.args], c.timeoutMs ?? timeoutMs, c.service);
   }
 
@@ -850,7 +907,7 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   async function inSlot(slot: string, c: Call): Promise<ProcessResult> {
     const { gitdir } = await verifySlotPointers(slot);
     const x = await context();
-    await assertHooksEmpty();
+    await assertHooksOff();
     const scope = [`--git-dir=${gitdir}`, `--work-tree=${slot}`];
     return exec(c.op, slot, [...x.args, ...identityArgs(x, c.identity), ...scope, ...c.args], c.timeoutMs ?? timeoutMs, c.service);
   }
@@ -998,6 +1055,18 @@ export function createGitOps(d: GitOpsDeps): GitOps {
       op: "worktree add", timeoutMs: GIT_WORKTREE_ADD_TIMEOUT_MS, identity: true,
       args: ["worktree", "add", "--detach", "--lock", "--reason", lockReason, path, commit],
     }), "worktree add");
+    // #208: the new work tree's local LFS objects, restored through its explicit --git-dir/--work-tree (as inSlot), never
+    // repository discovery. A slot whose pointers do not verify is left to the checks that report it, with one warning.
+    if (d.git.restoreLocalLfs === undefined) return;
+    let gitdir: string;
+    try { ({ gitdir } = await verifySlotPointers(path)); } catch (error) {
+      warnOnce(`local LFS restore in ${path}: skipped, its git pointers do not verify (${stripUrlUserinfo(errorText(error)).slice(0, 300)}); `
+        + "its LFS files stay pointer files (`git lfs checkout` there restores them)");
+      return;
+    }
+    const x = await context();
+    await assertHooksOff();
+    await d.git.restoreLocalLfs([...x.args, `--git-dir=${gitdir}`, `--work-tree=${path}`], path, { timeoutMs: GIT_WORKTREE_ADD_TIMEOUT_MS });
   }
 
   async function worktreeRemove(path: string, lockReason: string): Promise<void> {

@@ -89,6 +89,23 @@ The executor's git runs no repository hooks: classic hooks are off (an empty `co
 configuration defines config-based hooks (`hook.<name>.command` or `hook.<name>.event`) gets `E_GIT` on every
 executor git call.
 
+**Git LFS objects are never downloaded (#208).** Every executor git call runs with `GIT_LFS_SKIP_SMUDGE=1`, so Git
+LFS asks no endpoint and starts no transfer program, whatever the repository's configuration or a `.lfsconfig` the
+same checkout writes names. After a call that writes a work tree (checkout, reset, cherry-pick, rebase, revert, merge,
+`worktree add`, landing), the executor restores each LFS file whose object is already in the local LFS store: it
+copies the object itself (size and sha256 checked), then git re-hashes the file through Git LFS's clean filter.
+Nothing is restored when the configuration names a Git LFS extension (`lfs.extension.*`, in any letter case: clean
+would run its program) or opts out with `--skip`; `lfs.fetchinclude` and `lfs.fetchexclude` select the files. An
+include is read conservatively (case-sensitive, a pattern with a `/` anchored at the root), so it may restore fewer
+files than Git LFS would smudge, never more; an exclude is read generously. A missing object
+stays a pointer file, in a slot and in the owner's checkout: run `git lfs pull` there to fetch it. Pointers with
+extensions and objects kept outside `.git/lfs/objects` (`lfs.storage`) stay pointers too. The restore never fails
+the call: over 10,000 files or 4 GiB, or on an error, the files stay pointer files and a warning names the work tree
+(`git lfs checkout` there restores them); a new slot whose git pointers do not verify is not restored, with the same
+warning. A temporary file (`.omr-lfs-*`) the restore cannot remove is named in its warning, and slots ignore that
+name, so a slot's commit never takes one. Hooks never run: the executor's `core.hooksPath` is an empty file, so git
+finds no hook there and Git LFS cannot install its own (#215).
+
 ## Assembly and lifecycle
 
 The tool and command are registered on **OpenCode v2 in roles mode only**, selected at start, like `router_run`.

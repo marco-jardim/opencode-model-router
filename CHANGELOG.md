@@ -93,9 +93,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system, global or command-line configuration is now passed to the executor's git with `-c`, so it runs the filter
   programs plain git runs, and a global Git LFS works without `git lfs install --local`. Those programs still run
   without the rest of the user's system and global configuration (`credential.helper`, `lfs.*`, a custom
-  `core.attributesFile`, the system gitattributes), so a checkout whose LFS objects are not local and need
-  authentication fails with `E_GIT` instead of writing pointer files. A forwarded filter program (git-lfs) also reads
-  the repository's configuration and `.lfsconfig` itself: see #184 under Security.
+  `core.attributesFile`, the system gitattributes). Git LFS objects already in the local store are checked out as
+  content; the executor's git never downloads one (#208, under Security). A forwarded filter program (git-lfs) also
+  reads the repository's configuration and `.lfsconfig` itself: see #184 under Security.
   A driver only the repository's own configuration sets (or sets differently) is still blanked, and nothing is taken
   from it. A user value `-c` cannot carry as git reads it (a line break, or a byte that is not UTF-8) is not passed
   on: that filter is blanked and marked required, so git refuses only where it is used. The verification snapshot and
@@ -202,6 +202,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The next attachment waits for an observation the old one started and verifies the observed attempt instead of the
   restart fallback, which counted an attempt whose child committed on its own as `unverifiable`. A user `abort` cuts
   that work the same way: a just-aborted plan gets no "restore the task branch" item.
+- **OpenCode v2: Git LFS no longer stops the plan executor (#215).** Every Git LFS filter run (checkout, commit)
+  installs its `pre-push`, `post-checkout`, `post-commit` and `post-merge` hooks into `core.hooksPath`, which was
+  the executor's empty hooks directory: git ran `post-checkout` in the same call, and every later executor call failed
+  with `hooks directory is not empty`. The executor's `core.hooksPath` is now an empty regular file
+  (`<executor home>/git/hooks-off`, checked before every call), under which git finds no hook and Git LFS installs
+  none. An older home's `git/no-hooks` directory is no longer used.
 
 ### Security
 
@@ -234,6 +240,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hook.<name>.event`, every executor git call fails with `E_GIT` ("repository config defines git hooks"). The
   verification snapshot and reference (OpenCode v1 and v2), whose `worktree add` and index writes fire hook events
   too, refuse the same way through one more `git config` pre-check listing; their own git commands are unchanged.
+- **OpenCode v2: the plan executor's git never downloads Git LFS objects (#208).** Every executor git call sets
+  `GIT_LFS_SKIP_SMUDGE=1`: during a checkout, cherry-pick, rebase, fast-forward merge or `worktree add`, Git LFS asks
+  no endpoint and starts no transfer program the repository's configuration names (`lfs.customtransfer.*`), even
+  when the same checkout writes the `.lfsconfig` naming the endpoint. The executor then restores, offline, each LFS
+  file whose object is already in the local LFS store, in slots and in the owner checkout when landing: it copies the
+  object itself (size and sha256 checked) and git re-hashes the file through Git LFS's clean filter. Nothing is
+  restored when the configuration names a Git LFS extension (`lfs.extension.*` in any letter case, whose programs
+  clean would run) or opts out (`--skip`); `lfs.fetchinclude`/`lfs.fetchexclude` select the files (an include read
+  conservatively: case-sensitive, a pattern with a `/` anchored at the root). A missing object stays a pointer file
+  (`git lfs pull` fetches it). The restore never fails the call: over 10,000 files or 4 GiB, or on an error, the files
+  stay pointer files and the executor logs a warning, which also names a temporary `.omr-lfs-*` file it could not
+  remove (slots ignore that name). See [Safety model](docs/EXECUTOR.md#safety-model).
 - **Development dependencies: patched `toml`, `zod`, `effect` and `minimatch`.** The lockfile resolved vulnerable
   versions through the `@opencode-ai/plugin` peer (`effect` 4.0.0-beta.83 with `toml` 4.3.0, `zod` 4.1.8) and the
   `@opencode/plugin` dev dependency (`minimatch` 9 and 10). `package.json` now overrides them to `effect` ^4.1.0 (which
