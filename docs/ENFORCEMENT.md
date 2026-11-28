@@ -30,14 +30,15 @@ Pure / non-mutating. First match wins. `test/unit/docs-drift.test.ts` checks tha
 | 3 | `toolCallCount >= budget` | DENY | `iteration_cap` |
 | 3b | `totalToolCallCount >= cumulativeBudget` (calls across every resumed round of the session) | DENY | `cumulative_iteration_cap` |
 | 3c | refused calls in this round `>= min(budget, REFUSAL_CAP)` AND executed + refused calls `>= budget` | DENY | `denied_cap` |
-| 4 | read whose fingerprint was seen `>= sameOpRetryCap` times | DENY | `redundant_read` |
-| 5 | read while `consecutiveNonProducing >= readDraftCap` — **producer profile only**; a reader dispatch never gets it | DENY | `read_budget` |
+| 4 | read (for a role, a `router_git_show` handle expansion too) whose fingerprint was seen `>= sameOpRetryCap` times | DENY | `redundant_read` |
+| 5 | read (for a role, a handle expansion too) while `consecutiveNonProducing >= readDraftCap` — **producer profile only**; a reader dispatch never gets it | DENY | `read_budget` |
 | 6 | `deliverableFirst` enabled AND deliverable signal exists AND not yet executed AND call is read/other | DENY | `deliverable_first` |
 | 7 | — | ALLOW | — |
 
 - **Refused calls are not charged.** A call the guard refuses in `enforced` mode does not count toward `budget` and is not recorded as executed by the repeat check; `denied_cap` bounds a loop of refusals instead (`REFUSAL_CAP` = 10, `src/router/guard-profile.ts`). Calls refused outside the guard — the router's role-authority refusals and structured host permission denials — count toward `denied_cap` too, in `advisory` mode as well as `enforced` (`guardRefusedCall`); in `advisory` the would-stop is only recorded with its banner, nothing is stopped.
 - **Stops.** In `enforced` mode a refusal by `iteration_cap`, `cumulative_iteration_cap` or `denied_cap` stops the child's round. `advisory` never stops anything.
 - **Reader profile.** Read-only tiers, routed classes `review`/`recon`/`search`, an uncapped `CAP:none` dispatch and the reader roles are guarded as readers: row 5 never applies and the forcing message never asks for a write ([details](./READ_ONLY_TIERS.md#reader-guard-profile-84)).
+- **Handle expansions (#108).** With a role profile (`buildGuardPolicy` sets `handleReads` only then), a `router_git_show` call with a well-formed `handle` (`gd_` + 10 hex; `lines` and `side`, when given, valid) ([expanding a handle](./ROLES.md#work-roots)) is a read: rows 4 and 5 apply to it, with the fingerprint `router_git_show:<handle>:<side or default>:<lines or all>` (`:force` appended when set), so a different `lines` range is another read. Tier agents and OpenCode v1 classify it as `other`, like every other `router_git_*` call; `router_git_diff` and `router_git_status` are never reads.
 
 ## Self-script detection (`isSelfScript`)
 

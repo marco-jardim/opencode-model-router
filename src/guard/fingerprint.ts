@@ -1,3 +1,5 @@
+import { isWellFormedExpansion } from "../router/diff-handles";
+
 /** Fingerprint a read-only tool call for redundancy detection. */
 export function fingerprintToolCall(tool: string, args: unknown): string {
   const a = (args ?? {}) as Record<string, unknown>;
@@ -19,6 +21,13 @@ export function fingerprintToolCall(tool: string, args: unknown): string {
       return `glob:${a.pattern ?? ""}:${a.path ?? ""}`;
     case "ls":
       return `ls:${a.path ?? ""}`;
+    case "router_git_show":
+      // #108 slice 5: a well-formed handle expansion is identified by handle, side, lines and force (not by argument order);
+      // anything else (a malformed handle, lines or side: refused before git runs) keeps the default capped fingerprint.
+      if (isWellFormedExpansion(a)) {
+        return `router_git_show:${String(a.handle)}:${String(a.side ?? "default")}:${String(a.lines ?? "all")}${a.force === true ? ":force" : ""}`;
+      }
+      return `${tool}:${JSON.stringify(a).slice(0, 120)}`;
     default:
       return `${tool}:${JSON.stringify(a).slice(0, 120)}`;
   }

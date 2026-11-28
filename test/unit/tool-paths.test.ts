@@ -457,6 +457,12 @@ describe("toolTargets: router_git_* tools", () => {
       expect(toolTargets(tool, undefined, CWD)).toEqual(NONE);
     });
   }
+
+  it("#108 slice 3: a router_git_show handle expansion reads blobs, never the working tree: still none", () => {
+    expect(toolTargets("router_git_show", { handle: "gd_3f9a1c2b0e" }, CWD, GIT)).toEqual(NONE);
+    expect(toolTargets("router_git_show", { handle: "gd_3f9a1c2b0e", lines: "10-40", side: "old" }, CWD, GIT)).toEqual(NONE);
+    expect(toolTargets("router_git_show", { handle: "gd_3f9a1c2b0e", side: "new" }, CWD)).toEqual(NONE);
+  });
 });
 
 describe("toolTargets: arguments and cwd that are not what they should be", () => {

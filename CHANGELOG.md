@@ -35,6 +35,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials redacted. Without a usable report it gives the reason and the output's last lines. Another entry, a
   script body that is not one plain `vitest` command, a caller `--reporter`, `--outputFile` or `--`, and a relative
   OS temp directory are refused before anything runs; without `summary` nothing changes. See docs/ROLES.md.
+- **OpenCode v2 roles mode: `gd_` handles on a role agent's `router_git_diff` summary, expanded by `router_git_show`
+  (#108).** Every shown, non-sensitive line of a summary or excluded list that has a side with lines ends with
+  ` | gd_<10 hex>`, a keyed digest of that file version for this session (not a content hash). Lines left out by the
+  4096-byte bound, binary files, symlinks, submodules and unmerged paths get none.
+  `router_git_show({ handle, lines: "a-b", side? })` returns a header line, then those lines of the blob of that side
+  (`new` by default, `old` for a deleted file), at most 400 lines or 16 KiB per call, with where to continue. Blobs
+  are read with `git cat-file blob` (at most 4 MiB). The working-tree side is never read: the call refuses and points
+  to `read`. Handles are kept in memory per session (2 hours after last use, 1024 per session) and are lost on
+  restart. Every expansion resolves the work root or `root` again, re-checks sensitive names, and passes only the
+  stored blob id to git. Under a role's guard profile an expansion is a read: `redundant_read` refuses an identical
+  repeat, `read_budget` applies to producers, and the read-only cap banner counts it. Tiers mode, the root session and
+  OpenCode v1 are unchanged. See docs/ROLES.md and docs/ENFORCEMENT.md.
 
 ### Fixed
 

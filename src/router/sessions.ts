@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { RouterConfig } from "./config";
 import { fingerprintToolCall } from "../guard/fingerprint";
+import { isWellFormedExpansion } from "./diff-handles";
 import { DEFAULT_IDLE_TTL_MS } from "./idle-sweep";
 import type { DecisionFacts, LadderStepKind } from "../routing/outcomes/types";
 import type { ChangedFile } from "../verify/dispatch";
@@ -158,6 +159,15 @@ export function buildCapBanner(
 
 /** Tools that count against the read-only cap. Keep narrow — editing tools should never count. */
 export const READ_ONLY_TOOLS = new Set(["grep", "read", "glob", "ls"]);
+
+/**
+ * #108 slice 5: a `router_git_show` call that expands a `gd_` handle, with well-formed arguments (`isWellFormedExpansion`: a
+ * malformed handle, `lines` or `side` is refused before git runs, so it is not a read). For a role session it is a read
+ * (read-only cap, guard clauses 4 and 5, trajectory); every other router_git_* call, and any call outside a role session, is not.
+ */
+export function isHandleExpansion(tool: string, args: unknown): boolean {
+  return tool === "router_git_show" && typeof args === "object" && args !== null && isWellFormedExpansion(args as Record<string, unknown>);
+}
 
 // ---------------------------------------------------------------------------
 // Trivial classifier
@@ -569,10 +579,13 @@ export function createSessionStore(options: SessionStoreOptions = {}) {
      * Called from the tool.execute.after hook. Appends a cap/redundancy banner
      * to the tool output for tracked subagent sessions running read-only tools.
      * Mutates outputRef.output in place (same as the inlined hook logic).
+     * `roleExpansionReads` (#108 slice 5, set by the caller for a role session only): a handle expansion
+     * ({@link isHandleExpansion}) counts as a read too.
      */
     recordToolCall(
       input: { sessionID: string; tool: string; args: unknown },
       outputRef: Record<string, unknown>,
+      opts: { roleExpansionReads?: boolean } = {},
     ): void {
       const state = subagentCapState.get(input.sessionID);
       if (!state) return; // not a tracked subagent session
@@ -581,7 +594,7 @@ export function createSessionStore(options: SessionStoreOptions = {}) {
       // removed it. Tracked sessions still refresh here, because the read-only
       // filter below runs later.
       touch(input.sessionID);
-      if (!READ_ONLY_TOOLS.has(input.tool)) return;
+      if (!READ_ONLY_TOOLS.has(input.tool) && !(opts.roleExpansionReads === true && isHandleExpansion(input.tool, input.args))) return;
 
       const fp = fingerprintToolCall(input.tool, input.args);
       const previousCall = state.seen.get(fp);

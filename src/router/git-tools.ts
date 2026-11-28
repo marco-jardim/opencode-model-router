@@ -5,9 +5,13 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 import {
-  DIFF_SUMMARY_THRESHOLD_BYTES, entryExcludedKind, parseNumstat, renderDiffSummary, renderExcludedList, type NumstatEntry, type SummaryEntry,
-  type SummaryReason,
+  DIFF_SUMMARY_THRESHOLD_BYTES, diffSummaryShown, entryExcludedKind, excludedListShown, pairRawEntries, parseNumstat, parseRawDiff, renderDiffSummary,
+  renderExcludedList, type NumstatEntry, type RawEntry, type SummaryEntry, type SummaryHandles, type SummaryReason,
 } from "./diff-summary";
+import {
+  expandable, HANDLE_RE, isBlobId, lookupHandle, MAX_BLOB_BYTES, mintHandle, parseLineRange, renderExpansion, sideProblem, type HandleTarget,
+  type HandleVia, type WorktreeStat,
+} from "./diff-handles";
 import { filterSensitiveDiff, isSensitivePath, sensitiveGitPathspecs } from "./sensitive-paths";
 
 export const GIT_OPERATIONS = ["status", "log", "diff", "show", "blame", "ls_files"] as const;
@@ -38,6 +42,11 @@ export interface GitInspectOptions {
    * content is excluded (diff-summary.ts) instead of their hunks, and is summarized when its patch exceeds 8 KiB. Absent: unchanged.
    */
   summary?: boolean;
+  /**
+   * #108 slice 3 (with `summary`): mints the `gd_` handle of a file version a summary or excluded list shows (diff-handles.ts),
+   * bound by the caller to the session (`context.sessionID`) and the way it reached the repository. Absent: no handles.
+   */
+  mintHandle?: (target: HandleTarget) => string | undefined;
 }
 
 const MAX_BYTES = 64 * 1024;
@@ -1312,7 +1321,12 @@ async function diffNames(executable: string, argv: string[], root: string, env: 
 
 /** `core.quotePath` as git reads it for this diff argv (default true): how a name read from `-z` output is shown, as git would. */
 async function quotePathSetting(executable: string, argv: readonly string[], root: string, env: NodeJS.ProcessEnv, budget: Budget): Promise<boolean> {
-  const quoting = await query(executable, [...argv.slice(0, argv.indexOf("diff")), "config", "--type=bool", "--get", "core.quotePath"], root, env, budget);
+  return await quotePathOf(executable, argv.slice(0, argv.indexOf("diff")), root, env, budget);
+}
+
+/** `core.quotePath` as git reads it with the top-level options `prefix` (hardening and `-c` settings; default true). */
+async function quotePathOf(executable: string, prefix: readonly string[], root: string, env: NodeJS.ProcessEnv, budget: Budget): Promise<boolean> {
+  const quoting = await query(executable, [...prefix, "config", "--type=bool", "--get", "core.quotePath"], root, env, budget);
   if (quoting.code !== 0 && quoting.code !== 1) throw queryFailure("Cannot read path quoting configuration", quoting);
   return quoting.output.toString("utf8").trim() !== "false";
 }
@@ -1351,6 +1365,110 @@ async function diffListing(executable: string, argv: readonly string[], root: st
   return { entries: parseNumstat(listing.output.toString("utf8")), result: listing };
 }
 
+/** #108 slice 3: bound of the `--raw -z --no-abbrev` listing handles are minted from; past it, no handles. */
+const RAW_LISTING_BYTES = 4 * DIFF_LISTING_BYTES;
+/** #108 slice 3: a mintable line is measured with this in place of its handle (the same length). */
+const HANDLE_PLACEHOLDER = `gd_${"0".repeat(10)}`;
+
+/** #108 slice 3: how a summary mints: the bound closure, the work-root scope, and whether the diff reads the working tree. */
+interface SummaryMinting { readonly mint: (target: HandleTarget) => string | undefined; readonly scope?: string; readonly worktree: boolean }
+
+/** Names of a listed entry, as one key. */
+function namesOf(entry: { readonly path: string; readonly from?: string }): string {
+  return JSON.stringify([entry.from ?? null, entry.path]);
+}
+
+/**
+ * #108 slice 3: the file versions (modes, blob ids, status) of `entries`, the visible listing, from one `--raw -z --no-abbrev`
+ * listing of the same argv, paired by names (pairRawEntries). `unavailable` (a note) when the listings disagree or it is too large.
+ */
+async function listedVersions(executable: string, argv: readonly string[], root: string, env: NodeJS.ProcessEnv, budget: Budget,
+  entries: readonly NumstatEntry[]): Promise<{ versions: Map<string, RawEntry> } | { unavailable: string }> {
+  const at = argv.indexOf("diff");
+  const listing = await spawnBounded(executable, [...argv.slice(0, at + 1), "--raw", "-z", "--no-abbrev", ...argv.slice(at + 1)], root,
+    { env, signal: budget.signal, timeoutMs: budget.timeoutMs(), maxBytes: RAW_LISTING_BYTES });
+  if (listing.truncated) return { unavailable: "[router_git] handles unavailable: the file listing is too large; call router_git_diff with path" };
+  if (listing.code !== 0) throw queryFailure("Git inspection failed", listing);
+  const raw = parseRawDiff(listing.output.toString("utf8"));
+  const paired = raw === undefined ? undefined : pairRawEntries(entries, raw);
+  if (paired === undefined) return { unavailable: "[router_git] handles unavailable: the working tree changed while listing; call again" };
+  const versions = new Map<string, RawEntry>();
+  paired.forEach((record, index) => { if (record !== undefined) versions.set(namesOf(entries[index]!), record); });
+  return { versions };
+}
+
+/**
+ * #108 slice 3: the file version a listed entry names, when one of its sides can be expanded: never for an unmerged or unknown
+ * pair, a sensitive name, or a pair whose sides are all binary, links, submodules, absent or the working tree.
+ */
+function listedVersion(entry: NumstatEntry, record: RawEntry, root: string, minting: SummaryMinting): HandleTarget | undefined {
+  if (record.status === "U" || record.status === "X" || isSensitivePath(record.path) || (record.from !== undefined && isSensitivePath(record.from))) {
+    return undefined;
+  }
+  const old = record.status === "A" || !isBlobId(record.oldOid) ? undefined : { path: record.from ?? record.path, oid: record.oldOid, mode: record.oldMode };
+  const next = record.status === "D" ? undefined
+    : { path: record.path, mode: record.newMode, worktree: minting.worktree, ...(minting.worktree || !isBlobId(record.newOid) ? {} : { oid: record.newOid }) };
+  const target: HandleTarget = {
+    toplevel: root, status: record.status, ...(minting.scope === undefined ? {} : { scope: minting.scope }),
+    ...(old === undefined ? {} : { old }), ...(next === undefined ? {} : { new: next }), ...(entry.added === undefined ? { binary: true } : {}),
+  };
+  return expandable(target) ? target : undefined;
+}
+
+/** #108 slice 3: mint a shown version's handle; a working-tree side adds its lstat. No handle when that lstat fails. */
+function mintVersion(target: HandleTarget, root: string, minting: SummaryMinting): string | undefined {
+  if (target.new?.worktree !== true) return minting.mint(target);
+  let worktreeStat: WorktreeStat;
+  try {
+    const stats = lstatSync(join(root, target.new.path), { bigint: true });
+    worktreeStat = { size: String(stats.size), mtimeNs: String(stats.mtimeNs), ino: String(stats.ino) };
+  } catch {
+    return undefined; // the file changed or vanished since it was listed: no handle (fail closed)
+  }
+  return minting.mint({ ...target, worktreeStat });
+}
+
+/**
+ * #108 slice 3: `entries` with the handles of the lines `shown` lets through (it measures each mintable line with a handle's
+ * length in place), the list options (the expand sentence, and `limit`: that count, so that a line left without a handle is never
+ * shown in its room), and the note when no handle could be minted from the listing. Sensitive entries never get one; without
+ * `minting` nothing changes and nothing is spawned.
+ */
+async function mintedEntries(entries: readonly SummaryEntry[], visible: readonly NumstatEntry[], minting: SummaryMinting | undefined,
+  run: { executable: string; argv: readonly string[]; root: string; env: NodeJS.ProcessEnv; budget: Budget },
+  shown: (entries: readonly SummaryEntry[], handles: SummaryHandles) => number)
+  : Promise<{ entries: readonly SummaryEntry[]; list: { handles?: SummaryHandles; limit?: number }; note: string }> {
+  if (minting === undefined || entries.every(entry => entry.sensitive === true)) return { entries, list: {}, note: "" };
+  let listed: Awaited<ReturnType<typeof listedVersions>>;
+  try {
+    listed = await listedVersions(run.executable, run.argv, run.root, run.env, run.budget, visible);
+  } catch (error) {
+    // The listing is optional: when it fails (a timeout, a non-zero exit) the summary is still given, without handles. An abort
+    // of the call is the caller's to see.
+    if (run.budget.signal?.aborted === true) throw error;
+    return { entries, list: {}, note: "[router_git] handles unavailable: the file listing failed; call again" };
+  }
+  if ("unavailable" in listed) return { entries, list: {}, note: listed.unavailable };
+  const targets = entries.map(entry => {
+    const record = entry.sensitive === true ? undefined : listed.versions.get(namesOf(entry));
+    return record === undefined ? undefined : listedVersion(entry, record, run.root, minting);
+  });
+  if (targets.every(target => target === undefined)) return { entries, list: {}, note: "" };
+  const handles: SummaryHandles = { worktree: minting.worktree };
+  const count = shown(entries.map((entry, index) => targets[index] === undefined ? entry : { ...entry, handle: HANDLE_PLACEHOLDER }), handles);
+  const minted = entries.map((entry, index) => {
+    const target = targets[index];
+    const handle = target === undefined || index >= count ? undefined : mintVersion(target, run.root, minting);
+    return handle === undefined ? entry : { ...entry, handle };
+  });
+  return { entries: minted, list: { handles, limit: count }, note: "" };
+}
+
+/** Notes, each on its own line(s). */
+function joinedNotes(parts: readonly string[]): string {
+  return parts.filter(part => part !== "").map(part => part.endsWith("\n") ? part : `${part}\n`).join("");
+}
+
 /**
  * #108 slice 1 (OpenCode v2 roles mode, role sessions): a `patch`/`cached` diff without `path`. `argv` is the diff's own (sensitive
  * paths, links replaced by directories and the work-root scope already excluded); `note` is the skipped-links note, if any.
@@ -1365,8 +1483,12 @@ async function diffListing(executable: string, argv: readonly string[], root: st
  *    sensitive files by name only. Sensitive files are found by listing the same diff without the sensitive exclusions: a file
  *    found only there, or one sensitive-paths.ts flags, is never shown with counts. At most 4 KiB, with the exact count of what
  *    it leaves out.
+ * 4. Slice 3, with `minting`: every shown line of the summary or the excluded list that is not sensitive and has a side that can
+ *    be expanded ends with its `gd_` handle ({@link mintedEntries}); lines the bound leaves out get none.
  */
-async function summarizedDiff(executable: string, argv: string[], root: string, env: NodeJS.ProcessEnv, budget: Budget, note: string): Promise<string> {
+async function summarizedDiff(executable: string, argv: string[], root: string, env: NodeJS.ProcessEnv, budget: Budget, note: string,
+  minting?: SummaryMinting): Promise<string> {
+  const run = { executable, argv, root, env, budget };
   const visible = await diffListing(executable, argv, root, env, budget);
   const excluded: SummaryEntry[] = visible.entries.flatMap(entry => {
     const kind = entryExcludedKind(entry);
@@ -1388,8 +1510,9 @@ async function summarizedDiff(executable: string, argv: string[], root: string, 
     if (!patch.truncated) {
       if (patch.code !== 0) throw queryFailure("Git inspection failed", patch);
       const output = filterSensitiveDiff(withWarnings(stripUrlUserinfo(patch.output.toString("utf8")), patch));
-      const list = renderExcludedList(excluded, display);
-      const parts = [output, list, note].filter(part => part !== "");
+      const minted = await mintedEntries(excluded, visible.entries, minting, run, (list, handles) => excludedListShown(list, display, { handles }));
+      const list = renderExcludedList(minted.entries, display, minted.list);
+      const parts = [output, list, minted.note, note].filter(part => part !== "");
       return parts.map((part, index) => index < parts.length - 1 && !part.endsWith("\n") ? `${part}\n` : part).join("");
     }
     reason = "large";
@@ -1404,7 +1527,9 @@ async function summarizedDiff(executable: string, argv: string[], root: string, 
     return kind === undefined ? entry : { ...entry, excluded: kind };
   });
   const warnings = withWarnings("", visible.result);
-  return renderDiffSummary(entries, display, { reason, footer: [warnings, note].filter(part => part !== "").join(warnings.endsWith("\n") ? "" : "\n") });
+  const footer = joinedNotes([warnings, note]);
+  const minted = await mintedEntries(entries, visible.entries, minting, run, (list, handles) => diffSummaryShown(list, display, { reason, footer, handles }));
+  return renderDiffSummary(minted.entries, display, { reason, footer: minted.note === "" ? footer : joinedNotes([warnings, minted.note, note]), ...minted.list });
 }
 
 /** The note appended when tracked directories replaced by links were left out of an inspection. */
@@ -1518,7 +1643,30 @@ async function verifyRoleRepository(executable: string, base: string[], session:
   }
 }
 
-export async function inspectGit(operation: GitOperation, input: GitInput, directory: string, signal?: AbortSignal, options: GitInspectOptions = {}): Promise<string> {
+/** An open inspection: what every git call of one tool call shares once its repository is resolved and checked. */
+interface Inspection {
+  readonly executable: string;
+  /** The user's inherited allowlisted settings (G9). */
+  readonly inherited: readonly string[];
+  /** `-c safe.directory=…` pairs of the user's config. */
+  readonly trusted: readonly string[];
+  /** Hardening plus `trusted`: the prefix of every git argv. */
+  readonly base: string[];
+  readonly env: NodeJS.ProcessEnv;
+  readonly budget: Budget;
+  /** The repository's top level, a real path. */
+  readonly root: string;
+  /** A role work root below the top level (repository-relative, `/`-separated; QA-G-A2-4). */
+  readonly scope?: string;
+}
+
+/**
+ * The setup shared by {@link inspectGit} and a handle expansion (#108 slice 3): one tool-call deadline, a git executable outside
+ * the session's tree (G4), the user's inherited settings (G9), discovery bounded by the session's worktree (G11), the top level,
+ * and, for a role work root, its `.git` pointers before anything is spawned and the directories git reports after
+ * (QA-G-A2-2), with the scope of a work root below the top level (QA-G-A2-4).
+ */
+async function openInspection(directory: string, signal: AbortSignal | undefined, options: GitInspectOptions): Promise<Inspection> {
   // Discovery and inspection share one tool-call deadline, not two 15 s waits (SD-3b-8: with a `root`, resolution shares it too).
   const deadline = performance.now() + (options.deadlineAt === undefined ? DEADLINE_MS : options.deadlineAt - Date.now());
   const budget: Budget = { signal, timeoutMs: () => {
@@ -1526,7 +1674,6 @@ export async function inspectGit(operation: GitOperation, input: GitInput, direc
     if (remaining <= 0) throw new Error("Git inspection timed out");
     return remaining;
   } };
-  validateInput(operation, input);
   if (!isDirectory(directory)) throw new Error("Session directory does not exist");
   const session = realpath(directory);
   const boundary = sessionBoundary(session, options.worktree);
@@ -1555,11 +1702,27 @@ export async function inspectGit(operation: GitOperation, input: GitInput, direc
     const below = relative(root, session);
     scope = below === "" ? undefined : below.split(/[\\/]/).join("/");
   }
-  const scopeSpec = scope === undefined ? [] : [`:(literal)${scope}`];
+  return { executable, inherited, trusted, base, env, budget, root, ...(scope === undefined ? {} : { scope }) };
+}
+
+/**
+ * The `-c` settings of an open inspection, placed after the hardening: the user's trusted `safe.directory` values, the user's
+ * inherited settings the repository does not set itself (G9), and every repository driver program blanked (G1).
+ */
+async function inspectionConfig(inspection: Inspection): Promise<string[]> {
+  const { executable, root, env, base, budget, trusted, inherited } = inspection;
   const repository = await repositoryConfig(executable, root, env, base, budget);
-  const config = [...trusted,
+  return [...trusted,
     ...inherited.filter(pair => !pair.startsWith("safe.directory=") && !repository.overridden.has(pair.slice(0, pair.indexOf("=")))).flatMap(pair => ["-c", pair]),
     ...repository.neutralize];
+}
+
+export async function inspectGit(operation: GitOperation, input: GitInput, directory: string, signal?: AbortSignal, options: GitInspectOptions = {}): Promise<string> {
+  validateInput(operation, input);
+  const inspection = await openInspection(directory, signal, options);
+  const { executable, base, env, budget, root, scope } = inspection;
+  const scopeSpec = scope === undefined ? [] : [`:(literal)${scope}`];
+  const config = await inspectionConfig(inspection);
   let linked: string[] = [];
   if (readsWorktree(operation, input)) {
     const index = await spawnBounded(executable, [...base, "ls-files", "-z", "--cached", ...(scope === undefined ? [] : ["--", ...scopeSpec])], root,
@@ -1589,7 +1752,10 @@ export async function inspectGit(operation: GitOperation, input: GitInput, direc
   const argv = gitArgv(operation, inspected, root, { config, exclude: linked, ...(scope === undefined ? {} : { scope }) });
   // #108 (v2 roles mode, role sessions): a patch without `path` lists excluded content and is summarized above 8 KiB.
   if (operation === "diff" && options.summary === true && input.path === undefined && (input.mode === undefined || input.mode === "patch" || input.mode === "cached")) {
-    return await summarizedDiff(executable, argv, root, env, budget, linkedNote(linked));
+    // Slice 3: the handles name blobs of this repository, bound to the session and the way the caller reached it.
+    const minting: SummaryMinting | undefined = options.mintHandle === undefined ? undefined
+      : { mint: options.mintHandle, ...(scope === undefined ? {} : { scope }), worktree: readsWorktree(operation, input) };
+    return await summarizedDiff(executable, argv, root, env, budget, linkedNote(linked), minting);
   }
   const searchFilter = operation === "ls_files" ? options.filterSearch : undefined;
   const raw = searchFilter !== undefined
@@ -1642,6 +1808,11 @@ export interface GitToolsOptions {
    * stat-first, see {@link GitInspectOptions.summary}. Other sessions, and every tool's schema and description, are unchanged.
    */
   summarizeDiffs?: boolean;
+  /**
+   * #108 slice 3 (OpenCode v2, roles mode at start only, with `summarizeDiffs`): a role session's diff summary lines carry `gd_`
+   * handles, and `router_git_show` declares `handle`, `lines` and `side` to expand one. Absent: schemas and behaviour unchanged.
+   */
+  handles?: boolean;
 }
 
 /**
@@ -1735,36 +1906,175 @@ function displayRoot(text: string): string {
  * `root` is only the git cwd, never a git argument; a refusal or a malformed answer spawns nothing. `filtering` (leases, Phase 2.1)
  * applies to the other repository's listing as to the work root's, and `summary` (#108) to its diff.
  */
+type AdmittedRootAnswer = Extract<GitRootAnswer, { inWorkRoot: false }>;
+
+/**
+ * F2, before anything is spawned: `root` is still the real path the resolver answered (no junction or link swapped in since
+ * resolution), and a main worktree's `.git` is its own git directory (no gitdir file, link or junction naming another
+ * repository): for a main worktree the dispatch check compares `root` with itself. The refusal reason, or undefined when admitted.
+ * Shared by a `root` call and a cross-repo handle expansion (#108 slice 3), which re-resolves its `root` every time.
+ */
+function admittedRoot(value: string, answer: AdmittedRootAnswer): string | undefined {
+  let real: string | undefined;
+  try { real = realpath(answer.root); } catch { real = undefined; }
+  if (real === undefined || foldCase(real) !== foldCase(answer.root)) {
+    return `root=${displayRoot(value)}: ${displayRoot(answer.root)} changed since it was resolved; nothing ran`;
+  }
+  if (sameOnDisk(answer.repository, answer.root)) {
+    const dotGit = join(answer.root, ".git");
+    let own = false;
+    try { const stats = lstatSync(dotGit); own = stats.isDirectory() && !stats.isSymbolicLink(); } catch { own = false; }
+    if (!own) return `root=${displayRoot(value)}: ${displayRoot(dotGit)} is not the repository's own git directory; nothing ran`;
+  }
+  return undefined;
+}
+
+/** The inspection options of an admitted `root`: the role hardening against its repository, guards for it and the work root. */
+function rootInspection(answer: AdmittedRootAnswer, executables: readonly string[], deadlineAt: number): GitInspectOptions {
+  return {
+    executables, guards: [...workRootGuards(answer.root), ...workRootGuards(answer.workRoot)],
+    role: { dispatchRepository: answer.repository }, deadlineAt,
+  };
+}
+
 async function inspectRoot(operation: GitOperation, input: GitInput, value: unknown, resolveRoot: GitRootResolver,
   executables: readonly string[], sessionID: string, signal: AbortSignal, deadlineAt: number,
-  filtering: Pick<GitInspectOptions, "filterSearch" | "summary"> = {}): Promise<string | undefined> {
+  filtering: Pick<GitInspectOptions, "filterSearch" | "summary"> = {},
+  mintFor?: (via: HandleVia) => Pick<GitInspectOptions, "mintHandle">): Promise<string | undefined> {
   if (typeof value !== "string") return "[router_git] error: refused: root must be a string; nothing ran";
   try {
     const answer = checkGitRootAnswer(await resolveRoot(value, { sessionID, signal, deadlineAt }));
     if (!answer.ok) return `[router_git] error: refused: ${stripUrlUserinfo(answer.reason)}`;
     if (answer.inWorkRoot) return undefined;
-    // F2, before anything is spawned: `root` is still the real path the resolver answered (no junction or link swapped in since
-    // resolution), and a main worktree's `.git` is its own git directory (no gitdir file, link or junction naming another
-    // repository): for a main worktree the dispatch check below compares `root` with itself.
-    let real: string | undefined;
-    try { real = realpath(answer.root); } catch { real = undefined; }
-    if (real === undefined || foldCase(real) !== foldCase(answer.root)) {
-      return `[router_git] error: refused: root=${displayRoot(value)}: ${displayRoot(answer.root)} changed since it was resolved; nothing ran`;
-    }
-    if (sameOnDisk(answer.repository, answer.root)) {
-      const dotGit = join(answer.root, ".git");
-      let own = false;
-      try { const stats = lstatSync(dotGit); own = stats.isDirectory() && !stats.isSymbolicLink(); } catch { own = false; }
-      if (!own) return `[router_git] error: refused: root=${displayRoot(value)}: ${displayRoot(dotGit)} is not the repository's own git directory; nothing ran`;
-    }
-    const output = await inspectGit(operation, input, answer.root, signal, {
-      executables, guards: [...workRootGuards(answer.root), ...workRootGuards(answer.workRoot)],
-      role: { dispatchRepository: answer.repository }, deadlineAt, ...filtering,
-    });
+    const refusal = admittedRoot(value, answer);
+    if (refusal !== undefined) return `[router_git] error: refused: ${refusal}`;
+    const minting = mintFor?.({ kind: "root", value, root: answer.root, repository: answer.repository, workRoot: answer.workRoot }) ?? {};
+    const output = await inspectGit(operation, input, answer.root, signal, { ...rootInspection(answer, executables, deadlineAt), ...filtering, ...minting });
     return `${answer.provenance}\n${output}`;
   } catch (error) {
     return `[router_git] error: root=${displayRoot(value)}: ${stripUrlUserinfo(errorMessage(error))}`;
   }
+}
+
+/** #108 slice 3: the arguments of a handle expansion, taken out before the strict parse (as `root` is). */
+const HANDLE_ARGS: ReadonlySet<string> = new Set(["handle", "lines", "side"]);
+const HANDLE_ARG_DESCRIPTION = "A gd_ handle from a router_git_diff summary line (role agents): shows that file version's lines instead of a commit; "
+  + "never combined with path, ref or root";
+const LINES_ARG_DESCRIPTION = "With handle: \"a\" (from line a) or \"a-b\" (lines a to b), 1-based in that side's numbering; at most 400 lines or 16 KiB per call";
+const SIDE_ARG_DESCRIPTION = "With handle: the side of the diff to show, new (the default) or old (the default for a deleted file)";
+
+/** A refusal decided before any git ran. */
+function refusedBeforeGit(reason: string): string { return `[router_git] error: refused: ${reason}; nothing ran`; }
+/**
+ * A path as an expansion shows it: git's C-style quoting with the repository's `core.quotePath` (`quoteHigh`, as the summary
+ * shows it; git's default, true, for a refusal decided before git runs), credentials redacted.
+ */
+function expansionPath(path: string, quoteHigh = true): string { return stripUrlUserinfo(quoteGitPath(path, quoteHigh)); }
+
+/**
+ * #108 slice 3: `router_git_show({ handle, lines?, side? })`, for a role session whose `router_git_diff` summary listed the handle.
+ * The handle is looked up by the host's session id; its repository is re-resolved and compared every time (the bound work root
+ * as recorded, or `root` resolved again with the same admission checks); the inspection is opened as any other (G4, hardening,
+ * ceiling, QA-G-A2-2) and its top level and scope must be the recorded ones; both names are checked for sensitivity again. Only
+ * the stored, validated blob id reaches git (`cat-file -t`, `-s`, `blob`): no argument of the call does.
+ */
+async function expandHandle(input: Record<string, unknown>, sessionID: string, signal: AbortSignal, opts: GitToolsOptions,
+  executables: readonly string[]): Promise<string> {
+  const { handle, lines, side, ...rest } = input;
+  if (handle === undefined) return refusedBeforeGit("lines and side need a handle");
+  const answer: WorkRootAnswer = opts.resolveWorkRoot === undefined ? { role: false } : checkWorkRootAnswer(opts.resolveWorkRoot(sessionID));
+  if (!answer.role) return refusedBeforeGit("handle is for role agents in roles mode; pass ref (and path) instead");
+  if (answer.root === null) return "[router_git] error: refused: this role session has no bound work root (I9)";
+  if (Object.values(rest).some(value => value !== undefined)) {
+    return refusedBeforeGit("handle cannot be combined with ref, path or root (the handle names its file version and repository)");
+  }
+  if (typeof handle !== "string" || !HANDLE_RE.test(handle)) return refusedBeforeGit("handle must be gd_ followed by 10 lowercase hex characters");
+  const range = typeof lines === "string" ? parseLineRange(lines) : undefined;
+  if (lines !== undefined && range === undefined) return refusedBeforeGit("lines must be \"a\" or \"a-b\" with 1 <= a <= b");
+  const askedSide = side === "new" || side === "old" ? side : undefined;
+  if (side !== undefined && askedSide === undefined) return refusedBeforeGit("side must be \"new\" or \"old\"");
+  const entry = lookupHandle(sessionID, handle);
+  if (entry === undefined) {
+    return refusedBeforeGit(`unknown handle ${handle} for this session (a handle belongs to the session whose router_git_diff summary listed it, `
+      + "and lasts 2 hours after its last use, at most 1024 per session); call router_git_diff again, then expand with an explicit lines range "
+      + "other than this call's");
+  }
+  const elsewhere = (what: "work root" | "repository") => `${handle} was listed in another ${what} than this session's current one; call router_git_diff again`;
+  // The repository, re-resolved and compared every time.
+  const deadlineAt = Date.now() + DEADLINE_MS;
+  let directory: string;
+  let options: GitInspectOptions;
+  let provenance: string | undefined;
+  if (entry.via.kind === "workRoot") {
+    if (foldCase(answer.root) !== foldCase(entry.via.workRoot)) return refusedBeforeGit(elsewhere("work root"));
+    const expected = answer.repository ?? opts.dispatchRepository;
+    directory = answer.root;
+    options = { executables, guards: workRootGuards(answer.root), role: expected ? { dispatchRepository: expected } : {}, deadlineAt };
+  } else {
+    if (opts.resolveRoot === undefined) return refusedBeforeGit(elsewhere("repository"));
+    const value = entry.via.value;
+    const resolved = checkGitRootAnswer(await opts.resolveRoot(value, { sessionID, signal, deadlineAt }));
+    if (!resolved.ok) return `[router_git] error: refused: ${handle}: ${stripUrlUserinfo(resolved.reason)}`;
+    if (resolved.inWorkRoot || foldCase(resolved.root) !== foldCase(entry.via.root) || foldCase(resolved.repository) !== foldCase(entry.via.repository)
+      || foldCase(resolved.workRoot) !== foldCase(entry.via.workRoot)) {
+      return refusedBeforeGit(elsewhere("repository"));
+    }
+    const refusal = admittedRoot(value, resolved);
+    if (refusal !== undefined) return `[router_git] error: refused: ${handle}: ${refusal}`;
+    directory = resolved.root;
+    provenance = resolved.provenance;
+    options = rootInspection(resolved, executables, deadlineAt);
+  }
+  // Both names, checked again; then the side.
+  if ([entry.old?.path, entry.new?.path].some(path => path !== undefined && isSensitivePath(path))) {
+    return refusedBeforeGit(`${handle} names a sensitive file; use read (asks for approval)`);
+  }
+  const chosenSide: "new" | "old" = askedSide ?? (entry.status === "D" ? "old" : "new");
+  const chosen = chosenSide === "old" ? entry.old : entry.new;
+  const shown = expansionPath(chosen?.path ?? entry.new?.path ?? entry.old?.path ?? "");
+  switch (sideProblem(entry, chosenSide)) {
+    case "absent":
+      return refusedBeforeGit(chosenSide === "old" ? `${handle}: ${shown} was added; it has no old side` : `${handle}: ${shown} was deleted; it has no new side (use side old)`);
+    case "worktree":
+      return refusedBeforeGit(`${handle}: the new side of ${shown} is the working tree, which router_git_show does not read; use read with offset/limit `
+        + "(same line numbers), or side old");
+    case "binary": return refusedBeforeGit(`${handle}: ${shown} is binary on that side; no lines to show`);
+    case "symlink": return refusedBeforeGit(`${handle}: ${shown} is a symlink on that side; no lines to show`);
+    case "submodule": return refusedBeforeGit(`${handle}: ${shown} is a submodule on that side; no lines to show`);
+    case "not-a-file": return refusedBeforeGit(`${handle}: ${shown} is not a file on that side; no lines to show`);
+    case undefined: break;
+  }
+  const oid = chosen?.oid;
+  if (chosen === undefined || !isBlobId(oid)) return refusedBeforeGit(`${handle}: ${shown} has no blob on that side; no lines to show`);
+  const inspection = await openInspection(directory, signal, options);
+  const refused = (reason: string) => `[router_git] error: refused: ${reason}`;
+  if (foldCase(inspection.root) !== foldCase(entry.toplevel) || foldCase(inspection.scope ?? "") !== foldCase(entry.scope ?? "")
+    || (inspection.scope !== undefined && !withinScope(chosen.path, inspection.scope))) {
+    return refused(elsewhere(entry.via.kind === "workRoot" ? "work root" : "repository"));
+  }
+  const { executable, base, root, env, budget } = inspection;
+  // From here the path is shown as the summary showed it: with the repository's core.quotePath, read with the same settings.
+  const quoteHigh = await quotePathOf(executable, [...hardeningArgs(), ...await inspectionConfig(inspection)], root, env, budget);
+  const path = expansionPath(chosen.path, quoteHigh);
+  const gone = refused(`${handle}: that version of ${path} is no longer in the repository; call router_git_diff again`);
+  const tooLarge = refused(`${handle}: that version of ${path} is larger than ${MAX_BLOB_BYTES / (1024 * 1024)} MiB`);
+  const type = await query(executable, [...base, "cat-file", "-t", oid], root, env, budget);
+  if (type.code !== 0 || type.output.toString("utf8").trim() !== "blob") return gone;
+  const sized = await query(executable, [...base, "cat-file", "-s", oid], root, env, budget);
+  const size = Number(sized.output.toString("utf8").trim());
+  if (sized.code !== 0 || !Number.isSafeInteger(size)) return gone;
+  if (size > MAX_BLOB_BYTES) return tooLarge;
+  const blob = await spawnBounded(executable, [...base, "cat-file", "blob", oid], root,
+    { env, signal: budget.signal, timeoutMs: budget.timeoutMs(), maxBytes: MAX_BLOB_BYTES });
+  if (blob.truncated) return tooLarge;
+  if (blob.code !== 0) throw queryFailure("Git inspection failed", blob);
+  // git's own test (a NUL in the first 8000 bytes): no lines of a binary blob.
+  if (blob.output.subarray(0, 8000).includes(0)) return refused(`${handle}: ${path} is binary on that side; no lines to show`);
+  const rendered = renderExpansion({
+    handle, side: chosenSide, path, oid, text: blob.output.toString("utf8"), ...(range === undefined ? {} : { range }), redact: stripUrlUserinfo,
+  });
+  if (!rendered.ok) return refused(rendered.reason);
+  return provenance === undefined ? rendered.text : `${provenance}\n${rendered.text}`;
 }
 
 export function gitTools(opts: GitToolsOptions = {}) {
@@ -1785,25 +2095,42 @@ export function gitTools(opts: GitToolsOptions = {}) {
       ...(operation === "log" ? { limit: tool.schema.number().int().min(1).max(50).optional() } : {}),
       ...(operation === "diff" ? { mode: tool.schema.enum(["patch", "stat", "name-only", "cached"]).optional() } : {}),
       ...(resolveRoot === undefined ? {} : { root: tool.schema.string().optional().describe(GIT_ROOT_ARG_DESCRIPTION) }),
+      // #108 slice 3: declared only in roles mode at start (OpenCode v2); v1 and tiers mode keep today's schema.
+      ...(operation === "show" && opts.handles === true ? {
+        handle: tool.schema.string().optional().describe(HANDLE_ARG_DESCRIPTION),
+        lines: tool.schema.string().optional().describe(LINES_ARG_DESCRIPTION),
+        side: tool.schema.enum(["new", "old"]).optional().describe(SIDE_ARG_DESCRIPTION),
+      } : {}),
     },
     async execute(input, context) {
       try {
+        // #108 slice 3: `handle`, `lines` and `side` are stripped before the strict parse; any of them makes the call an expansion.
+        let source: unknown = input;
+        if (operation === "show" && opts.handles === true && typeof input === "object" && input !== null) {
+          const record = input as Record<string, unknown>;
+          if ([...HANDLE_ARGS].some(key => record[key] !== undefined)) return await expandHandle(record, context.sessionID, context.abort, opts, executables);
+          source = Object.fromEntries(Object.entries(record).filter(([key]) => !HANDLE_ARGS.has(key)));
+        }
         const searchFilter = installedSearchFilter;
         const filtering: Pick<GitInspectOptions, "filterSearch"> = searchFilter === undefined ? {}
           : { filterSearch: (root, paths) => searchFilter({ sessionID: context.sessionID, root, paths }) };
         // #108: role sessions only (a `root` is only ever admitted for one; the work-root branch below checks the binding).
         const roleShaping: Pick<GitInspectOptions, "filterSearch" | "summary"> = opts.summarizeDiffs === true ? { ...filtering, summary: true } : filtering;
+        // #108 slice 3: a role session's diff summary mints handles bound to the host's session id and the way it reached the repository.
+        const mintFor = (via: HandleVia): Pick<GitInspectOptions, "mintHandle"> => operation === "diff" && opts.handles === true && opts.summarizeDiffs === true
+          ? { mintHandle: target => mintHandle({ ...target, sessionID: context.sessionID, via }) } : {};
         // 3b.3: `root` is stripped before the strict parse; without a resolver the input is parsed as given (unchanged, I9).
-        let args: unknown = input;
+        let args: unknown = source;
         let deadline: { deadlineAt?: number } = {};
-        if (resolveRoot !== undefined && typeof input === "object" && input !== null && "root" in input) {
-          const { root, ...rest } = input as GitInput & { root?: unknown };
+        if (resolveRoot !== undefined && typeof source === "object" && source !== null && "root" in source) {
+          const { root, ...rest } = source as GitInput & { root?: unknown };
           args = rest;
           if (root !== undefined) {
             // SD-3b-8: one 15 s deadline covers resolution and inspection.
             const deadlineAt = Date.now() + DEADLINE_MS;
             deadline = { deadlineAt };
-            const other = await inspectRoot(operation, inputSchema.parse(rest), root, resolveRoot, executables, context.sessionID, context.abort, deadlineAt, roleShaping);
+            const other = await inspectRoot(operation, inputSchema.parse(rest), root, resolveRoot, executables, context.sessionID, context.abort, deadlineAt,
+              roleShaping, mintFor);
             if (other !== undefined) return other;
           }
         }
@@ -1816,7 +2143,7 @@ export function gitTools(opts: GitToolsOptions = {}) {
             return await inspectGit(operation, inputSchema.parse(args), answer.root, context.abort, {
               executables, guards: workRootGuards(answer.root),
               role: expected ? { dispatchRepository: expected } : {}, ...deadline,
-              ...roleShaping,
+              ...roleShaping, ...mintFor({ kind: "workRoot", workRoot: answer.root }),
             });
           }
         }

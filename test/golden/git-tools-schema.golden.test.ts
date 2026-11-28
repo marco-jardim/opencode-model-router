@@ -1,7 +1,8 @@
 /**
  * Golden (3b.3, SD-3b-1, SD-3b-10): the router_git_* tool schemas. Without a `root` resolver every tool's argument keys,
  * argument descriptions and description are today's, byte for byte (v1 freeze, I9); with one, `root` is declared (the host
- * strips undeclared keys) and the description gains one fixed sentence.
+ * strips undeclared keys) and the description gains one fixed sentence. With the roles options of OpenCode v2 (#108 slice 3:
+ * `summarizeDiffs` and `handles`), router_git_show also declares `handle`, `lines` and `side`; no description changes.
  */
 import { describe, expect, it } from "vitest";
 import { GIT_OPERATIONS, gitTools, type GitRootResolver } from "../../src/router/git-tools";
@@ -31,6 +32,9 @@ const PATH = "Literal repository-relative path; required for blame";
 const REF = "Ref or diff range, at most 200 characters; never an option";
 const SHOW_REF = "One commit or annotated tag pointing to a commit; ranges require log or diff";
 const ROOT = "Another repository to inspect, read-only: its absolute top-level path, or its name below routing.repoParents; path is then relative to it";
+const HANDLE = "A gd_ handle from a router_git_diff summary line (role agents): shows that file version's lines instead of a commit; never combined with path, ref or root";
+const LINES = "With handle: \"a\" (from line a) or \"a-b\" (lines a to b), 1-based in that side's numbering; at most 400 lines or 16 KiB per call";
+const SIDE = "With handle: the side of the diff to show, new (the default) or old (the default for a deleted file)";
 
 type Args = Record<string, { description?: string; safeParse(value: unknown): { success: boolean } }>;
 type Tools = Record<string, { description: string; args: Args }>;
@@ -86,5 +90,24 @@ describe("router_git_* schema golden (3b.3)", () => {
       expect(definition.args.root!.safeParse("D:\\git\\lib").success).toBe(true);
       expect(definition.args.root!.safeParse(1).success).toBe(false);
     }
+  });
+
+  it("#108 slice 3: the roles options declare handle, lines and side on router_git_show only, after root; descriptions unchanged", () => {
+    const roles = gitTools({ resolveWorkRoot: () => ({ role: false }), resolveRoot, dispatchRepository: process.cwd(), summarizeDiffs: true, handles: true }) as unknown as Tools;
+    const want = expected(true);
+    want.router_git_show = { ...want.router_git_show!, keys: ["path", "ref", "root", "handle", "lines", "side"],
+      described: { ...want.router_git_show!.described, handle: HANDLE, lines: LINES, side: SIDE } };
+    expect(shape(roles)).toEqual(want);
+    const args = roles.router_git_show!.args;
+    expect(args.handle!.safeParse("gd_3f9a1c2b0e").success).toBe(true);
+    expect(args.handle!.safeParse(undefined).success).toBe(true);
+    expect(args.lines!.safeParse("10-40").success).toBe(true);
+    for (const side of ["new", "old", undefined]) expect(args.side!.safeParse(side).success).toBe(true);
+    expect(args.side!.safeParse("both").success).toBe(false);
+    // Without a root resolver (cross-repo not configured): the same three after ref.
+    const local = gitTools({ resolveWorkRoot: () => ({ role: false }), summarizeDiffs: true, handles: true }) as unknown as Tools;
+    expect(Object.keys(local.router_git_show!.args)).toEqual(["path", "ref", "handle", "lines", "side"]);
+    // summarizeDiffs alone (slice 1) changes no schema.
+    expect(shape(gitTools({ resolveWorkRoot: () => ({ role: false }), summarizeDiffs: true }) as unknown as Tools)).toEqual(expected(false));
   });
 });
