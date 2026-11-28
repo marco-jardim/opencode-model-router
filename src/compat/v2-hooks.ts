@@ -70,6 +70,7 @@ import type { TimingRecorderHolder } from "../routing/outcomes/timings";
 import { createSideLogs, durationSeamsFor, nodePersistDeps, resolveOutcomesDir } from "../routing/outcomes/persist";
 import { homedir, tmpdir } from "node:os";
 import { installGitSearchFilter, nearestRepository, repositoryIdentity } from "../router/git-tools";
+import { ANSWER_FORGET_EVENTS, disableAnswerDedup, forgetAnswers } from "../router/answer-dedup";
 import { SESSION_INFO_LOOKUP_MS, sessionLookupWithin } from "./session-lookup";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -2312,6 +2313,8 @@ export async function registerV2Hooks(
   let compactionRegistered = false;
   try {
     registrations.push(await ctx.session.hook("compaction", async (event) => {
+      // #108 slice 4: the summary drops the answers a stub would point back to, so the session's deduplicated answers go too.
+      forgetAnswers(String(event.sessionID));
       const messages = event.messages;
       if (!Array.isArray(messages)) return;
       /** `rewrite` over the text parts of the messages being summarised; a changed message is replaced by a copy. */
@@ -2359,6 +2362,9 @@ export async function registerV2Hooks(
     }));
     compactionRegistered = true;
   } catch (error) {
+    // #108 slice 4: without the hook a compaction would not clear the deduplicated answers, so a stub could name an answer the
+    // summary dropped: dedup is off for this process (logged once, in every mode).
+    if (disableAnswerDedup()) ingestLogger.warn("[router] answer dedup is off: the compaction hook could not be registered; every answer is given in full", { error: String(error) });
     // #191: held results depend on it in every mode (under `off`, for a verifying call the host backgrounds anyway).
     ingestLogger.warn("[router] background: the compaction hook could not be registered; held results are unavailable", { error: String(error) });
   }
@@ -4779,6 +4785,8 @@ export async function registerV2Hooks(
         try {
           const data = event.data as Record<string, any>;
           hostBudget.onEvent(event.type, data); // handoff 22 (S4): step counts, step-limit tool refusals, overflow failures
+          // #108 slice 4: a revert takes answers out of the session's context; a compaction summarizes them (this backs the hook).
+          if (ANSWER_FORGET_EVENTS.has(event.type) && typeof data?.sessionID === "string") forgetAnswers(data.sessionID);
           // QA-P23-2-A1 / QA-P23-3-1: the host names a tool result's saved full output on that session's tool-success event only.
           if (HOST_TOOL_SUCCESS_EVENT.test(event.type) && data && Array.isArray(data.outputPaths)) {
             rememberOutputs(data.sessionID, data.outputPaths.filter((path: unknown): path is string => typeof path === "string"));

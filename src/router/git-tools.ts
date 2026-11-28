@@ -4,6 +4,7 @@ import { lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { tool } from "@opencode-ai/plugin";
+import { canonicalArgs, dedupeAnswer, forgetAnswer, forgetToolAnswers, FORCE_ARG_DESCRIPTION, gitUnchangedStub, type AnswerKey } from "./answer-dedup";
 import {
   DIFF_SUMMARY_THRESHOLD_BYTES, diffSummaryShown, entryExcludedKind, excludedListShown, pairRawEntries, parseNumstat, parseRawDiff, renderDiffSummary,
   renderExcludedList, type NumstatEntry, type RawEntry, type SummaryEntry, type SummaryHandles, type SummaryReason,
@@ -2062,6 +2063,11 @@ export interface GitToolsOptions {
    * handles, and `router_git_show` declares `handle`, `lines` and `side` to expand one. Absent: schemas and behaviour unchanged.
    */
   handles?: boolean;
+  /**
+   * #108 slice 4 (OpenCode v2, roles mode at start only): `router_git_diff`, `_status`, `_show` and `_log` declare `force`, and a
+   * role session's identical repeated answer becomes a stub (answer-dedup.ts). Absent: schema and behaviour are unchanged.
+   */
+  dedupe?: boolean;
 }
 
 /**
@@ -2153,7 +2159,8 @@ function displayRoot(text: string): string {
 /**
  * 3b.3: one call with `root` (SD-3b-4, SD-3b-6 to SD-3b-8). Undefined: `root` names the work root, inspect as without it.
  * `root` is only the git cwd, never a git argument; a refusal or a malformed answer spawns nothing. `filtering` (leases, Phase 2.1)
- * applies to the other repository's listing as to the work root's, and `summary` (#108) to its diff.
+ * applies to the other repository's listing as to the work root's, and `summary` (#108) to its diff. `settle` (#108 slice 4)
+ * receives every answer it gives, with the other repository's path once `root` resolved to one (undefined before).
  */
 type AdmittedRootAnswer = Extract<GitRootAnswer, { inWorkRoot: false }>;
 
@@ -2189,19 +2196,23 @@ function rootInspection(answer: AdmittedRootAnswer, executables: readonly string
 async function inspectRoot(operation: GitOperation, input: GitInput, value: unknown, resolveRoot: GitRootResolver,
   executables: readonly string[], sessionID: string, signal: AbortSignal, deadlineAt: number,
   filtering: Pick<GitInspectOptions, "filterSearch" | "summary"> = {},
-  mintFor?: (via: HandleVia) => Pick<GitInspectOptions, "mintHandle">): Promise<string | undefined> {
-  if (typeof value !== "string") return "[router_git] error: refused: root must be a string; nothing ran";
+  mintFor?: (via: HandleVia) => Pick<GitInspectOptions, "mintHandle">,
+  settle?: (root: string | undefined, text: string) => string): Promise<string | undefined> {
+  let resolved: string | undefined;
+  const done = (text: string): string => settle === undefined ? text : settle(resolved, text);
+  if (typeof value !== "string") return done("[router_git] error: refused: root must be a string; nothing ran");
   try {
     const answer = checkGitRootAnswer(await resolveRoot(value, { sessionID, signal, deadlineAt }));
-    if (!answer.ok) return `[router_git] error: refused: ${stripUrlUserinfo(answer.reason)}`;
+    if (!answer.ok) return done(`[router_git] error: refused: ${stripUrlUserinfo(answer.reason)}`);
     if (answer.inWorkRoot) return undefined;
+    resolved = answer.root;
     const refusal = admittedRoot(value, answer);
-    if (refusal !== undefined) return `[router_git] error: refused: ${refusal}`;
+    if (refusal !== undefined) return done(`[router_git] error: refused: ${refusal}`);
     const minting = mintFor?.({ kind: "root", value, root: answer.root, repository: answer.repository, workRoot: answer.workRoot }) ?? {};
     const output = await inspectGit(operation, input, answer.root, signal, { ...rootInspection(answer, executables, deadlineAt), ...filtering, ...minting });
-    return `${answer.provenance}\n${output}`;
+    return done(`${answer.provenance}\n${output}`);
   } catch (error) {
-    return `[router_git] error: root=${displayRoot(value)}: ${stripUrlUserinfo(errorMessage(error))}`;
+    return done(`[router_git] error: root=${displayRoot(value)}: ${stripUrlUserinfo(errorMessage(error))}`);
   }
 }
 
@@ -2326,6 +2337,47 @@ async function expandHandle(input: Record<string, unknown>, sessionID: string, s
   return provenance === undefined ? rendered.text : `${provenance}\n${rendered.text}`;
 }
 
+/** #108 slice 4: the operations whose answers are deduplicated (`blame` and `ls_files` are not). */
+const DEDUPED_OPERATIONS: ReadonlySet<GitOperation> = new Set(["status", "log", "diff", "show"]);
+
+/** #108 slice 4: `force` taken out of a call before the strict parse; anything but a boolean is refused. */
+function takeForce(input: unknown): { args: unknown; force: boolean } {
+  if (typeof input !== "object" || input === null || !("force" in input)) return { args: input, force: false };
+  const { force, ...rest } = input as { force?: unknown };
+  if (force !== undefined && typeof force !== "boolean") throw new Error("force must be true or false");
+  return { args: rest, force: force === true };
+}
+
+/** #108 slice 4: git's defaults for the dedup key, so `{}` and `{ mode: "patch" }` are the same call. */
+const GIT_KEY_DEFAULTS: Partial<Record<GitOperation, Readonly<Record<string, unknown>>>> = { diff: { mode: "patch" }, log: { limit: 20 }, show: { ref: "HEAD" } };
+
+/**
+ * #108 slice 4: a role session's answer through the dedup store (answer-dedup.ts). An answer given after the call was aborted
+ * may never reach the model: it is not stored.
+ */
+function dedupedGitAnswer(operation: GitOperation, key: AnswerKey, force: boolean, text: string, signal: AbortSignal | undefined): string {
+  return dedupeAnswer(key, text, { force, stub: bytes => gitUnchangedStub(`router_git_${operation}`, bytes), aborted: signal?.aborted === true });
+}
+
+/**
+ * #108 slice 4: a call's dedup key: the parsed arguments with git's defaults filled in ({@link canonicalArgs}); `via` tells the
+ * work root from a `root`, `root` is the inspected directory's real path.
+ */
+function gitAnswerKey(operation: GitOperation, sessionID: string, via: unknown, root: string, input: GitInput): AnswerKey {
+  let real = root;
+  try { real = realpath(root); } catch { /* the inspection reports a missing directory */ }
+  return { sessionID, tool: `router_git_${operation}`, via, root: real, args: canonicalArgs(input, GIT_KEY_DEFAULTS[operation]) };
+}
+
+/**
+ * #108 slice 4: a handle expansion's dedup key: its own arguments (`handle`, `lines`, `side`, and anything else given, which
+ * makes it a refusal), without git's defaults. The handle names the repository and the file version (an HMAC over both, per
+ * session), so no root is part of the key: a different handle, range or side is a different answer.
+ */
+function expansionAnswerKey(sessionID: string, args: Record<string, unknown>): AnswerKey {
+  return { sessionID, tool: "router_git_show", via: { kind: "handle" }, root: "", args: canonicalArgs(args) };
+}
+
 export function gitTools(opts: GitToolsOptions = {}) {
   // G4: resolve the git executable once, at plugin load.
   const executables = defaultCandidates();
@@ -2350,14 +2402,32 @@ export function gitTools(opts: GitToolsOptions = {}) {
         lines: tool.schema.string().optional().describe(LINES_ARG_DESCRIPTION),
         side: tool.schema.enum(["new", "old"]).optional().describe(SIDE_ARG_DESCRIPTION),
       } : {}),
+      // #108 slice 4: likewise roles mode at start only.
+      ...(opts.dedupe === true && DEDUPED_OPERATIONS.has(operation) ? { force: tool.schema.boolean().optional().describe(FORCE_ARG_DESCRIPTION) } : {}),
     },
     async execute(input, context) {
+      // #108 slice 4: the work-root call's dedup key, once known; an error answer forgets it. A refusal before it is known forgets
+      // the session's entries of this tool (`unkeyed`).
+      const dedupe = opts.dedupe === true && DEDUPED_OPERATIONS.has(operation);
+      let dedupKey: AnswerKey | undefined;
+      const unkeyed = (text: string): string => {
+        if (dedupe) forgetToolAnswers(context.sessionID, `router_git_${operation}`);
+        return text;
+      };
       try {
+        // #108 slice 4: `force` (declared in roles mode only) is stripped first, before the expansion and `root` checks and the
+        // strict parse; elsewhere it is refused by the strict parse.
+        const { args: unforced, force } = dedupe ? takeForce(input) : { args: input as unknown, force: false };
         // #108 slice 3: `handle`, `lines` and `side` are stripped before the strict parse; any of them makes the call an expansion.
-        let source: unknown = input;
-        if (operation === "show" && opts.handles === true && typeof input === "object" && input !== null) {
-          const record = input as Record<string, unknown>;
-          if ([...HANDLE_ARGS].some(key => record[key] !== undefined)) return await expandHandle(record, context.sessionID, context.abort, opts, executables);
+        let source: unknown = unforced;
+        if (operation === "show" && opts.handles === true && typeof unforced === "object" && unforced !== null) {
+          const record = unforced as Record<string, unknown>;
+          if ([...HANDLE_ARGS].some(key => record[key] !== undefined)) {
+            // #108 slice 4: an expansion is deduplicated by its handle, lines and side.
+            if (dedupe) dedupKey = expansionAnswerKey(context.sessionID, record);
+            const text = await expandHandle(record, context.sessionID, context.abort, opts, executables);
+            return dedupKey === undefined ? text : dedupedGitAnswer(operation, dedupKey, force, text, context.abort);
+          }
           source = Object.fromEntries(Object.entries(record).filter(([key]) => !HANDLE_ARGS.has(key)));
         }
         const searchFilter = installedSearchFilter;
@@ -2378,28 +2448,38 @@ export function gitTools(opts: GitToolsOptions = {}) {
             // SD-3b-8: one 15 s deadline covers resolution and inspection.
             const deadlineAt = Date.now() + DEADLINE_MS;
             deadline = { deadlineAt };
-            const other = await inspectRoot(operation, inputSchema.parse(rest), root, resolveRoot, executables, context.sessionID, context.abort, deadlineAt,
-              roleShaping, mintFor);
+            const parsed = inputSchema.parse(rest);
+            const other = await inspectRoot(operation, parsed, root, resolveRoot, executables, context.sessionID, context.abort, deadlineAt,
+              roleShaping, mintFor,
+              dedupe ? (resolved, text) => resolved === undefined ? unkeyed(text)
+                : dedupedGitAnswer(operation, gitAnswerKey(operation, context.sessionID, { kind: "root", value: root }, resolved, parsed), force, text, context.abort)
+                : undefined);
             if (other !== undefined) return other;
           }
         }
         if (opts.resolveWorkRoot) {
           const answer = checkWorkRootAnswer(opts.resolveWorkRoot(context.sessionID));
           if (answer.role) {
-            if (answer.root === null) return "[router_git] error: refused: this role session has no bound work root (I9)";
+            if (answer.root === null) return unkeyed("[router_git] error: refused: this role session has no bound work root (I9)");
             // Cross-repo (P1.5): a binding's repository is the expected one; without it, the plugin's directory.
             const expected = answer.repository ?? opts.dispatchRepository;
-            return await inspectGit(operation, inputSchema.parse(args), answer.root, context.abort, {
+            const parsed = inputSchema.parse(args);
+            if (dedupe) dedupKey = gitAnswerKey(operation, context.sessionID, { kind: "workRoot" }, answer.root, parsed);
+            const text = await inspectGit(operation, parsed, answer.root, context.abort, {
               executables, guards: workRootGuards(answer.root),
               role: expected ? { dispatchRepository: expected } : {}, ...deadline,
               ...roleShaping, ...mintFor({ kind: "workRoot", workRoot: answer.root }),
             });
+            return dedupKey === undefined ? text : dedupedGitAnswer(operation, dedupKey, force, text, context.abort);
           }
         }
         return await inspectGit(operation, inputSchema.parse(args), context.directory, context.abort, { worktree: context.worktree, executables, ...deadline, ...filtering });
       } catch (error) {
         // G12: report, never throw into the session; messages are credential-redacted.
-        return `[router_git] error: ${stripUrlUserinfo(errorMessage(error))}`;
+        const text = `[router_git] error: ${stripUrlUserinfo(errorMessage(error))}`;
+        if (dedupKey === undefined) return unkeyed(text);
+        forgetAnswer(dedupKey);
+        return text;
       }
     },
   })]));
