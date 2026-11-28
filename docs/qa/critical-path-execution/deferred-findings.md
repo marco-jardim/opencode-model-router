@@ -15,27 +15,32 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 28 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187), 15 are
-obsolete or superseded, 75 are open (8 of them re-checked in the code or docs today, 67 not re-verified).
+118 findings. 29 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191),
+16 are obsolete or superseded, 73 are open (8 of them re-checked in the code or docs today, 2 re-probed on OpenCode 2.4.2
+on 2026-11-28, 63 not re-verified).
+
+Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
+`won't fix`), G-14 is fixed (S11 passed on 2.4.2 with the updated test; triage `none`), and rows 1.2-r3-a and 1.2-r3-b
+record what 2.4.2 showed (still open, in #191). No other row was re-checked for this update.
 
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
 | Executor fail-closed | 34 | 19 | 13 | 2 |
 | Observation accuracy | 15 | 12 | 2 | 1 |
 | POSIX | 2 | 2 | 0 | 0 |
-| Test hygiene | 18 | 14 | 4 | 0 |
+| Test hygiene | 18 | 13 | 5 | 0 |
 | Docs | 24 | 9 | 6 | 9 |
-| Other | 25 | 19 | 3 | 3 |
-| **Total** | **118** | **75** | **28** | **15** |
+| Other | 25 | 18 | 3 | 4 |
+| **Total** | **118** | **73** | **29** | **16** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in seven open proposed issues, below) | 39 |
+| `file issue` (in seven open proposed issues, below) | 37 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
-| `won't fix` (reason in the row) | 44 |
-| none: already fixed | 28 |
+| `won't fix` (reason in the row) | 45 |
+| none: already fixed | 29 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
@@ -46,7 +51,7 @@ Proposed issues (the `file issue (Nx)` tag in the table):
 | N2 | Executor: integration lineage, regression runs, breaker window and failing-file reporting | 0 (filed as #188; its 5 findings are fixed) |
 | N3 | Executor: restart and recovery edge cases | 10 |
 | N4 | Executor: start, adopt, hot reload and dispose lifecycle | 6 |
-| N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 4 |
+| N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 2 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a and 1.2-r3-b stay open, not observable keyless) |
 | N6 | Plan executor on POSIX | 2 |
 | N7 | Test hygiene: flaky and vacuous tests, coverage leftovers, missing smoke points | 11 |
 | N8 | Observation and visibility gaps outside the soak | 5 |
@@ -58,7 +63,8 @@ Most worth an issue:
    (EBUSY, lock mismatch). Checked in `src/executor/runtime.ts:6030-6041`. It fits what the 2026-11-27 close-out found:
    two DF-2 slots left as locked worktree entries with no ledger (not proven to be the cause). Fixed since #187.
 2. **R2-5 (N5):** C16 (no orphaned child resumed after a host restart) was probed on 2.0.26 only. OpenCode 2.3+ changed
-   native child handling (#167, #174), so the hypothesis is now worth testing.
+   native child handling (#167, #174), so the hypothesis is now worth testing. *Done 2026-11-28 (#191):* C16 passed 15
+   of 15 checks on OpenCode 2.4.2 (run `79f20f19`); no orphaned child was resumed.
 3. **R2-pre-3 (N1):** `resetSlotContents` logs a failed `reset`/`clean` and returns, so the relaunched attempt starts in
    a slot that was not reset. Checked in `src/executor/runtime.ts:4798-4805`. Fixed since #187 (the relaunch was
    already reset through the pool first; the failure is now detected and logged).
@@ -103,8 +109,8 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | QA-1.1-31 | phase-1.1.md:43 | A hook-chain rejection needs no start call. | other | minor | obsolete: consumed by 2.1.5.c (phase-1.1.md:49); not re-verified | won't fix (wiring done in 2.1) |
 | QA-1.2-12 | phase-1.2.md:107 | ADR 0007 D4/O12 text out of step with the implementation. | docs | not recorded | fixed since A-1.2-1, applied at the merge into `cpx/main` (per the report); not re-verified | none |
 | QA-1.2-16 | phase-1.2.md:107 | Plan 1.2 text (≈1329/1409/1416) out of step with the implementation. | docs | not recorded | fixed since A-1.2-1, applied at the merge (per the report); not re-verified | none |
-| 1.2-r3-a | phase-1.2.md:108 | Turn-state tail when no router hint qualifies (the host marks it); observable only on real hosts. | observation accuracy | minor (round 3) | not verified: carried to the DF-1 pre-flight; no record found in dogfood.md | file issue (N5) |
-| 1.2-r3-b | phase-1.2.md:108 | Turn-state placement with provider-executed tool results; observable only on real hosts. | observation accuracy | minor (round 3) | not verified: carried to the DF-1 pre-flight; no record found in dogfood.md | file issue (N5) |
+| 1.2-r3-a | phase-1.2.md:108 | Turn-state tail when no router hint qualifies (the host marks it); observable only on real hosts. | observation accuracy | minor (round 3) | open: not observable in the 2.4.2 re-probe (#191, cache-prefix run `c91f728a`): every root request's last real message had a text or tool-result part, so the router's breakpoint always qualified and sat on it, never on the tail. The run did show a tail whose route hint was missing (request #4: the hint classified the host's child report, ADR 0007 "Turn-state tail on 2.4.2"); that is a different case, fixed in the router (see CHANGELOG, #191). Earlier: carried to the DF-1 pre-flight; no record found in dogfood.md | file issue (N5) → #191 |
+| 1.2-r3-b | phase-1.2.md:108 | Turn-state placement with provider-executed tool results; observable only on real hosts. | observation accuracy | minor (round 3) | open: not observable in the 2.4.2 re-probe (#191): the keyless scripted provider produces no provider-executed tool results; needs a real provider. Earlier: carried to the DF-1 pre-flight; no record found in dogfood.md | file issue (N5) → #191 |
 | 1.4-engines | phase-1.4.md:1150 (Handoffs) | `engines` allows Node 22.0–22.17, but the coverage-merge `.ts` imports need type stripping (≥ 22.18). | other | pre-existing, not assigned | open: checked `package.json:27` (`"node": ">=22"`) | file issue (N9) |
 | 2.1-r3-a | phase-2.1.md:795 | `ref` records are not rewritten by a pending-journal recreate. | other | minor (round 3) | open, not verified | won't fix (fails safe: those references cannot be restored, nothing wrong is restored) |
 | 2.1-r3-b | phase-2.1.md:795 | `restoredTaskArgs` ignores the journaled `workRoot`. | other | minor (round 3) | open, not verified | won't fix (same behaviour as the live background gate) |
@@ -170,7 +176,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | R2-2 | phase-6.1.md:648 | A graph row per metric-only batch can exhaust the 16 MiB observation cap. | observation accuracy | minor | open, not verified | fold into #140 |
 | R2-3 | phase-6.1.md:649 | No `assertLive()` after the queued base lookup; a hung lookup blocks claims for up to 120 s. | executor fail-closed | minor | open, not verified | file issue (N3) |
 | R2-4 | phase-6.1.md:650 | G9 normalization can excuse a lost attempt in the uninterrupted baseline. | test hygiene | minor | fixed since 6.2.FIX (global.md:72, :193) | none |
-| R2-5 | phase-6.1.md:651 | A host that resumes orphaned children would invalidate C16's premise; only 2.0.26 is pinned. | other | minor (hypothesis) | open; OpenCode 2.3+ changed native child handling (#167, #174) and C16 was not re-probed there; not verified | file issue (N5) |
+| R2-5 | phase-6.1.md:651 | A host that resumes orphaned children would invalidate C16's premise; only 2.0.26 is pinned. | other | minor (hypothesis) | superseded by the 2.4.2 re-probe (#191, 2026-11-28, run `79f20f19`): C16 passed 15 of 15 checks; after the server-pid-only kill and relaunch no child was resumed (no terminal event, not active, stored context unchanged, tool calls still `running`). A later host needs the same re-probe | won't fix (superseded by the #191 re-probe) |
 | R2-6 | phase-6.1.md:652 | Open `\w*` risk-vocabulary terms are logged verbatim. | observation accuracy | nit | open, not verified | file issue (N8) |
 | R2-7 | phase-6.1.md:653 | Snapshot stage labels omit `harden`/`finalize`. | observation accuracy | nit | open, not verified | file issue (N8) |
 | R2-8 | phase-6.1.md:654 | The G9 session assertion is always true. | test hygiene | nit | fixed since 6.2.FIX (global.md:73, :200) | none |
@@ -201,7 +207,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | MA-2 | phase-6.1.md:679 | Soak-analyzer subcase statuses needed correction. | observation accuracy | major | fixed in `6e643fd` | none |
 | G-10 | global.md:491 | Load-sensitive tests (QA-DF1-17, QA-2.3-2, the 50-concurrent depth-guard walk, the node-npm G8 case) fail under load. | test hygiene | minor, test | open, not verified | file issue (N7) |
 | G minor-5 | global.md:494 | N-B residual window: low-confidence edge, no reproduction. | executor fail-closed | not stated (low confidence) | open | won't fix (no reproduction; a fix would be speculative) |
-| G-14 | global.md:496 | role-spikes S11 fails identically at `origin/master` (host drift; cause not proven). | test hygiene | minor, pre-existing | open, not verified | file issue (N5) |
+| G-14 | global.md:496 | role-spikes S11 fails identically at `origin/master` (host drift; cause not proven). | test hygiene | minor, pre-existing | fixed since #191 (2026-11-28): host drift. On 2.4.2 the first failing check was S11 step (1), the default agent's read of the sibling worktree completed with no `external_directory` ask (expected the probe's ask-as-deny); why the host stopped asking is not proven. The test pins the 2.4.2 outcome for hosts ≥ 2.3 (docs/qa/role-tier/spikes.md), and both S11 tests passed on 2.4.2 in the re-run | none |
 | PF-4 | global.md:498 | routing-engine smoke `5-advisor` fails (pre-existing, also at `7181165`). | test hygiene | not stated | open, not verified | file issue (N7) |
 | QA-62C-15 | global.md:499 | Off Windows, a bare repository or a `gitdir: D:/…` pointer under WSL resolves no common directory, so no executor-home deny. | POSIX | low | open, not verified | file issue (N6) |
 | QA-62C-18 | global.md:502 | A heartbeat side file is left on a write error; a long failure streak leaks tmp files. | other | low | open, not verified | won't fix (cleaned at the next acquire) |

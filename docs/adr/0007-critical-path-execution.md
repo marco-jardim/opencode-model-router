@@ -4,7 +4,7 @@
 > **Supersedes:** none **Depends on:** ADR 0002 (acceptance gate), ADR 0005 (cost-aware routing engine), ADR 0006 (role × tier × assurance delegation)
 > **Deciders:** owner (Marco Jardim); host observations, adversarial QA round 1 (QA-0.1-1 … QA-0.1-16) and its fixes are recorded in the Phase 0.1 report (`docs/qa/critical-path-execution/phase-0.1.md`)
 > **Plan:** [`../plans/critical-path-execution-plan.md`](../plans/critical-path-execution-plan.md) (amendments A-0.1-2 and A-0.1-3 apply this revision) **Handover:** [`../plans/critical-path-execution-handover.md`](../plans/critical-path-execution-handover.md)
-> **Host version under test:** OpenCode v2.0.26 (`C:\Users\Marquinho\scoop\apps\opencode2\2.0.26\opencode.exe`)
+> **Host version under test:** OpenCode v2.0.26 (`C:\Users\Marquinho\scoop\apps\opencode2\2.0.26\opencode.exe`); C16 and the cache-prefix smoke were re-probed on OpenCode v2.4.2 on 2026-11-28 (#191, see the C16 row, O12 and O16)
 > **Evidence:** `npm run smoke:cpx` at test commit `7b11504` (branch head `3873d7f` adds only the phase report), three green runs on 2026-10-11, 51/51 tests each: `5eb6a5a6` (03:20–03:28 UTC), `ff9762e2` (03:29–03:37 UTC), `a0de2aa6` (03:37–03:46 UTC), that is 00:20–00:47 local time (UTC−3)
 > **Issue:** none
 
@@ -85,7 +85,7 @@ show how the host classifies those answers, not what a real provider sends (O15)
 | C14 | **Router enforced.** A plugin tool's execute context (`sessionID, agent, messageID, id, progress, signal`) was captured in a root turn that then ended. With that context, the probe launched 8 children through the native `subagent` (`ctx.tool.list()`, `background: false`, `agent: "cpx-child"`, `model: "anthropic/claude-sonnet-5-5#low"`), passing its own `signal` and a `progress` that only records (`launchContext.signalReplaced=true`, `progressReplaced=true`). Batch 1 launched right after the turn, batch 2 60 s later. All 16 returned `status: "completed"` with `output: "CHILD_OK"`, and no batch had errors. In batch 1, all 8 first requests waited at the provider at once (`concurrency.peakWaiting=8`, `parkedSessions=8`, parked by gates, not by a timer). `progress` carried each child's session id (`launches[*].childrenSeen.length=8`). **Every child:** ran as `cpx-child`, with wire model `claude-sonnet-5-5` and catalog model `anthropic/claude-sonnet-5-5#low` (`childContract[*]`); its first context hook ran before its first tool call (`hooksForChildren.perChild[*].firstContextBeforeFirstTool=true`, first context `messageCount=1`); its `read` passed `execute.before`; and the router refused 5 of its 6 identical reads (`routerRefusals=5`, `DENIED: you already ran this exact read …`). A control host without the router (3 children) showed 0 refusals, and all 6 reads succeeded (`control.children[*]`). The parent's history did not change (`parentHistory.unchangedAcrossLaunches=true`), and all 16 children are listed under the root. No `subagent` hook fired on the root (`subagentHooksOnRootAfterCapture=0`), and no child has a router decision row (`perChild[*].routerDecisionRows=0`). **Recorded, not pinned:** a third host launched 3 children with the retained `signal` itself (`retainedSignal.batchLine.signalReplaced=false`, `retainedSignalAbortedAtLaunch=false`); all completed and met the refusal (`retainedSignal.children[*].routerRefusals=5`). No host used the retained `progress`. | the order in which children arrived and finished | `C14/D14`, `C14/O3` (smoke ≈1823-1841) |
 | C14b | **Router loaded, enforcement off.** 3 retained-context children were held at the provider, and a new root turn was held too. Interrupting the root returned `{interrupted: true}`. The 3 children stayed active (`afterInterrupt.activeChildren=3`); every launch returned `ok` with `status: "completed"`, and every child ended `session.execution.succeeded`. The root logged `session.step.failed {type: "aborted"}` and `session.execution.interrupted`. The launches used the probe's own `signal`. | none | `C14b/O4b` (smoke ≈1845-1849) |
 | C15 | `client.session.compact({sessionID})` returned `{type: "compaction", delivery: "steer"}`. The compaction hook received the older turns only. Of 6 stored messages (2 turns) it got the first turn's `user` and `assistant`. The latest turn was not in the hook (`compactionWindow.storedIdsNotInHook`); it reappears as the record's `recent` text (`stored.summaryLike[0].recent="[User]: C15 second note …"`). The hook replaced the held text (`hook.rewriteLines[0].did=true`, `replacements=1`). The compaction request carried the placeholder at `$.messages[0].content[0].text` and not the original, and the record ended `status="completed"`. Before compaction, stored history held the original and no placeholder. Afterwards `session.context` returns only the compacted view, while `session.export` still holds the original and no placeholder (`fullLog.anyApiReturnsPreCompaction=true`). **Real completion:** a real background child's `<subagent …>` completion sat in an older turn. The hook saw it among 8 messages (roles `user, assistant, user, assistant, tool, assistant, user, assistant`) and replaced it. The compaction request carried the placeholder at `$.messages[6].content[0].text` and no envelope (`realCompletion.requestHasEnvelope=false`), and the compaction completed. No context-hook call was observed after that compaction (`realCompletion.contextHookCallsAfterCompact=0`). | none | `C15/D3`, `C15/O5` (smoke ≈1853-1869) |
-| C16 | The probe plugin's `process.pid` equalled `client.server.info().pid` (`probePid=serverPid=50840`). With a child held mid-response at the provider, the restart killed only that pid (`taskkill /PID … /F`, no `/T`; `treeKill=false`, `killedPid=serverPid`). The held child's provider connection closed before the relaunch (`childClosed=true`). After the relaunch the probe loaded in a new process; the child had no terminal event, was not in `session.active()`, and its stored context was unchanged with only its `user` message. 8 of 8 decided-branch checks passed on host 2.0.26 (one run, 2026-10-15). **Extension (R2-1, same day):** two background children each ran a probe tool that spawned a heartbeat process with the product's `spawnBounded` options (direct and through an npm script tree), and a second root ran a host `shell` heartbeat. Each tool saw its own open stored call before spawning. After the server-pid-only kill and relaunch, both tool children had no terminal event and were not active, and their exact tool calls stayed `running`/`pending` in the stored history on two reads; the product's `historyToolInFlight` returned true for them and false for the provider-held control child; the host `shell` call also stayed open. 15 of 15 checks passed. Process fate is recorded as O16. | none | `C16/D16`, `C16/O16` (smoke ≈2190-2440) |
+| C16 | The probe plugin's `process.pid` equalled `client.server.info().pid` (`probePid=serverPid=50840`). With a child held mid-response at the provider, the restart killed only that pid (`taskkill /PID … /F`, no `/T`; `treeKill=false`, `killedPid=serverPid`). The held child's provider connection closed before the relaunch (`childClosed=true`). After the relaunch the probe loaded in a new process; the child had no terminal event, was not in `session.active()`, and its stored context was unchanged with only its `user` message. 8 of 8 decided-branch checks passed on host 2.0.26 (one run, 2026-10-15). **Extension (R2-1, same day):** two background children each ran a probe tool that spawned a heartbeat process with the product's `spawnBounded` options (direct and through an npm script tree), and a second root ran a host `shell` heartbeat. Each tool saw its own open stored call before spawning. After the server-pid-only kill and relaunch, both tool children had no terminal event and were not active, and their exact tool calls stayed `running`/`pending` in the stored history on two reads; the product's `historyToolInFlight` returned true for them and false for the provider-held control child; the host `shell` call also stayed open. 15 of 15 checks passed. Process fate is recorded as O16. **Re-probe on 2.4.2 (#191, 2026-11-28):** the same scenario on OpenCode v2.4.2 (test commit `b4ba7b30`, run `79f20f19`, one run) passed 15 of 15 checks again (14 `C16/D16`, 1 `C16/O16`): `probePid=serverPid=killedPid=60276`, `treeKill=false`, `childClosed=true`; after the relaunch the provider-held child had no terminal event, was not active and kept only its `user` message; both tool children's `cpx_probe_spawn_hold` calls stayed `running` on both stored-context reads, with `historyToolInFlight` true for them and false for the control child; the host `shell` call stayed open. No orphaned child was resumed. Process fate differs from 2.0.26 (O16). | none | `C16/D16`, `C16/O16` (smoke ≈2190-2440) |
 | O6 | `client.session.synthetic({sessionID, text, description, metadata, resume})` was called on an idle parent. With `resume: false` it was accepted (stored as `synthetic`; result `delivery: "steer"`) and produced no new provider request. With `resume: true` it woke the parent: a new request whose last message is a `user` text block, carrying the text, with the host's automatic `cache_control`. | none | `O6/D15` (smoke ≈1883-1885) |
 | O6b | **From the plugin.** `ctx.session` lists `hook, create, get, remove, switchAgent, switchModel, prompt, generate, command, compact, synthetic, interrupt, update, move, wait, context`. `ctx.session.context({sessionID})` returned the session's 8 messages. `ctx.session.interrupt({sessionID})` on a held running child returned `{interrupted: true}`, and the child ended `session.execution.interrupted`. `ctx.session.synthetic({…, resume: true})` on the idle parent woke it (a new provider request carrying the text), and the text was stored. `resume: false` was not exercised from the plugin. | none | `O6b/D15` (smoke ≈1875-1879) |
 
@@ -107,7 +107,7 @@ show how the host classifies those answers, not what a real provider sends (O15)
 | C10 | holds, on different events | D13 signals come from event fields. 429/529 → `session.retry.scheduled`; usage limit → `session.step.failed` `provider.quota`. The reset instant comes only from message text. For plan children, the retry hook stops host retries; that stop and the quota retry-hook calls are capacity signals (QA-0.1-27). | `C10/D13` |
 | C11 | holds | Launcher A is the only launcher. Stays pinned because today's `execute.before` changes to `subagent` arguments must stay out of the parent's history (cache stability). | `C11/D4` |
 | C12 | does not hold for a child in flight | D16 fallback: recovery reads state and result through C7 and re-queues a lost child without counting an attempt. Processing dedupes against the persisted store. | `C12/D16`, `C12/D2` |
-| C16 | holds: children run in the server process, a server-pid-only kill ends them, and an executing tool stays open in the stored history across the relaunch; processes below the server's direct children outlive the kill (O16) | D16: a `running` child whose recorded launcher process is provably dead on this host and whose history shows no tool in flight is inactive and requeued at once; otherwise the 60 s probation applies. | `C16/D16`, `C16/O16` |
+| C16 | holds (2.0.26; re-probed on 2.4.2, #191): children run in the server process, a server-pid-only kill ends them, and an executing tool stays open in the stored history across the relaunch; processes below the server's direct children can outlive the kill (O16: on 2.0.26 the npm-tree leaf and the host-shell leaf, on 2.4.2 the npm-tree leaf) | D16: a `running` child whose recorded launcher process is provably dead on this host and whose history shows no tool in flight is inactive and requeued at once; otherwise the 60 s probation applies. | `C16/D16`, `C16/O16` |
 | C13 | holds for 6 and 8 background children; an interrupt kills only foreground children | `maxParallel` valid range 1–8. | `C13/D13`, `C13/D14`, `C13/O4a` |
 | C14 | holds (validity proven for 60 s) | **Launcher A.** | `C14/D14`, `C14/O3`, `C14b/O4b` |
 | C15 | holds | The D3 placeholder is also applied in the compaction hook. The matcher also replaces completions embedded in text (O13). | `C15/D3`, `C15/O5` |
@@ -767,6 +767,9 @@ toplevel is reconciled with host evidence. Each child is classified from `ctx.se
   (`C16/D16`); missing or unknown tool state is not proof it closed. A child stopped inside a tool and the `ready`
   adoptable row keep the 60 s liveness probation, even with a provably dead launcher. This narrows the preceding
   amendment; launcher identity, the probation timing and the lost-attempt requeue are unchanged.
+- *Re-probed 2026-11-28 (#191).* Both amendments rest on facts that still hold on OpenCode 2.4.2: `C16/D16` passed 15 of
+  15 checks there, and the npm-tree leaf still outlived the server-pid-only kill (`C16/O16`), so the no-tool-in-flight
+  condition of the fast path stays necessary. No decision changes.
 - *Amended 2026-10-15 (recovered verification admission).* Feed application and pipeline registration remain in task-id
   order, but re-verification and finished-child completion run outside the recovery barrier as tracked per-task work,
   admitted only by the bound orchestrator's live context gate; pending verification alone requests the launch gate's wake
@@ -932,6 +935,12 @@ O11(b), recorded against the real provider).
   `cmd.exe` and the host's `pwsh`; but the leaf below the npm tree and the leaf below the host shell stayed alive with
   their heartbeats advancing, and had to be killed in cleanup. Tool process trees therefore outlive the server; D16's
   fast path applies only when no tool call is in flight (`C16/O16`, `C16/D16`).
+  - *Host 2.4.2 (#191, 2026-11-28, run `79f20f19`, one run).* Before the relaunch: the direct `spawnBounded` leaf
+    (`C16_DIRECT`) was dead and its heartbeat stopped (16 → 16); the npm node and its `cmd.exe` were dead, but the leaf
+    below them (`C16_NPM`) was alive, the same process (creation time equal), with its heartbeat advancing (15 → 25), and
+    was killed in cleanup; the host `shell` (`pwsh`) and its leaf (`C16_SHELL`) were both dead with the heartbeat stopped
+    (13 → 13). So on 2.4.2 the host-shell leaf no longer outlived the kill, while the npm-tree leaf still did. The
+    conclusion stands: a tool process tree can outlive the server, and D16's fast path still needs no tool in flight.
 
 **Resolved and pinned (round 1):**
 
@@ -973,6 +982,28 @@ O11(b), recorded against the real provider).
 - **O12 — Hint on a last real message without a text part** (a tool result). Observed on v2.0.26 (`cpx-cache-prefix`
   smoke): the `tool_result` block carries the marker, so D4's hint target applies (last non-blank text part, else last
   `tool-result` or `media` part, else no hint; never an earlier message).
+  - *Host 2.4.2 (#191, 2026-11-28, run `c91f728a`): not observable in that scenario.* OpenCode 2.3 and later answer the
+    `subagent` call at once with a running result and report the child to the root as a user entry. The scripted child
+    ended before the root's next request, so that request (#4) carried the report right after the tool result: its last
+    real message was a text (the breakpoint sat on it, `messageBreakpoints=[7]`), and no request ended in a tool result
+    (check `o12` failed). The other placement checks passed on all four requests: one tail and it is last, one message
+    breakpoint on the last real message, none on the tail, no `ttl`, at most 4 markers, prefixes byte-identical. On hosts
+    that background every child the smoke now holds the child's first request for 10 s, so the root's next request ends
+    in the tool result as on 2.0.26.
+  - *Host 2.4.2 with that hold (#191, 2026-11-28, run `a5acd45d`): observed, as on 2.0.26.* Request #4 ends in the
+    subagent call's tool result and its `tool_result` block carries the marker (`toolResultMarked=true`); all checks of
+    both cache-prefix scenarios passed (2 of 2), the route hint in every tail included.
+- **Turn-state tail on 2.4.2 (#191).** In the first run (`c91f728a`) request #4's tail had no route hint (check
+  `tail-hint` failed): it held only `[router] Held for verification — not usable until the verdict`. The advise hint was
+  computed from the latest user text (`latestUserText`, `src/routing/wire/hint.ts`), which on 2.3+ is the host's report
+  about the child, not the user's ask, so the hint changed between steps of one turn. Fixed in the router (see
+  CHANGELOG, #191): the hint skips `<subagent>`, `<background-result>` and `<router-verdict>` entries. The cache-prefix
+  smoke now also asserts the hint in the tails of the root requests that carry the child's held placeholder and verdict
+  (checks `tail-hint-report-seen`, `tail-hint-report`, hosts ≥ 2.3). The DF-1-6 background-tail scenario passed on
+  2.4.2 in both runs (`c91f728a`, `a5acd45d`). The two other tail cases from
+  Phase 1.2 stay unobserved: the host marking the tail when no router breakpoint qualifies (every 2.4.2 request had a
+  qualifying text or tool-result part), and the tail with provider-executed tool results (the keyless scripted provider
+  produces none).
 - **O13 — A held completion in the latest turn at compaction.** The host keeps the latest turn out of the compaction
   request and carries it as `recent` text. Whether that text reaches later requests through the context hook is
   unobserved (`realCompletion.contextHookCallsAfterCompact=0`). D3's substring matcher is the conservative branch;
@@ -1037,7 +1068,8 @@ O11(b), recorded against the real provider).
 - **Per-request rewrites.** D3 rewrites in the context and compaction hooks on every request, for the life of the
   session.
 - **Pinned to OpenCode v2.0.26.** Every decision here depends on that host version, so a host upgrade must keep
-  `smoke:cpx` green before the router relies on it (§0.9).
+  `smoke:cpx` green before the router relies on it (§0.9). On 2026-11-28 (#191) C16 (15/15) and the cache-prefix smoke
+  were re-run on OpenCode v2.4.2; the rest of `smoke:cpx` was not.
 
 ## Revision history
 
@@ -1078,3 +1110,7 @@ O11(b), recorded against the real provider).
   fallback, unmet G13, missing aggregate/retained-context-age evidence and pending soak with declared gaps.
 - **2026-11-26** — G13 recorded as **WAIVED** by owner decision of 2026-11-20 (#139): it was not met by the dogfood
   run and is not re-run; the A-6.1-3 real-use soak, still pending (#140), is the accepted evidence.
+- **2026-11-28** — #191: C16 re-probed on OpenCode v2.4.2 and still holds (15/15, run `79f20f19`); O16 recorded for
+  2.4.2 (the host-shell leaf no longer survives, the npm-tree leaf does); O12 not observable in the original cache-prefix
+  scenario on 2.4.2, observed once the scenario holds the child on 2.3+ hosts (run `a5acd45d`); the missing route hint
+  recorded and fixed in the router. No decision changes.
