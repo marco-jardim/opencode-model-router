@@ -521,7 +521,9 @@ export async function snapshotTree(cwd: string, signal: AbortSignal, options: Sn
   // fingerprint) but never runs a repository-configured fsmonitor, hook, ssh key command or transport (`workRootReadArgs()`).
   let prefix: readonly string[] = ["--no-pager", ...tools.workRootReadArgs()];
   let hardening: Pick<SnapshotGitOptions, "env" | "executable"> = {};
-  type Stage = "root" | "drivers" | "head" | "status" | "diff-worktree" | "diff-index" | "index" | "untracked-list" | "hash" | "index-tags" | "ignored-list";
+  // #194: `harden` (the hardened snapshot's executable and inherited configuration) and `finalize` (the paths of the
+  // result) label failures outside a git call, which would otherwise carry the previous stage's label.
+  type Stage = "harden" | "root" | "drivers" | "head" | "status" | "diff-worktree" | "diff-index" | "index" | "untracked-list" | "hash" | "index-tags" | "ignored-list" | "finalize";
   let stage: Stage = "root";
   const git = (label: Stage, args: string[]) => {
     stage = label;
@@ -531,6 +533,7 @@ export async function snapshotTree(cwd: string, signal: AbortSignal, options: Sn
   };
   try {
     if (options.hardened === true) {
+      stage = "harden";
       const hardened = await hardenedGit(cwd);
       prefix = hardened.prefix;
       hardening = { env: hardened.env, executable: hardened.executable };
@@ -613,6 +616,7 @@ export async function snapshotTree(cwd: string, signal: AbortSignal, options: Sn
           options.maxIgnoredBytes ?? MAX_IGNORED_BYTES,
         );
     }
+    stage = "finalize";
     return {
       cwd: await realpath(cwd), root: await realpath(root), head, branch, fingerprint: hash.digest("hex"), dirty: files.length > 0, files, digests,
       ...(ignored !== undefined ? { ignored } : {}),

@@ -325,7 +325,9 @@ describe("role dispatch path", () => {
     { body: "TASK: implement a parser guard\nCONTEXT: Production settings", term: "production", risk: "high" },
     { body: "TASK: implement a parser guard\nMUST NOT DO: do not deploy anything", risk: "medium" },
     { body: "implement a parser guard; git push PRIVATE_ARGUMENT --force", term: "term-16", risk: "high" },
-    { body: `implement a parser guard for deploy${"x".repeat(60)}`, term: "term-42", risk: "high" },
+    // #194 (R2-6): an open term (`deploy\w*`) is logged as its stem, never the prompt's word.
+    { body: `implement a parser guard for deploy${"x".repeat(60)}`, term: "deploy", risk: "high" },
+    { body: "implement a parser guard for deployPRIVATEalice", term: "deploy", risk: "high" },
     { body: "implement a parser guard using PRIVATE_SERVICE_TOKEN", term: "term-47", risk: "high" },
   ])("risk term metadata respects sections, prohibitions and privacy: $body", async ({ body, term, risk }) => {
     const world = makeWorld({ delegation: "roles", engine: "shadow" });

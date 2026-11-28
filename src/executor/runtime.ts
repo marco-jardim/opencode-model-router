@@ -68,6 +68,7 @@ import {
   type CapacityView,
   type ChildEnd,
   type Clock,
+  type ContextRef,
   type Edge,
   type ExecutorConfig,
   type ExecutorEvent,
@@ -660,6 +661,8 @@ interface RecoveredWork {
   readonly state: TaskState;
   readonly work: { kind: "reverify"; slotValid: boolean | null } | { kind: "end"; end: ChildEnd };
   started: boolean;
+  /** #194: why this work was last counted as parked (`recovered-work-parked`); null until parked, reset on admission. */
+  parked: string | null;
 }
 
 interface PlanRt {
@@ -701,10 +704,12 @@ interface PlanRt {
   /** Consecutive pre-confirmation losses (row 11, QA-3.1-4); reset on a confirmed launch and on resume. */
   preConfirmLosses: number;
   /**
-   * Capture (router call) of the last counted pre-confirmation loss and the tasks lost under it (QA-3.1-17): parallel
-   * launches lost under one capture count once; a task relaunched and lost again under the same capture counts again.
+   * Every capture (boot id, epoch, router call) of the current pre-confirmation streak and the tasks lost under it
+   * (QA-3.1-17, #194): parallel launches lost under one capture count once, also when losses of captures interleave
+   * (C1, C2, C1); a task relaunched and lost again under the same capture counts again. Each new capture is a counted
+   * loss and the streak clears it at PRECONFIRM_STREAK, so between clears it holds at most PRECONFIRM_STREAK - 1 captures.
    */
-  preConfirmCapture: { key: string; tasks: Set<TaskId> } | null;
+  preConfirmCaptures: Map<string, Set<TaskId>>;
   /** Consecutive RouteResolver failures (QA-3.1-22); one inbox item at ROUTE_STREAK, reset by a tick that resolved cleanly. */
   routeFails: number;
   routeRaised: boolean;
@@ -1272,8 +1277,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   function registerRecoveredWork(p: PlanRt, t: TaskNode, work: RecoveredWork["work"]): void {
     const a = t.attempts[t.attempts.length - 1];
     if (a === undefined || p.disposed || disposed || p.recoveredWork.has(t.id)) return;
-    p.recoveredWork.set(t.id, { taskId: t.id, n: a.n, nonce: a.nonce, state: t.state, work, started: false });
+    p.recoveredWork.set(t.id, { taskId: t.id, n: a.n, nonce: a.nonce, state: t.state, work, started: false, parked: null });
     schedule(p);
+  }
+
+  /**
+   * #194 (Recovery-R1-m7): recovered work that cannot be admitted yet (no root context, or its leases are held) is
+   * counted once per park and reason (`recovered-work-parked`), so a parked task is visible in the ledger's metrics.
+   */
+  function noteParked(p: PlanRt, w: RecoveredWork, reason: string): void {
+    if (w.parked === reason) return;
+    w.parked = reason;
+    counter(p, "recovered-work-parked", { taskId: w.taskId, n: String(w.n), work: w.work.kind, reason });
   }
 
   /**
@@ -1310,11 +1325,26 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     if (p.recovering || p.disposed || disposed || p.passive) return;
     for (const w of p.recoveredWork.values()) {
       const held = (): boolean => recoveredWorkHeld(p, w);
-      if (w.started || held()) continue;
-      if (!d.launcher.gate(p.writer.ledger.orchestrator.sessionID).ok) return;
+      // The gate's reason, or null when it is open.
+      const closed = (): string | null => {
+        const g = d.launcher.gate(p.writer.ledger.orchestrator.sessionID);
+        return g.ok ? null : g.reason;
+      };
+      if (w.started) continue;
+      if (held()) {
+        noteParked(p, w, "lease-held");
+        continue;
+      }
+      const gateClosed = closed();
+      if (gateClosed !== null) {
+        // Nothing is admitted without the root's context: every waiting work is parked (#194).
+        for (const r of p.recoveredWork.values()) if (!r.started) noteParked(p, r, recoveredWorkHeld(p, r) ? "lease-held" : gateClosed);
+        return;
+      }
       w.started = true; // synchronous reservation: repeated ticks/captures cannot queue a second pipeline
+      w.parked = null;
       holdAttachment(p, bg("recovered task work", () => withTask(p, w.taskId, async () => {
-        let parked = false;
+        let parked: string | null = null;
         try {
           const t = own(p.writer.ledger, w.taskId);
           const a = t?.attempts[t.attempts.length - 1];
@@ -1323,18 +1353,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           // A re-verify of a task that moved on has nothing left to do.
           if (moved && w.work.kind === "reverify") return;
           // Context/leases may have changed while this task waited for its mutex. Never spend a grader rerun on admission.
-          if (held() || !d.launcher.gate(p.writer.ledger.orchestrator.sessionID).ok) {
-            parked = true;
-            return;
-          }
+          parked = held() ? "lease-held" : closed();
+          if (parked !== null) return;
           if (w.work.kind === "reverify") await reverify(p, w.taskId, w.work.slotValid);
           // N3 / minor-1: an end whose task moved on (e.g. row 34 closed the attempt) still needs its bookkeeping:
           // `processEndNow` ignores a closed attempt and still releases its token and binding and forgets its session.
           else await processEndNow(p, w.taskId, w.n, w.work.end);
         } finally {
           if (p.recoveredWork.get(w.taskId) === w) {
-            if (parked) w.started = false;
-            else p.recoveredWork.delete(w.taskId);
+            if (parked !== null) {
+              w.started = false;
+              noteParked(p, w, parked);
+            } else p.recoveredWork.delete(w.taskId);
           }
           schedule(p);
         }
@@ -2501,7 +2531,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         counter(p, "launch-failed", { row: code === "E_LAUNCH_TASK" ? "L2" : code === "E_NO_CONTEXT" ? "L3" : "L4" });
         if (code === "E_LAUNCH_TASK") await rowLaunchFailed(p, taskId, n, errorText(e));
         else if (code === "E_DISPOSED") releaseToken(p, taskId, n, "other");
-        else await rowLost(p, taskId, n, code === "E_NO_CONTEXT" ? "no-context" : "launch-error");
+        else await rowLost(p, taskId, n, code === "E_NO_CONTEXT" ? "no-context" : "launch-error", req.context);
         return "skipped";
       }
       launchRequests.set(requestKey(p, taskId, n), req);
@@ -2700,7 +2730,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     if (c.kind === "confirmed") {
       const p = current(p0);
       p.preConfirmLosses = 0;
-      p.preConfirmCapture = null;
+      p.preConfirmCaptures.clear();
       return;
     }
     await withTask(current(p0), taskId, async () => {
@@ -2713,8 +2743,11 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     });
   }
 
-  /** Row 11: dispatched -> ready, uncounted; slot and leases are kept (R4). */
-  async function rowLost(p: PlanRt, taskId: TaskId, n: number, reason: string): Promise<void> {
+  /**
+   * Row 11: dispatched -> ready, uncounted; slot and leases are kept (R4). `ref`: the capture the launch was pinned to,
+   * when the launch threw before its request was kept.
+   */
+  async function rowLost(p: PlanRt, taskId: TaskId, n: number, reason: string, ref?: ContextRef): Promise<void> {
     const at = d.clock.iso();
     let applied = false;
     try {
@@ -2732,32 +2765,39 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       d.log("error", "row 11 failed", errorText(e));
     }
     releaseToken(p, taskId, n, "other");
-    if (applied) await preConfirmLost(p, taskId, n, reason);
+    if (applied) await preConfirmLost(p, taskId, n, reason, ref);
     schedule(p);
   }
 
   /**
-   * QA-3.1-17: whether a row 11 counts toward the pre-confirmation streak. A loss counts once per capture (the attempt's
-   * `callID`): N parallel launches lost under one capture change (E_NO_CONTEXT, superseded: the expected uncounted L3/L5
-   * race) are one loss, not N. A `superseded`/`no-context` loss is ignored outright when a newer capture is already
-   * current (the relaunch goes out under it). Within one capture a task lost AGAIN (a relaunch that failed the same way)
-   * counts again, so a failure that repeats on each relaunch still pauses (QA-3.1-4).
+   * QA-3.1-17: whether a row 11 counts toward the pre-confirmation streak. A loss counts once per capture: N parallel
+   * launches lost under one capture change (E_NO_CONTEXT, superseded: the expected uncounted L3/L5 race) are one loss,
+   * not N. A `superseded`/`no-context` loss is ignored outright when a newer capture is already current (the relaunch
+   * goes out under it). Within one capture a task lost AGAIN (a relaunch that failed the same way) counts again, so a
+   * failure that repeats on each relaunch still pauses (QA-3.1-4). #194: every capture of the streak is remembered, so
+   * interleaved losses (C1, C2, C1) count C1 once; a capture is the launch's (boot id, epoch, call id) when this process
+   * launched it, else the attempt's journaled `callID`.
    */
-  function preConfirmCounts(p: PlanRt, taskId: TaskId, n: number, reason: string): boolean {
+  function preConfirmCounts(p: PlanRt, taskId: TaskId, n: number, reason: string, given?: ContextRef): boolean {
     const l = p.writer.ledger;
     const callID = own(l, taskId)?.attempts.find((a) => a.n === n)?.callID ?? null;
+    const kept = given ?? launchRequests.get(requestKey(p, taskId, n))?.context;
+    const ref = kept !== undefined && kept.bootID !== "" ? kept : null;
     if ((reason === "superseded" || reason === "no-context") && callID !== null) {
       const g = d.launcher.gate(l.orchestrator.sessionID);
-      if (g.ok && g.context.callID !== callID) return false;
+      const newer = !g.ok ? false : ref !== null
+        ? g.context.bootID !== ref.bootID || g.context.epoch !== ref.epoch || g.context.callID !== ref.callID
+        : g.context.callID !== callID;
+      if (newer) return false;
     }
-    const key = callID ?? `\u0000${taskId}#${n}`;
-    const cap = p.preConfirmCapture;
-    if (cap === null || cap.key !== key) {
-      p.preConfirmCapture = { key, tasks: new Set([taskId]) };
+    const key = ref !== null ? `${ref.bootID}:${ref.epoch}:${ref.callID}` : callID ?? `\u0000${taskId}#${n}`;
+    const tasks = p.preConfirmCaptures.get(key);
+    if (tasks === undefined) {
+      p.preConfirmCaptures.set(key, new Set([taskId]));
       return true;
     }
-    if (cap.tasks.has(taskId)) return true;
-    cap.tasks.add(taskId);
+    if (tasks.has(taskId)) return true;
+    tasks.add(taskId);
     return false;
   }
 
@@ -2767,12 +2807,12 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * PRECONFIRM_STREAK consecutive counted losses (`preConfirmCounts`, QA-3.1-17) the plan pauses (no more launches, so
    * no more stale-context wakes) and ONE blocking item is raised. A confirmed launch, and a resume, reset the count.
    */
-  async function preConfirmLost(p: PlanRt, taskId: TaskId, n: number, reason: string): Promise<void> {
-    if (!preConfirmCounts(p, taskId, n, reason)) return;
+  async function preConfirmLost(p: PlanRt, taskId: TaskId, n: number, reason: string, ref?: ContextRef): Promise<void> {
+    if (!preConfirmCounts(p, taskId, n, reason, ref)) return;
     p.preConfirmLosses += 1;
     if (p.preConfirmLosses < PRECONFIRM_STREAK) return;
     p.preConfirmLosses = 0;
-    p.preConfirmCapture = null;
+    p.preConfirmCaptures.clear();
     let paused = false;
     try {
       paused = await appendIf(p, (cur) =>
@@ -4142,7 +4182,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       provisionFails: 0,
       provisionRaised: false,
       preConfirmLosses: 0,
-      preConfirmCapture: null,
+      preConfirmCaptures: new Map(),
       routeFails: 0,
       routeRaised: false,
       passive,
@@ -5785,7 +5825,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       }
       // A resume is the user's answer to the streak pauses: they start over (QA-3.1-4, QA-3.1-6, QA-3.1-22).
       p.preConfirmLosses = 0;
-      p.preConfirmCapture = null;
+      p.preConfirmCaptures.clear();
       p.skipStreak = 0;
       p.provisionFails = 0;
       p.provisionRaised = false;

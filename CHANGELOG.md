@@ -82,6 +82,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   completed task's commit is looked up on its task branch, whose tip its slot is then re-provisioned from; a commit only
   another ref reaches raises the blocking item, naming it. A commit failure cancelled by an abort stays in the
   circuit-breaker window.
+- **OpenCode v2: observation and visibility gaps outside the soak (#194).** The plan executor's streak of launches
+  lost before their child started remembers every capture of the streak, not only the last, so interleaved losses
+  under captures C1, C2, C1 count C1 once; a capture is its boot id, epoch and router call, not the call id alone.
+  A role decision row's `trace.riskSources.term` names an open high-risk term by its vocabulary stem (`deploy`), never
+  the rest of the prompt's word (`deploySecretAlice`), and a term that can span words by its table id, also when the
+  prompt joins them with hyphens (`npm-acme-internal-publish`). A failed verification snapshot is labelled `harden` or
+  `finalize` when it fails outside a git call. Recovered work parked without a root context, or behind held leases,
+  is counted once per park in the ledger (`recovered-work-parked`, with task, attempt, work kind and reason).
 
 ### Security
 
