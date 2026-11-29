@@ -60,7 +60,8 @@ export interface CommonDirDeps {
   readonly bareShaped?: (dir: string) => boolean;
   /**
    * #192: whether the volume holding a path matches names in any letter case (default {@link namesFoldCase}). Not used by
-   * the walk; role agent registration asks it on darwin only, where APFS and HFS+ ignore case by default.
+   * the walk; role agent registration asks it on darwin, where APFS and HFS+ ignore case by default, and (#246) on Linux,
+   * where an exFAT/vfat, CIFS or ext4 casefold mount does.
    */
   readonly foldsCase?: (path: string) => boolean;
 }
@@ -255,6 +256,22 @@ export function insideFolded(pattern: string, home: string): boolean {
   return staticPrefixKey(pattern).startsWith(`${foldedKey(home).replace(/\/+$/, "")}/`);
 }
 
+/**
+ * #246 M1: whether a volume's own folding can spell part of `home` below `pattern` with characters the folded deny does
+ * not match ({@link foldedDenyPattern}: one `?`, one UTF-16 unit, per ASCII letter; every other character literal). Looked
+ * at: each segment of the home from the last complete segment of the pattern's static prefix down (an allow spells its
+ * prefix literally, and the host matches it case-sensitively). With `fullFold` (Linux: ext4/f2fs casefold, NFD with
+ * full case folding) a letter pair one code point folds to: `ss` (ß, ẞ), `st` (ﬅ, ﬆ), `ff`, `fi` and `fl` (ﬀ, ﬁ, ﬂ; ﬃ
+ * and ﬄ for three letters). Always (NFD, macOS too) a non-letter a canonical singleton decomposes to: `;` (U+037E) and
+ * `` ` `` (U+1FEF). A caller withholds an allow for which this holds; the folded deny stays for every other spelling.
+ */
+export function respelledBelow(pattern: string, home: string, fullFold: boolean): boolean {
+  const prefix = staticPrefixKey(pattern);
+  const key = foldedKey(home);
+  const below = key.slice(Math.min(prefix.lastIndexOf("/") + 1, key.length));
+  return below.split("/").some((segment) => /[;`]/.test(segment) || (fullFold && /ss|st|ff|fi|fl/.test(segment)));
+}
+
 /** Whether every character of `path` is ASCII: then no Unicode normalization or full case folding respells it. */
 export function asciiPath(path: string): boolean {
   return /^[\x00-\x7f]*$/.test(path);
@@ -275,16 +292,18 @@ export function foldedDenyPattern(home: string): string {
 /**
  * #192 L1 (macOS): whether `home` can be named in another letter case below the highest directory that an allow in
  * `reaching` names (the complete segments of its static prefix): an entry of the home's path there folds case
- * (`foldsCase`, asked for each one from the home up), or a segment there is not ASCII (NFC and NFD spellings). The
- * home's own entry is always asked. Covers a case-sensitive volume mounted below one that ignores case, and the reverse.
+ * (`foldsCase`, asked for each one from the home up), or, with `nonAsciiFolds` (macOS, whose volumes also ignore the
+ * NFC/NFD spelling), a segment there is not ASCII. #246 (Linux): without it only the volume's answer counts, since a
+ * volume that does not fold matches names byte for byte. The home's own entry is always asked. Covers a case-sensitive
+ * volume mounted below one that ignores case, and the reverse.
  */
-export function homeFoldsBelow(home: string, reaching: readonly string[], foldsCase: (path: string) => boolean): boolean {
+export function homeFoldsBelow(home: string, reaching: readonly string[], foldsCase: (path: string) => boolean, nonAsciiFolds = true): boolean {
   const top = Math.min(...reaching.map((pattern) => {
     const prefix = staticPrefixKey(pattern);
     return prefix.slice(0, prefix.lastIndexOf("/") + 1).length;
   }));
   for (let current = home; ; current = dirname(current)) {
-    if (!asciiPath(basename(current)) || foldsCase(current)) return true;
+    if ((nonAsciiFolds && !asciiPath(basename(current))) || foldsCase(current)) return true;
     const parent = dirname(current);
     if (parent === current || `${foldedKey(parent).replace(/\/+$/, "")}/`.length <= top) return false;
   }
@@ -296,7 +315,8 @@ function swappedCase(name: string): string {
 }
 
 /**
- * #192 (macOS): whether the volume holding `path` matches names in any letter case, as APFS and HFS+ do by default. The
+ * #192 (macOS), #246 (Linux): whether the volume holding `path` matches names in any letter case, as APFS and HFS+ do by
+ * default, and on Linux an exFAT/vfat, CIFS or ext4 casefold mount (a case-sensitive ext4 volume answers false). The
  * nearest existing entry at or above `path` whose name has an ASCII letter is looked up again with the case of its
  * letters swapped. No entry answers on a case-sensitive volume. When one does, the names fold, unless (L2) its directory
  * lists the swapped name as an entry of its own (a case-sensitive volume holding both spellings). When that cannot be

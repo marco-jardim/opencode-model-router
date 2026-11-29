@@ -235,7 +235,13 @@ parent's directory.
   spelled in another case: the router looks each entry (or its nearest existing parent) up again with its case swapped,
   and a name the directory does not list as its own folds; a segment that is not ASCII, or a lookup that cannot tell,
   counts as folding. The `routing.workRoots`, `routing.repoParents`, approved-repository and worktree rules are all
-  kept; the same withholding rules and warning key apply. On a case-sensitive volume nothing is added.
+  kept; the same withholding rules and warning key apply. On a case-sensitive volume nothing is added. On Linux (#246)
+  a home off the Windows drives (under WSL too) is checked the same way, for a mount that ignores letter case
+  (exFAT/vfat, CIFS, ext4 with casefold); there a segment that is not ASCII counts only when its volume folds, so a home
+  on a case-sensitive ext4 volume gets nothing new. On such a volume, and on macOS, a rule is also not granted (same
+  warning key) when, below it, a segment of the home holds a character its volume can spell with another: `;` or `` ` ``
+  (NFD singletons), and on Linux `ss`, `st`, `ff`, `fi` or `fl` (ext4 casefold folds `ß` or a ligature such as `ﬁ` into
+  two letters, which the deny's one `?` per letter does not match).
 - **Canonical long form.** Write `routing.workRoots` entries in their canonical long spelling: an 8.3 short segment
   (`PROGRA~1`) is refused, because the host compares spellings and a short name can alias another directory.
 - **Over-match.** `*` crosses separators: `D:/git/omr-rta-*` allows every directory starting with `omr-rta-`, nested

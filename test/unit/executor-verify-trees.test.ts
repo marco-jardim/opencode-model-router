@@ -98,7 +98,7 @@ describe("process journal (one file per attempt)", () => {
     expect(rec.roots.map((r: { startTicks: number | null }) => r.startTicks)).toEqual([777, null]);
   });
 
-  it("#192 PR4: on macOS (no /proc) the starts are read from ps, in whole seconds; a failing ps records none", () => {
+  it("#192 PR4: on macOS (no /proc) the starts are read from ps, in whole seconds; a failing ps records none", async () => {
     const e = env();
     const S = Date.UTC(2026, 10, 28, 22, 57, 3) / 1000;
     const out: Record<number, string> = { [process.pid]: `${process.pid} Sat Nov 28 22:57:03 2026\n`, 11: "11 Sat Nov 28 22:57:04 2026\n" };
@@ -111,10 +111,76 @@ describe("process journal (one file per attempt)", () => {
     j.spawned({ ...root(11), pgid: 11 }, "npm test");
     j.spawned({ ...root(12), pgid: 12 }, "npm test"); // already gone: ps knows no such process
     j.spawned({ ...root(13), pgid: 13 }, "npm test"); // ps fails: no start, so the sweep can only park its group
+    const starts = (): Array<number | null> => JSON.parse(readFileSync(fileOf(e.h), "utf8")).roots.map((r: { startTicks: number | null }) => r.startTicks);
+    // #246: the roots' starts are filled in after the spawn hook returned.
+    await vi.waitFor(() => expect(starts()).toEqual([S + 1, null, null]));
     const rec = JSON.parse(readFileSync(fileOf(e.h), "utf8"));
     expect(rec.platform).toBe("darwin");
     expect(rec.server.startTicks).toBe(S);
-    expect(rec.roots.map((r: { startTicks: number | null }) => r.startTicks)).toEqual([S + 1, null, null]);
+  });
+
+  it("#246: on macOS the spawn hook never waits for ps: the root is journaled without a start, which is filled in once ps answers", async () => {
+    const e = env();
+    const S = Date.UTC(2026, 10, 28, 22, 57, 3) / 1000;
+    const calls: number[] = [];
+    const answers = new Map<number, { resolve: (out: string | null) => void; reject: (e: Error) => void }>();
+    // The server's own start is read once, synchronously, at creation; each root's through a pending answer.
+    const ps = (pid: number): string | null | Promise<string | null> => {
+      if (pid === process.pid) return `${pid} Sat Nov 28 22:57:03 2026\n`;
+      calls.push(pid);
+      return new Promise((resolve, reject) => answers.set(pid, { resolve, reject }));
+    };
+    const readProc = (): string => { throw new Error("no /proc on macOS"); };
+    const j = createVerifyTrees({ home: e.h, self, selfStartedAtMs: 5, isAlive: () => true, platform: "darwin", readProc, ps }).journal(PLAN, "T1", 2, e.slot);
+    const read = () => JSON.parse(readFileSync(fileOf(e.h), "utf8")) as { server: { startTicks: number | null }; roots: Array<{ pid: number; startTicks: number | null; exitedAtMs: number | null }> };
+    j.spawned({ ...root(11), pgid: 11 }, "npm test");
+    // The hook returned with the root journaled, start unknown, and without ps even having been started.
+    expect(calls).toEqual([]);
+    expect(read().roots).toMatchObject([{ pid: 11, startTicks: null, exitedAtMs: null }]);
+    expect(read().server.startTicks).toBe(S);
+    j.spawned({ ...root(12), pgid: 12 }, "npm test");
+    j.spawned({ ...root(13), pgid: 13 }, "npm test");
+    j.spawned({ ...root(14), pgid: 14 }, "npm test");
+    await vi.waitFor(() => expect(calls).toEqual([11, 12, 13, 14]));
+    // Still unanswered: nothing filled yet.
+    expect(read().roots.map((r) => r.startTicks)).toEqual([null, null, null, null]);
+    // 11: ps answers while it runs, leading its recorded group: the start is written.
+    answers.get(11)?.resolve("11 Sat Nov 28 22:57:04 2026\n");
+    await vi.waitFor(() => expect(read().roots.find((r) => r.pid === 11)).toMatchObject({ startTicks: S + 1, exitedAtMs: null }));
+    // 12 settles before ps answers: the late answer never writes the settled root back.
+    j.settled({ ...root(12), pgid: 12 });
+    answers.get(12)?.resolve("12 Sat Nov 28 22:57:05 2026\n");
+    // 13: ps fails; 14: ps prints no start. Both stay null, so a sweep can only park their groups.
+    answers.get(13)?.reject(new Error("ps could not run"));
+    answers.get(14)?.resolve("garbage\n");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(read().roots.map((r) => [r.pid, r.startTicks])).toEqual([[11, S + 1], [13, null], [14, null]]);
+  });
+
+  it("#246 L1: on macOS a start ps reads after the root exited, or for a process not leading the recorded group, is never written", async () => {
+    const e = env();
+    const S = Date.UTC(2026, 10, 28, 22, 57, 3) / 1000;
+    const answers = new Map<number, (out: string | null) => void>();
+    const ps = (pid: number): string | null | Promise<string | null> =>
+      (pid === process.pid ? `${pid} Sat Nov 28 22:57:03 2026\n` : new Promise((resolve) => answers.set(pid, resolve)));
+    const readProc = (): string => { throw new Error("no /proc on macOS"); };
+    const j = createVerifyTrees({ home: e.h, self, selfStartedAtMs: 5, isAlive: () => true, platform: "darwin", readProc, ps }).journal(PLAN, "T1", 2, e.slot);
+    const read = () => JSON.parse(readFileSync(fileOf(e.h), "utf8")) as { roots: Array<{ pid: number; startTicks: number | null; exitedAtMs: number | null }> };
+    j.spawned({ ...root(11), pgid: 11 }, "npm test");
+    j.spawned({ ...root(12), pgid: 12 }, "npm test");
+    j.spawned({ ...root(13), pgid: 13 }, "npm test");
+    await vi.waitFor(() => expect([...answers.keys()].sort()).toEqual([11, 12, 13]));
+    // Exit guard: 11 exits before ps answers (its pid may name another process by then): the exit is journaled, the
+    // start stays null, so a sweep parks the group rather than trust it.
+    j.exited({ ...root(11), pgid: 11 }, 1500);
+    answers.get(11)?.("11 Sat Nov 28 22:57:04 2026\n");
+    // Group guard: ps shows 12 in another process group than the recorded one: no start.
+    answers.get(12)?.("99 Sat Nov 28 22:57:05 2026\n");
+    // Control: 13 still runs and leads its recorded group.
+    answers.get(13)?.("13 Sat Nov 28 22:57:06 2026\n");
+    await vi.waitFor(() => expect(read().roots.find((r) => r.pid === 13)?.startTicks).toBe(S + 3));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(read().roots.map((r) => [r.pid, r.startTicks, r.exitedAtMs])).toEqual([[11, null, 1500], [12, null, null], [13, S + 3, null]]);
   });
 
   it("refuses an id that is not a valid path segment", () => {

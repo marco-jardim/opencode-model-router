@@ -592,8 +592,9 @@ and a reused parent PID would lead it to an unrelated process): it is the snapsh
 its parent, plus what they started since the snapshot (up to three rounds, each once those processes exited). Every
 process is pinned by a handle, its start re-checked against the snapshot's record of it, and ended through that
 handle, deepest first. Creation times are WMI's, with the UTC offset each one carries, so the hour a DST change repeats
-does not shift them. The slot is matched by the pool's path of the slot, whatever spelling (a junction, another case)
-the journal recorded. A server PID that still answers is judged by the creation time of the process holding it,
+does not shift them. The orphan sweep of a live run (what a timed-out or aborted verification left running after its
+command exited) ends trees the same way, and one tree that fails does not stop the others (#246). The slot is matched
+by the pool's path of the slot, whatever spelling (a junction, another case) the journal recorded. A server PID that still answers is judged by the creation time of the process holding it,
 against the journal's roots: created before the earliest root it is the live server, and its trees are left alone;
 created after every root it is a later owner of the PID, so the server is dead; created in between (a wall-clock
 step) it cannot be told apart, so nothing is killed and the work parks. On POSIX: a recorded process group
@@ -652,6 +653,14 @@ the assembled-executor suites with the real pool, launcher and runtime, and a Li
   JavaScript entry is run with node.
 - **Python.** `python3` is tried first. On Debian and Ubuntu creating a slot's `.venv` needs the `python3-venv`
   package.
+- **Letter case.** A mount that ignores letter case (exFAT/vfat, CIFS, ext4 with casefold) gets the executor home
+  denied in every ASCII letter case too, as on macOS ([macOS notes](#macos-notes)) (#246). The rules that reach the
+  home are kept, except where the volume's own folding can spell the home with characters that deny does not match: a
+  rule below which a segment of the home holds `ss`, `st`, `ff`, `fi` or `fl` (ext4 casefold applies full case folding,
+  so `ß` or a ligature such as `ﬁ` stands for two letters), `;` or `` ` `` (NFD singletons) is not granted, with one
+  `roles:executor-home-case` warning, as is one reaching a home that is not ASCII or lying inside the home. The router
+  asks each entry of the home's path below the highest rule that reaches it, a few lookups per registration. A segment
+  that is not ASCII counts only when its volume folds, so a home on a case-sensitive ext4 volume gets nothing new.
 - **WSL.** A repository on a Windows drive (its toplevel or its executor home below the WSL automount root, `/mnt/<drive>`
   or the `[automount] root` of `/etc/wsl.conf`) is refused at start: `the repository is on a Windows drive (<path> is
   below the WSL automount root <root>); run the plan executor from Windows`. The Windows host may run its own executor on
@@ -682,12 +691,17 @@ please open an issue with the macOS version, the filesystem (APFS, case-sensitiv
   `routing.workRoots`, `routing.repoParents` and approved repositories. The router asks each entry (or its nearest
   existing parent) again with its letter case swapped; a name the directory does not list as its own folds, and a lookup
   that cannot tell counts as folding. Only when the home's path is not ASCII (another Unicode spelling is not covered),
-  or a rule lies inside the home, are the rules that reach it not granted, and one warning
-  (`roles:executor-home-case`) names them. On a case-sensitive volume nothing is added.
-- **Verification process trees.** macOS has no `/proc`: each verification root's start is read from `/bin/ps` at spawn
-  (`lstart`, in the C locale and UTC, whole seconds). After a restart the sweep (which runs `ps` asynchronously) kills a
-  dead server's process group only when its leader shows that start. A leader that started earlier than that is no
-  later owner of the group id: the work parks. When `ps` cannot run or prints no start, for a group's leader or for the
+  a segment of it below a rule holds `;` or `` ` `` (#246: an NFD singleton spells each with another character), or a
+  rule lies inside the home, are the rules that reach it not granted, and one warning (`roles:executor-home-case`)
+  names them. Known limit: a full case fold (`ß` for `ss`, a ligature for `fi`) is not handled on macOS, where
+  withholding for it would withhold most rules. On a case-sensitive volume nothing is added.
+- **Verification process trees.** macOS has no `/proc`: each verification root's start is filled in asynchronously
+  after spawn from `/bin/ps` (`lstart`, in the C locale and UTC, whole seconds). `ps` runs once the spawn hook
+  returned, never inside it (#246): the root is journaled without a start first, and the start is written only while
+  the root has not exited and when `ps` shows it leading its recorded process group. A root whose start was never
+  written parks like one whose start `ps` could not read. After a restart the sweep (which runs `ps` asynchronously)
+  kills a dead server's process group only when its leader shows that start. A leader that started earlier than that
+  is no later owner of the group id: the work parks. When `ps` cannot run or prints no start, for a group's leader or for the
   process holding a live server pid, the slot's recovered work parks as `verify-tree-alive` (fail closed); a server pid
   `ps` knows no process of is a dead server.
 - **Per-slot installs and Homebrew.** Each slot runs its own install, as on Linux. Homebrew's prefixes (`/opt/homebrew`

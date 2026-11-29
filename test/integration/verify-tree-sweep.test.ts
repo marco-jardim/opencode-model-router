@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { processIdentity } from "../../src/executor/process-identity";
 import { createVerifyTrees, VERIFY_TREES_DIRNAME } from "../../src/executor/verify-trees";
-import { SWEEP_TIMEOUT_MS, deadSweepFunctionsForTests, killRecordedTrees } from "../../src/verify/exec";
+import { SWEEP_TIMEOUT_MS, deadSweepFunctionsForTests, killRecordedTrees, orphanSweepFunctionsForTests } from "../../src/verify/exec";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 
 // #189 R2-pre-2, Windows end to end with real processes and the real PowerShell sweep.
@@ -29,6 +29,10 @@ import { removeDirWhenReleased } from "../helpers/remove-dir";
 //    older than the root whose pid it names as its parent survives; what the tree started since the snapshot is ended
 //    too; a child naming the slot of a dead root that outlived its server is reported past the run's end; a DMTF
 //    CreationDate is converted with its own UTC offset.
+// 9. #246: the orphan sweeper of a live run (exec.ts armSweeper) ends its roots' trees the same way: a process older than
+//    a root whose pid it names as its parent survives, a root that exited has only its tree ended, what a root started
+//    since the snapshot is ended too, and one root's failure never stops the next root; a tree not seen to its end (a
+//    failed snapshot or query, a tree still growing) is reported `incomplete`.
 
 const isWin = process.platform === "win32";
 const HOST = fileURLToPath(new URL("../fixtures/exec/host.mjs", import.meta.url));
@@ -140,6 +144,14 @@ async function hold(dir: string, name: string): Promise<{ pid: number; startedAt
 /** The sweep's own PowerShell functions (exec.ts), then `body`; its output lines. */
 function sweepFunctions(body: string): string[] {
   const out = execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${deadSweepFunctionsForTests()}; ${body}`], {
+    encoding: "utf8", windowsHide: true, timeout: 60_000,
+  });
+  return out.split(/\r?\n/).filter((line) => line !== "");
+}
+
+/** #246: the orphan sweeper's own PowerShell functions (exec.ts armSweeper), then `body`; its output lines. */
+function orphanSweep(body: string): string[] {
+  const out = execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${orphanSweepFunctionsForTests().functions}; ${body}`], {
     encoding: "utf8", windowsHide: true, timeout: 60_000,
   });
   return out.split(/\r?\n/).filter((line) => line !== "");
@@ -712,4 +724,135 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     expect(Math.abs(Number(out[9]))).toBeLessThanOrEqual(1);
     expect(out).toHaveLength(10);
   }, 60_000);
+});
+
+describe.runIf(isWin)("#246: the orphan sweeper of a live run ends its roots' trees without taskkill /T (Windows, real PowerShell)", () => {
+  /** A stubbed snapshot entry for a real process: its real creation time and the given parent pid. */
+  const entry = (pid: number, parent: number): string =>
+    `New-Object PSObject -Property @{ ProcessId = ${pid}; ParentProcessId = ${parent}; CreationDate = (Get-Process -Id ${pid}).StartTime }`;
+  /** `$name` pins `pid` by an open handle, as `Roots` pins a root when the sweeper arms. */
+  const pin = (name: string, pid: number): string => `$${name} = [Diagnostics.Process]::GetProcessById(${pid}); $null = $${name}.Handle`;
+
+  /** A root (holder.cjs) that starts `kid` (HOLD) 1 s after it started, detached, and stays. */
+  async function rootWithKid(l: ReturnType<typeof layout>): Promise<{ rootPid: number; kid: number }> {
+    const rootProc = spawn(process.execPath, [join(l.root, "holder.cjs"), join(l.slot, "hold.cjs"), join(l.slot, "kid.pid")], {
+      stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    });
+    children.push(rootProc);
+    const rootPid = rootProc.pid ?? 0;
+    pids.push(rootPid);
+    const { pid: kid } = JSON.parse(await firstLine(rootProc)) as { pid: number };
+    pids.push(kid);
+    expect(await waitFor(() => existsSync(join(l.slot, "kid.pid")))).toBe(true);
+    return { rootPid, kid };
+  }
+
+  it("a process older than a root whose pid it names as its parent survives; the root and its later child are ended", async () => {
+    const l = layout();
+    // Created before the root: its parent pid can name the root only through reuse of that pid.
+    const older = await hold(l.other, "older");
+    const rootProc = await hold(l.slot, "root");
+    const child = await hold(l.slot, "child");
+    const outside = await hold(l.other, "outside");
+    const body = [
+      "$snap = Ms (Get-Date)",
+      "$byParent = @{}",
+      `$byParent[${rootProc.pid}] = @((${entry(older.pid, rootProc.pid)}), (${entry(child.pid, rootProc.pid)}))`,
+      pin("r", rootProc.pid),
+      "Stop-Trees @($r)",
+    ].join("; ");
+    // The top of the tree is reported: the root (its child was ended with it).
+    expect(orphanSweep(body), JSON.stringify({ older, rootProc, child })).toEqual([String(rootProc.pid)]);
+    expect(await waitFor(() => !alive(rootProc.pid), 10_000)).toBe(true);
+    expect(await waitFor(() => !alive(child.pid), 10_000)).toBe(true);
+    // `taskkill /T` would have followed the parent pid to it; the sweeper never does.
+    expect(alive(older.pid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("a root that exited has only its tree ended: its child is reached through the root's pinned handle (real snapshot)", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    const { rootPid, kid } = await rootWithKid(l);
+    const body = [
+      // Pinned while it runs (as at arm time), then it exits: its pid stays bound to it while the handle is open.
+      pin("r", rootPid),
+      "$r.Kill(); $null = $r.WaitForExit(10000)",
+      orphanSweepFunctionsForTests().snapshot,
+      "Stop-Trees @($r)",
+    ].join("; ");
+    // The root is not ended again (it exited); its child is the top of what was ended.
+    expect(orphanSweep(body), JSON.stringify({ rootPid, kid })).toEqual([String(kid)]);
+    expect(await waitFor(() => !alive(kid), 10_000)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("what a root started after the snapshot (absent from it) is ended with the root's tree", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    const { rootPid, kid } = await rootWithKid(l);
+    // An empty snapshot (as one that could not be taken): the follow-up round finds the kid as the root's child.
+    const body = ["$snap = Ms (Get-Date)", "$byParent = @{}", pin("r", rootPid), "Stop-Trees @($r)"].join("; ");
+    expect(orphanSweep(body), JSON.stringify({ rootPid, kid })).toEqual([String(rootPid)]);
+    expect(await waitFor(() => !alive(rootPid), 10_000)).toBe(true);
+    expect(await waitFor(() => !alive(kid), 10_000)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("a failure while ending one root's tree never stops the remaining roots, and leaves the preference 'Stop'", async () => {
+    const l = layout();
+    const first = await hold(l.slot, "first");
+    const second = await hold(l.slot, "second");
+    const outside = await hold(l.other, "outside");
+    const body = [
+      "$snap = Ms (Get-Date)",
+      "$byParent = @{}",
+      // A failure injected into the first root's sweep: it throws under the script's 'Stop', as a failed query would.
+      "$real = ${function:EndRoot}",
+      `function EndRoot($p) { if ($p.Id -eq ${first.pid}) { throw 'injected failure' }; & $real $p }`,
+      pin("a", first.pid),
+      pin("b", second.pid),
+      "Stop-Trees @($a, $b)",
+      "[Console]::Out.WriteLine('done ' + $ErrorActionPreference)",
+    ].join("; ");
+    // L2: the failed root is reported incomplete, never silently dropped.
+    expect(orphanSweep(body), JSON.stringify({ first, second })).toEqual([`incomplete ${first.pid} its sweep failed`, String(second.pid), "done Stop"]);
+    expect(await waitFor(() => !alive(second.pid), 10_000)).toBe(true);
+    expect(alive(first.pid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("L2: a failed snapshot or follow-up query reports the root incomplete; the root is still ended", async () => {
+    const l = layout();
+    const first = await hold(l.slot, "first");
+    const second = await hold(l.slot, "second");
+    const outside = await hold(l.other, "outside");
+    // WMI unavailable: a function of that name wins over the cmdlet, so the real snapshot text and EndRoot's query fail.
+    const noWmi = "function Get-WmiObject { throw 'WMI is unavailable' }";
+    expect(orphanSweep([noWmi, orphanSweepFunctionsForTests().snapshot, pin("r", first.pid), "Stop-Trees @($r)"].join("; ")))
+      .toEqual([String(first.pid), `incomplete ${first.pid} the process snapshot failed`]);
+    // A snapshot was taken, but the follow-up query fails.
+    expect(orphanSweep(["$snap = Ms (Get-Date)", "$byParent = @{}", noWmi, pin("r", second.pid), "Stop-Trees @($r)"].join("; ")))
+      .toEqual([String(second.pid), `incomplete ${second.pid} a follow-up query failed`]);
+    expect(await waitFor(() => !alive(first.pid) && !alive(second.pid), 10_000)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("L2: a tree still growing after three follow-up rounds is reported incomplete; each process found is still ended", async () => {
+    const l = layout();
+    const rootProc = await hold(l.slot, "root");
+    const kids = [await hold(l.slot, "k1"), await hold(l.slot, "k2"), await hold(l.slot, "k3")];
+    const outside = await hold(l.other, "outside");
+    // Each follow-up query finds one more child of the root (each created after it), as a tree that keeps starting
+    // processes would. Script-scoped names: EndRoot's own locals would shadow plain ones.
+    const grow = [
+      `$script:grown = @(${kids.map((k) => k.pid).join(", ")})`,
+      "$script:round = 0",
+      `function Get-WmiObject { $at = $script:round; $script:round = $at + 1; if ($at -lt $script:grown.Count) { $g = $script:grown[$at]; New-Object PSObject -Property @{ ProcessId = $g; ParentProcessId = ${rootProc.pid}; CreationDate = (Get-Process -Id $g).StartTime } } }`,
+    ].join("; ");
+    expect(orphanSweep(["$snap = Ms (Get-Date)", "$byParent = @{}", grow, pin("r", rootProc.pid), "Stop-Trees @($r)"].join("; ")))
+      .toEqual([String(rootProc.pid), `incomplete ${rootProc.pid} still growing after three rounds`]);
+    for (const p of [rootProc, ...kids]) expect(await waitFor(() => !alive(p.pid), 10_000), String(p.pid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
 });

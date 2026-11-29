@@ -740,11 +740,17 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     // H1 (review): the home is denied in every letter case and the allows are kept; only non-ASCII homes and rules inside
     // a home are withheld (N2: the old text understated what was withheld).
     expect(macNotes).toContain("the home is also denied in every letter case: a second deny with each ASCII letter written as `?`. Every allow is kept: the worktrees, `routing.workRoots`, `routing.repoParents` and approved repositories.");
-    expect(macNotes).toContain("Only when the home's path is not ASCII (another Unicode spelling is not covered), or a rule lies inside the home, are the rules that reach it not granted, and one warning (`roles:executor-home-case`) names them.");
+    // #246 M1: also a `;` or `` ` `` below a rule (NFD singletons); the full case fold is a named known limit on macOS.
+    expect(macNotes).toContain("Only when the home's path is not ASCII (another Unicode spelling is not covered), a segment of it below a rule holds `;` or `` ` `` (#246: an NFD singleton spells each with another character), or a rule lies inside the home, are the rules that reach it not granted, and one warning (`roles:executor-home-case`) names them.");
+    expect(macNotes).toContain("Known limit: a full case fold (`ß` for `ss`, a ligature for `fi`) is not handled on macOS");
+    expect(read("src/router/role-agents.ts")).toContain('respelledBelow(pattern, home, platform === "linux")');
     expect(macNotes).not.toContain("typically the rule of the checkout that holds it");
     expect(read("src/router/common-dir.ts")).toContain('return join(home.replace(/[A-Za-z]/g, "?"), "*");');
     expect(read("src/router/read-only.ts")).toContain('.replace(/\\?/g, ".")');
-    expect(macNotes).toContain("each verification root's start is read from `/bin/ps` at spawn (`lstart`, in the C locale and UTC, whole seconds)");
+    // #246: the start is filled in after the spawn hook returned, under the exit and process-group guards (L1).
+    expect(macNotes).toContain("each verification root's start is filled in asynchronously after spawn from `/bin/ps` (`lstart`, in the C locale and UTC, whole seconds)");
+    expect(macNotes).toContain("the start is written only while the root has not exited and when `ps` shows it leading its recorded process group");
+    expect(read("src/executor/verify-trees.ts")).toContain("if (current.exitedAtMs !== null || start.pgrp !== current.pgid) return;");
     // M1, L3: an earlier start parks; ps failing for a leader or a live server pid parks; no such process is a dead server.
     expect(macNotes).toContain("A leader that started earlier than that is no later owner of the group id: the work parks.");
     expect(macNotes).toContain("When `ps` cannot run or prints no start, for a group's leader or for the process holding a live server pid, the slot's recovered work parks as `verify-tree-alive` (fail closed); a server pid `ps` knows no process of is a dead server.");

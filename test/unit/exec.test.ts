@@ -535,6 +535,65 @@ describe("process lifecycle around the direct child's exit", () => {
     }
   }, SWEEP_TIMEOUT_MS + 30_000);
 
+  it.runIf(isWin)("#246: an abort after the child exited ends the whole tree it left running, and nothing outside it (Windows-only: the sweeper)", async () => {
+    const dir = scratch();
+    const pidFile = (name: string) => join(dir, `${name}.pid`);
+    const pidOf = (name: string): number => Number(readFileSync(pidFile(name), "utf8"));
+    const stay = "const end = Date.now() + 90000; setInterval(() => { if (Date.now() > end) process.exit(0); }, 200);";
+    // The direct child starts a detached middle that inherits the run's pipes; the middle starts a grandchild; then the
+    // child exits. The grandchild is reached only through the sweep's snapshot of the middle's tree (no taskkill /T).
+    writeFileSync(join(dir, "grandchild.cjs"), `require('node:fs').writeFileSync(process.argv[2], String(process.pid)); ${stay}`);
+    writeFileSync(join(dir, "middle.cjs"), [
+      "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const path = require('node:path');",
+      "const dir = process.argv[2];",
+      "fs.writeFileSync(path.join(dir, 'middle.pid'), String(process.pid));",
+      "spawn(process.execPath, [path.join(dir, 'grandchild.cjs'), path.join(dir, 'grandchild.pid')], { stdio: 'ignore', detached: true }).unref();",
+      stay,
+    ].join("\n"));
+    writeFileSync(join(dir, "child.cjs"), [
+      "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const path = require('node:path');",
+      "const dir = process.argv[2];",
+      "fs.writeFileSync(path.join(dir, 'child.pid'), String(process.pid));",
+      "spawn(process.execPath, [path.join(dir, 'middle.cjs'), dir], { stdio: 'inherit', detached: true }).unref();",
+      "const t = setInterval(() => { try { if (Number(fs.readFileSync(path.join(dir, 'grandchild.pid'), 'utf8')) > 0) { clearInterval(t); process.exit(0); } } catch {} }, 20);",
+    ].join("\n"));
+    // A sentinel outside the run's tree.
+    const outside = spawn(process.execPath, ["-e", stay], { stdio: "ignore", windowsHide: true });
+    const controller = new AbortController();
+    const pending = runArgv(process.execPath, [join(dir, "child.cjs"), dir], { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
+    let middle = 0;
+    let grandchild = 0;
+    try {
+      await waitForFile(pidFile("grandchild"), 30_000);
+      for (const end = Date.now() + 5000; !(pidOf("grandchild") > 0) && Date.now() < end;) await new Promise(r => setTimeout(r, 20));
+      middle = pidOf("middle");
+      grandchild = pidOf("grandchild");
+      expect(await waitForExit(pidOf("child"), 10_000)).toBe(true);
+      // Let the sweeper arm (SWEEP_ARM_MS).
+      await new Promise(r => setTimeout(r, 300));
+      expect(alive(middle)).toBe(true);
+      expect(alive(grandchild)).toBe(true);
+      const abortedAt = Date.now();
+      controller.abort();
+      const r = await pending;
+      expect(r).toMatchObject({ code: 1, timedOut: true });
+      expect(r.stderr).toMatch(LEFTOVER_KILLED);
+      // #246 N1: whether the run still carries the sweep's report depends on the sweep beating the kill grace (QA-1.2-24,
+      // QA-1.2-26: under suite load the grace force-closed the pipes first even after a 5 s warm-up), so the report
+      // itself (the top of each tree: the middle, not the grandchild ended with it) is read from the sweeper's own output
+      // in exec-branches.test.ts. Here, whatever the timing: the run never lists the grandchild or a second tree.
+      expect(r.stderr).not.toMatch(new RegExp(`left running by the exited command: pid [\\d, ]*\\b${grandchild}\\b`));
+      expect(r.stderr).not.toMatch(/\[killed (?!1 )\d+ process tree\(s\)/);
+      expect(r.stderr).not.toMatch(/orphan sweep (?:incomplete|unavailable)/);
+      expect(await waitForExit(middle, Math.max(0, abortedAt + SWEEP_TIMEOUT_MS + 2000 - Date.now()))).toBe(true);
+      expect(await waitForExit(grandchild, 10_000)).toBe(true);
+      expect(alive(outside.pid ?? 0)).toBe(true);
+    } finally {
+      killIfAlive(middle, grandchild, outside.pid ?? 0);
+      await pending;
+    }
+  }, SWEEP_TIMEOUT_MS + 60_000);
+
   it.runIf(isWin).each([
     ["a missing executable", join(tmpdir(), "omr-no-such-powershell.exe"), /\[orphan sweep unavailable: spawn error: [^\]]*ENOENT[^\]]*\]/],
     ["one that exits non-zero before the marker", process.execPath, /\[orphan sweep unavailable: exit \d+\]/],

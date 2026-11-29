@@ -12,7 +12,8 @@ import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, 
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
-  killRecordedTrees, processStart, type PsRunner, type RecordedRoot, type RecordedTreeGroup, type RecordedTreeKill, type RecordedTreeKillInput,
+  killRecordedTrees, parsePsStart, processStart, runPsAsync, type PsRunner, type PsSweepRunner, type RecordedRoot, type RecordedTreeGroup,
+  type RecordedTreeKill, type RecordedTreeKillInput,
 } from "../verify/exec";
 import type { ProcessJournal, SpawnedProcess } from "../verify/types";
 import { assertPlanId, VERIFY_TREES_DIRNAME } from "./paths";
@@ -121,10 +122,14 @@ export interface VerifyTreesDeps {
   /** Test seam; default `killRecordedTrees`. */
   kill?(input: RecordedTreeKillInput): Promise<RecordedTreeKill>;
   log?(level: "info" | "warn" | "error", msg: string, detail?: string): void;
-  /** Test seams: the platform recorded and compared, the Linux /proc reader and the macOS `ps` runner (#192). */
+  /**
+   * Test seams: the platform recorded and compared, the Linux /proc reader and the macOS `ps` runner (#192). #246: a
+   * root's `ps` start is read asynchronously, after the spawn hook returned (default `runPsAsync`); the server's own
+   * start is read once, synchronously, when this is created (default `runPs`; an asynchronous answer there records none).
+   */
   platform?: NodeJS.Platform;
   readProc?(path: string): string;
-  ps?: PsRunner;
+  ps?: PsSweepRunner;
   /** M2: the bound of one sweep; default VERIFY_TREE_SWEEP_MS. */
   sweepTimeoutMs?: number;
   /** Test seam: the heartbeat interval; default JOURNAL_HEARTBEAT_MS. */
@@ -207,8 +212,18 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
   const kill = d.kill ?? ((input: RecordedTreeKillInput) => killRecordedTrees(input));
   const platform = d.platform ?? process.platform;
   const readProc = d.readProc ?? ((path: string) => readFileSync(path, "utf8"));
+  /**
+   * The server's own start, once, synchronously: the journal header carries it from its first write. macOS: the seam's
+   * answer only when it is synchronous (an asynchronous one cannot be waited for here: no start), else `runPs`.
+   */
+  const psNow: PsRunner | undefined = d.ps === undefined ? undefined : (pid) => {
+    const out = d.ps?.(pid) ?? null;
+    if (typeof out === "string" || out === null) return out;
+    void out.catch(() => undefined);
+    return null;
+  };
   /** L5: the POSIX start of `pid`, /proc ticks or (macOS) `ps` seconds; null on Windows or when it cannot be read. */
-  const startTicksOf = (pid: number): number | null => processStart(pid, { platform, readProc, ps: d.ps })?.ticks ?? null;
+  const startTicksOf = (pid: number): number | null => processStart(pid, { platform, readProc, ps: psNow })?.ticks ?? null;
   const serverStartTicks = startTicksOf(process.pid);
   /** This process's journals with roots in flight, by file path (several journal objects of one attempt share one entry). */
   const files = new Map<string, JournalFile>();
@@ -266,6 +281,31 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
     }
   };
 
+  /**
+   * #246 (macOS): a root's `ps` start, read off the spawn hook: `ps` runs only after the hook returned (default
+   * `runPsAsync`, bounded, never blocking the event loop), and its answer is written into the root's entry, which was
+   * journaled without a start first. Only while that entry is still recorded without one, so a settled root is never
+   * written back and the journal keeps its spawn -> exit -> settle order. L1: only while the root has not exited (its pid
+   * may name another process once it was reaped, and Node records the exit in the same tick it reaps the root), and only
+   * when `ps` shows it leading its recorded process group. A `ps` that fails or prints no start, or either guard failing,
+   * leaves null, and the sweep parks that root's group ("its start was not recorded").
+   */
+  const fillStart = (path: string, key: string, pid: number): void => {
+    const ps = d.ps ?? runPsAsync;
+    void Promise.resolve()
+      .then(() => ps(pid))
+      .then((out) => {
+        const start = out === null ? null : parsePsStart(out);
+        const file = files.get(path);
+        const current = file?.roots.get(key);
+        if (start === null || file === undefined || current === undefined || current.startTicks !== null) return;
+        if (current.exitedAtMs !== null || start.pgrp !== current.pgid) return;
+        file.roots.set(key, { ...current, startTicks: start.ticks });
+        write(path, file);
+      })
+      .catch(() => { /* ps could not run: the root keeps no start */ });
+  };
+
   const remove = async (path: string): Promise<void> => {
     try {
       await rm(path, { force: true });
@@ -317,11 +357,15 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
         spawned(root, command) {
           const file = files.get(path) ?? { header, roots: new Map<string, RecordedRoot>() };
           files.set(path, file);
+          // #246: macOS records the root without a start first and fills it in asynchronously (fillStart); Linux reads
+          // /proc here (one file read), Windows records none.
+          const darwin = platform === "darwin";
           file.roots.set(keyOf(root), {
             pid: root.pid, startedAtMs: root.startedAtMs, pgid: root.pgid, command, deadlineMs: root.deadlineMs, exitedAtMs: null,
-            startTicks: startTicksOf(root.pid),
+            startTicks: darwin ? null : startTicksOf(root.pid),
           });
           write(path, file);
+          if (darwin) fillStart(path, keyOf(root), root.pid);
         },
         exited(root, exitedAtMs) {
           const file = files.get(path);
