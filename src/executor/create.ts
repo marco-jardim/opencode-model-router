@@ -292,6 +292,13 @@ function staticTierDurations(cfg: Parameters<typeof resolveRoles>[0]): DurationM
   };
 }
 
+/**
+ * #190 (L2): how long a mutating action reaching a published runtime before its `start()` waits for that start (on the
+ * assembly's clock) before it is refused with E_PLAN_STATE. The wait ends when `start()` subscribed the host feed, never
+ * after recovery.
+ */
+export const START_WAIT_MS = 10_000;
+
 export interface CreateExecutorOptions {
   observations?: V2Observations;
   host: V2ExecutorHost;
@@ -580,13 +587,46 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
     const innerRuntime = runtime;
     let disposal: Promise<void> | null = null;
     let starting: Promise<void> | null = null;
+    // #190 (L2): the runtime is published (`access.set`) before its adapter starts it; a claim retry even returns it to the
+    // tool call that ran the retry. A mutating action waits for `start()` (the host feed is live once it returned: the
+    // runtime subscribes before its first await), at most START_WAIT_MS, and never runs once dispose began. Reads and the
+    // synchronous host feeds never wait.
+    let gateOpen = false;
+    let openGate: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { openGate = () => { gateOpen = true; resolve(); }; });
+    const afterStart = async (): Promise<void> => {
+      if (!gateOpen) {
+        let settle: (opened: boolean) => void = () => undefined;
+        const waited = new Promise<boolean>((resolve) => { settle = resolve; });
+        const timer = clock.setTimer(START_WAIT_MS, () => settle(false));
+        timers.add(timer);
+        void gate.then(() => settle(true));
+        const opened = await waited;
+        clock.clearTimer(timer);
+        timers.delete(timer);
+        if (!opened) throw new ExecutorError("E_PLAN_STATE", "the plan executor is still starting; call again");
+      }
+      if (disposal !== null) throw new ExecutorError("E_DISPOSED", "the plan executor is disposed");
+    };
+    const gated = <A extends unknown[], R>(action: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+      await afterStart();
+      return action(...args);
+    };
     const wrapped: ExecutorRuntimeHandle = { ...innerRuntime,
+      compile: gated(innerRuntime.compile), residue: gated(innerRuntime.residue), approve: gated(innerRuntime.approve),
+      addTasks: gated(innerRuntime.addTasks), answer: gated(innerRuntime.answer), done: gated(innerRuntime.done),
+      pause: gated(innerRuntime.pause), resume: gated(innerRuntime.resume), abort: gated(innerRuntime.abort),
+      land: gated(innerRuntime.land), adopt: gated(innerRuntime.adopt), gc: gated(innerRuntime.gc),
+      purge: gated(innerRuntime.purge),
       // QA-5.1-20: recovery runs once per runtime, whoever starts it (the adapter, a claim retry or a late port).
       start() {
         starting ??= innerRuntime.start();
+        openGate();
         return starting;
       },
       dispose() {
+        // #190 (L2): an action still waiting for the start is refused (E_DISPOSED), never run.
+        openGate();
         disposal ??= (async () => {
           access.clear("disposed");
           try { await innerRuntime.dispose(); }

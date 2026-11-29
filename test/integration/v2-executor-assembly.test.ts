@@ -162,6 +162,8 @@ async function boot(repo: string, runner?: ChildRunner) {
   const access = createExecutorAccess();
   const prepared = await prepareExecutor(repo);
   const sessionHooks: Record<string, (event: never) => Promise<void>> = {};
+  // #190: while set, a retry-hook registration completes only once it resolves (a host that registers it late).
+  let retryHold: Promise<void> | null = null;
   const reg = async () => ({ dispose: async () => {} });
   const editors = { agent: { update() {} }, command: { add() {} }, tool: { add() {} } };
   // Host events a test emits (`emit`), yielded in order by the adapter's subscription until it aborts.
@@ -176,7 +178,11 @@ async function boot(repo: string, runner?: ChildRunner) {
     session: {
       get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, ...(sessionID === "root" || sessionID.startsWith("owner-") ? {} : { parentID: "root" }) }),
       update: async () => {}, context: async () => [], prompt: async () => {}, synthetic: async () => {}, interrupt: async () => {}, move: async () => {},
-      hook: async (name: string, cb: (event: never) => Promise<void>) => { sessionHooks[name] = cb; return reg(); },
+      hook: async (name: string, cb: (event: never) => Promise<void>) => {
+        if (name === "retry" && retryHold !== null) await retryHold;
+        sessionHooks[name] = cb;
+        return reg();
+      },
     },
     permission: { hook: reg },
     event: { subscribe: async function* ({ signal }: { signal: AbortSignal }) {
@@ -211,6 +217,12 @@ async function boot(repo: string, runner?: ChildRunner) {
   const cleanup = () => disposal ??= dispose();
   plugins.push(cleanup);
   return { access, prepared, surface, state, sessionHooks, emit, dispose: cleanup,
+    /** #190: holds the next retry-hook registrations until the returned release is called. */
+    holdRetryHook(): () => void {
+      let release = () => {};
+      retryHold = new Promise<void>(resolve => { release = resolve; });
+      return () => { retryHold = null; release(); };
+    },
     deps: state.executor === null ? null : assembledDeps[assembledDeps.length - 1] ?? null,
     turnState: registries[registries.length - 1],
     call(args: RouterPlanArgs, sessionID = "root") {
@@ -551,6 +563,74 @@ describe.runIf(process.platform === "win32" || process.platform === "linux")("as
     expect(assembledDeps).toHaveLength(assembled + 1);
     expect(c.access.runtime()).toBeNull();
     expect(recover).toHaveBeenCalledTimes(2);
+  }, 45_000);
+
+  it("#190 (L2): a handed-over runtime published before its start makes an approve wait; it runs after the start and its child's events reach it", async () => {
+    const fixture = await repository();
+    const tracked = await configure(fixture.root, fixture.slotsRoot);
+    const value = plan(fixture);
+    value.tasks.T1 = assemblyTask("T1");
+    await seed(fixture, value);
+    // What each assembled runtime is asked (start, approve, in order) and the host events that reach it.
+    const calls: string[][] = [];
+    const events: HostSessionEvent[][] = [];
+    const configured = vi.mocked(runtimeModule.createExecutorRuntime).getMockImplementation();
+    if (configured === undefined) throw new Error("configure() mocks createExecutorRuntime");
+    vi.mocked(runtimeModule.createExecutorRuntime).mockImplementation(deps => {
+      const own: string[] = [], seen: HostSessionEvent[] = [];
+      calls.push(own); events.push(seen);
+      const inner = configured({ ...deps,
+        hosts: { ...deps.hosts, onEvent: listener => deps.hosts.onEvent(e => { seen.push(e); listener(e); }) } });
+      return { ...inner,
+        start: () => { own.push("start"); return inner.start(); },
+        approve: (...args) => { own.push("approve"); return inner.approve(...args); },
+      };
+    });
+    const a = await boot(fixture.repo);
+    expect(a.state.executor).not.toBeNull();
+    await vi.waitFor(() => expect(calls[0]).toContain("start"), { timeout: 10_000 });
+    const child = scriptedRunner(tracked.clock);
+    const children: string[] = [];
+    const run = child.runner.run;
+    child.runner.run = request => run({ ...request, onCreated: async id => { children.push(id); await request.onCreated(id); } });
+    const b = await boot(fixture.repo, child.runner);
+    expect(b.state.executor).toBeNull();
+    // B's host registers the handed-over executor's retry hook late: B's adapter has not started it yet.
+    const release = b.holdRetryHook();
+    try {
+      await a.dispose();
+      const runtime = b.access.runtime();
+      if (runtime === null) throw new Error(b.access.unavailable());
+      expect(calls).toHaveLength(2);
+      const ownB = calls[1]!, seenByB = events[1]!;
+      expect(ownB).toEqual([]);
+      child.capture();
+      let approved = false;
+      const approving = runtime.approve("plan-a", "root").then(() => { approved = true; });
+      // A read never waits.
+      expect(await b.call({ action: "status", planId: "plan-a" })).toContain("Plan plan-a [awaiting-approval]");
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(approved).toBe(false);
+      expect(ownB).toEqual([]);
+      expect(b.sessionHooks.retry).toBeUndefined();
+      release();
+      await approving;
+      // B starts first (its host feed is live), then the approve runs.
+      expect(ownB).toEqual(["start", "approve"]);
+      expect(b.sessionHooks.retry).toBeDefined();
+      runtime.onRouterToolCall("root");
+      await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: 10_000 });
+      const planChild = children[0]!;
+      const deps = assembledDeps[assembledDeps.length - 1]!;
+      await vi.waitFor(() => expect(deps.launcher.inFlight().map(flight => flight.childSessionID)).toContain(planChild), { timeout: 10_000 });
+      b.emit({ type: "session.step.started", data: { sessionID: planChild, model: { providerID: "fixture", id: "fast" } } });
+      await vi.waitFor(() => expect(seenByB).toContainEqual(expect.objectContaining({ type: "step.started", sessionID: planChild })), { timeout: 5_000 });
+      // B's plugin disposes here, as in QA-5.1-26: its hanging child ends with it.
+      await b.dispose();
+      expect(deps.launcher.inFlight()).toEqual([]);
+    } finally {
+      release();
+    }
   }, 45_000);
 
   it("A3: tools and /plan explain a non-repository, without creating an executor home", async () => {

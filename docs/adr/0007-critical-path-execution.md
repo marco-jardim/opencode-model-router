@@ -548,6 +548,9 @@ Priority is the bottom level (the longest remaining path by estimated duration).
 
 - **Provider.** The provider is `data.model.providerID` of the same session's preceding `session.step.started` (pinned
   `C10/D13`, smoke ≈1737).
+  - *Amended 2026-11-28 (#190).* The retry hook can run before its step's `session.step.started` is processed. A retry
+    hook's own `model.providerID` therefore labels its signals and sets the session's provider. An empty provider id
+    names no provider. The host stays the only source: the route's provider is never used as a fallback.
 - **Decrease.** The decrease is applied on the **first retry signal of a step**. The host retries 429 and 529 itself,
   and a persistent fault produced no `session.step.failed` and no terminal event within the 75 s window. Nothing is
   claimed beyond that window, and nothing relies on the host giving up on its own.

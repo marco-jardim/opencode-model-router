@@ -30,6 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reach a home on a Windows drive in another letter case are withheld also when git resolved it, with a warning of its
   own. Only a one-letter drive mount below the automount root counts as a Windows drive, not the root itself or
   `/mnt/wslg`. OpenCode v1 is unchanged.
+### Fixed
+
+- **OpenCode v2: the provider of a capacity signal from the retry hook (#190).** A retry hook that ran before its
+  step's `session.step.started` was processed labelled its rate-limit or usage-limit signal `unknown`: it reduced or
+  paused an `unknown` provider, raised `provider unknown paused …`, and kept the real provider from being reduced for
+  that step. The hook's own `model.providerID` now labels its signals and sets the session's provider, so an early
+  retry of a plan child is also stopped while that provider is paused. OpenCode v1 is unchanged.
+- **OpenCode v2: a plan action before the executor has started (#190).** A hot-reload copy publishes its executor
+  before the adapter starts it, so a `router_plan` or `/plan` action could approve and launch work that missed its
+  children's host events. A state-changing action now waits for the start, at most 10 s, then is refused with
+  `the plan executor is still starting; call again`; after a dispose it is refused, and reads never wait.
+  OpenCode v1 is unchanged.
 
 ## [2.11.0] - 2026-11-28
 

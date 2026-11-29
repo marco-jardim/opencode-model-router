@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { V2Executor, V2ExecutorHost } from "../../src/compat/v2-hooks";
-import { createExecutor, createExecutorAccess, lateRuntime, PlanSlotPools, prepareExecutor, slotsDirOf } from "../../src/executor/create";
+import { createExecutor, createExecutorAccess, lateRuntime, PlanSlotPools, prepareExecutor, slotsDirOf, START_WAIT_MS } from "../../src/executor/create";
 import * as configModule from "../../src/router/config";
 import * as gitModule from "../../src/executor/git";
 import * as runtimeModule from "../../src/executor/runtime";
@@ -1491,5 +1491,70 @@ describe("createExecutor assembly seams", () => {
     expect(order).toEqual(["clear", "runtime", "launcher", "pools"]);
     expect(disposeLauncher).toHaveBeenCalledOnce();
     expect(assemble()).not.toBeNull();
+  });
+
+  describe("#190 (L2): the start gate of a published runtime", () => {
+    function gatedRig() {
+      vi.spyOn(configModule, "loadConfig").mockReturnValue(executorConfig());
+      const order: string[] = [];
+      const start = vi.fn(async () => { order.push("start"); });
+      const approve = vi.fn(async () => { order.push("approve"); });
+      const status = vi.fn(async () => "board");
+      vi.spyOn(runtimeModule, "createExecutorRuntime").mockImplementation((deps) => ({
+        ...lateRuntime(createExecutorAccess()), start, approve, status, settled: async () => {}, manualReady: () => [],
+        isPlanChild: () => false, recordMetric() {}, onLeaseReleased() {}, dispose: () => deps.launcher.dispose(),
+      }));
+      const access = createExecutorAccess();
+      const executor = assemble(fakeHost(), access);
+      if (executor == null) throw new Error(access.unavailable());
+      // Publication is unchanged: the runtime is reachable before its start.
+      expect(access.runtime()).toBe(executor.runtime);
+      return { executor, order, start, approve, status };
+    }
+
+    it("a mutating action before start() waits for it, then runs after it; a read answers at once", async () => {
+      const { executor, order, start, approve, status } = gatedRig();
+      let approved = false;
+      const approving = executor.runtime.approve("plan-a", "root").then(() => { approved = true; });
+      await expect(executor.runtime.status("plan-a", "root")).resolves.toBe("board");
+      expect(status).toHaveBeenCalledOnce();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(approve).not.toHaveBeenCalled();
+      expect(approved).toBe(false);
+      await executor.runtime.start();
+      await approving;
+      expect(order).toEqual(["start", "approve"]);
+      expect(start).toHaveBeenCalledOnce();
+      // Once started, an action never waits again.
+      await executor.runtime.approve("plan-a", "root");
+      expect(approve).toHaveBeenCalledTimes(2);
+    });
+
+    it("a dispose before start() refuses the waiting action with E_DISPOSED; the inner action never runs", async () => {
+      const { executor, start, approve } = gatedRig();
+      const refused = expect(executor.runtime.approve("plan-a", "root")).rejects.toMatchObject({ code: "E_DISPOSED" });
+      await executor.runtime.dispose();
+      await refused;
+      await expect(executor.runtime.pause("plan-a", "root")).rejects.toMatchObject({ code: "E_DISPOSED" });
+      expect(approve).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+    });
+
+    it("with no start, the action is refused with E_PLAN_STATE once START_WAIT_MS passed", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const { executor, approve } = gatedRig();
+        let settled = false;
+        const result = executor.runtime.approve("plan-a", "root").then(() => null, (error: unknown) => error);
+        void result.then(() => { settled = true; });
+        await vi.advanceTimersByTimeAsync(START_WAIT_MS - 1);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await result).toMatchObject({ code: "E_PLAN_STATE", message: expect.stringContaining("the plan executor is still starting; call again") });
+        expect(approve).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });
