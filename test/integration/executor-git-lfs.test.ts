@@ -298,12 +298,14 @@ describe.skipIf(!HAS_GIT_LFS)("executor git and Git LFS (#208, real git-lfs)", (
       return r.code === 0 ? r.stdout.split(/\r?\n/).filter(line => line !== "") : [`exit ${r.code}: ${r.stderr}`];
     };
     const results: unknown[] = [];
+    const lfsLeft = new Map<string, unknown>();
     for (const [op, dir, run] of steps) {
       rmSync(sentinel, { force: true });
       server.requests.length = 0;
       let outcome: string;
       try {
         const result = await run();
+        if (typeof result === "object" && result !== null) lfsLeft.set(op, Reflect.get(result, "lfsLeft"));
         const ok = typeof result !== "object" || result === null || Reflect.get(result, "ok") !== false;
         outcome = ok ? "ok" : `not ok: ${JSON.stringify(result)}`;
       } catch (error) {
@@ -316,6 +318,8 @@ describe.skipIf(!HAS_GIT_LFS)("executor git and Git LFS (#208, real git-lfs)", (
     expect(results).toEqual(steps.map(([op]) => ({
       op, outcome: "ok", adapterStarted: false, lfsRequests: [], missing: missing.text, present: presentContent, status: [],
     })));
+    // #227: the fast-forward's result names the pointer file its restore left (the land's inbox item is raised from it).
+    for (const op of ["ff-merge", "landing"]) expect(lfsLeft.get(op), op).toEqual([{ reason: "missing", count: 1, paths: ["missing.bin"] }]);
     // L5: the new work tree of `worktree add` was restored through its explicit --git-dir/--work-tree.
     expect(recorded.some(a => a.includes("ls-files") && a.includes(`--work-tree=${second}`) && a.some(x => x.startsWith("--git-dir=")))).toBe(true);
     expect(setup(slot, "cat-file", "blob", "HEAD:new.bin")).toMatch(/^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:[0-9a-f]{64}\nsize 31$/);

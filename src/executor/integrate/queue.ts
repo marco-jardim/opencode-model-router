@@ -25,6 +25,7 @@ import {
   type WritePurpose,
 } from "./checks";
 import type { GitOps } from "../git";
+import { lfsPointersLeftText, type LfsPointersLeft } from "../lfs-restore";
 import { executorServiceObservation, type ServiceObservation } from "../observations";
 import type { ServiceIdentity } from "../../compat/v2-observations";
 import {
@@ -96,7 +97,9 @@ export type LandRefusal = { reason: "toplevel-mismatch"; actual: string } | { re
   | { reason: "dirty"; paths: string[] } | { reason: "diverged"; baseTip: string } | { reason: "ignored-overwrite"; paths: string[] }
   | { reason: "base-missing" };
 export type LandInspection = { ok: true; baseTip: string; noop: boolean } | { ok: false; refusal: LandRefusal; baseTip: string | null };
-export type LandOutcome = { kind: "landed"; from: string; to: string } | { kind: "refused"; refusal: LandRefusal } | { kind: "error"; message: string };
+/** `lfsLeft` (#227): the LFS files the fast-forward left as pointer files in the owner checkout (absent: none). */
+export type LandOutcome = { kind: "landed"; from: string; to: string; lfsLeft?: readonly LfsPointersLeft[] }
+  | { kind: "refused"; refusal: LandRefusal } | { kind: "error"; message: string };
 export type TagOutcome = CreateRefOutcome | { kind: "error"; message: string };
 
 export type IntegrationStepEvent = Extract<ExecutorEvent, { type: "integration-step" }>;
@@ -2634,7 +2637,12 @@ class Queue implements IntegrationQueue {
     } catch (e) {
       o = { kind: "error", message: message(e) };
     }
-    if (o.kind === "landed") return finish("ok", { v: 1, from: o.from, to: o.to }, null, "landed");
+    if (o.kind === "landed") {
+      // #227: LFS files the fast-forward left as pointer files in the owner checkout: one info item, the land still succeeded.
+      const lfs = o.lfsLeft === undefined || o.lfsLeft.length === 0 ? null : { kind: "landing" as const, severity: "info" as const,
+        text: stripUrlUserinfo(`Landed ${o.to} on ${req.baseBranch}; ${lfsPointersLeftText(req.toplevel, o.lfsLeft)}`) };
+      return finish("ok", { v: 1, from: o.from, to: o.to }, lfs, "landed");
+    }
     if (o.kind === "refused") return refusal(o.refusal);
     return finish("refused", { v: 1, reason: "error", message: clipText(o.message, 1000) }, { kind: "landing", severity: "blocking",
       text: `Landing ${head} on ${req.baseBranch} failed: ${clipText(o.message, 500)}\n${ff}` }, "error");

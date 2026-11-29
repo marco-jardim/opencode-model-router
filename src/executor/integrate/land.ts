@@ -160,7 +160,10 @@ export function createLander(d: LanderDeps): LanderApi {
       if (merged.head !== req.candidate) {
         return { kind: "error", message: `fast-forward left HEAD at ${merged.head}, expected ${req.candidate}` };
       }
-      return { kind: "landed", from: i.baseTip, to: merged.head };
+      // #227: the LFS files the local restore after the fast-forward left as pointer files go to the queue's inbox item.
+      return merged.lfsLeft === undefined || merged.lfsLeft.length === 0
+        ? { kind: "landed", from: i.baseTip, to: merged.head }
+        : { kind: "landed", from: i.baseTip, to: merged.head, lfsLeft: merged.lfsLeft };
     } catch (error) {
       return { kind: "error", message: messageOf(error) };
     }

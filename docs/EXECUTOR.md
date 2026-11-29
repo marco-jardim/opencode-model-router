@@ -102,7 +102,12 @@ stays a pointer file, in a slot and in the owner's checkout: run `git lfs pull` 
 extensions and objects kept outside `.git/lfs/objects` (`lfs.storage`) stay pointers too. The restore never fails
 the call: over 10,000 files or 4 GiB, or on an error, the files stay pointer files and a warning names the work tree
 (`git lfs checkout` there restores them); a new slot whose git pointers do not verify is not restored, with the same
-warning. A temporary file (`.omr-lfs-*`) the restore cannot remove is named in its warning, and slots ignore that
+warning. Those warnings go to the OpenCode server's stderr, which the TUI does not show, so a landing that leaves LFS
+files as pointer files in your checkout
+also raises one info `L-` item (#227); the landing still succeeds. It gives their number and, for each reason (the
+object is not in the local store, the restore's bound was reached, or the restore failed), the first 10 paths and
+the command that fixes it there: `git lfs pull` or `git lfs checkout`. Slots raise no item. A temporary file
+(`.omr-lfs-*`) the restore cannot remove is named in its warning, and slots ignore that
 name, so a slot's commit never takes one. Hooks never run: the executor's `core.hooksPath` is an empty file, so git
 finds no hook there and Git LFS cannot install its own (#215).
 
@@ -427,7 +432,7 @@ have a prefix and a plan-wide increasing number, for example `Q-1`:
 | Question | `Q-` | A decision or clarification is needed. |
 | Failure | `F-` | A task or executor operation needs intervention. |
 | Usage limit | `U-` | Capacity/usage-limit intervention. |
-| Landing | `L-` | Landing needs attention. |
+| Landing | `L-` | Landing needs attention, or (info) landing left LFS pointer files in your checkout. |
 | Flaky | `K-` | A flaky check, excluded from breaker samples. |
 | QA cap | `R-` | QA hit its cap, or a finding was explicitly deferred. |
 | Breaker | `B-` | A phase's circuit breaker opened. |

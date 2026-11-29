@@ -9,7 +9,9 @@ import {
   gitEnvironment, gitExecutable, gitPointers, hardeningArgs, isNetworkOrDevicePath, repositoryDriverArgs,
   spawnBounded, stripUrlUserinfo, workRootGuards,
 } from "../router/git-tools";
-import { lfsRestoreTarget, restoreLocalLfsObjects, type LfsRestoreGit, type LfsRestoreTarget } from "./lfs-restore";
+import {
+  lfsRestoreTarget, restoreLocalLfsObjects, type LfsPointersLeft, type LfsRestoreGit, type LfsRestoreResult, type LfsRestoreTarget,
+} from "./lfs-restore";
 import {
   ExecutorError, GIT_ID_PATTERN, PLAN_ID_PATTERN, WIP_TRAILER,
   type FileSystem, type GitRunner, type JsonValue, type PhaseId, type PlanId, type ProcessResult, type ProcOpts,
@@ -211,22 +213,26 @@ export function gitCallLocation(args: readonly string[], cwd: string): { cwd: st
  * `reset --hard`, cherry-pick, rebase, revert, merge …), the LFS files whose object is in the local LFS store are restored
  * there through this runner (`restoreLocalLfsObjects`; GitOps asks for the new work tree of `worktree add` with
  * `restoreLocalLfs`), so the restore's own git calls get the same blanking and `hook.*` refusal. A restore never changes the
- * call's result: what it leaves as pointer files is one warning (each distinct message once per process).
+ * call's outcome: what it leaves as pointer files is one warning (each distinct message once per process), and (#227) the
+ * call's result carries them as `lfsLeft`, from which a land raises its inbox item.
  */
 export function withRepositoryDrivers(inner: GitRunner, toplevel: string): GitRunner {
   let executable: string | undefined;
-  const restore = async (target: LfsRestoreTarget, o: { timeoutMs: number; env?: Readonly<Record<string, string>>; signal?: AbortSignal }) => {
+  const restore = async (target: LfsRestoreTarget, o: { timeoutMs: number; env?: Readonly<Record<string, string>>; signal?: AbortSignal }):
+    Promise<LfsPointersLeft[]> => {
     const call: LfsRestoreGit = (args, extra) => runner.run(args, {
       cwd: target.cwd, timeoutMs: o.timeoutMs, ...(extra?.maxOutputBytes === undefined ? {} : { maxOutputBytes: extra.maxOutputBytes }),
       ...(o.env === undefined ? {} : { env: o.env }), ...(o.signal === undefined ? {} : { signal: o.signal }),
     });
-    let warning: string | undefined;
+    let result: LfsRestoreResult;
     try {
-      warning = (await restoreLocalLfsObjects(call, target, o.signal === undefined ? {} : { signal: o.signal })).warning;
+      result = await restoreLocalLfsObjects(call, target, o.signal === undefined ? {} : { signal: o.signal });
     } catch (error) {
-      warning = `local LFS restore in ${target.cwd}: ${errorText(error)}`;
+      const reason = errorText(error);
+      result = { restored: [], warning: `local LFS restore in ${target.cwd}: ${reason}`, left: [{ reason: "error", count: null, paths: [], detail: reason }] };
     }
-    if (warning !== undefined) warnOnce(warning);
+    if (result.warning !== undefined) warnOnce(result.warning);
+    return result.left ?? [];
   };
   const runner: GitRunner = {
     async restoreLocalLfs(prefix: readonly string[], cwd: string, o: { timeoutMs: number; signal?: AbortSignal }): Promise<void> {
@@ -248,8 +254,9 @@ export function withRepositoryDrivers(inner: GitRunner, toplevel: string): GitRu
       }
       const result = await inner.run([...drivers, ...args], { ...p, env });
       const target = result.code === 0 ? lfsRestoreTarget(args, p.cwd) : undefined;
-      if (target !== undefined) await restore(target, p);
-      return result;
+      if (target === undefined) return result;
+      const lfsLeft = await restore(target, p);
+      return lfsLeft.length === 0 ? result : { ...result, lfsLeft };
     },
   };
   return runner;
@@ -787,7 +794,8 @@ export interface GitOps {
   rebaseAbort(slot: string): Promise<void>;
   cherryPick(slot: string, commits: readonly string[]): Promise<{ ok: true; head: string } | Conflict>;
   revert(slot: string, commit: string, message: string): Promise<{ ok: true; head: string } | Conflict>;
-  mergeFfOnly(cwd: string, commit: string, observation?: ServiceObservation): Promise<{ ok: boolean; head: string }>;
+  /** `lfsLeft` (#227): the LFS files the local restore after the merge left as pointer files there (absent: none). */
+  mergeFfOnly(cwd: string, commit: string, observation?: ServiceObservation): Promise<{ ok: boolean; head: string; lfsLeft?: readonly LfsPointersLeft[] }>;
   isAncestor(a: string, b: string): Promise<boolean>;
   tag(name: string, commit: string): Promise<void>;
   deleteRefs(prefix: string): Promise<string[]>;
@@ -1333,14 +1341,16 @@ export function createGitOps(d: GitOpsDeps): GitOps {
     throw gitFailure("merge-base", r);
   }
 
-  async function mergeFfOnly(cwd: string, commitId: string, observation?: ServiceObservation): Promise<{ ok: boolean; head: string }> {
+  async function mergeFfOnly(cwd: string, commitId: string, observation?: ServiceObservation):
+    Promise<{ ok: boolean; head: string; lfsLeft?: readonly LfsPointersLeft[] }> {
     const diagnostic = gitService(observation, "merge");
     try {
       requireCommit(commitId, "commit");
       const before = await revParse(cwd, "HEAD");
       if (!(await isAncestor(before, commitId))) return { ok: false, head: before };
-      await ok(inDir(cwd, { op: "merge", identity: true, args: ["merge", "--ff-only", "--no-edit", commitId], service: diagnostic }), "merge");
-      return { ok: true, head: await revParse(cwd, "HEAD") };
+      const merged = await ok(inDir(cwd, { op: "merge", identity: true, args: ["merge", "--ff-only", "--no-edit", commitId], service: diagnostic }), "merge");
+      const head = await revParse(cwd, "HEAD");
+      return merged.lfsLeft === undefined ? { ok: true, head } : { ok: true, head, lfsLeft: merged.lfsLeft };
     } catch (error) { diagnostic?.preparation?.end("error"); throw error; }
     finally { diagnostic?.preparation?.end("completed"); }
   }

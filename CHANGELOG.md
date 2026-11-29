@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode v2: a landing that leaves Git LFS pointer files in your checkout raises an info `L-` inbox item (#227).**
+  The executor never downloads an LFS object (#208); its offline restore after the fast-forward only logged a warning
+  to the server's stderr, which the TUI does not show, and an object missing from the local store was not reported at
+  all. Now the landing raises one item (it still lands): the number of LFS files that stay pointer files and, per
+  reason (the object is not in the local LFS store, the restore's bound of 10,000 files or 4 GiB was reached, or the
+  restore failed), the first 10 paths with the command that fixes it (`git lfs pull` or `git lfs checkout`). A full
+  restore raises nothing; slots and other git calls raise no item; the warnings are logged as before. OpenCode v1 is
+  unchanged.
+
 ## [2.11.0] - 2026-11-28
 
 ### Added
