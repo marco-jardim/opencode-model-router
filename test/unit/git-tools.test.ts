@@ -1351,11 +1351,12 @@ describe("shell-free git inspection", () => {
     let grandchildPid: number | undefined;
     // parent -> middle (exits) -> grandchild (detached, inherits stdout/stderr). taskkill /T and
     // POSIX group kill cannot reach the orphan, so `close` never fires.
-    const middle = `const {spawn}=require('node:child_process');const g=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{cwd:${JSON.stringify(tmpdir())},detached:true,stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(g.pid));g.unref();`;
-    const parent = `const {spawn}=require('node:child_process');spawn(process.execPath,['-e',${JSON.stringify(middle)}],{stdio:['ignore','inherit','inherit']});setInterval(()=>{},1000);`;
+    // Both scripts are fixed literals; the paths and the middle script travel as argv (`node -e <code> <args...>`).
+    const middle = "const {spawn}=require('node:child_process');const [cwd,pidFile]=process.argv.slice(1);const g=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{cwd,detached:true,stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(pidFile,String(g.pid));g.unref();";
+    const parent = "const {spawn}=require('node:child_process');spawn(process.execPath,['-e',...process.argv.slice(1)],{stdio:['ignore','inherit','inherit']});setInterval(()=>{},1000);";
     const started = performance.now();
     try {
-      await expect(runBoundedProcess(process.execPath, ["-e", parent], root, { timeoutMs: 2_000 })).rejects.toThrow("timed out");
+      await expect(runBoundedProcess(process.execPath, ["-e", parent, middle, tmpdir(), pidFile], root, { timeoutMs: 2_000 })).rejects.toThrow("timed out");
       expect(performance.now() - started).toBeLessThan(6_000);
       expect(existsSync(pidFile)).toBe(true);
       grandchildPid = Number(readFileSync(pidFile, "utf8"));
@@ -1403,8 +1404,9 @@ describe("shell-free git inspection", () => {
   it("kills a spawned descendant, not just its parent, on abort", async () => {
     const pidFile = join(root, "child.pid");
     const controller = new AbortController();
-    const script = `const {spawn}=require('node:child_process'); const fs=require('node:fs'); const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid)); setInterval(()=>{},1000);`;
-    const result = runBoundedProcess(process.execPath, ["-e", script], root, { signal: controller.signal });
+    // A fixed script; the pid file path travels as argv[1] (`node -e <code> <pidFile>`).
+    const script = "const {spawn}=require('node:child_process'); const fs=require('node:fs'); const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(child.pid)); setInterval(()=>{},1000);";
+    const result = runBoundedProcess(process.execPath, ["-e", script, pidFile], root, { signal: controller.signal });
     // Attach the rejection handler immediately; startup may fail before the file appears.
     const settled = result.catch(error => String(error));
     const deadline = Date.now() + 5_000;

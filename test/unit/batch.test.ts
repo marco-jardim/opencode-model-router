@@ -3052,7 +3052,7 @@ function vitestReport(w: World, model: PropertyModel, spec: ScopedSpec, flaky: b
 function pytestReport(w: World, model: PropertyModel, spec: ScopedSpec, flaky: boolean): { text: string; code: number } {
   const cases: string[] = [];
   let failed = false;
-  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
   const testcase = (classname: string, name: string, fails: boolean) => {
     failed ||= fails;
     cases.push(`<testcase classname="${esc(classname)}" name="${esc(name)}" time="0.01">${fails ? '<failure message="assert">boom</failure>' : ""}</testcase>`);
