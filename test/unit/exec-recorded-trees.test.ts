@@ -6,7 +6,9 @@ import { join } from "node:path";
 import {
   KILL_GRACE_MS,
   RECORDED_ROOT_SPAWN_MS,
+  deadSweepFunctionsForTests,
   killRecordedTrees,
+  orphanSweepFunctionsForTests,
   parsePsStart,
   processStart,
   readPsStart,
@@ -159,6 +161,66 @@ function standIn(script: string): void {
 
 /** The -Command script the last stand-in received. */
 const scriptOf = (): string => state.args[state.args.length - 1] ?? "";
+
+describe("#246: the orphan sweeper's script (armSweeper), every OS", () => {
+  const { functions, snapshot } = orphanSweepFunctionsForTests();
+  const script = `${functions}; ${snapshot}`;
+  /** The text of PowerShell function `name` in `text`, up to `next` (the statement after it). */
+  const fn = (text: string, name: string, next: string): string => {
+    const at = text.indexOf(`function ${name}(`);
+    return at < 0 ? "" : text.slice(at, text.indexOf(next, at));
+  };
+
+  it("runs no native command (no taskkill /T), so no stderr line can turn into a terminating error under 'Stop'", () => {
+    expect(script).not.toMatch(/taskkill/i);
+    expect(script).not.toMatch(/\.exe\b/i);
+    expect(script).not.toMatch(/(?:^|[;{(]\s*)&\s/);
+    expect(script).not.toContain("*>");
+    // #246: DMTF times with their own UTC offset (WMI), never CIM's local [datetime].
+    expect(script).not.toContain("Get-CimInstance");
+    expect(script.startsWith("$ErrorActionPreference = 'Stop'; ")).toBe(true);
+    expect(script.match(/\$ErrorActionPreference/g)).toHaveLength(1);
+  });
+
+  it("shares Ms (DMTF, its own offset) and Pin with the dead-tree sweep, text for text", () => {
+    const dead = deadSweepFunctionsForTests();
+    const ms = fn(dead, "Ms", "; function Norm(");
+    const pin = fn(dead, "Pin", "; function Tree(");
+    expect(ms).toContain("[+-]\\d{3}");
+    expect(pin).toContain("catch [ArgumentException] { return 'gone' }");
+    expect(fn(script, "Ms", "; function Pin(")).toBe(ms);
+    expect(fn(script, "Pin", "; function Roots(")).toBe(pin);
+  });
+
+  it("pins each process against its own creation time, admits a child only after its parent, ends through handles, one root at a time", () => {
+    const roots = fn(script, "Roots", "; function EndRoot(");
+    expect(roots).toContain("Get-WmiObject -Class Win32_Process -Filter ('ParentProcessId=' + $ppid) -Property ProcessId,CreationDate");
+    expect(roots).toContain("Pin $c.ProcessId ([Math]::Max([long]$from, $t - 1)) ([Math]::Min([long]$to, $t + 1)) $null");
+    const endRoot = fn(script, "EndRoot", "; function Stop-Trees(");
+    // Created strictly after its parent (whole milliseconds); earlier, the same millisecond or unknown: never reached.
+    expect(endRoot).toContain("if ($pt -lt 0 -or $t -le $pt) { $left[$k] = $true; continue }");
+    expect(endRoot).toContain("$r = Pin $k ($t - 1) ([Math]::Min($t + 1, $snap)) $snap");
+    // Deepest first, each through its pinned handle; what they started since, by the same rule, in up to three rounds.
+    expect(endRoot).toContain("for ($i = $pins.Count - 1; $i -ge 0; $i--) { try { $pins[$i].Kill(); $ended[$pins[$i].Id] = $true } catch { $null = $_ } }");
+    expect(endRoot).toContain("for ($n = 0; $n -lt 3; $n++)");
+    expect(endRoot).toContain("if ($pt -lt 0 -or $t -le $pt) { $left[$k] = $true; continue }; $r = Pin $k ([Math]::Max($pt, $t - 1)) ([Math]::Min($qs, $t + 1)) $qs");
+    // A root that exited is never ended itself (only its tree is).
+    expect(endRoot).toContain("$live = -not $p.HasExited");
+    expect(endRoot).toContain("if ($live) { $null = $pins.Add($p) }");
+    expect(script).toContain("function Stop-Trees($roots) { foreach ($p in $roots) { try { EndRoot $p } catch { try { [Console]::Out.WriteLine('incomplete ' + $p.Id + ' its sweep failed') } catch { $null = $_ } } } }");
+    expect(snapshot).toContain("@(Get-WmiObject -Class Win32_Process -Property ProcessId,ParentProcessId,CreationDate)");
+  });
+
+  it("L2: reports a tree it could not see to its end: a failed snapshot or follow-up query, or one still growing after three rounds", () => {
+    expect(snapshot).toContain("$snapError = $null; try {");
+    expect(snapshot.endsWith("catch { $snapError = 'the process snapshot failed' }")).toBe(true);
+    const endRoot = fn(script, "EndRoot", "; function Stop-Trees(");
+    expect(endRoot).toContain("$why = $snapError; $done = $false;");
+    expect(endRoot).toContain("catch { if ($null -eq $why) { $why = 'a follow-up query failed' }; break }");
+    expect(endRoot).toContain("if ($new.Count -eq 0) { $done = $true; break }");
+    expect(endRoot).toContain("if (-not $done -and $null -eq $why) { $why = 'still growing after three rounds' }; if ($null -ne $why) { [Console]::Out.WriteLine('incomplete ' + $p.Id + ' ' + $why) } }");
+  });
+});
 
 describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", () => {
   it("one sweeper and one process snapshot for every journal of the plan; caller texts as base64 only", async () => {

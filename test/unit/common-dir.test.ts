@@ -14,7 +14,7 @@ import { release, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   asciiPath, DEFAULT_AUTOMOUNT_ROOT, foldedDenyPattern, homeFoldsBelow, insideFolded, namesFoldCase, onDrvfs, reachesFolded,
-  resolveCommonDirOnDisk, UNKNOWN_DRVFS_ROOT, wslConfRoot, wslDrvfsRoot, type CommonDirDeps,
+  resolveCommonDirOnDisk, respelledBelow, UNKNOWN_DRVFS_ROOT, wslConfRoot, wslDrvfsRoot, type CommonDirDeps,
 } from "../../src/router/common-dir";
 import { invalidateConfigCache, loadConfig, overridePath, type RouterConfig } from "../../src/router/config";
 import { evaluatePermission, permissionMatches, permissionRules, type PermissionMap } from "../../src/router/read-only";
@@ -60,8 +60,12 @@ function driveRepository(root: string): { admin: string; common: string } {
 
 /** Linux, not WSL: results carry no automount root whatever the test host is. */
 const linux: CommonDirDeps = { platform: "linux", isWsl: () => false };
-/** WSL with `/etc/wsl.conf` setting the automount root `root` (registration passes the platform itself). */
-const wslSeams = (root: string) => ({ isWsl: () => true, readWslConf: () => `# wsl.conf\n[automount]\nroot = ${root}/\n` });
+/**
+ * WSL with `/etc/wsl.conf` setting the automount root `root` (registration passes the platform itself). #246: Linux asks
+ * the volume of a home off the Windows drives whether it folds case; these seams answer as a case-sensitive ext4 volume
+ * does, whatever the test host's own volume is (NTFS and default APFS fold).
+ */
+const wslSeams = (root: string) => ({ isWsl: () => true, readWslConf: () => `# wsl.conf\n[automount]\nroot = ${root}/\n`, foldsCase: () => false });
 const wsl = (root: string): CommonDirDeps => ({ platform: "linux", ...wslSeams(root) });
 const resolved = (commons: string[], drvfsRoot?: string) => ({ kind: "resolved", commons, ...(drvfsRoot === undefined ? {} : { drvfsRoot }) });
 
@@ -459,7 +463,8 @@ function externalRules(agents: Record<string, Record<string, unknown>>) {
 
 const slash = (path: string): string => path.replaceAll("\\", "/");
 const noGit = () => vi.spyOn(gitTools, "spawnBounded").mockRejectedValue(new Error("unexpected git"));
-const notWsl = { isWsl: () => false };
+/** Not WSL, on a case-sensitive volume (#246: Linux asks; see wslSeams). */
+const notWsl = { isWsl: () => false, foldsCase: () => false };
 
 describe("#192 role agent registration off Windows (executor inert: the home is found on disk)", () => {
   it("denies the executor home of a bare starting directory", async () => {
@@ -824,8 +829,9 @@ describe("#192 role agent registration through git, off win32 (git resolves the 
       + `cover a path that is not ASCII; role agents do not get the external_directory rules that reach it (${join(main, "*")})`);
   });
 
-  it("#192 PR4: keeps the allows and adds no deny on a case-sensitive macOS volume; asks the volume on darwin only", async () => {
-    for (const [platform, folds, asked] of [["darwin", false, true], ["linux", true, false]] as const) {
+  it("#192 PR4, #246: keeps the allows and adds no deny on a case-sensitive macOS or Linux volume; never asks on win32", async () => {
+    // win32 matches case-blind already: nothing to ask, even of a volume that would say it folds.
+    for (const [platform, folds, asked] of [["darwin", false, true], ["linux", false, true], ["win32", true, false]] as const) {
       const base = temp(), main = join(base, "x"), slots = temp("omr-common-dir-slots-");
       const foldsCase = vi.fn(() => folds);
       const { home, opts } = viaGit(main, { ...notWsl, foldsCase }, platform);
@@ -853,6 +859,134 @@ describe("#192 role agent registration through git, off win32 (git resolves the 
     expect(result.externalDirectory).toEqual([join(main, "*"), join(wt, "*")]);
     expect(opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home", expect.stringContaining("it is denied as found on disk"));
   });
+
+  it("#246: on Linux a home on a volume that ignores case (exFAT/vfat, CIFS, ext4 casefold) is denied in every case; the allows stay", async () => {
+    const base = temp(), main = join(base, "x"), slots = temp("omr-common-dir-slots-");
+    const foldsCase = vi.fn(() => true);
+    const { home, opts } = viaGit(main, { ...notWsl, foldsCase }, "linux");
+    const agents: Record<string, Record<string, unknown>> = {};
+    const result = await registerRoleAgents(agents, rolesConfig(undefined, slots), opts);
+    expect(foldsCase).toHaveBeenCalledWith(home);
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*"), foldedDenyPattern(home)]);
+    expect(result.externalDirectory).toEqual([join(main, "*"), join(slots, "*")]);
+    expect(opts.warn).not.toHaveBeenCalled();
+    const policy = permissionRules(agents.implementer!.permission as PermissionMap);
+    // Sentinels: the home in other letter cases is denied; the repository, a sibling entry of the home and the slots
+    // root stay reachable.
+    expect(evaluatePermission(policy, "external_directory", join(main, ".GIT", "omr-executor", "ledger.json"))).toBe("deny");
+    expect(evaluatePermission(policy, "external_directory", join(main, ".git", "OMR-Executor", "ledger.json"))).toBe("deny");
+    expect(evaluatePermission(policy, "external_directory", join(main, "src", "x.ts"))).toBe("allow");
+    expect(evaluatePermission(policy, "external_directory", join(main, ".git", "omr-executorx", "x"))).toBe("allow");
+    expect(evaluatePermission(policy, "external_directory", join(slots, "slot-1", "x.ts"))).toBe("allow");
+  });
+
+  it("#246: a home found on disk on Linux is folded the same way when its volume ignores case (git failed: only the home warning)", async () => {
+    const base = temp(), main = join(base, "main"), wt = join(base, "elsewhere", "wt");
+    mkdirSync(join(main, ".git"), { recursive: true });
+    mkdirSync(wt, { recursive: true });
+    vi.spyOn(gitTools, "gitExecutable").mockReturnValue("git");
+    vi.spyOn(gitTools, "inheritedSafeDirectoryArgs").mockResolvedValue([]);
+    vi.spyOn(gitTools, "spawnBounded").mockResolvedValue({
+      code: 128, output: Buffer.alloc(0), stderr: Buffer.from(`fatal: detected dubious ownership in repository at '${slash(main)}'\n`), truncated: false,
+    });
+    const home = join(main, ".git", "omr-executor");
+    for (const folds of [true, false]) {
+      const opts = options(main, [main, wt], { platform: "linux", commonDir: { ...notWsl, foldsCase: () => folds } });
+      const result = await registerRoleAgents({}, rolesConfig(), opts);
+      // A case-sensitive volume gets exactly what it got before #246: the literal deny only.
+      expect(result.externalDirectoryDenied, String(folds)).toEqual(folds ? [join(home, "*"), foldedDenyPattern(home)] : [join(home, "*")]);
+      expect(result.externalDirectory, String(folds)).toEqual([join(main, "*"), join(wt, "*")]);
+      expect(opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home", expect.stringContaining("it is denied as found on disk"));
+    }
+  });
+
+  it("#246: on Linux a non-ASCII home folds by its volume only: nothing new on a case-sensitive one, the allows withheld on a folding one", async () => {
+    for (const folds of [false, true]) {
+      const base = temp(), main = join(base, "caf\u00e9"), slots = temp("omr-common-dir-slots-");
+      const { home, opts } = viaGit(main, { ...notWsl, foldsCase: () => folds }, "linux");
+      const result = await registerRoleAgents({}, rolesConfig(undefined, slots), opts);
+      if (!folds) {
+        // ext4 without casefold matches names byte for byte: the non-ASCII segment alone does not fold (unlike macOS).
+        expect(result.externalDirectory).toEqual([join(main, "*"), join(slots, "*")]);
+        expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
+        expect(opts.warn).not.toHaveBeenCalled();
+        continue;
+      }
+      expect(result.externalDirectory).toEqual([join(slots, "*")]);
+      expect(result.externalDirectoryDenied).toEqual([join(home, "*"), foldedDenyPattern(home)]);
+      expect(opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home-case", `roles mode (OpenCode v2 only): the executor home ${home} `
+        + "is on a volume that ignores letter case, but the deny matches case-sensitively, and its deny in every letter case does not "
+        + `cover a path that is not ASCII; role agents do not get the external_directory rules that reach it (${join(main, "*")})`);
+    }
+  });
+
+  /** A repository `name` under a `routing.repoParents` parent, its home git resolves, on a `platform` volume that folds. */
+  async function underRepoParent(name: string, platform: NodeJS.Platform) {
+    const base = temp(), parents = join(base, "git"), main = join(parents, name), slots = temp("omr-common-dir-slots-");
+    const { home, opts } = viaGit(main, { ...notWsl, foldsCase: () => true }, platform);
+    const cfg = rolesConfig(undefined, slots);
+    (cfg.routing as Record<string, unknown>).repoParents = [parents];
+    const agents: Record<string, Record<string, unknown>> = {};
+    const result = await registerRoleAgents(agents, cfg, opts);
+    return { home, main, parents, slots, opts, result, policy: permissionRules(agents.implementer!.permission as PermissionMap) };
+  }
+
+  it("#246 M1: on a Linux casefold volume an allow above a home segment holding a letter pair one character folds to is withheld", async () => {
+    const r = await underRepoParent("config", "linux");
+    // ext4/f2fs casefold folds one code point into `fi` (and ss, st, ff, fl): the deny with one `?` per letter cannot
+    // answer for that spelling below the repoParents rule, so that rule is not granted. The worktree rule spells
+    // `config` itself (the host matches it case-sensitively) and is kept, as is the slots root.
+    expect(r.result.externalDirectory.map(slash).sort()).toEqual([join(r.main, "*"), join(r.slots, "*")].map(slash).sort());
+    expect(r.result.externalDirectoryDenied).toEqual([join(r.home, "*"), foldedDenyPattern(r.home)]);
+    expect(r.opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home-case", `roles mode (OpenCode v2 only): the executor home ${r.home} `
+      + "is on a volume that ignores letter case, but the deny matches case-sensitively, and its deny in every letter case does not "
+      + `cover a spelling its volume folds from one other character (ss, st, ff, fi, fl, ; or \`); role agents do not get the external_directory rules that reach it (${r.parents}/*)`);
+    // Sentinels: the home stays denied, the repository readable through its own rule.
+    expect(evaluatePermission(r.policy, "external_directory", join(r.main, ".GIT", "omr-executor", "x"))).toBe("deny");
+    expect(evaluatePermission(r.policy, "external_directory", join(r.main, "src", "x.ts"))).toBe("allow");
+  });
+
+  it("#246 M1: a home without those letter pairs keeps the repoParents allow on a Linux casefold volume, silently", async () => {
+    const r = await underRepoParent("repo", "linux");
+    expect(r.result.externalDirectory.map(slash).sort()).toEqual([join(r.main, "*"), join(r.parents, "*"), join(r.slots, "*")].map(slash).sort());
+    expect(r.result.externalDirectoryDenied).toEqual([join(r.home, "*"), foldedDenyPattern(r.home)]);
+    expect(r.opts.warn).not.toHaveBeenCalled();
+    expect(evaluatePermission(r.policy, "external_directory", join(r.parents, "REPO", ".GIT", "omr-executor", "x"))).toBe("deny");
+    expect(evaluatePermission(r.policy, "external_directory", join(r.parents, "sibling", "README.md"))).toBe("allow");
+  });
+
+  it("#246 M1: on macOS only the NFD singletons withhold: a `;` below the allow does, a letter pair does not (known limit)", async () => {
+    const semi = await underRepoParent("a;b", "darwin");
+    expect(semi.result.externalDirectory.map(slash).sort()).toEqual([join(semi.main, "*"), join(semi.slots, "*")].map(slash).sort());
+    expect(semi.opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home-case", expect.stringContaining(
+      `does not cover a spelling its volume folds from one other character (; or \`); role agents do not get the external_directory rules that reach it (${semi.parents}/*)`));
+    const pair = await underRepoParent("config", "darwin");
+    expect(pair.result.externalDirectory.map(slash).sort()).toEqual([join(pair.main, "*"), join(pair.parents, "*"), join(pair.slots, "*")].map(slash).sort());
+    expect(pair.opts.warn).not.toHaveBeenCalled();
+  });
+
+  it("#246 M1: a home on a Windows drive under WSL keeps the allow above a letter pair (NTFS folds one character to one)", async () => {
+    const base = temp(), auto = join(base, "auto"), main = join(auto, "d", "config"), slots = temp("omr-common-dir-slots-");
+    const { home, opts } = viaGit(main, wslSeams(auto));
+    const cfg = rolesConfig([`${slash(auto)}/d/*`], slots);
+    const result = await registerRoleAgents({}, cfg, opts);
+    expect(result.externalDirectory.map(slash).sort()).toEqual([join(main, "*"), join(slots, "*"), `${slash(auto)}/d/*`].map(slash).sort());
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*"), foldedDenyPattern(home)]);
+    expect(opts.warn).not.toHaveBeenCalled();
+  });
+
+  it("#246: under WSL a Linux-side home is asked too; a home on a Windows drive is folded without asking", async () => {
+    const base = temp(), auto = join(base, "auto"), slots = temp("omr-common-dir-slots-");
+    for (const [main, onDrive] of [[join(base, "home", "x"), false], [join(auto, "d", "x"), true]] as const) {
+      const foldsCase = vi.fn(() => true);
+      const { home, opts } = viaGit(main, { ...wslSeams(auto), foldsCase });
+      const result = await registerRoleAgents({}, rolesConfig(undefined, slots), opts);
+      expect(result.externalDirectoryDenied, main).toEqual([join(home, "*"), foldedDenyPattern(home)]);
+      expect(result.externalDirectory, main).toEqual([join(main, "*"), join(slots, "*")]);
+      expect(foldsCase.mock.calls.length > 0, main).toBe(!onDrive);
+      expect(opts.warn).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("#192 PR4 H1/L1: the deny in every letter case and where a home folds", () => {
@@ -878,6 +1012,27 @@ describe("#192 PR4 H1/L1: the deny in every letter case and where a home folds",
     expect(insideFolded("/Users/me/git/repo/.git/omr-*", home)).toBe(false);
   });
 
+  it("#246 M1: respelledBelow looks at the home's segments from the allow's last complete prefix segment down", () => {
+    const config = "/home/me/config/.git/omr-executor";
+    // Linux (full case folding): a letter pair one code point folds to, below the prefix.
+    expect(respelledBelow("/home/me/*", config, true)).toBe(true);
+    expect(respelledBelow("/home/me/*", "/home/me/repo/.git/omr-executor", true)).toBe(false);
+    for (const name of ["mass", "first", "stuff", "flow", "dist", "OFFICE"]) expect(respelledBelow("/home/me/*", `/home/me/${name}/.git/omr-executor`, true), name).toBe(true);
+    // The allow spells `config` itself (matched case-sensitively): nothing below it folds that way.
+    expect(respelledBelow("/home/me/config/*", config, true)).toBe(false);
+    // A glob inside a segment leaves that segment to the volume.
+    expect(respelledBelow("/home/me/con*", config, true)).toBe(true);
+    // A pair above the prefix does not count.
+    expect(respelledBelow("/home/stuff/repo/*", "/home/stuff/repo/.git/omr-executor", true)).toBe(false);
+    // NFD singletons, on either platform; macOS is not given the pairs.
+    expect(respelledBelow("/Users/me/*", "/Users/me/a;b/.git/omr-executor", false)).toBe(true);
+    expect(respelledBelow("/Users/me/*", "/Users/me/a`b/.git/omr-executor", false)).toBe(true);
+    expect(respelledBelow("/Users/me/*", "/Users/me/config/.git/omr-executor", false)).toBe(false);
+    // Why: the deny writes one `?` per letter, so a spelling with one code point for two letters is one unit short.
+    expect(permissionMatches("/home/me/con\uFB01g/.git/omr-executor/x", foldedDenyPattern(config))).toBe(false);
+    expect(permissionMatches("/home/me/CONFIG/.git/omr-executor/x", foldedDenyPattern(config))).toBe(true);
+  });
+
   it("L1: asks each entry from the home up to the highest allow that reaches it, and counts a non-ASCII segment there", () => {
     const asked: string[] = [];
     const only = (folding: string) => (path: string): boolean => {
@@ -896,6 +1051,9 @@ describe("#192 PR4 H1/L1: the deny in every letter case and where a home folds",
     const nfd = "/Users/me/cafe\u0301/repo/.git/omr-executor";
     expect(homeFoldsBelow(nfd, ["/Users/me/*"], () => false)).toBe(true);
     expect(homeFoldsBelow(nfd, ["/Users/me/cafe\u0301/repo/*"], () => false)).toBe(false);
+    // #246 (Linux): without `nonAsciiFolds` the segment counts only by its volume's answer.
+    expect(homeFoldsBelow(nfd, ["/Users/me/*"], () => false, false)).toBe(false);
+    expect(homeFoldsBelow(nfd, ["/Users/me/*"], only("/Users/me/cafe\u0301"), false)).toBe(true);
     // The home's own entry is always asked, even for an allow inside it.
     asked.length = 0;
     expect(homeFoldsBelow(home, [`${home}/sub/*`], only(home))).toBe(true);

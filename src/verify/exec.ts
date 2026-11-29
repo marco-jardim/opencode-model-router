@@ -310,7 +310,7 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
       resolve({ code: finalCode, stdout: out.text, stderr, timedOut: killed });
     };
 
-    const onSwept = (pids: number[], unavailable?: string) => {
+    const onSwept = (pids: number[], unavailable?: string, incomplete: readonly string[] = []) => {
       sweepPending = false;
       // Reported only while the run is still pending; after the grace settled
       // it there is no result left to carry the note.
@@ -319,6 +319,8 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
         killed = true;
         notes.push(`[killed ${pids.length} process tree(s) left running by the exited command: pid ${pids.join(", ")}]`);
       }
+      // #246 L2: a tree the sweep could not see to its end may still have processes running.
+      if (incomplete.length > 0 && !settled) notes.push(`[orphan sweep incomplete: ${incomplete.join("; ")}]`);
       if (closed) finish(closeCode);
     };
     /** Windows only: kill what the exited child left running (at most once per run). */
@@ -606,10 +608,12 @@ function groupAlive(pgid: number): boolean {
 
 interface Sweeper {
   /**
-   * Kill the pinned trees; `done` receives the root PIDs taskkill ended and,
-   * when the sweep could not run, why. Never throws.
+   * Kill the pinned trees; `done` receives the PIDs at the top of each tree the
+   * sweeper ended (a live root, or the children of a root that exited), when
+   * the sweep could not run, why, and (#246 L2) each root whose tree it could
+   * not see to its end, as `pid <root> (<why>)`. Never throws.
    */
-  kill(done: (pids: number[], unavailable?: string) => void): void;
+  kill(done: (pids: number[], unavailable?: string, incomplete?: readonly string[]) => void): void;
   /** How many trees the sweeper reported pinned; 0 until its marker arrives. */
   pinnedCount(): number;
   /** Release the pins without killing anything. */
@@ -633,6 +637,68 @@ export function setSweeperExecutableForTests(file: string | undefined): void {
   powershell = file ?? DEFAULT_POWERSHELL;
 }
 
+// ---- PowerShell functions both Windows sweeps run (#246: shared by armSweeper and the dead-tree sweep) -----------------
+
+/**
+ * #239: a CreationDate is WMI's DMTF text (`yyyymmddHHMMSS.mmmmmm+UUU`: the local wall time and its offset in minutes at
+ * that instant), converted with its own offset, so a local time in the hour a DST change repeats keeps its instant. A
+ * [datetime] (Process.StartTime, Get-Date) carries its instant and goes through UTC. Whole milliseconds, truncated as
+ * `ToUnixTimeMilliseconds` truncates; -1 when there is no time or it cannot be read.
+ */
+const PS_MS = "function Ms($d) { if ($null -eq $d) { return [long]-1 }; if ($d -is [string]) { if (-not ($d -match '^(\\d{14})\\.(\\d{3})\\d{3}([+-]\\d{3})$')) { return [long]-1 }; $w = [DateTime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture); return [long](([DateTimeOffset]::new($w, [TimeSpan]::Zero)).ToUnixTimeMilliseconds() + [long]$Matches[2] - 60000 * [long]$Matches[3]) }; ([DateTimeOffset]($d.ToUniversalTime())).ToUnixTimeMilliseconds() }";
+
+/**
+ * L4: `gone` only when no process holds the pid any more (ArgumentException), or the one holding it started outside the
+ * window; any other failure (access denied) is `alive`. It runs under the script's own preference ('Stop'). #239: one
+ * started outside the window but no later than `$seen` (when the snapshot or query that recorded the pid ran) is the
+ * process recorded there, its start disagreeing with its record: `unattributed`, never pinned.
+ */
+const PS_PIN = "function Pin($id, $from, $to, $seen) { try { $p = [Diagnostics.Process]::GetProcessById([int]$id); $null = $p.Handle; $s = Ms $p.StartTime; if ($s -ge $from -and $s -le $to) { return $p }; if ($null -ne $seen -and $s -le $seen) { return 'unattributed' }; return 'gone' } catch [ArgumentException] { return 'gone' } catch { try { $null = [Diagnostics.Process]::GetProcessById([int]$id); return 'alive' } catch [ArgumentException] { return 'gone' } catch { return 'alive' } } }";
+
+/**
+ * The orphan sweeper's head (armSweeper): its preference, language-mode check and functions. Single quotes only. `Ms` and
+ * `Pin` are the dead-tree sweep's own; `EndRoot` mirrors its `Tree` and `EndTree` without their slot attribution and
+ * reports (a live run has no slot to name and nothing to park). `EndRoot` and `Stop-Trees` read `$byParent` and `$snap`
+ * (ORPHAN_SWEEP_SNAPSHOT) when they run.
+ */
+const ORPHAN_SWEEP_FUNCTIONS: readonly string[] = [
+  "$ErrorActionPreference = 'Stop'",
+  "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 3 }",
+  PS_MS,
+  PS_PIN,
+  // The children of the exited direct child `$ppid` created in its lifetime [$from, $to], through WMI (DMTF times),
+  // each pinned against its own creation time (+-1 ms, within the window).
+  "function Roots($ppid, $from, $to) { foreach ($c in @(Get-WmiObject -Class Win32_Process -Filter ('ParentProcessId=' + $ppid) -Property ProcessId,CreationDate)) { try { $t = Ms $c.CreationDate; if ($t -ge $from -and $t -le $to) { $p = Pin $c.ProcessId ([Math]::Max([long]$from, $t - 1)) ([Math]::Min([long]$to, $t + 1)) $null; if ($p -is [Diagnostics.Process]) { $p } } } catch { $null = $_ } } }",
+  // #246: the tree of pinned root `$p` as the snapshot shows it, breadth first: a child is admitted only when it was created
+  // strictly after its parent (whole milliseconds); one created before (the child of an earlier owner of its parent's PID,
+  // or a clock stepped back), in the same millisecond or at an unknown time is never reached, nor what it started. Each
+  // admitted process is pinned against its own snapshot creation time (+-1 ms, no later than the snapshot). They are ended
+  // through those handles, deepest first: the root too while it runs; a root that exited only has its tree ended (its PID
+  // is not reused while its handle is open). Then up to three rounds: wait for the pinned processes (one 5 s bound in all)
+  // and end what they started since, by the same rule. Prints each ended process whose parent was not ended by it (a live
+  // root, or the children of an exited one). L2: then `incomplete <root> <why>` when the tree was not seen to its end:
+  // the snapshot failed ($snapError), a follow-up query failed, or the tree still grew after three rounds. Not `Kill`:
+  // that is PowerShell's alias of Stop-Process.
+  "function EndRoot($p) { $t0 = Ms $p.StartTime; $live = -not $p.HasExited; $when = @{}; $up = @{}; $left = @{}; $born = @{}; $ended = @{}; $why = $snapError; $done = $false; $pins = New-Object System.Collections.ArrayList; if ($live) { $null = $pins.Add($p) }; $todo = New-Object System.Collections.Queue; $when[$p.Id] = [long]$t0; $born[$p.Id] = [long]$t0; $todo.Enqueue($p.Id); while ($todo.Count -gt 0) { $q = $todo.Dequeue(); $pt = $when[$q]; $kids = $byParent[$q]; if ($null -eq $kids) { continue }; foreach ($c in $kids) { $k = [int]$c.ProcessId; if ($when.ContainsKey($k) -or $left.ContainsKey($k)) { continue }; $t = Ms $c.CreationDate; if ($pt -lt 0 -or $t -le $pt) { $left[$k] = $true; continue }; $when[$k] = $t; $up[$k] = $q; $todo.Enqueue($k); $r = Pin $k ($t - 1) ([Math]::Min($t + 1, $snap)) $snap; if ($r -is [Diagnostics.Process]) { $null = $pins.Add($r); $born[$k] = Ms $r.StartTime } } }; for ($i = $pins.Count - 1; $i -ge 0; $i--) { try { $pins[$i].Kill(); $ended[$pins[$i].Id] = $true } catch { $null = $_ } }; $end = [DateTime]::UtcNow.AddMilliseconds(5000); for ($n = 0; $n -lt 3; $n++) { foreach ($q in $pins) { $null = $q.WaitForExit([int][Math]::Max(0, ($end - [DateTime]::UtcNow).TotalMilliseconds)) }; $qs = Ms (Get-Date); $f = 'ParentProcessId=' + (@($born.Keys) -join ' OR ParentProcessId='); try { $found = @(Get-WmiObject -Class Win32_Process -Filter $f -Property ProcessId,ParentProcessId,CreationDate) } catch { if ($null -eq $why) { $why = 'a follow-up query failed' }; break }; $new = New-Object System.Collections.ArrayList; foreach ($m in $found) { $k = [int]$m.ProcessId; if ($born.ContainsKey($k) -or $left.ContainsKey($k)) { continue }; $pt = $born[[int]$m.ParentProcessId]; if ($null -eq $pt) { continue }; $t = Ms $m.CreationDate; if ($pt -lt 0 -or $t -le $pt) { $left[$k] = $true; continue }; $r = Pin $k ([Math]::Max($pt, $t - 1)) ([Math]::Min($qs, $t + 1)) $qs; if ($r -is [Diagnostics.Process]) { $born[$k] = Ms $r.StartTime; $up[$k] = [int]$m.ParentProcessId; $null = $pins.Add($r); $null = $new.Add($r) } elseif ($r -ne 'gone' -or $t -gt $qs) { $left[$k] = $true } }; if ($new.Count -eq 0) { $done = $true; break }; for ($i = $new.Count - 1; $i -ge 0; $i--) { try { $new[$i].Kill(); $ended[$new[$i].Id] = $true } catch { $null = $_ } } }; foreach ($q in $pins) { if ($ended.ContainsKey($q.Id) -and -not ($up.ContainsKey($q.Id) -and $ended.ContainsKey($up[$q.Id]))) { [Console]::Out.WriteLine([string]$q.Id) } }; if (-not $done -and $null -eq $why) { $why = 'still growing after three rounds' }; if ($null -ne $why) { [Console]::Out.WriteLine('incomplete ' + $p.Id + ' ' + $why) } }",
+  // #246: one root's failure (a query, a handle, a write) never stops the remaining roots, and is reported `incomplete`.
+  // No native command runs, so no stderr line of one can become a terminating error under 'Stop' (Windows PowerShell 5.1
+  // did that to taskkill's).
+  "function Stop-Trees($roots) { foreach ($p in $roots) { try { EndRoot $p } catch { try { [Console]::Out.WriteLine('incomplete ' + $p.Id + ' its sweep failed') } catch { $null = $_ } } } }",
+];
+
+/**
+ * #246: the orphan sweeper's one process snapshot, taken when the kill is requested, and its time (taken first: a process
+ * pinned with a start no later than it is the one the snapshot saw). Through WMI (DMTF CreationDate, `Ms`), as the dead-tree
+ * sweep's. A snapshot that fails leaves `$byParent` empty: the live roots are still ended, and the follow-up rounds query
+ * their children by the same rule, but each root is reported `incomplete` (L2: `$snapError`).
+ */
+const ORPHAN_SWEEP_SNAPSHOT = "$snap = Ms (Get-Date); $byParent = @{}; $snapError = $null; try { foreach ($q in @(Get-WmiObject -Class Win32_Process -Property ProcessId,ParentProcessId,CreationDate)) { $k = [int]$q.ParentProcessId; if (-not $byParent.ContainsKey($k)) { $byParent[$k] = New-Object System.Collections.ArrayList }; $null = $byParent[$k].Add($q) } } catch { $snapError = 'the process snapshot failed' }";
+
+/** Test-only (#246): the orphan sweeper's head (preference, language-mode check, functions), and its snapshot. */
+export function orphanSweepFunctionsForTests(): { functions: string; snapshot: string } {
+  return { functions: ORPHAN_SWEEP_FUNCTIONS.join("; "), snapshot: ORPHAN_SWEEP_SNAPSHOT };
+}
+
 /**
  * Windows: find and kill what an exited child left running, without ever
  * targeting a recycled PID (QA-1.2-1). `taskkill /T` on the dead PID finds
@@ -645,11 +711,22 @@ export function setSweeperExecutableForTests(file: string | undefined): void {
  *    `exit` is emitted, so a process with that parent created in the window
  *    was created by the child; the children of a later owner of the PID are
  *    created after `exitedAt` and are excluded.
- * 2. Each root is pinned by an open handle and its start time re-checked, so
- *    its own PID cannot be recycled between the query and the kill.
- * 3. On `kill`, each live root is ended with `taskkill /T /F` (its tree). A
- *    pinned root that exited meanwhile is swept the same way, using its exact
- *    lifetime as the window.
+ * 2. Each root is pinned by an open handle and its start time re-checked
+ *    against its own creation time (+-1 ms, within the window), so its own PID
+ *    cannot be recycled between the query and the kill.
+ * 3. On `kill` (#246, as #239 made the dead-tree sweep's `EndTree`): never
+ *    `taskkill /T`, which follows parent PIDs at kill time, reused ones too.
+ *    One process snapshot (WMI, whose CreationDate carries its UTC offset:
+ *    the shared `Ms`) gives each root's tree: a child is admitted only when it
+ *    was created strictly after its parent (whole milliseconds), so a process
+ *    older than the PID it names as its parent is never reached. Each tree
+ *    process is pinned against its own snapshot creation time (+-1 ms, no
+ *    later than the snapshot: the shared `Pin`) and ended through its handle,
+ *    deepest first; a live root is ended with it, a root that exited
+ *    meanwhile only has its tree ended (its pinned PID is not reused while the
+ *    handle is open). Up to three follow-up rounds then end what those
+ *    processes started since the snapshot, by the same rule. Each root runs
+ *    in its own try/catch, so one failure never stops the remaining roots.
  *
  * Descendants whose parent died before being pinned (a detached grandchild of
  * a short-lived middle process) cannot be attributed safely; the kill grace
@@ -673,15 +750,11 @@ function armSweeper(pid: number, spawnedAt: number, exitedAt: number): Sweeper {
   const from = Math.floor(spawnedAt - SWEEP_CLOCK_SLACK_MS);
   const to = Math.ceil(exitedAt + SWEEP_CLOCK_SLACK_MS);
   const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 3 }",
-    "function Ms($d) { ([DateTimeOffset]$d).ToUnixTimeMilliseconds() }",
-    "function Pin($ppid, $from, $to) { foreach ($c in @(Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId=' + $ppid))) { try { $t = Ms $c.CreationDate; if ($t -ge $from -and $t -le $to) { $p = [Diagnostics.Process]::GetProcessById([int]$c.ProcessId); $null = $p.Handle; $s = Ms $p.StartTime; if ($s -ge $from -and $s -le $to) { $p } } } catch { $null = $_ } } }",
-    "function Stop-Trees($roots) { foreach ($p in $roots) { if (-not $p.HasExited) { & taskkill.exe /pid $p.Id /T /F *> $null; if ($LASTEXITCODE -eq 0) { [Console]::Out.WriteLine([string]$p.Id) } } else { Stop-Trees @(Pin $p.Id (Ms $p.StartTime) (Ms $p.ExitTime)) } } }",
-    `$roots = @(Pin ${pid} ${from} ${to})`,
+    ...ORPHAN_SWEEP_FUNCTIONS,
+    `$roots = @(Roots ${pid} ${from} ${to})`,
     `[Console]::Out.WriteLine('${SWEEP_MARKER} ' + $roots.Count)`,
     "if ($roots.Count -eq 0) { exit 0 }",
-    "if ([Console]::In.ReadLine() -eq 'kill') { Stop-Trees $roots }",
+    `if ([Console]::In.ReadLine() -eq 'kill') { ${ORPHAN_SWEEP_SNAPSHOT}; Stop-Trees $roots }`,
   ].join("; ");
   let output = "";
   let ended = false;
@@ -695,6 +768,11 @@ function armSweeper(pid: number, spawnedAt: number, exitedAt: number): Sweeper {
   };
   const lines = () => output.split(/\r?\n/);
   const killedPids = () => lines().filter((l) => /^\d+$/.test(l)).map(Number);
+  /** #246 L2: the roots whose trees the sweeper could not see to their end. */
+  const incomplete = () => lines().flatMap((l) => {
+    const m = /^incomplete (\d+) (.+)$/.exec(l);
+    return m === null ? [] : [`pid ${m[1]} (${m[2]})`];
+  });
   const pinned = () => lines().some((l) => l.startsWith(`${SWEEP_MARKER} `));
   const pinnedCount = () => {
     const marker = lines().find((l) => l.startsWith(`${SWEEP_MARKER} `));
@@ -737,7 +815,7 @@ function armSweeper(pid: number, spawnedAt: number, exitedAt: number): Sweeper {
         if (called) return;
         called = true;
         clearTimeout(limit);
-        done(killedPids(), unavailable());
+        done(killedPids(), unavailable(), incomplete());
       };
       if (ended || !ps) {
         report();
@@ -958,8 +1036,9 @@ const PS_TIMEOUT_MS = 2000;
 const PS_MONTHS: readonly string[] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
- * The real synchronous {@link PsRunner}, bounded by PS_TIMEOUT_MS: a verification root's start is recorded with it in
- * the spawn hook, which is synchronous (the journal is written before the hook returns).
+ * The real synchronous {@link PsRunner}, bounded by PS_TIMEOUT_MS: the journal's server start is read with it once, when
+ * the journal store is created. #246: a verification root's start is not (the spawn hook never blocks on `ps`): it is
+ * read with {@link runPsAsync} after the hook returned.
  */
 export function runPs(pid: number, spawnPs: PsSpawn = spawnSync): string | null {
   const r = spawnPs(PS, PS_ARGS(pid), { encoding: "utf8", env: PS_ENV, stdio: ["ignore", "pipe", "ignore"], timeout: PS_TIMEOUT_MS, windowsHide: true });
@@ -1224,11 +1303,8 @@ const DEAD_SWEEP_FUNCTIONS: readonly string[] = [
   // A match must end at a path or argument boundary: the slot slot-1 is not named by a path in slot-10.
   "$stops = @([char]32, [char]34, [char]39, [char]92)",
   "function Say($s) { [Console]::Out.WriteLine($s) }",
-  // #239: a CreationDate is WMI's DMTF text (`yyyymmddHHMMSS.mmmmmm+UUU`: the local wall time and its offset in minutes
-  // at that instant), converted with its own offset, so a local time in the hour a DST change repeats keeps its instant.
-  // A [datetime] (Process.StartTime, Get-Date) carries its instant and goes through UTC. Whole milliseconds, truncated as
-  // `ToUnixTimeMilliseconds` truncates; -1 when there is no time or it cannot be read.
-  "function Ms($d) { if ($null -eq $d) { return [long]-1 }; if ($d -is [string]) { if (-not ($d -match '^(\\d{14})\\.(\\d{3})\\d{3}([+-]\\d{3})$')) { return [long]-1 }; $w = [DateTime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture); return [long](([DateTimeOffset]::new($w, [TimeSpan]::Zero)).ToUnixTimeMilliseconds() + [long]$Matches[2] - 60000 * [long]$Matches[3]) }; ([DateTimeOffset]($d.ToUniversalTime())).ToUnixTimeMilliseconds() }",
+  // #239: DMTF CreationDate with its own UTC offset; #246: shared with armSweeper.
+  PS_MS,
   "function Norm($s) { ([string]$s).ToLowerInvariant().Replace([char]47, [char]92) }",
   "function Text($b) { Norm ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))) }",
   "function Has($line, $needle) { if ($null -eq $line -or $needle.Length -eq 0) { return $false }; $l = Norm $line; $i = $l.IndexOf($needle); while ($i -ge 0) { $j = $i + $needle.Length; if ($j -ge $l.Length -or $stops -contains $l[$j]) { return $true }; $i = $l.IndexOf($needle, $i + 1) }; return $false }",
@@ -1236,11 +1312,8 @@ const DEAD_SWEEP_FUNCTIONS: readonly string[] = [
   // latest, each with the clock slack): created before them all it is the server ('alive'), after them all a later owner
   // ('dead'); between them or at an unknown time (a clock step) it cannot be told apart ('unknown': nothing is killed).
   "function ServerHeld($id, $first, $last) { $s = $byId[[int]$id]; if ($null -eq $s) { return 'dead' }; $t = Ms $s.CreationDate; if ($t -lt 0) { return 'unknown' }; if ($t -lt $first) { return 'alive' }; if ($t -gt $last) { return 'dead' }; return 'unknown' }",
-  // L4: `gone` only when no process holds the pid any more (ArgumentException), or the one holding it started outside the
-  // window; any other failure (access denied) is `alive`. It runs under the script's own preference ('Stop'). #239: one
-  // started outside the window but no later than `$seen` (when the snapshot or query that recorded the pid ran) is the
-  // process recorded there, its start disagreeing with its record: `unattributed`, never pinned.
-  "function Pin($id, $from, $to, $seen) { try { $p = [Diagnostics.Process]::GetProcessById([int]$id); $null = $p.Handle; $s = Ms $p.StartTime; if ($s -ge $from -and $s -le $to) { return $p }; if ($null -ne $seen -and $s -le $seen) { return 'unattributed' }; return 'gone' } catch [ArgumentException] { return 'gone' } catch { try { $null = [Diagnostics.Process]::GetProcessById([int]$id); return 'alive' } catch [ArgumentException] { return 'gone' } catch { return 'alive' } } }",
+  // L4 and #239: `gone`, `alive`, `unattributed` or the pinned process; #246: shared with armSweeper.
+  PS_PIN,
   // #239 (P21-1): the descendants of `$id` as the snapshot shows them, breadth first; `$when` gets each one's recorded
   // creation time. A child is admitted only when it was created after its parent (whole milliseconds). One created
   // before is the child of an earlier owner of its parent's PID (or a clock stepped back); with the same millisecond or

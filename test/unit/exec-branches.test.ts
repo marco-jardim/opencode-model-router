@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { KILL_GRACE_MS, SWEEP_TIMEOUT_MS, runArgv, runShell, setSweeperExecutableForTests, trackingForTests } from "../../src/verify/exec";
+import { KILL_GRACE_MS, SWEEP_TIMEOUT_MS, orphanSweepFunctionsForTests, runArgv, runShell, setSweeperExecutableForTests, trackingForTests } from "../../src/verify/exec";
 
 // Branches of src/verify/exec.ts that test/unit/exec.test.ts reaches only in a
 // separate host process (test/fixtures/exec/host.mjs), where coverage is not
@@ -14,6 +14,20 @@ import { KILL_GRACE_MS, SWEEP_TIMEOUT_MS, runArgv, runShell, setSweeperExecutabl
 // failing taskkill.
 
 const STAND_IN = "omr-stand-in-sweeper";
+/** The node tee of `state.tee`: argv is the real executable, the copy file, then exec.ts's arguments. */
+const TEE = vi.hoisted(() => [
+  "const { spawn } = require('node:child_process');",
+  "const fs = require('node:fs');",
+  "const [exe, out, ...args] = process.argv.slice(1);",
+  "const ps = spawn(exe, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });",
+  "process.stdout.on('error', () => {});",
+  "process.stdin.on('error', () => {});",
+  "ps.stdin.on('error', () => {});",
+  "process.stdin.on('data', (d) => ps.stdin.write(d));",
+  "process.stdin.on('end', () => ps.stdin.end());",
+  "ps.stdout.on('data', (d) => { fs.appendFileSync(out, d); process.stdout.write(d); });",
+  "ps.on('close', (code) => { fs.appendFileSync(out, '[exit ' + code + ']\\n'); process.exit(code === null ? 1 : code); });",
+].join("\n"));
 const state = vi.hoisted(() => ({
   /** The stand-in's script and arguments, run by node in place of PowerShell. */
   standIn: { script: "", args: [] as string[] },
@@ -21,6 +35,14 @@ const state = vi.hoisted(() => ({
   standInPid: 0,
   /** The cwd the last stand-in was spawned with (QA-G-9). */
   standInCwd: undefined as unknown,
+  /** The arguments exec.ts passed the last stand-in (its -Command script last). */
+  standInArgs: [] as string[],
+  /**
+   * #246 N1: run the real sweeper through a node tee instead of a stand-in script: Windows PowerShell with exec.ts's own
+   * arguments, its stdout copied to `out` (with `[exit <code>]` once it closed), so a test reads the sweeper's report
+   * whatever the run's kill grace did with it.
+   */
+  tee: undefined as { powershell: string; out: string } | undefined,
   /** The last direct child spawned through exec.ts (not a stand-in). */
   lastChild: undefined as ChildProcess | undefined,
   /** Make the next `taskkill` report a failure without running it. */
@@ -31,9 +53,13 @@ vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:child_process")>();
   const spawn = (file: string, args: readonly string[], options: SpawnOptions): ChildProcess => {
     if (file === STAND_IN) {
-      const standIn = real.spawn(process.execPath, ["-e", state.standIn.script, ...state.standIn.args], options);
+      const tee = state.tee;
+      const standIn = tee === undefined
+        ? real.spawn(process.execPath, ["-e", state.standIn.script, ...state.standIn.args], options)
+        : real.spawn(process.execPath, ["-e", TEE, tee.powershell, tee.out, ...args], options);
       state.standInPid = standIn.pid ?? 0;
       state.standInCwd = options.cwd;
+      state.standInArgs = [...args];
       return standIn;
     }
     const child = real.spawn(file, args, options);
@@ -60,6 +86,7 @@ afterEach(() => {
   state.taskkillFails = false;
   state.lastChild = undefined;
   state.standInPid = 0;
+  state.tee = undefined;
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
@@ -188,6 +215,122 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
       await pending;
     }
   }, 30_000);
+
+  it("#246: the sweeper it arms runs the shared head, pins the exited child's children, and snapshots only once a kill is requested", async () => {
+    const t = earlyExit();
+    standIn("process.stdout.write('pinned 0\\n');");
+    const pending = runArgv(process.execPath, t.args, { cwd: tmpdir(), timeoutMs: 30_000 });
+    try {
+      await t.childExited();
+      expect(state.standInArgs.slice(0, 4)).toEqual(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+      const script = state.standInArgs.at(-1) ?? "";
+      const { functions, snapshot } = orphanSweepFunctionsForTests();
+      expect(script.startsWith(`${functions}; $roots = @(Roots ${t.pid("child")} `)).toBe(true);
+      expect(script.endsWith(`if ([Console]::In.ReadLine() -eq 'kill') { ${snapshot}; Stop-Trees $roots }`)).toBe(true);
+      expect(script).not.toMatch(/taskkill/i);
+    } finally {
+      await t.release();
+      await pending;
+    }
+  }, 30_000);
+
+  it("#246 L2: a tree the sweeper could not see to its end adds an `orphan sweep incomplete` note to the run", async () => {
+    const t = earlyExit();
+    standIn([
+      "const fs = require('node:fs');",
+      "const holderFile = require('node:path').join(process.argv[1], 'holder.pid');",
+      "process.stdout.write('pinned 1\\n');",
+      "let input = '';",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (s) => {",
+      "  input += s;",
+      "  if (!input.includes('kill')) return;",
+      "  const holder = Number(fs.readFileSync(holderFile, 'utf8'));",
+      "  process.kill(holder);",
+      "  process.stdout.write(holder + '\\nincomplete ' + holder + ' the process snapshot failed\\n');",
+      "  process.exit(0);",
+      "});",
+    ].join("\n"), t.dir);
+    const controller = new AbortController();
+    const pending = runArgv(process.execPath, t.args, { cwd: tmpdir(), timeoutMs: 30_000, signal: controller.signal });
+    try {
+      await t.childExited();
+      controller.abort();
+      const r = await pending;
+      const holder = t.pid("holder");
+      expect(r).toMatchObject({ code: 1, timedOut: true });
+      expect(r.stderr).toContain(`[killed 1 process tree(s) left running by the exited command: pid ${holder}]`);
+      expect(r.stderr).toContain(`[orphan sweep incomplete: pid ${holder} (the process snapshot failed)]`);
+      // The `incomplete` line is no tree top: it is never counted as a killed tree.
+      expect(r.stderr).not.toMatch(/killed 2 process tree/);
+    } finally {
+      await t.release();
+      await pending;
+    }
+  }, 30_000);
+
+  it("#246 N1: through the real sweeper, the top of each tree it ended: a live root, and the child of a root that exited", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omr-exec-br-"));
+    dirs.push(dir);
+    const pidOf = (name: string): number => {
+      try { return Number(readFileSync(join(dir, `${name}.pid`), "utf8")); } catch { return 0; }
+    };
+    const stay = "const end = Date.now() + 90000; setInterval(() => { if (Date.now() > end) process.exit(0); }, 200);";
+    writeFileSync(join(dir, "kid.cjs"), `require('node:fs').writeFileSync(process.argv[2], String(process.pid)); ${stay}`);
+    // Each root starts a kid; the `exits` root ends once released, after the sweeper pinned it.
+    writeFileSync(join(dir, "root.cjs"), [
+      "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const path = require('node:path');",
+      "const [dir, name] = process.argv.slice(2);",
+      "fs.writeFileSync(path.join(dir, name + '.pid'), String(process.pid));",
+      "spawn(process.execPath, [path.join(dir, 'kid.cjs'), path.join(dir, name + '-kid.pid')], { stdio: 'ignore', detached: true }).unref();",
+      "const end = Date.now() + 90000;",
+      "setInterval(() => { if (Date.now() > end || (name === 'exits' && fs.existsSync(path.join(dir, 'release-exits')))) process.exit(0); }, 50);",
+    ].join("\n"));
+    // The direct child starts both roots (the live one holds the run's pipes), then exits once both kids run.
+    writeFileSync(join(dir, "child.cjs"), [
+      "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const path = require('node:path');",
+      "const dir = process.argv[2];",
+      "fs.writeFileSync(path.join(dir, 'child.pid'), String(process.pid));",
+      "for (const [name, stdio] of [['live', 'inherit'], ['exits', 'ignore']]) spawn(process.execPath, [path.join(dir, 'root.cjs'), dir, name], { stdio, detached: true }).unref();",
+      "const ready = () => ['live-kid', 'exits-kid'].every((n) => { try { return Number(fs.readFileSync(path.join(dir, n + '.pid'), 'utf8')) > 0; } catch { return false; } });",
+      "const t = setInterval(() => { if (ready()) { clearInterval(t); process.exit(0); } }, 20);",
+    ].join("\n"));
+    const out = join(dir, "sweeper.out");
+    state.tee = { powershell: join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), out };
+    setSweeperExecutableForTests(STAND_IN);
+    // A sentinel outside the run's tree.
+    const outside = spawn(process.execPath, ["-e", stay], { stdio: "ignore", windowsHide: true });
+    const controller = new AbortController();
+    const pending = runArgv(process.execPath, [join(dir, "child.cjs"), dir], { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
+    const report = (): string => (existsSync(out) ? readFileSync(out, "utf8") : "");
+    try {
+      expect(await waitFor(() => pidOf("live-kid") > 0 && pidOf("exits-kid") > 0, 30_000)).toBe(true);
+      expect(await waitFor(() => !alive(pidOf("child")), 10_000)).toBe(true);
+      // The real sweeper armed and pinned both roots.
+      expect(await waitFor(() => report().includes("pinned 2"), SWEEP_TIMEOUT_MS), report()).toBe(true);
+      // One root exits after it was pinned; its kid keeps running.
+      writeFileSync(join(dir, "release-exits"), "");
+      expect(await waitFor(() => !alive(pidOf("exits")), 10_000)).toBe(true);
+      expect(alive(pidOf("exits-kid"))).toBe(true);
+      controller.abort();
+      const r = await pending;
+      expect(r.timedOut).toBe(true);
+      // The sweeper's own report, whatever the run's kill grace did with it.
+      expect(await waitFor(() => report().includes("[exit "), SWEEP_TIMEOUT_MS), report()).toBe(true);
+      const lines = report().split(/\r?\n/).filter((line) => line !== "");
+      const byNumber = (a: number, b: number): number => a - b;
+      expect(lines.filter((line) => /^\d+$/.test(line)).map(Number).sort(byNumber), report()).toEqual([pidOf("live"), pidOf("exits-kid")].sort(byNumber));
+      expect(lines.filter((line) => line.startsWith("incomplete")), report()).toEqual([]);
+      expect(lines.at(-1)).toBe("[exit 0]");
+      for (const name of ["live", "live-kid", "exits-kid"]) expect(await waitFor(() => !alive(pidOf(name)), 10_000), name).toBe(true);
+      expect(alive(outside.pid ?? 0)).toBe(true);
+    } finally {
+      for (const pid of [pidOf("live"), pidOf("live-kid"), pidOf("exits"), pidOf("exits-kid"), outside.pid ?? 0]) {
+        if (pid > 0 && alive(pid)) try { process.kill(pid); } catch { /* gone meanwhile */ }
+      }
+      await pending;
+    }
+  }, SWEEP_TIMEOUT_MS + 60_000);
 
   it("an armed sweeper is disposed (killed before it pinned) when the run settles naturally", async () => {
     const t = earlyExit();

@@ -18,6 +18,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tree, named nowhere (after a failed replacement or a changed index entry). The file keeps its restored content, and
   the copy is git's pointer blob, so the copy is now removed; one that cannot be is named in the warning, as other
   temporary files are. OpenCode v1 is unchanged.
+### Security
+
+- **OpenCode v2: the orphan sweep of a timed-out or aborted verification no longer runs `taskkill /T` (#246).** On
+  Windows, what a command left running after it exited was ended with `taskkill /T`, which follows parent PIDs at
+  kill time, reused ones too. Each leftover's tree is now ended as the restart sweep ends one since #239: from one
+  process snapshot, a child only when it was created after its parent, each process pinned against its own creation
+  time (WMI's, with its UTC offset) and ended through its handle, deepest first, then what they started since. One
+  root that fails no longer stops the others (Windows PowerShell 5.1 turned a `taskkill` stderr line into a
+  terminating error). A tree the sweep cannot see to its end (a failed snapshot or follow-up query, a tree still
+  growing after three rounds) adds `[orphan sweep incomplete: …]` to the run's stderr. The kill phase takes longer
+  with many roots; the sweeper's 60 s limit still bounds it. OpenCode v1: the same fix applies.
+- **OpenCode v2: on Linux the executor home is denied in every ASCII letter case on a case-insensitive mount (#246).**
+  When the volume holding the home ignores letter case (exFAT/vfat, CIFS, ext4 with casefold), a case variant of the
+  home missed its deny; it now also gets the deny with each ASCII letter written as `?`, as on macOS. The
+  `external_directory` rules that reach it are kept, except a rule below which a segment of the home holds `ss`, `st`,
+  `ff`, `fi` or `fl` (ext4 casefold folds `ß` or a ligature such as `ﬁ` into two letters), `;` or `` ` `` (NFD
+  singletons): that rule is withheld with a `roles:executor-home-case` warning. On macOS `;` and `` ` `` withhold the
+  same way. Asking the volume costs a few lookups per registration; a home on a case-sensitive volume gets nothing new.
+  OpenCode v1 is unchanged.
+
+### Fixed
+
+- **OpenCode v2: on macOS starting a verification no longer waits for `ps` (#246).** Each root's start was read with
+  a synchronous `/bin/ps` in the spawn hook (up to 2 s per run, blocking the event loop). The root is now journaled
+  without a start, and `ps` fills it in asynchronously, only while the root has not exited and when `ps` shows it
+  leading its recorded process group. A root whose start was never filled in parks its slot's recovered work at the
+  next sweep, as one whose start `ps` could not read. OpenCode v1 is unchanged.
 
 ## [2.13.0] - 2026-11-29
 
