@@ -35,6 +35,11 @@ const INTEGRATION_ENTRY_ALLOWANCE_MS = 5_000;
 const SETUP_WATCHDOG_MS = 60_000; // host boot through the compiled ledger
 const AUDIT_MARGIN_MS = 60_000; // G1/G2/G3 proofs, background dispatches, integration-head audits and evidence capture
 const HOST_RUN_CEILING_MS = 300_000; // a genuine stall still fails within this bound
+/**
+ * m-B (#193): a verifying run's budget from its crash: the host restart (24 s on 2.4.2), the queue's resume of the entry the
+ * crash cut, the recovered re-verify and the task's integration. Each of those waits fails sooner on a stall (no progress).
+ */
+const VERIFYING_RECOVERY_MS = 180_000;
 const HOST_RUNS = repositories.length * 3; // throughput + resilience baseline + resilience restart
 const RUN_BUDGET_MS = HOST_RUNS * HOST_RUN_CEILING_MS + 90_000; // nine host ceilings plus two bounded G12 subprocesses
 const CAPACITY_COOLDOWN_MS = 10_000;
@@ -689,7 +694,12 @@ async function observeCompactionPlugin(root: string): Promise<string> {
   return directory;
 }
 
-async function drive(name: typeof plans[number], repository: typeof repositories[number], restart: boolean): Promise<RunResult> {
+/**
+ * `checkpointAt` (m-B, #193): where a `restart` run kills the host. `running` (G9): the checkpoint task's child is still
+ * running. `verifying`: the checkpoint task's grader request is held unanswered, so the task is `verifying` at the kill;
+ * recovery must re-verify it exactly once, on the same attempt, to a verdict.
+ */
+async function drive(name: typeof plans[number], repository: typeof repositories[number], restart: boolean, checkpointAt: "running" | "verifying" = "running"): Promise<RunResult> {
   if (Date.now() >= runDeadline) throw new Error(`The ${RUN_BUDGET_MS / 60_000}-minute e2e run budget is exhausted`);
   const driverStartedAt = Date.now();
   const timing = new CpxTimings(driverStartedAt);
@@ -815,6 +825,22 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   let heldGraderRequest: CpxRequest | undefined;
   let releaseVerdict = false;
   let restarted = false;
+  // m-B (#193): restart while the checkpoint task verifies. A phase-2.1 slot verification runs no command (the phase has
+  // no local check: its DoD is the grader's), so the kill point is the task's grader request, held unanswered while the
+  // ledger shows the task `verifying`. The request is the grader's whose artefact names the task's written file.
+  type RestartInjection = Extract<PlanScript["injections"][number], { kind: "host-restart" }>;
+  const verifyingTask = checkpointAt === "verifying"
+    ? script.injections.find((injection): injection is RestartInjection => injection.kind === "host-restart")?.task
+    : undefined;
+  const verifyingWrite = verifyingTask === undefined ? undefined : script.tasks[verifyingTask]?.writePath;
+  const verifyingWritePattern = verifyingWrite === undefined ? undefined
+    : new RegExp(verifyingWrite.split("/").map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]+"));
+  let verifyingHold: { requestIndex: number; heldAt: number } | undefined;
+  /** The m-B assertions passed and the re-verified task integrated: a verifying run ends there (`restartWhileVerifying`). */
+  let verifyingDone = false;
+  /** Every grader request of a verifying run, with the checkpoint task's state at its arrival. */
+  const verifyingGraders: Array<{ requestIndex: number; arrivedAt: number; matched: boolean; afterCrash: boolean; state: string | null; verifying: string[]; body?: string }> = [];
+  if (checkpointAt === "verifying") observations.verifyingGraders = verifyingGraders;
   let restartAttempts: readonly RestartAttempt[] | undefined;
   let restartWakeFromIndex: number | undefined;
   let recoveryStatusCallID: string | undefined;
@@ -828,6 +854,8 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   const g1Marker = "CPX_E2E_G1_NEXT_TURN";
   let root = "";
   let hostDeadlineAt = driverStartedAt;
+  /** The host ceiling of this run; a verifying run raises it at its crash (VERIFYING_RECOVERY_MS). */
+  let ceilingMs = HOST_RUN_CEILING_MS;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   const onDeadline = (): void => {
     const deadlineAt = Date.now();
@@ -850,8 +878,8 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   };
   // Re-arming only moves the deadline; it never exceeds the host ceiling or the aggregate run budget.
   const armWatchdog = (sinceStartMs: number, reason: string): void => {
-    hostDeadlineAt = Math.min(driverStartedAt + sinceStartMs, driverStartedAt + HOST_RUN_CEILING_MS, runDeadline);
-    observations.watchdog = { reason, deadlineMs: hostDeadlineAt - driverStartedAt, ceilingMs: HOST_RUN_CEILING_MS };
+    hostDeadlineAt = Math.min(driverStartedAt + sinceStartMs, driverStartedAt + ceilingMs, runDeadline);
+    observations.watchdog = { reason, deadlineMs: hostDeadlineAt - driverStartedAt, ceilingMs };
     if (watchdog !== undefined) clearTimeout(watchdog);
     watchdog = setTimeout(onDeadline, Math.max(0, hostDeadlineAt - Date.now()));
   };
@@ -1040,6 +1068,23 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           heldGraderRequest = request;
           await waitFor("G3 verdict release", () => releaseVerdict ? true : undefined, HOST_SLACK_MS);
         }
+        if (verifyingTask !== undefined && verifyingWritePattern !== undefined && planId) {
+          const ledger = await store.read(planId);
+          const state = ledger.tasks[verifyingTask]?.state ?? null;
+          const body = json(request.body);
+          const matched = verifyingWritePattern.test(body);
+          const afterCrash = restartWakeFromIndex !== undefined && request.index >= restartWakeFromIndex;
+          verifyingGraders.push({ requestIndex: request.index, arrivedAt: Date.now(), matched, afterCrash, state,
+            verifying: Object.values(ledger.tasks).filter(task => task.state === "verifying").map(task => task.id),
+            // A grader that the pattern missed while the task verifies: its body shows how the artefact names the file.
+            ...(!matched && state === "verifying" ? { body: body.slice(0, 2_000) } : {}) });
+          if (matched && state === "verifying" && !afterCrash && verifyingHold === undefined) {
+            verifyingHold = { requestIndex: request.index, heldAt: Date.now() };
+            // Never answered: the host is killed while this grader waits (the reply after the restart goes to a dead socket).
+            // Bounded by the run, not by HOST_SLACK_MS: the kill waits for other children (VERIFYING_QUIET_MS), then a boot.
+            await waitFor("m-B: restart while the checkpoint task's grader is held", () => restarted ? true : undefined, HOST_RUN_CEILING_MS);
+          }
+        }
         return; // RoutingProvider supplies the real PASS grader envelope.
       }
       if (header(request, "x-proof-kind") !== "primary") return; // Titles and other auxiliary generations are not scripted task turns.
@@ -1146,7 +1191,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         expect(observations.leasedContent, "G6: refused write leaves holder file unchanged").toBe(script.defaults.content);
         observations.leaseRefusal = refused.body;
       }
-      if (restart && identity.id === "2.1.4" && !restarted) {
+      if (restart && checkpointAt === "running" && identity.id === "2.1.4" && !restarted) {
         await waitFor("restart at observed running checkpoint", () => restarted ? true : undefined, HOST_SLACK_MS);
       }
       if (request.durationMs !== undefined) return; // The killed host cannot advance this attempt's turn cursor.
@@ -1212,6 +1257,117 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     const human = script.injections.find(injection => injection.kind === "human-escalation");
     const checkpoint = script.injections.find(injection => injection.kind === "host-restart");
     const immutableId = planId;
+    // m-B (#193): restart while the checkpoint task verifies. The sleep hook holds the task's grader request (unanswered)
+    // while the ledger shows it `verifying`; this kills the host then, once no other plan child runs (bounded), so no other
+    // attempt is lost in the crash. Recovery must re-verify the task exactly once, on the same attempt, to a verdict.
+    const VERIFYING_QUIET_MS = 15_000;
+    /**
+     * #193: waits for `probe` with no fixed bound. It fails only after VERIFYING_STALL_MS without progress (neither the ledger
+     * seq nor the provider request count moved) or at the watchdog. So the recovery waits do not depend on where the crash
+     * fell relative to the integration queue: a redone revert keeps journaling, and the recovered re-verify keeps grading.
+     * The stall bound is two host slacks: one queue step (revert checks) ran about 20 s without a journal line on 2.4.2.
+     */
+    const VERIFYING_STALL_MS = 2 * HOST_SLACK_MS;
+    const waitWhileProgressing = async <T>(label: string, probe: (current: LedgerV1) => T | undefined): Promise<T> => {
+      let seq = -1;
+      let requests = -1;
+      let progressAt = Date.now();
+      for (;;) {
+        if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label}`);
+        const current = await store.read(immutableId);
+        recordProgress(current);
+        observations.lastLedger = current;
+        const hit = probe(current);
+        if (hit !== undefined) return hit;
+        if (current.seq !== seq || front.requests.length !== requests) {
+          seq = current.seq;
+          requests = front.requests.length;
+          progressAt = Date.now();
+        }
+        if (Date.now() - progressAt > VERIFYING_STALL_MS) {
+          throw new Error(`${label}: no progress for ${VERIFYING_STALL_MS} ms (ledger seq ${seq}, ${requests} provider requests)\nTasks: ${json(Object.values(current.tasks).filter(t => !["pending", "integrated", "done"].includes(t.state)).map(t => ({ id: t.id, state: t.state, attempts: t.attempts })))}\nPhases: ${json(current.phases.map(phase => ({ id: phase.id, gate: phase.gate, paused: phase.paused })))}\nInbox: ${json(current.inbox.filter(item => item.answer === null))}`);
+        }
+        await sleep(100, controller.signal);
+      }
+    };
+    const restartWhileVerifying = async (ledger: LedgerV1, taskId: string): Promise<void> => {
+      const task = ledger.tasks[taskId];
+      if (task === undefined) return;
+      const hold = verifyingHold;
+      if (hold === undefined) {
+        if (["verified", "integrating", "integrated", "done", "failed", "parked", "cancelled", "conflict"].includes(task.state)) {
+          throw new Error(`m-B: ${taskId} left verifying (${task.state}) before its grader request was held; graders: ${json(verifyingGraders)}`);
+        }
+        return;
+      }
+      const othersRunning = (current: LedgerV1): string[] => Object.values(current.tasks)
+        .filter(other => other.id !== taskId && (other.state === "dispatched" || other.state === "running")).map(other => other.id);
+      let crashLedger = await store.read(immutableId);
+      const quietBy = Date.now() + VERIFYING_QUIET_MS;
+      while (othersRunning(crashLedger).length > 0 && Date.now() < quietBy) {
+        await sleep(100, controller.signal);
+        crashLedger = await store.read(immutableId);
+      }
+      const held = crashLedger.tasks[taskId]!;
+      const open = held.attempts.at(-1)!;
+      observations.restartCheckpoint = crashLedger;
+      observations.verifyingHold = { ...hold, killedAfterMs: Date.now() - hold.heldAt, othersRunningAtCrash: othersRunning(crashLedger) };
+      expect(held.state, "m-B: the checkpoint task is verifying at the crash").toBe("verifying");
+      expect(open.verdict, "m-B: no verdict before the crash").toBeNull();
+      expect(front.requests[hold.requestIndex]?.durationMs, "m-B: the held grader request is still unanswered at the crash").toBeUndefined();
+      await collectDiagnostics(activeHost, "before-restart");
+      const restartHookIndex = (await activeHost.hooks()).length;
+      await timing.span("host.restart", async () => {
+        // A child that still ran is lost with the host: only this last pre-crash inventory may excuse a lost attempt (G9).
+        const atCrash = await store.read(immutableId);
+        restartAttempts = captureRestartAttempts(atCrash);
+        observations.restartAttemptCheckpoint = atCrash;
+        observations.restartAttempts = restartAttempts;
+        // Arm at the crash boundary: the new host's wake may arrive before restart() finishes booting.
+        restartWakeFromIndex = front.requests.length;
+        restartContext.firstFreshRequestIndex = restartWakeFromIndex;
+        // #193: from here the run's budget is the recovery's own (VERIFYING_RECOVERY_MS from the crash), not what is left of
+        // the uninterrupted plan's contract: on 2.4.2 the crash fell at +184 s in one run and +219 s in the next.
+        ceilingMs = HOST_RUN_CEILING_MS + VERIFYING_RECOVERY_MS;
+        armWatchdog(Date.now() - driverStartedAt + VERIFYING_RECOVERY_MS, "m-B recovery");
+        return activeHost.restart();
+      });
+      restarted = true;
+      const recovered = await timing.span("host.recovery-wait", () => waitWhileProgressing("m-B: recovery re-verifies the checkpoint task to a verdict", current => {
+        const now = current.tasks[taskId];
+        const attempt = now?.attempts.find(candidate => candidate.n === open.n);
+        return now !== undefined && now.state !== "verifying" && attempt !== undefined && attempt.verdict !== null ? current : undefined;
+      }));
+      const decidedAt = Date.now();
+      observations.restartRecovery = recovered;
+      const reverified = recovered.tasks[taskId]!;
+      const verdicts = (await store.exportPlan(immutableId)).events.filter(event => event.type === "attempt-verdict" && event.taskId === taskId && event.n === open.n);
+      expect(reverified.attempts.map(attempt => attempt.n), "m-B: re-verified on the same attempt, never relaunched").toEqual(held.attempts.map(attempt => attempt.n));
+      expect(reverified.attempts.find(attempt => attempt.n === open.n)?.verdict, "m-B: the re-verification reaches a pass verdict").toBe("pass");
+      expect(verdicts, "m-B: one journaled verdict for the attempt").toHaveLength(1);
+      // A second re-verification would grade the task again: one grader request for it after the crash, up to its verdict.
+      const regraded = verifyingGraders.filter(grader => grader.afterCrash && grader.matched && grader.arrivedAt <= decidedAt);
+      observations.regradedAfterCrash = regraded;
+      expect(regraded, "m-B: re-verified exactly once (one grader request for the task after the restart)").toHaveLength(1);
+      const hooks = await activeHost.hooks();
+      const routerCalls = hooks.map((hook, index) => ({ hook, index })).filter(({ hook, index }) => index >= restartHookIndex && hook.hook === "before" && hook.sessionID === root && hook.tool.startsWith("router_"));
+      restartContext.routerCalls = routerCalls;
+      expect(recovered.orchestrator.sessionID, "m-B: recovery remains bound to the scripted root").toBe(root);
+      expect(recoveryStatusTurns, "m-B: exactly one fresh restart wake gets a status reply").toHaveLength(1);
+      expect(routerCalls, "m-B: the bound root's only recovery router call refreshes context").toHaveLength(1);
+      recoveryStatusCallID = routerCalls[0]!.hook.callID;
+      expect(routerCalls[0]!.hook.input, "m-B: the wake response only requests this plan's status").toEqual({ action: "status", planId: immutableId });
+      await resumeObservedPlan(recovered.status, "startup-recovery", () => command(activeHost, root, `resume ${immutableId}`, { action: "resume", planId: immutableId }, timing));
+      // The verdict flows on: the re-verified task integrates once the resumed queue reaches it. The run ends there. The rest
+      // of the plan cannot fit the run's contract watchdog after this restart: on 2.4.2 (2026-11-28) the queue redid an
+      // in-flight phase revert, and the deferred human answer pushed phase 2.1 back. Its suite started 4 s before the deadline,
+      // with phase 2.2 still ahead. The remaining phases are covered by the uninterrupted and G9 runs.
+      const integrated = await timing.span("host.verified-integration-wait", () => waitWhileProgressing("m-B: the re-verified task integrates",
+        current => current.tasks[taskId]?.state === "integrated" ? current : undefined));
+      expect(integrated.tasks[taskId]!.attempts.map(attempt => attempt.n), "m-B: integrated on the re-verified attempt").toEqual(held.attempts.map(attempt => attempt.n));
+      observations.verifyingIntegrated = { at: Date.now(), head: integrated.integration.head, integrated: integrated.tasks[taskId]!.integrated ?? null };
+      verifyingDone = true;
+    };
     const capabilities = await waitFor("host holding capabilities", async () => (await jsonl<Obj>(path.join(activeHost.root, "e2e-observer.jsonl"))).find(line => line.kind === "capabilities"), 30_000);
     const canHold = capabilities.C4 === true && capabilities.C15 === true;
     observations.capabilities = capabilities;
@@ -1361,7 +1517,11 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         if (obj(error).code !== "ENOENT") throw error;
       }
       observedHeads.add(ledger.integration.head);
-      if (restart && checkpoint && !restarted && ledger.tasks["2.1.1"]?.state === "integrated" && ledger.tasks[checkpoint.task]?.state === "running") {
+      if (restart && checkpointAt === "verifying" && checkpoint && !restarted) {
+        await restartWhileVerifying(ledger, checkpoint.task);
+        if (verifyingDone) return store.read(immutableId);
+      }
+      if (restart && checkpointAt === "running" && checkpoint && !restarted && ledger.tasks["2.1.1"]?.state === "integrated" && ledger.tasks[checkpoint.task]?.state === "running") {
         observations.restartCheckpoint = ledger;
         const interrupted = ledger.tasks[checkpoint.task]!.attempts.at(-1)!;
         expect(interrupted.outcome, "G9: checkpoint attempt is still in flight before the crash").toBeNull();
@@ -1426,7 +1586,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           return current.status === "running" ? current : undefined;
         }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50);
       }
-      if (human && !humanAnswered) {
+      // m-B (#193): a verifying run answers the human question only after the restart, so the approved 2.1.3 attempt never
+      // runs into the crash window (the checkpoint task's success is what this answer waits for).
+      if (human && !humanAnswered && (checkpointAt !== "verifying" || restarted)) {
         const questions = ledger.inbox.filter(item => item.kind === "question" && item.taskId === human.task);
         const item = questions.find(question => question.answer === null);
         if (item && ledger.tasks[human.independentTask]?.attempts.some(attempt => attempt.outcome === "succeeded")) {
@@ -1449,6 +1611,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       return ledger.status === "completed" ? ledger : undefined;
     }, Math.max(0, hostDeadlineAt - Date.now()), 50);
     await Promise.all(backgrounds);
+    if (checkpointAt === "verifying") {
+      // m-B (#193): the run stops after its own assertions (`restartWhileVerifying`); it does not purge (teardown removes
+      // the scratch root) and claims none of the completion obligations of the uninterrupted and G9 runs.
+      expect(restarted, "m-B: the restart-while-verifying checkpoint was reached").toBe(true);
+      expect(verifyingDone, "m-B: the re-verified task integrated").toBe(true);
+      result = { ledger: normalizedLedger(final), tree: final.integration.head, commits: [], metrics: { verifyingHold: observations.verifyingHold, regradedAfterCrash: observations.regradedAfterCrash }, tailAudit };
+      return result;
+    }
     expect(restarted, "G9: requested restart checkpoint was reached").toBe(restart);
     if (human) expect(humanAnswered, "G10: scripted orchestrator actually answered").toBe(true);
     if (name === "resilience") expect([...adHocScripts.values()].map(attempt => attempt.id).sort(), "G2/G3: actual children served for every non-plan case").toEqual(script.backgroundDispatches!.map(dispatch => dispatch.id).sort());
@@ -1676,7 +1846,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     await Promise.allSettled(backgrounds); // Killing the host first releases SDK waits of failed foreground calls.
     observations.driverElapsedMs = Date.now() - driverStartedAt;
     timing.mark("driver.end", { failed: failure !== undefined });
-    await writeEvidence(`${name}-${repository}-${restart ? "restart" : "baseline"}`, observations);
+    await writeEvidence(`${name}-${repository}-${restart ? (checkpointAt === "verifying" ? "restart-verifying" : "restart") : "baseline"}`, observations);
   }
   if (failure) throw failure;
   if (!result) throw new Error("Driver produced no result");
@@ -1715,7 +1885,18 @@ describe.skipIf(!enabled || !process.env.OPENCODE_V2_BIN)("CPX e2e: both plans o
   }
 });
 
-if (enabled && !process.env.OPENCODE_V2_BIN) {
+// m-B (#193): the restart-while-verifying point of 2b2cb58 on a real host, opt-in on its own. One resilience run on the
+// first repository manager; it ends once the re-verified task integrates. G9 restart equivalence and plan completion stay
+// with the suite above.
+const verifyingEnabled = process.env.RUN_OC_SMOKE_CPX_RESTART_VERIFYING === "1";
+describe.skipIf(!verifyingEnabled || !process.env.OPENCODE_V2_BIN)("CPX e2e: a host restart while a plan task is verifying (m-B)", () => {
+  beforeAll(() => { runDeadline = Date.now() + HOST_RUN_CEILING_MS + VERIFYING_RECOVERY_MS + 90_000; });
+  it(`resilience /plan run on ${repositories[0]}: the verifying task is re-verified once, on the same attempt, to a verdict, and integrates`, async () => {
+    await drive("resilience", repositories[0], true, "verifying");
+  }, HOST_RUN_CEILING_MS + VERIFYING_RECOVERY_MS + 30_000);
+});
+
+if ((enabled || verifyingEnabled) && !process.env.OPENCODE_V2_BIN) {
   it("requires an explicitly selected v2 host", () => {
     throw new Error("Set OPENCODE_V2_BIN to the absolute OpenCode v2 executable path");
   });

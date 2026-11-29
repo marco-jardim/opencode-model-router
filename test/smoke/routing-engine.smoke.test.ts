@@ -21,6 +21,7 @@ import { open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { FLOOR_LIFT_REASON, RESUME_PINNED_REASON, RESUME_RUNNING_REASON, makeKey } from "../../src/routing/outcomes";
 import { noticeFiles } from "../../src/routing/advisor";
+import { HOST_SMALL_MODEL_FAMILIES } from "../../src/routing/advisor/findings";
 import { scrubReadOnlyEvidence } from "./helpers/readonly-evidence";
 import {
   MODELS, ROOT, RoutingHost, seenProjectDirs, seenSessionIDs, inBandEfforts, SMOKE_PRESET, arr, effectiveEffort, obj, ref, runScenario, stopAllHosts, type HookRecord, type ModelRef, type Obj, type Rule, type Seed, type WireRequest,
@@ -538,9 +539,68 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
         s.observed.hostErrorLines = host.errorLines();
         s.observed.harnessNote = "A custom provider with package @opencode/ai/providers/anthropic-compatible does NOT initialize in the standalone host (\"Cannot find package @opencode/ai\"; only packages a built-in provider uses are bundled); the fixture therefore uses the bundled @opencode/ai/providers/anthropic under a custom provider id.";
         s.observed.routerLogLines = host.routerLogLines();
-        const ok = /Cost doctor/.test(withHaiku) && !/title-model-unset|agents\.title\.model/.test(withHaiku) && /\[saving\] title-model-unset/.test(withoutSmall) && /anthropic\/claude-haiku-4-5/.test(withoutSmall) && host.routerLogLines().length === 0 && host.errorLines().length === 0
-          && agents.some(a => a.id === "title" && a.hidden === true && a.model === undefined) && models.some(m => m.id === "claude-haiku-4-5" && m.enabled === true && m.status === "active" && m.family === "claude-haiku" && obj(m.capabilities).tools === true);
-        s.verdict(ok, `anthropic session (haiku available): title finding ${/agents\.title\.model/.test(withHaiku)}; smallless session: title finding ${/agents\.title\.model/.test(withoutSmall)}`);
+        // PF-4 (#193): the host runs with OPENCODE_DISABLE_MODELS_FETCH, so its catalog is the snapshot built into the host
+        // binary, and that snapshot changes between host versions. The catalog facts come from this host's own dump, not from
+        // the 2.0.22 snapshot. Only the family order of the host's `Model.small` comes from the router. Every check records
+        // what it expected and what it saw.
+        const textInOut = (m: Obj): boolean => {
+          const caps = obj(m.capabilities);
+          return arr(caps.input).some(i => typeof i === "string" && i.startsWith("text")) && arr(caps.output).some(o => typeof o === "string" && o.startsWith("text"));
+        };
+        const titleEligible = (m: Obj): boolean => m.enabled === true && m.status === "active" && textInOut(m);
+        const refOf = (m: Obj): string => `${String(m.providerID)}/${String(m.id)}`;
+        const hostSmall = (providerID: string): Obj | undefined => {
+          const candidates = models.filter(m => m.providerID === providerID && titleEligible(m));
+          for (const family of HOST_SMALL_MODEL_FAMILIES) {
+            const hit = candidates.find(m => m.family === family);
+            if (hit) return hit;
+          }
+          return undefined;
+        };
+        const priceOf = (m: Obj): number | null => {
+          const entry = obj(Array.isArray(m.cost) ? m.cost[0] : m.cost);
+          const total = Number(entry.input ?? 0) + Number(entry.output ?? 0);
+          return Number.isFinite(total) && total > 0 ? total : null;
+        };
+        const priced = models.filter(titleEligible).flatMap(m => { const price = priceOf(m); return price === null ? [] : [{ ref: refOf(m), price }]; })
+          .sort((a, b) => a.price - b.price || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
+        const cheapest = priced[0]?.ref ?? null;
+        const anthropicSmall = hostSmall("anthropic");
+        const smalllessSmall = hostSmall("smallless");
+        const suggested = /cheapest priced model the host accepts for it in your catalog is (\S+) \(/.exec(withoutSmall)?.[1] ?? null;
+        const title = agents.find(a => a.id === "title");
+        const fieldTypes = (m: Obj | undefined): Obj | null => m === undefined ? null : {
+          enabled: typeof m.enabled, status: typeof m.status, family: typeof m.family, tools: typeof obj(m.capabilities).tools,
+          input: Array.isArray(obj(m.capabilities).input), output: Array.isArray(obj(m.capabilities).output),
+        };
+        const check = (expected: unknown, actual: unknown, pass = JSON.stringify(expected) === JSON.stringify(actual)): { pass: boolean; expected: unknown; actual: unknown } => ({ pass, expected, actual });
+        const familiesOf = (providerID: string): unknown[] => [...new Set(models.filter(m => m.providerID === providerID).map(m => m.family ?? null))];
+        s.observed.catalogFacts = {
+          models: models.length,
+          hostSmallFamilies: HOST_SMALL_MODEL_FAMILIES,
+          familiesByProvider: { anthropic: familiesOf("anthropic"), smallless: familiesOf("smallless") },
+          anthropicHostSmall: anthropicSmall === undefined ? null : refOf(anthropicSmall),
+          cheapestPricedTitleCandidates: priced.slice(0, 5),
+        };
+        const checks: Record<string, { pass: boolean; expected: unknown; actual: unknown }> = {
+          "doctor-runs-for-anthropic": check(true, /Cost doctor/.test(withHaiku)),
+          "anthropic-has-host-small-model": check(`an anthropic model of ${HOST_SMALL_MODEL_FAMILIES.join(" | ")} (enabled, active, text in and out)`,
+            anthropicSmall === undefined ? null : refOf(anthropicSmall), anthropicSmall !== undefined),
+          "no-title-finding-for-anthropic": check(false, /title-model-unset|agents\.title\.model/.test(withHaiku)),
+          "smallless-has-no-host-small-model": check(null, smalllessSmall === undefined ? null : refOf(smalllessSmall)),
+          "catalog-has-priced-title-model": check("a priced title-eligible model in the host's catalog", cheapest, cheapest !== null),
+          "title-finding-for-smallless": check(true, /\[saving\] title-model-unset/.test(withoutSmall)),
+          "suggests-catalog-cheapest": check(cheapest, suggested),
+          "title-agent-hidden-without-model": check({ hidden: true, model: "absent" },
+            title === undefined ? null : { hidden: title.hidden, model: title.model === undefined ? "absent" : title.model }),
+          "model-records-carry-advisor-fields": check({ enabled: "boolean", status: "string", family: "string", tools: "boolean", input: true, output: true },
+            fieldTypes(anthropicSmall ?? models.find(m => m.providerID === "anthropic"))),
+          "no-router-warnings": check([], host.routerLogLines()),
+          "no-host-errors": check([], host.errorLines()),
+        };
+        s.observed.checks = checks;
+        const failed = Object.entries(checks).filter(([, c]) => !c.pass).map(([name]) => name);
+        s.verdict(failed.length === 0, `${failed.length === 0 ? `all ${Object.keys(checks).length} checks passed` : `failed: ${failed.join(", ")}`}; anthropic session: title finding ${/agents\.title\.model/.test(withHaiku)}; smallless session: title finding ${/agents\.title\.model/.test(withoutSmall)}, suggests ${suggested ?? "none"} (catalog cheapest ${cheapest ?? "none"})`);
       });
 
       // The same session on a host whose title agent HAS a model: no finding (2.4 handoff "and not when set").

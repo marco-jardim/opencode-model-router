@@ -835,6 +835,12 @@ interface Harness {
   /** Waits for the launch, creates the child session (dispatched -> running) and returns the run. */
   running(id: TaskId, n: number, sessionID: string): Promise<RunDouble>;
   settled(): Promise<void>;
+  /**
+   * #193: the work every event so far started has ended (ticks, pipelines, the processing of an end or a confirmation that
+   * came, metric appends), while children stay alive and launches unconfirmed (`runtime.drained`). The macrotask turn first
+   * lets the reactions to a promise the test just settled run and track their work. A negative assertion after it holds.
+   */
+  quiet(): Promise<void>;
   events(): Promise<ExecutorEvent[]>;
   metrics(): Promise<MetricPayload[]>;
   counters(): Promise<Array<{ key: string; labels: Record<string, string> }>>;
@@ -958,6 +964,11 @@ async function mk(draft: LedgerV1, observations?: V2Observations): Promise<Harne
     },
     async settled() {
       await h.runtime.settled();
+    },
+    async quiet() {
+      await new Promise<void>((r) => setImmediate(r));
+      if (h.runtime.drained === undefined) throw new Error("the runtime has no drained() seam");
+      await h.runtime.drained();
     },
     async events() {
       return (await store.exportPlan(PLAN_ID)).events;
@@ -2084,7 +2095,7 @@ describe("confirmations and child ends (rows 11, 12, 16, 18)", () => {
     const run = await h.runOf("T1", 1);
     await run.hooks.onChildCreated("ses-c1");
     run.confirm({ kind: "unconfirmed", reason: "timeout", error: null });
-    await pause(30);
+    await h.quiet(); // the late confirmation was processed (the child stays alive)
     expect(h.state("T1")).toBe("running");
     expect(h.task("T1").attempts[0]?.outcome).toBeNull();
     expect(h.launcher.runs).toHaveLength(1);
@@ -2117,7 +2128,7 @@ describe("confirmations and child ends (rows 11, 12, 16, 18)", () => {
     await h.begin();
     const run = await h.runOf("T1", 1);
     run.complete("Done before the child was journaled.");
-    await pause(30);
+    await h.quiet(); // the end was processed (the launch stays unconfirmed)
     expect(h.state("T1")).toBe("dispatched");
     expect(h.task("T1").attempts[0]?.outcome).toBeNull();
     expect(h.verifier.calls).toEqual([]);
@@ -2160,11 +2171,18 @@ describe("confirmations and child ends (rows 11, 12, 16, 18)", () => {
     await h.begin();
     const old = await h.runOf("T1", 1);
     old.confirm({ kind: "unconfirmed", reason: "timeout", error: null });
-    const fresh = await h.runOf("T1", 2);
+    const fresh = await h.running("T1", 2, "ses-c2");
     const before = h.task("T1").attempts.map((a) => a.outcome);
-    old.complete("late");
-    await pause(30);
+    expect(before).toEqual(["lost", null]);
+    // #193: the timeout already settled attempt 1's launch completion (lost/unconfirmed), so a later `old.complete` never
+    // reached the runtime. The late end arrives as the adapter delivers a host's terminal event: `onChildEnd` for the
+    // closed attempt 1 while attempt 2 is open and running, so only the closed-attempt guard of `handleEnd` stops it.
+    await h.runtime.onChildEnd("T1", 1, { kind: "completed", childSessionID: "ses-c1", text: "late", endedAt: h.clock.iso() });
+    await h.quiet(); // the tick the end's bookkeeping scheduled ended too (the fresh child stays alive)
     expect(h.task("T1").attempts.map((a) => a.outcome)).toEqual(before);
+    expect(h.state("T1")).toBe("running");
+    expect(h.verifier.calls).toEqual([]);
+    expect(h.logs.filter((l) => l.startsWith("error:"))).toEqual([]);
     expect(fresh.settled).toBe(false);
   });
 });
@@ -2236,7 +2254,7 @@ describe("integration listener (Q -> Rt)", () => {
     await until(() => h.parts().qa.awaiting.length === 1, "onAwaitingQa");
     expect(h.parts().qa.awaiting).toEqual(["p1"]);
     h.parts().listener.onGate("p1", "qa-running");
-    await pause(30);
+    await h.quiet(); // the onGate step and the tick it started ended
     expect(h.parts().qa.awaiting).toEqual(["p1"]);
   });
 
@@ -2258,7 +2276,7 @@ describe("integration listener (Q -> Rt)", () => {
     h.parts().listener.onInbox(item);
     await until(() => h.hosts.keys().includes(key), "inbox wake");
     h.parts().listener.onInbox(item);
-    await pause(30);
+    await h.quiet(); // the second onInbox step ended
     expect(h.hosts.keys().filter((k) => k === key)).toHaveLength(1);
   });
 
@@ -2271,7 +2289,7 @@ describe("integration listener (Q -> Rt)", () => {
     const launches = h.launcher.runs.length;
     listener.onIntegrated("T1");
     listener.onFailed("T1");
-    await pause(30);
+    await h.quiet(); // a step either call started would be tracked work, waited for here
     expect(h.launcher.runs).toHaveLength(launches);
   });
 });
@@ -4271,7 +4289,7 @@ describe("Q results that touch live children and the integration listener's edge
     await h.begin();
     await h.runOf("T1", 1);
     h.parts().listener.onReverted("T1");
-    await pause(30);
+    await h.quiet(); // the onReverted step (sweep and retry decision) ended
     expect(h.log.some((l) => l.startsWith("launcher.cancel"))).toBe(false);
   });
 
@@ -4397,7 +4415,7 @@ describe("usage-limit pauses and paused phases", () => {
     await until(async () => (await h.metrics()).some((m) => m.name === "capacity" && m.change === "pause"), "capacity pause metric");
 
     h.runtime.onHostEvent({ type: "step.failed", sessionID: "ses-c1", error: QUOTA, at: h.clock.iso() });
-    await pause(30);
+    await h.quiet(); // the repeat signal's work (a raise, a metric) would have ended
     expect(h.parts().policy.raised).toHaveLength(1);
     // Advancing time alone must NOT query the controller on behalf of diagnostics. Resume is lazy.
     h.clock.advance(h.ledger().config.capacityPauseMs + 1);
@@ -4433,7 +4451,7 @@ describe("usage-limit pauses and paused phases", () => {
     await h.runOf("T1", 1);
     h.runtime.onHostEvent({ type: "step.started", sessionID: "ses-x", providerID: PROVIDER, modelID: "model-1", at: h.clock.iso() });
     h.runtime.onHostEvent({ type: "retry", sessionID: "ses-x", stepKey: "k1", source: "hook", error: ERR_RATE_LIMIT, at: h.clock.iso() });
-    await pause(30);
+    await h.quiet(); // a capacity metric would be a tracked append, ended here
     expect((await h.metrics()).some((m) => m.name === "capacity")).toBe(false);
   });
 
@@ -4522,7 +4540,7 @@ describe("QA-3.1 round 1 regressions (runtime)", () => {
     await until(() => h.parts().policy.raised.length === 1, "one blocking item");
     expect(h.parts().policy.raised[0]).toMatchObject({ kind: "failure", severity: "blocking", taskId: "T1" });
     h.runtime.onRouterToolCall(ORCH);
-    await pause(30);
+    await h.quiet(); // the tick the router call started ended
     expect(h.launcher.runs).toHaveLength(3);
     expect(h.task("T1").attempts.map((a) => a.outcome)).toEqual(["lost", "lost", "lost"]);
     expect(h.parts().policy.counted).toEqual([]);
@@ -4700,7 +4718,18 @@ describe("QA-3.1 round 1 regressions (runtime)", () => {
 
   it("QA-3.1-23: a step queued behind its task mutex already holds its token: the next tick schedules nothing over capacity (no capacity-race)", async () => {
     const manual = task("M1", { kind: "manual", verify: "none", footprint: { writes: [], reads: [], confidence: "explicit", sources: ["path"] } });
-    const h = await mk(planOf([task("T1"), manual, task("T2")], { edges: [edge("M1", "T2")], config: { maxParallel: 1 } }));
+    // #193: the scheduler's observations order the two ticks; a wall-clock pause cannot (the slot release holds T1's mutex).
+    type SchedulerRow = { family: string; action?: string; state?: { ledgerSeq: number; detail: Record<string, unknown> | null } };
+    const rows: SchedulerRow[] = [];
+    const observations = createV2Observations({ write: (line) => { rows.push(JSON.parse(line)); } });
+    const sched = (action: string): Array<{ ledgerSeq: number; detail: Record<string, unknown> }> => {
+      observations.flush();
+      return rows.flatMap((r) =>
+        r.family === "scheduler" && r.action === action && r.state !== undefined ? [{ ledgerSeq: r.state.ledgerSeq, detail: r.state.detail ?? {} }] : [],
+      );
+    };
+    const prepared = (id: TaskId, n: number): boolean => sched("launch-prepare").some((o) => o.detail.taskId === id && o.detail.attempt === n);
+    const h = await mk(planOf([task("T1"), manual, task("T2")], { edges: [edge("M1", "T2")], config: { maxParallel: 1 } }), observations);
     await h.begin();
     const r1 = await h.running("T1", 1, "ses-c1");
     // The lease-needed end (18b') frees T1's token and sends it back to ready, then holds T1's mutex in the slot release.
@@ -4715,10 +4744,17 @@ describe("QA-3.1 round 1 regressions (runtime)", () => {
     r1.complete("NEED MORE: lease src/extra.ts");
     await until(() => entered && h.state("T1") === "ready", "T1 ready, its mutex held by the slot release");
     h.runtime.onRouterToolCall(ORCH); // tick A: T1's step queues behind the mutex
-    await pause(30);
+    // Tick A took T1's token and started its step (launch-prepare comes after the reservation, before the mutex wait).
+    await until(() => prepared("T1", 2), "tick A prepared T1#2");
     await h.runtime.done(PLAN_ID, "M1", ORCH); // tick B, back to back: T2 becomes ready
     await until(() => h.state("T2") === "ready", "T2 ready");
-    await pause(30);
+    const promoted = need(
+      (await h.events()).find((e) => e.type === "task-transition" && e.taskId === "T2" && e.to === "ready"),
+      "T2 promotion event",
+    ).seq;
+    // A tick's launch decision over a ledger where T2 is ready: a reservation for T2 would be observed in that same turn.
+    await until(() => sched("launch-gate").some((o) => Array.isArray(o.detail.ready) && o.ledgerSeq >= promoted), "a tick decided with T2 ready");
+    expect(prepared("T2", 1)).toBe(false);
     expect(h.launcher.runOf("T2", 1)).toBeUndefined();
     hold.resolve();
     await h.runOf("T1", 2);
@@ -4754,7 +4790,7 @@ describe("QA-3.1 round 1 regressions (runtime)", () => {
     // Never activated, pinned or ticked: one pin (plan one), one launch (T1), and T9 is not launched.
     expect(h.pins).toEqual([ORCH]);
     h.runtime.onRouterToolCall(ORCH);
-    await pause(30);
+    await h.quiet(); // the tick the router call started (if any) ended
     expect(h.launcher.runs).toHaveLength(1);
   });
 
@@ -5055,7 +5091,7 @@ describe("late child end synthesized from host events", () => {
     await h.running("T1", 1, "ses-c1");
     hostEvent(h, "execution.completed", "ses-c1");
     hostEvent(h, "execution.completed", "ses-unrelated");
-    await pause(30);
+    await h.quiet(); // a late-child-end step either event started would have ended
     expect(h.state("T1")).toBe("running");
     expect(h.launcher.runs).toHaveLength(1);
   });
@@ -5558,7 +5594,7 @@ describe("branch top-up: late children, ends, streaks, lease footprints", () => 
     await h.begin();
     const run = await h.runOf("T1", 1);
     run.end({ kind: "failed", childSessionID: "ses-ghost", error: { type: "provider.internal", status: 500, message: "boom" }, endedAt: h.clock.iso() });
-    await pause(30);
+    await h.quiet(); // the end was processed (the launch stays unconfirmed)
     expect(h.state("T1")).toBe("dispatched");
     expect(h.task("T1").attempts[0]?.outcome).toBeNull();
     expect(h.parts().policy.counted).toEqual([]);
@@ -5750,7 +5786,7 @@ describe("branch top-up: board, manual kinds, abort leftovers, restart, host fee
     await h.runOf("T1", 1);
     h.parts().listener.onFailed("T-missing");
     h.parts().listener.onConflict("T-missing");
-    await pause(30);
+    await h.quiet(); // both listener steps ended
     expect(h.parts().policy.counted).toEqual([]);
     expect(h.slots.resets.map((r) => r.slot)).toEqual(["slot-1"]); // only the launch's own reset
     expect(h.logs.filter((l) => l.startsWith("error:"))).toEqual([]);
