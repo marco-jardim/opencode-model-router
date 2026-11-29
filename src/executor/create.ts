@@ -4,7 +4,7 @@ import { realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { V2Executor, V2ExecutorHost } from "../compat/v2-hooks";
-import { loadConfig, parseModelRef, resolveActiveTiers, resolveRolesRouting, resolveRouting, validateSlotsDir, type RouterHost } from "../router/config";
+import { loadConfig, parseModelRef, realpathOfExistingPrefix, resolveActiveTiers, resolveRolesRouting, resolveRouting, validateSlotsDir, type RouterHost } from "../router/config";
 import { resolveRoles } from "../router/roles";
 import { annotateSteps } from "../routing/engine/plan";
 import { classifyMany } from "../routing/classify";
@@ -13,6 +13,7 @@ import { createDurationModel, DURATION_PRIOR_MS, type DurationModel } from "../r
 import { CLASS_ROLE_KIND } from "../routing/engine/roles-taxonomy";
 import { runArgv } from "../verify/exec";
 import { hardeningArgs, spawnBounded, workRootGuards } from "../router/git-tools";
+import { onDrvfs, UNKNOWN_DRVFS_ROOT, wslDrvfsRoot, type CommonDirDeps } from "../router/common-dir";
 import { createCapacityController } from "./capacity";
 import { createPlanCompiler, type CompilerDeps } from "./compile";
 import { createGitOps, createGitRunner, readCommitIdentity, withRepositoryDrivers } from "./git";
@@ -31,6 +32,7 @@ import type { V2Observations } from "../compat/v2-observations";
 import { createScheduler } from "./schedule";
 import { countPlanMarkers, createSlotPool, defaultSlotsDir, type SlotPoolOpenOptions } from "./slots/pool";
 import { createProvisioner } from "./slots/provision";
+import { defaultSlotsRoot } from "./slots/root";
 import { createVerifyTrees } from "./verify-trees";
 import { ExecutorError, type ExecutorRuntime, type LedgerStore, type LedgerV1, type PlanId, type SlotPool, type Spawner } from "./types";
 
@@ -609,8 +611,58 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
 
 export type PreparedExecutor = { ok: true; toplevel: string; home: string } | { ok: false; reason: string };
 
+/** Seams of {@link prepareExecutor} (tests). */
+export interface PrepareExecutorDeps {
+  /** #192: how the WSL guard tells WSL and its automount root ({@link wslDrvfsRoot}); default: the real ones. */
+  readonly wsl?: Pick<CommonDirDeps, "platform" | "isWsl" | "readWslConf">;
+  /** #192: the trusted `routing.executor.slotsDir` (null: the default root); default: read from the config, under WSL only. */
+  readonly slotsDir?: () => string | null;
+}
+
+/**
+ * #192: the slots root plans of `toplevel` would use: the configured `routing.executor.slotsDir`, else the default root
+ * ({@link defaultSlotsRoot}); each as written and as the realpath of its longest existing prefix. None when the default
+ * cannot be computed (approval refuses that plan anyway).
+ */
+function slotsRootForms(directory: string, toplevel: string, deps: PrepareExecutorDeps, platform: NodeJS.Platform): string[] {
+  let root: string | null;
+  try {
+    root = (deps.slotsDir ?? (() => resolveRouting(loadConfig(directory), "v2").executor.slotsDir))()
+      ?? defaultSlotsRoot({ platform, toplevel });
+  } catch {
+    return [];
+  }
+  return [...new Set([root, realpathOfExistingPrefix(root)])];
+}
+
+/**
+ * #192: under WSL, why the executor refuses a repository on a Windows drive (DrvFs, below the automount root): the Windows
+ * host can run its own executor on the same repository and executor home, whose locks cannot tell the two apart (WSL
+ * shares the Windows host name), and DrvFs folds letter case and keeps no POSIX modes. The slots root (configured or
+ * default) on such a drive is refused the same way: its worktrees and their locks would be on it. Undefined when neither
+ * the toplevel nor the executor home (both canonical) nor the slots root is on such a drive, on win32 and outside WSL.
+ * An unusable automount root in `/etc/wsl.conf` may hide such a drive: refused too.
+ */
+function windowsDriveProblem(directory: string, toplevel: string, home: string, deps: PrepareExecutorDeps): string | undefined {
+  const root = wslDrvfsRoot(deps.wsl);
+  if (root === undefined) return undefined;
+  if (root === UNKNOWN_DRVFS_ROOT) {
+    return "the repository may be on a Windows drive (the [automount] root of /etc/wsl.conf is not usable); "
+      + "run the plan executor from Windows";
+  }
+  const path = [toplevel, home].find((candidate) => onDrvfs(candidate, root));
+  if (path !== undefined) {
+    return `the repository is on a Windows drive (${path} is below the WSL automount root ${root}); run the plan executor from Windows`;
+  }
+  const platform = deps.wsl?.platform ?? process.platform;
+  const slots = slotsRootForms(directory, toplevel, deps, platform).find((candidate) => onDrvfs(candidate, root));
+  return slots === undefined ? undefined
+    : `the executor slots root is on a Windows drive (${slots} is below the WSL automount root ${root}); `
+      + "set routing.executor.slotsDir to a Linux path, or run the plan executor from Windows";
+}
+
 /** Discovery only: no ledger, worktree, marker or executor directory is created. */
-export async function prepareExecutor(directory: string): Promise<PreparedExecutor> {
+export async function prepareExecutor(directory: string, deps: PrepareExecutorDeps = {}): Promise<PreparedExecutor> {
   try {
     const git = createGitRunner({ mode: "hardened", toplevel: directory });
     const run = (args: readonly string[], cwd: string) => git.run([...hardeningArgs(), ...args], { cwd, timeoutMs: 5_000 });
@@ -618,6 +670,9 @@ export async function prepareExecutor(directory: string): Promise<PreparedExecut
     if (result.code !== 0 || result.stdout.trim() === "") return { ok: false, reason: "not a git repository" };
     const toplevel = realpathSync.native(result.stdout.trim());
     const home = await resolveExecutorHome(toplevel, { git: run, realpath: async (path) => realpathSync.native(path) });
+    // #192: a repository (or a slots root) on a Windows drive under WSL is the Windows host's to run (fail closed).
+    const drive = windowsDriveProblem(directory, toplevel, home, deps);
+    if (drive !== undefined) return { ok: false, reason: drive };
     return { ok: true, toplevel, home };
   } catch (error) {
     return { ok: false, reason: `repository discovery failed: ${error instanceof Error ? error.message : String(error)}` };

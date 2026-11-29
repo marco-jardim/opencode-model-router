@@ -208,9 +208,9 @@ parent's directory.
   executor home cannot be resolved, no slots-root allowance is added (fail closed). When the directory OpenCode was
   started in lies outside every `routing.workRoots` entry, the worktrees are still listed and the executor home is still
   denied, but there is no executor slots-root allowance. See [Assembly and lifecycle](./EXECUTOR.md#assembly-and-lifecycle).
-  The plan executor is Windows only in this release: on other platforms it is inert, so role agents get no
-  slots-root allowance and no executor-home lookup runs. The executor home in the git common directory (a Windows host
-  runs the executor on a repository shared with, for example, WSL) is still denied, whether or not it exists yet: starting
+  The plan executor is Windows and Linux only in this release: on other platforms it is inert, so role agents get no
+  slots-root allowance and no executor-home lookup runs. The executor home in the git common directory (a Windows or
+  Linux host may run the executor on a repository shared with it) is still denied, whether or not it exists yet: starting
   at the listed worktree, else the directory OpenCode was started in, the router walks up in git's order (at each level
   a `.git`, then a bare repository, then the parent directory) and reads the `.git` it finds (and the `commondir`; each
   at most 4 KiB, regular files only, a linked `.git` refused) to find `<git common dir>/omr-executor` on disk, without
@@ -223,7 +223,10 @@ parent's directory.
   cannot be denied (a linked or unparsable `.git`, a pointer to a network or device path, a drive path outside WSL or
   missing below the automount root, or a home with no canonical form: a `.git` pointer naming no git directory, or a
   home path with a glob character (`[]{}?*`) or a `~N` segment), the router logs one warning and role agents get no
-  `external_directory` rule at all (fail closed).
+  `external_directory` rule at all (fail closed). On Linux, where the executor runs, git resolves the home; when git
+  fails, the same on-disk lookup decides, and under WSL the rules that could reach a home git resolves on a Windows
+  drive (`<automount root>/<drive>/…`) in another letter case are not granted either. That warning has its own key, so
+  it is logged next to an executor-home warning.
 - **Canonical long form.** Write `routing.workRoots` entries in their canonical long spelling: an 8.3 short segment
   (`PROGRA~1`) is refused, because the host compares spellings and a short name can alias another directory.
 - **Over-match.** `*` crosses separators: `D:/git/omr-rta-*` allows every directory starting with `omr-rta-`, nested
@@ -979,9 +982,9 @@ For execution of a written plan, see [the plan executor guide](EXECUTOR.md): `/p
 isolated slots, [leases and safety invariants](EXECUTOR.md#safety-model), recovery and the
 [owner checklist](EXECUTOR.md#owner-checklist-for-the-next-real-plan). It requires roles mode at start and enforced
 leases; plain role dispatches do not become plan tasks merely by running in the background. The plan executor is
-Windows only in this release: on platforms other than Windows `router_plan` and `/plan` are not registered, and when
-roles mode at start with enforced leases and verification not `never` would assemble it the router logs one notice per
-process, `plan executor requires Windows; router_plan and /plan are not registered`.
+Windows and Linux only in this release: on platforms other than Windows and Linux `router_plan` and `/plan` are not
+registered, and when roles mode at start with enforced leases and verification not `never` would assemble it the router
+logs one notice per process, `plan executor requires Windows or Linux; router_plan and /plan are not registered`.
 
 ## File leases
 

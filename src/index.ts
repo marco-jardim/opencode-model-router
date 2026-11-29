@@ -631,7 +631,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     routerExecutor?: ExecutorAccess;
     routerOnPlanAnnotate?: (port: NonNullable<CreateExecutorOptions["annotate"]>) => void;
   } : undefined;
-  // G-16: the plan executor is Windows-only; elsewhere no executor access exists, so router_plan and /plan are not built.
+  // G-16, #192: the plan executor runs on Windows and Linux; elsewhere no executor access exists, so router_plan and /plan
+  // are not built.
   const executorPlatform = isV2Host && executorPlatformSupported();
   const absentExecutor = executorPlatform ? createExecutorAccess() : undefined;
   const executorAccess: ExecutorAccess | undefined = absentExecutor === undefined ? undefined : {
@@ -1719,8 +1720,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   // v1 the set is exactly the previous one (router_run and router_request_authority are not registered; router_git_* keep their
   // directory resolution). Switching to roles mode registers them on the next start.
   const rolesAtStart = rolesNow().size > 0;
-  // G-16: on v2 off Windows, one notice per process, only for a config that asks for the executor (roles mode at start with
-  // enforced leases and verification not disabled: the prerequisites v2.ts's executor discovery checks).
+  // G-16: on v2 off Windows and Linux, one notice per process, only for a config that asks for the executor (roles mode
+  // at start with enforced leases and verification not disabled: the prerequisites v2.ts's executor discovery checks).
   if (isV2Host && !executorPlatform && rolesAtStart && resolveRouting(cfg, "v2").leases.mode === "enforce"
     && cfg.enforcement?.verify?.require !== "never") warnExecutorPlatformOnce(logger);
   const dynamicRolesAtStart = [...rolesNow().values()].some((spec) => spec.authority.mode === "dynamic");

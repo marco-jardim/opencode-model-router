@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -138,6 +138,103 @@ describe("prepareExecutor", () => {
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run: async () => ({ code: 0, signal: null, stdout: " \n", stderr: "", truncated: false, durationMs: 0 }) });
     expect(await prepareExecutor("D:/missing")).toEqual({ ok: false, reason: "not a git repository" });
   }, 15_000);
+
+  // #192: the WSL guard. Platform, WSL detection and wsl.conf are injected (the automount root is a temp directory), so
+  // every case runs on the Windows and the Linux CI hosts with a real repository and real git.
+  describe("#192 WSL guard: a repository on a Windows drive is the Windows host's", () => {
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=", "-c", "commit.gpgSign=false",
+      "-c", "user.name=Executor Test", "-c", "user.email=executor@example.invalid", ...args], { cwd, windowsHide: true, stdio: "pipe" });
+    async function automount() {
+      const root = realpathSync.native(await mkdtemp(join(tmpdir(), "omr-prepare-wsl-"))); roots.push(root);
+      const auto = join(root, "auto");
+      const wsl = (isWsl = true, conf = `[automount]\nroot = ${auto}/\n`) =>
+        ({ platform: "linux", isWsl: vi.fn(() => isWsl), readWslConf: vi.fn(() => conf) }) as const;
+      return { root, auto, wsl };
+    }
+    async function repository(dir: string): Promise<string> {
+      await mkdir(dir, { recursive: true });
+      git(dir, "init", "-q");
+      return realpathSync.native(dir);
+    }
+
+    it("refuses a repository whose toplevel is on a drive below the automount root", async () => {
+      const { auto, wsl } = await automount();
+      const repo = await repository(join(auto, "d", "repo"));
+      expect(await prepareExecutor(repo, { wsl: wsl() })).toEqual({ ok: false,
+        reason: `the repository is on a Windows drive (${repo} is below the WSL automount root ${auto}/); run the plan executor from Windows` });
+    });
+
+    it("refuses a Linux-side worktree whose executor home (the common directory) is on a drive", async () => {
+      const { root, auto, wsl } = await automount();
+      const main = await repository(join(auto, "c", "main"));
+      git(main, "commit", "-q", "--allow-empty", "-m", "base");
+      git(main, "worktree", "add", "-q", "-b", "wt", join(root, "wt"));
+      const wt = realpathSync.native(join(root, "wt"));
+      const home = join(realpathSync.native(join(main, ".git")), "omr-executor");
+      expect(await prepareExecutor(wt, { wsl: wsl() })).toEqual({ ok: false,
+        reason: `the repository is on a Windows drive (${home} is below the WSL automount root ${auto}/); run the plan executor from Windows` });
+    });
+
+    it("refuses any repository when wsl.conf names an unusable automount root (fail closed)", async () => {
+      const { root, wsl } = await automount();
+      const repo = await repository(join(root, "home", "repo"));
+      expect(await prepareExecutor(repo, { wsl: wsl(true, "[automount]\nroot = relative/\n") })).toEqual({ ok: false,
+        reason: "the repository may be on a Windows drive (the [automount] root of /etc/wsl.conf is not usable); run the plan executor from Windows" });
+    });
+
+    it.each([
+      ["a Linux-side repository under WSL", true, ["home", "repo"]],
+      ["a directory of the automount root that is no drive (WSLg)", true, ["auto", "wslg", "repo"]],
+      ["a drive-shaped path outside WSL", false, ["auto", "d", "repo"]],
+    ])("prepares %s", async (_label, isWsl, segments) => {
+      const { root, wsl } = await automount();
+      const repo = await repository(join(root, ...segments));
+      const seams = wsl(isWsl);
+      expect(await prepareExecutor(repo, { wsl: seams })).toEqual({ ok: true, toplevel: repo,
+        home: join(realpathSync.native(join(repo, ".git")), "omr-executor") });
+      expect(seams.isWsl).toHaveBeenCalled();
+    });
+
+    it("refuses a configured slots root on a drive, as written or through a link into one", async () => {
+      const { root, auto, wsl } = await automount();
+      const repo = await repository(join(root, "home", "repo"));
+      const refusal = (path: string) => ({ ok: false, reason: `the executor slots root is on a Windows drive (${path} is below the WSL `
+        + `automount root ${auto}/); set routing.executor.slotsDir to a Linux path, or run the plan executor from Windows` });
+      const onDrive = join(auto, "e", "slots");
+      expect(await prepareExecutor(repo, { wsl: wsl(), slotsDir: () => onDrive })).toEqual(refusal(onDrive));
+      // A Linux-side path that links into a drive: the realpath of its longest existing prefix is on the drive.
+      await mkdir(join(auto, "e", "real"), { recursive: true });
+      const link = join(root, "slots-link");
+      await symlink(join(auto, "e", "real"), link, process.platform === "win32" ? "junction" : "dir");
+      const nested = join(realpathSync.native(join(auto, "e", "real")), "nested");
+      expect(await prepareExecutor(repo, { wsl: wsl(), slotsDir: () => join(link, "nested") })).toEqual(refusal(nested));
+      // The repository's own refusal comes first.
+      const drive = await repository(join(auto, "d", "repo"));
+      expect(await prepareExecutor(drive, { wsl: wsl(), slotsDir: () => onDrive }))
+        .toMatchObject({ ok: false, reason: expect.stringMatching(/^the repository is on a Windows drive \(/) });
+    });
+
+    it.each([
+      ["a Linux-side configured slots root", "linux"],
+      ["a slots root that cannot be read (approval refuses the plan later)", "throws"],
+    ])("prepares a Linux-side repository with %s", async (_label, kind) => {
+      const { root, wsl } = await automount();
+      const repo = await repository(join(root, "home", "repo"));
+      const slotsDir = kind === "linux" ? () => join(root, "slots") : () => { throw new Error("no default slots root"); };
+      expect(await prepareExecutor(repo, { wsl: wsl(), slotsDir })).toMatchObject({ ok: true, toplevel: repo });
+    });
+
+    it("asks nothing of WSL on win32", async () => {
+      const { auto, wsl } = await automount();
+      const repo = await repository(join(auto, "d", "repo"));
+      const seams = { ...wsl(), platform: "win32" } as const;
+      const slotsDir = vi.fn(() => join(auto, "e", "slots"));
+      expect(await prepareExecutor(repo, { wsl: seams, slotsDir })).toMatchObject({ ok: true, toplevel: repo });
+      expect(seams.isWsl).not.toHaveBeenCalled();
+      expect(seams.readWslConf).not.toHaveBeenCalled();
+      expect(slotsDir).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe("slotsDirOf", () => {

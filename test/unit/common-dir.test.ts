@@ -13,7 +13,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { release, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
-  DEFAULT_AUTOMOUNT_ROOT, onDrvfs, reachesFolded, resolveCommonDirOnDisk, wslConfRoot, type CommonDirDeps,
+  DEFAULT_AUTOMOUNT_ROOT, onDrvfs, reachesFolded, resolveCommonDirOnDisk, UNKNOWN_DRVFS_ROOT, wslConfRoot, wslDrvfsRoot,
+  type CommonDirDeps,
 } from "../../src/router/common-dir";
 import { invalidateConfigCache, loadConfig, overridePath, type RouterConfig } from "../../src/router/config";
 import { evaluatePermission, permissionRules, type PermissionMap } from "../../src/router/read-only";
@@ -250,12 +251,12 @@ describe("#192 resolveCommonDirOnDisk", () => {
     expect(seen).toEqual([mapped]);
   });
 
-  it("reports the WSL automount root with any repository, '/' when wsl.conf names an unusable one, none off WSL", () => {
+  it("reports the WSL automount root with any repository, the unknown root when wsl.conf names an unusable one, none off WSL", () => {
     const base = temp(), auto = join(base, "auto"), main = join(auto, "d", "repo");
     mkdirSync(join(main, ".git"), { recursive: true });
     expect(resolveCommonDirOnDisk(main, wsl(auto))).toEqual(resolved([join(main, ".git")], `${auto}/`));
     const unusable: CommonDirDeps = { platform: "linux", isWsl: () => true, readWslConf: () => "[automount]\nroot = relative/\n" };
-    expect(resolveCommonDirOnDisk(main, unusable)).toEqual(resolved([join(main, ".git")], "/"));
+    expect(resolveCommonDirOnDisk(main, unusable)).toEqual(resolved([join(main, ".git")], UNKNOWN_DRVFS_ROOT));
     expect(resolveCommonDirOnDisk(main, linux)).toEqual(resolved([join(main, ".git")]));
   });
 
@@ -341,14 +342,42 @@ describe("#192 wslConfRoot", () => {
 describe("#192 Windows drive names under WSL (case-insensitive)", () => {
   it.each([
     ["/mnt/d/x", "/mnt/", true],
-    ["/MNT/D/x", "/mnt", true],
-    ["/mnt", "/mnt/", true],
+    ["/mnt/d", "/mnt/", true],
+    ["/mnt/D/x", "/mnt", true],
+    // Narrowed: the automount root lives on the Linux filesystem, so it is compared as written, and only a one-letter
+    // drive mount below it is a Windows drive (not the root itself, WSLg's /mnt/wslg or a user mount such as /mnt/data).
+    ["/MNT/d/x", "/mnt/", false],
+    ["/mnt", "/mnt/", false],
+    ["/mnt/", "/mnt/", false],
+    ["/mnt/wslg/runtime-dir", "/mnt/", false],
+    ["/mnt/wsl", "/mnt/", false],
+    ["/mnt/data/repo", "/mnt/", false],
+    ["/mnt/dd/x", "/mnt/", false],
     ["/mntx/d", "/mnt/", false],
     ["/home/u/repo", "/mnt/", false],
-    ["/home/u/repo", "/", true],
-    ["C:\\T\\Auto\\d\\x", "C:\\T\\auto/", true],
+    // wsl.conf `root = /`: the drives are /c, /d, …
+    ["/c/x", "/", true],
+    ["/home/u/repo", "/", false],
+    // An unusable wsl.conf root: any path may be on a Windows drive (fail closed).
+    ["/home/u/repo", UNKNOWN_DRVFS_ROOT, true],
+    ["C:\\T\\auto\\d\\x", "C:\\T\\auto/", true],
+    ["C:\\T\\Auto\\d\\x", "C:\\T\\auto/", false],
   ])("onDrvfs(%j, %j) is %s", (path, root, expected) => {
     expect(onDrvfs(path, root)).toBe(expected);
+  });
+
+  it("wslDrvfsRoot: the automount root under WSL off win32, the unknown root for an unusable wsl.conf, else none", () => {
+    const conf = (text: string | undefined) => () => text;
+    expect(wslDrvfsRoot({ platform: "linux", isWsl: () => true, readWslConf: conf(undefined) })).toBe(DEFAULT_AUTOMOUNT_ROOT);
+    expect(wslDrvfsRoot({ platform: "linux", isWsl: () => true, readWslConf: conf("[automount]\nroot = /win/\n") })).toBe("/win/");
+    expect(wslDrvfsRoot({ platform: "linux", isWsl: () => true, readWslConf: conf("[automount]\nroot = rel/\n") })).toBe(UNKNOWN_DRVFS_ROOT);
+    const isWsl = vi.fn(() => true);
+    expect(wslDrvfsRoot({ platform: "win32", isWsl })).toBeUndefined();
+    expect(isWsl).not.toHaveBeenCalled();
+    expect(wslDrvfsRoot({ platform: "linux", isWsl: () => false })).toBeUndefined();
+    // The default seams: this host's platform and release (a Windows or plain Linux CI host is not WSL).
+    const host = process.platform !== "win32" && /microsoft/i.test(release());
+    expect(wslDrvfsRoot() !== undefined).toBe(host);
   });
 
   const home = "/mnt/d/x/.git/omr-executor";
@@ -475,7 +504,7 @@ describe("#192 role agent registration off Windows (executor inert: the home is 
     const result = await registerRoleAgents(agents, rolesConfig([variant]), opts);
     expect(result.externalDirectoryDenied).toEqual([join(common, "omr-executor", "*")]);
     expect(result.externalDirectory).toEqual([join(wt, "*")]);
-    expect(opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home", `roles mode (OpenCode v2 only): the executor home ${join(common, "omr-executor")} `
+    expect(opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home-case", `roles mode (OpenCode v2 only): the executor home ${join(common, "omr-executor")} `
       + "is on a Windows drive, where letter case is not significant, but the deny matches case-sensitively; role agents do not get the "
       + `external_directory rules that reach it (${join(main, "*")}, ${variant})`);
     const policy = permissionRules(agents.implementer!.permission as PermissionMap);
@@ -608,6 +637,22 @@ describe("#192 role agent registration through git, off win32 (git fails)", () =
     ));
   });
 
+  it("the case warning has its own key: a home found on disk on a Windows drive after a git failure warns twice", async () => {
+    const base = temp(), auto = join(base, "auto"), main = join(auto, "d", "x"), slots = temp("omr-common-dir-slots-");
+    mkdirSync(join(main, ".git"), { recursive: true });
+    gitFails(`fatal: detected dubious ownership in repository at '${slash(main)}'`);
+    const opts = options(main, [main], { platform: "linux", commonDir: wslSeams(auto) });
+    const result = await registerRoleAgents({}, rolesConfig(undefined, slots), opts);
+    const home = join(main, ".git", "omr-executor");
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
+    expect(result.externalDirectory).toEqual([]);
+    expect(opts.warn).toHaveBeenCalledTimes(2);
+    expect(opts.warn).toHaveBeenCalledWith("roles:executor-home", expect.stringContaining("it is denied as found on disk"));
+    expect(opts.warn).toHaveBeenCalledWith("roles:executor-home-case", expect.stringContaining(
+      `the executor home ${home} is on a Windows drive, where letter case is not significant`,
+    ));
+  });
+
   it("keeps git's warning on any other git failure when no repository is on disk", async () => {
     const dir = temp();
     const opts = options(dir, [dir], {
@@ -655,5 +700,57 @@ describe("#192 role agent registration through git, off win32 (git fails)", () =
       }
     }
     expect(lstat).not.toHaveBeenCalled();
+  });
+});
+
+describe("#192 role agent registration through git, off win32 (git resolves the home)", () => {
+  /** A repository at `main` whose home git reports; `realpath` keeps the host's spelling of each entry. */
+  function viaGit(main: string, commonDir: Omit<CommonDirDeps, "platform">, platform: NodeJS.Platform = "linux") {
+    const home = join(main, ".git", "omr-executor");
+    const executorHome = vi.fn(async () => home);
+    return { home, opts: options(main, [main], { platform, commonDir, executorHome, realpath: (path: string) => path }) };
+  }
+
+  it("folds the home git returns on a Windows drive under WSL: the allows that reach it are withheld, under their own key", async () => {
+    const base = temp(), auto = join(base, "auto"), main = join(auto, "d", "x"), slots = temp("omr-common-dir-slots-");
+    const { home, opts } = viaGit(main, wslSeams(auto));
+    const spawn = noGit();
+    const agents: Record<string, Record<string, unknown>> = {};
+    const result = await registerRoleAgents(agents, rolesConfig(undefined, slots), opts);
+    expect(spawn).not.toHaveBeenCalled();
+    expect(opts.executorHome).toHaveBeenCalledWith(main);
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
+    // The worktree allow reaches the home in another letter case (`.GIT`); the slots root does not, so it is still granted.
+    expect(result.externalDirectory).toEqual([join(slots, "*")]);
+    expect(opts.warn).toHaveBeenCalledExactlyOnceWith("roles:executor-home-case", `roles mode (OpenCode v2 only): the executor home ${home} `
+      + "is on a Windows drive, where letter case is not significant, but the deny matches case-sensitively; role agents do not get the "
+      + `external_directory rules that reach it (${join(main, "*")})`);
+    const policy = permissionRules(agents.implementer!.permission as PermissionMap);
+    expect(evaluatePermission(policy, "external_directory", join(main, ".GIT", "omr-executor", "ledger.json"))).toBe("deny");
+  });
+
+  it.each([
+    ["a Linux-side repository under WSL", true, "home"],
+    ["the automount root's own directories (WSLg)", true, "wslg"],
+    ["a drive path outside WSL", false, "d"],
+  ])("keeps the allows of %s", async (_label, isWsl, where) => {
+    const base = temp(), auto = join(base, "auto"), slots = temp("omr-common-dir-slots-");
+    const main = where === "home" ? join(base, "home", "x") : join(auto, where, "x");
+    const { home, opts } = viaGit(main, { ...wslSeams(auto), isWsl: () => isWsl });
+    const result = await registerRoleAgents({}, rolesConfig(undefined, slots), opts);
+    expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
+    expect(result.externalDirectory).toEqual([join(main, "*"), join(slots, "*")]);
+    expect(opts.warn).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing of WSL on win32, where the deny already matches case-blind", async () => {
+    const base = temp(), auto = join(base, "auto"), main = join(auto, "d", "x"), slots = temp("omr-common-dir-slots-");
+    const isWsl = vi.fn(() => true), readWslConf = vi.fn(() => undefined);
+    const { opts } = viaGit(main, { isWsl, readWslConf }, "win32");
+    const result = await registerRoleAgents({}, rolesConfig(undefined, slots), opts);
+    expect(result.externalDirectory).toEqual([join(main, "*"), join(slots, "*")]);
+    expect(isWsl).not.toHaveBeenCalled();
+    expect(readWslConf).not.toHaveBeenCalled();
+    expect(opts.warn).not.toHaveBeenCalled();
   });
 });

@@ -19,7 +19,7 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import { EXECUTOR_HOME_DIRNAME, resolveExecutorHome } from "../executor/paths";
 import { defaultSlotsRoot } from "../executor/slots/root";
-import { onDrvfs, reachesFolded, resolveCommonDirOnDisk, type CommonDirDeps } from "./common-dir";
+import { onDrvfs, reachesFolded, resolveCommonDirOnDisk, wslDrvfsRoot, type CommonDirDeps } from "./common-dir";
 import { resolveActiveTiers, resolveRolesRouting, resolveRouting, slotsDirProblem, type RouterConfig, type TierConfig } from "./config";
 import {
   GIT_TOOL_NAMES, gitEnvironment, gitExecutable, hardeningArgs, inheritedSafeDirectoryArgs, spawnBounded, workRootGuards,
@@ -622,6 +622,10 @@ export async function registerRoleAgents(
         if (canonical.root === undefined) throw new Error(canonical.problem ?? "has no canonical long form");
         home = canonical.root;
         externalDirectoryDenied = [join(home, "*")];
+        // #192: the home git returns is folded like one found on disk: under WSL, on a Windows drive (as git reports it
+        // or canonical), the allows that reach it in another letter case are withheld below. win32 matches case-blind.
+        const drvfs = platform === "win32" ? undefined : wslDrvfsRoot(commonDirDeps);
+        if (drvfs !== undefined) folded = [...new Set([resolved, home])].filter((path) => onDrvfs(path, drvfs));
       } catch (error) {
         const problem = errorText(error);
         // D7: Git's non-repository diagnostic means there is no executor to grant or protect. Other failures
@@ -715,11 +719,11 @@ export async function registerRoleAgents(
     } else if (folded.length > 0) {
       // #192: on a Windows drive under WSL names match in any letter case, but the host's deny matches case-sensitively off
       // win32: `/mnt/d/x/.GIT/omr-executor/…` passes an allow on `/mnt/d/x/*` and misses the deny. Withhold every allow
-      // that reaches a home once case is ignored, with one warning.
+      // that reaches a home once case is ignored, with one warning under its own key (a home warning may come with it).
       const reaching = externalDirectory.filter((pattern) => folded.some((home) => reachesFolded(pattern, home)));
       if (reaching.length > 0) {
         externalDirectory = externalDirectory.filter((pattern) => !reaching.includes(pattern));
-        executorProblems.push(["roles:executor-home", `${PREFIX}the executor home ${folded.join(", ")} is on a Windows drive, where letter case is not significant, but the deny matches case-sensitively; role agents do not get the external_directory rules that reach it (${reaching.join(", ")})`]);
+        executorProblems.push(["roles:executor-home-case", `${PREFIX}the executor home ${folded.join(", ")} is on a Windows drive, where letter case is not significant, but the deny matches case-sensitively; role agents do not get the external_directory rules that reach it (${reaching.join(", ")})`]);
       }
     }
     built = new Map();

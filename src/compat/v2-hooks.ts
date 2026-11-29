@@ -2985,7 +2985,7 @@ export async function registerV2Hooks(
         }
         const registration = await registerRoleAgents(next.agent, routerConfig, {
           context7: Boolean(context7), directory: ctx.location.directory, seed: baseSeed, warn: warnRoleOnce, approvedRoots,
-          ...(executorPlatformSupported() ? {} : { executorPlatform: false }), // G-16: the plan executor is Windows-only
+          ...(executorPlatformSupported() ? {} : { executorPlatform: false }), // G-16: the plan executor runs on Windows and Linux only
           ...(options.listRegistrationWorktrees ? { listWorktrees: options.listRegistrationWorktrees } : {}),
         });
         // #84 P2.3 (T2.3.3, §2.5): the ladder tool is a plugin tool, advertised to a deny-by-default agent only with an explicit
