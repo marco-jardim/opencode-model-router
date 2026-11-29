@@ -580,11 +580,20 @@ async function refCommit(git: GitRunner, o: SlotCall, ref: string): Promise<stri
 }
 
 /**
- * QA-PDF21-3, #189 L7: a step that failed on a leftover `index.lock`, as git reports it (`Unable to create '…index.lock':
- * File exists`). Any other failure that merely mentions the lock never removes it.
+ * QA-PDF21-3, #189 L7: a step that failed on a leftover `index.lock`, as git reports it (`Unable to create
+ * '<path>/index.lock': File exists.`; executor git runs with LC_ALL=C). Any other failure that merely mentions the lock
+ * never removes it. #229: the quoted path may itself contain an apostrophe, so it runs to the `': File exists` that ends
+ * git's line, and `index.lock` must be its whole last segment (`…/search-index.lock` is another lock). A ref lock that is
+ * named `index.lock` (`…/refs/heads/…/t/index.lock`, for a task id `index`) still matches: the caller removes the slot's
+ * lock only when the quoted path (`staleIndexLockPath`) is that lock.
  */
-export const STALE_INDEX_LOCK_PATTERN = /Unable to create '[^'\r\n]*index\.lock': File exists/i;
+export const STALE_INDEX_LOCK_PATTERN = /Unable to create '((?:[^\r\n]*[\\/])?index\.lock)': File exists\.?$/im;
 const SLOT_INDEX_LOCK_PATTERN = STALE_INDEX_LOCK_PATTERN;
+
+/** #229: the lock path a STALE_INDEX_LOCK_PATTERN failure quotes, as git printed it; null for any other failure. */
+export function staleIndexLockPath(text: string): string | null {
+  return STALE_INDEX_LOCK_PATTERN.exec(text)?.[1] ?? null;
+}
 
 /**
  * pdf2-1 (b): saves the slot's work (tracked changes and untracked, non-ignored files) at `refs/heads/<ref>` without
@@ -593,7 +602,8 @@ const SLOT_INDEX_LOCK_PATTERN = STALE_INDEX_LOCK_PATTERN;
  * QA-PDF21-6: the commit is parented at `base` (the lease's reset commit; default HEAD) and its tree is the worktree, so
  * work the attempt already committed on top of `base` is saved with the uncommitted rest. Nothing to save (the worktree
  * equals `base`): `clean`; a tree equal to the ref's tree: `unchanged` (the slot is still reset to HEAD).
- * QA-PDF21-3: a step that fails on a leftover `index.lock` is retried once after `removeIndexLock` removed it. A failed
+ * QA-PDF21-3: a step that fails on a leftover `index.lock` is retried once after `removeIndexLock` (given git's failure
+ * text, #229: it removes only the lock git named) removed it. A failed
  * `update-ref` is retried once; when it fails again the commit is written to `fallbackRef` (a unique name, create-only),
  * the slot is NOT reset and `E_GIT` is thrown with `details.commit` and `details.keptAt` (the fallback ref or null).
  * Throws `E_GIT`; the slot is reset only after the work has a ref.
@@ -602,16 +612,17 @@ export async function snapshotSlotWork(
   git: GitRunner,
   i: {
     cwd: string; ref: string; message: string; trailer: string; timeoutMs: number;
-    base?: string; fallbackRef?: string; removeIndexLock?: () => Promise<boolean>; identity?: ResolveCommitIdentity;
+    base?: string; fallbackRef?: string; removeIndexLock?: (failure: string) => Promise<boolean>; identity?: ResolveCommitIdentity;
   },
 ): Promise<WipSnapshot> {
   const o: SlotCall = { cwd: i.cwd, timeoutMs: i.timeoutMs };
   let lockRemoved = false;
   const must = async (op: string, args: readonly string[]): Promise<string> => {
     let r = await slotRun(git, o, op, args);
-    if (r.code !== 0 && !lockRemoved && i.removeIndexLock !== undefined && SLOT_INDEX_LOCK_PATTERN.test(`${r.stderr}\n${r.stdout}`)) {
+    const failure = `${r.stderr}\n${r.stdout}`;
+    if (r.code !== 0 && !lockRemoved && i.removeIndexLock !== undefined && SLOT_INDEX_LOCK_PATTERN.test(failure)) {
       lockRemoved = true;
-      if (await i.removeIndexLock()) r = await slotRun(git, o, op, args);
+      if (await i.removeIndexLock(failure)) r = await slotRun(git, o, op, args);
     }
     if (r.code !== 0) throw gitCommitFailure(op, r);
     return r.stdout;

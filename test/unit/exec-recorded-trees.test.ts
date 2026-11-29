@@ -180,8 +180,85 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     // taskkill slack), or the exit time (+ clock slack), whichever comes first, never after `until`.
     expect(script).toContain(`Sweep 0 111 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 30_000 + KILL_GRACE_MS + 5000} ${T + 100_050} 77 '${b64("npm test")}'`);
     expect(script).toContain(`Sweep 0 222 ${T + 950} ${T + 1000 + RECORDED_ROOT_SPAWN_MS} ${T + 1550} ${T + 100_050} 77 '${b64("C:\\Program Files\\nodejs\\node.exe")}'`);
-    // L8: a server pid that answers is alive only with its recorded start (± slack); else it was reused and is dead.
-    expect(script).toContain(`if (ServerAlive 88 ${S - 5000} ${S + 5000}) { Say ('server-alive 1') } else { Sweep 1 333 `);
+    // L8, #229: a server pid that answers is judged by its holder's creation against the roots' starts (± clock slack).
+    expect(script).toContain(
+      `$held = ServerHeld 88 ${T - 50} ${T + 50}; if ($held -eq 'alive') { Say ('server-alive 1') } elseif ($held -eq 'unknown') { Say ('server-unknown 1') } else { Sweep 1 333 `,
+    );
+  });
+
+  it("#229: the holder of a live server pid is ordered against the earliest and latest root, never the uptime-derived start", async () => {
+    standIn("process.stdout.write('group 0\\ngroup 1\\nswept\\n')");
+    // The derived start is 10 s off (a clock step at boot, a slow startup): it must not decide anything.
+    const live = group({ serverPid: 88, serverPidLive: true, serverStartedAtMs: T - 10_000, slotPath: "C:\\slots\\p1\\slot-2" });
+    await killRecordedTrees(input({ groups: [group(), live] }), { platform: "win32" });
+    const script = scriptOf();
+    // Roots 111 (T) and 222 (T + 1 s): before T - 50 the server, after T + 1050 a later owner, in between unknown.
+    expect(script).toContain(`$held = ServerHeld 88 ${T - 50} ${T + 1050}; `);
+    expect(script).not.toContain(String(T - 10_000 - 5000));
+    expect(script).not.toContain(String(T - 10_000 + 5000));
+    expect(script).toContain(
+      "function ServerHeld($id, $first, $last) { $s = $byId[[int]$id]; if ($null -eq $s) { return 'dead' }; $t = Ms $s.CreationDate; if ($t -lt 0) { return 'unknown' }; if ($t -lt $first) { return 'alive' }; if ($t -gt $last) { return 'dead' }; return 'unknown' }",
+    );
+    // Group 0's server did not answer: swept without the check.
+    expect(script).not.toContain("ServerHeld 77 ");
+  });
+
+  it("#229: a root with a start before the epoch never bounds the server check, nor is swept", async () => {
+    standIn("process.stdout.write('group 0\\ngroup 1\\nswept\\n')");
+    const live = group({ serverPid: 88, serverPidLive: true, slotPath: "C:\\slots\\p1\\slot-2", roots: [root(333, T), root(8, -5)] });
+    await killRecordedTrees(input({ groups: [group(), live] }), { platform: "win32" });
+    const script = scriptOf();
+    expect(script).toContain(`$held = ServerHeld 88 ${T - 50} ${T + 50}; `);
+    expect(script).not.toContain("Sweep 1 8 ");
+  });
+
+  it("#229: a holder that cannot be told apart from the server parks every recorded root, nothing killed", async () => {
+    standIn("process.stdout.write('group 0\\nserver-unknown 1\\ngroup 1\\nswept\\n')");
+    const r = await killRecordedTrees(input(), { platform: "win32" });
+    expect(r.groups[1]).toEqual({
+      serverAlive: false, killed: [], alive: [333],
+      reason: "the process holding server pid 88 was created neither before nor after the recorded roots started (a clock step?), so it may be the live server: nothing was killed",
+    });
+    expect(r.groups[0]).toEqual({ serverAlive: false, killed: [], alive: [] });
+  });
+
+  it("#229: a dead root's child created after this process started is reported up to the run's end, never killed", async () => {
+    standIn("process.stdout.write('group 0\\ngroup 1\\nswept\\n')");
+    // The dead server outlived this process's start (its heartbeat at T + 200 s, after `until` at T + 100 s).
+    const overlap = group({
+      recordedUntilMs: T + 200_000,
+      roots: [root(111, T), root(222, T + 1000, { exitedAtMs: T + 1500 }), root(333, T, { deadlineMs: 150_000 })],
+    });
+    await killRecordedTrees(input({ groups: [overlap, group({ serverPid: 88, slotPath: "C:\\slots\\p1\\slot-2", roots: [root(444, T)] })] }), { platform: "win32" });
+    const script = scriptOf();
+    // Sweep ... <bound> <until> <server> <command> <seen>: killed up to `until`, reported up to the run's end.
+    expect(script).toContain(`Sweep 0 111 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 100_050} ${T + 100_050} 77 '${b64("npm test")}' ${T + 200_000}`);
+    // Its run ended (exit) before `until`: nothing past `until` is its child.
+    expect(script).toContain(`Sweep 0 222 ${T + 950} ${T + 1000 + RECORDED_ROOT_SPAWN_MS} ${T + 1550} ${T + 100_050} 77 '${b64("npm test")}' ${T + 100_050}`);
+    // The deadline ends the run before the heartbeat.
+    expect(script).toContain(`Sweep 0 333 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 100_050} ${T + 100_050} 77 '${b64("npm test")}' ${T + 150_000 + KILL_GRACE_MS + 5000}`);
+    // Neither deadline, exit nor heartbeat: the run's end is unknown, so every later child of the root's pid is reported.
+    expect(script).toContain(`Sweep 1 444 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 100_050} ${T + 100_050} 88 '${b64("npm test")}' ${Number.MAX_SAFE_INTEGER}`);
+    // In the script: past `until` a child is `after` (reported, never killed) and past `seen` (or the root pid's current
+    // holder) it is not looked at.
+    expect(script).toContain("if ($t -ge 0 -and $t -lt $seen) { $seen = $t }");
+    expect(script).toContain("if ($t -lt $from -or $t -gt $seen) { continue }");
+    expect(script).toContain("if ($t -gt $until) { Say ('after ' + $g + ' ' + $c.ProcessId); continue }; if ($t -gt $bound) { Say ('late ' ");
+    // Without its last argument nothing past `until` is looked at (fail safe).
+    expect(script).toContain("function Sweep($g, $id, $from, $rootTo, $bound, $until, $server, $cmd, $seen) { if ($null -eq $seen) { $seen = $until }; ");
+  });
+
+  it("#229: an `after` child is listed apart with the processes that may still run, never as killed", async () => {
+    standIn("process.stdout.write('killed 0 333\\nafter 0 888\\nlate 0 555\\ngroup 0\\ngroup 1\\nswept\\n')");
+    expect((await killRecordedTrees(input(), { platform: "win32" })).groups[0]).toEqual({
+      serverAlive: false, killed: [333], alive: [555, 888], late: [555], after: [888],
+      reason: "pid 555 was started after the recorded run could still start processes (a later owner of its pid?), never killed; pid 888 was started after this process started (by the dead server's run or a later owner of its pid?), never killed",
+    });
+    // A sweep that stops after reporting it still names it, apart.
+    standIn("process.stdout.write('after 0 888\\n'); process.exit(1)");
+    expect((await killRecordedTrees(input(), { platform: "win32" })).groups[0]).toEqual({
+      serverAlive: false, killed: [], alive: [111, 222, 888], after: [888], reason: "the sweep did not finish (exit 1)",
+    });
   });
 
   it("L4 + taskkill: `gone` only for a process that no longer exists; taskkill's stderr never aborts a kill", async () => {
@@ -287,6 +364,8 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     standIn("process.exit(3)");
     const invalid: RecordedRoot[] = [
       root(0, T), root(1.5, T), root(5, Number.NaN), root(6, T, { pgid: -1 }), root(7, T, { deadlineMs: -5 }),
+      // #229: a start before the epoch is no recorded time (it would reach ServerHeld as a negative bound).
+      root(8, -5), root(9, Number.NEGATIVE_INFINITY),
     ];
     expect(await killRecordedTrees({ groups: [group({ roots: invalid })], until: T }, { platform: "win32" })).toEqual({
       groups: [{ serverAlive: false, killed: [], alive: [] }],

@@ -1,12 +1,12 @@
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { hardenedEnvironment } from "../../src/executor/git";
 import {
-  COMMIT_SUBJECT_PATTERN, SLOT_EXCLUDES_CONTENT, commitTypeFor, createGitOps, createGitRunner, encodeRefId, executorGitArgs, formatCommitMessage,
-  gitCallLocation,
+  COMMIT_SUBJECT_PATTERN, SLOT_EXCLUDES_CONTENT, STALE_INDEX_LOCK_PATTERN, commitTypeFor, createGitOps, createGitRunner, encodeRefId, executorGitArgs,
+  formatCommitMessage, gitCallLocation, staleIndexLockPath,
   integrationBranchName, phaseTagName, planRefPrefix, readCommitIdentity, taskBranchName,
   type GitOps,
 } from "../../src/executor/git";
@@ -19,6 +19,67 @@ import { completedServiceProcess, servicePairs } from "../helpers/service-observ
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>(), spawn: vi.fn() }));
 
 const PLAN = "p-20261010-abc123";
+
+describe("#189 L7, #229: STALE_INDEX_LOCK_PATTERN (a leftover index.lock, as git reports it)", () => {
+  it("matches git's own message (LC_ALL=C) for a repository whose path contains an apostrophe", () => {
+    const top = mkdtempSync(join(tmpdir(), "omr-lock-"));
+    try {
+      const repo = join(top, "it's a repo");
+      mkdirSync(repo);
+      // `spawn` is mocked in this file; spawnSync is the real one. The executor's own environment (LC_ALL=C).
+      const git = (...args: string[]) => spawnSync("git", args, { cwd: repo, encoding: "utf8", env: hardenedEnvironment(undefined), windowsHide: true });
+      expect(git("init", "-q").status).toBe(0);
+      writeFileSync(join(repo, "a.txt"), "a");
+      writeFileSync(join(repo, ".git", "index.lock"), "");
+      const r = git("add", "a.txt");
+      expect(r.status).not.toBe(0);
+      const text = `${r.stderr}\n${r.stdout}`;
+      expect(text).toContain("it's a repo");
+      expect(text).toContain("index.lock': File exists");
+      expect(STALE_INDEX_LOCK_PATTERN.test(text)).toBe(true);
+      // The quoted path is the repository's own lock (what the caller compares with `rev-parse --git-path index.lock`).
+      const quoted = staleIndexLockPath(text);
+      const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+      expect(fold(realpathSync.native(resolve(quoted ?? "")))).toBe(fold(realpathSync.native(join(repo, ".git", "index.lock"))));
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
+  });
+
+  it("matches the message with its hint lines (LF or CRLF), and no other failure that mentions a lock", () => {
+    const hint = "Another git process seems to be running in this repository, e.g.\nan editor opened by 'git commit'. Please make sure all processes";
+    for (const message of [
+      `fatal: Unable to create 'C:/omr/it's/.git/worktrees/s/index.lock': File exists.\n\n${hint}`,
+      `fatal: Unable to create '/srv/o'brien/.git/index.lock': File exists.\r\n\r\n${hint.replace(/\n/g, "\r\n")}`,
+      "fatal: Unable to create '.git/index.lock': File exists.",
+      "fatal: Unable to create 'index.lock': File exists.",
+    ]) expect(STALE_INDEX_LOCK_PATTERN.test(message), message).toBe(true);
+    for (const message of [
+      // Another lock, in a path with an apostrophe, or in a path that merely contains the text.
+      `fatal: Unable to create 'C:/omr/it's/.git/HEAD.lock': File exists.\n\n${hint}`,
+      "fatal: Unable to create '/r/index.lock': File exists/x/HEAD.lock': File exists.",
+      // A ref lock whose last segment only ends in `index` (a task id `search-index`).
+      `fatal: Unable to create 'C:/omr/it's/.git/refs/heads/omr/${PLAN}/t/search-index.lock': File exists.`,
+      // Not "File exists": the lock is not left over.
+      "fatal: Unable to create 'C:/omr/it's/.git/index.lock': Permission denied",
+      "fatal: the index.lock of this worktree is held by another git",
+      "fatal: Unable to create index.lock: File exists.",
+      "error: could not lock config file C:/omr/it's/.git/config: File exists",
+    ]) {
+      expect(STALE_INDEX_LOCK_PATTERN.test(message), message).toBe(false);
+      expect(staleIndexLockPath(message), message).toBeNull();
+    }
+  });
+
+  it("staleIndexLockPath gives the path git quoted, so a ref lock named `…/t/index.lock` is told from the slot's lock", () => {
+    expect(staleIndexLockPath(`fatal: Unable to create 'C:/omr/it's/.git/worktrees/s/index.lock': File exists.\n\nAnother git process`))
+      .toBe("C:/omr/it's/.git/worktrees/s/index.lock");
+    // A task id `index`: git's wording and a whole `index.lock` segment, but the path is the ref's, not the index's: the
+    // caller removes the slot's lock only when `rev-parse --git-path index.lock` is this path (it is not).
+    const refLock = `/srv/o'brien/.git/refs/heads/omr/${PLAN}/t/index.lock`;
+    expect(staleIndexLockPath(`fatal: Unable to create '${refLock}': File exists.`)).toBe(refLock);
+  });
+});
 
 describe("executorGitArgs", () => {
   const args = executorGitArgs({ hooksPath: "C:\\h\\hooks-off", excludesFile: "C:\\h\\ex", conversion: { autocrlf: null, eol: null } });

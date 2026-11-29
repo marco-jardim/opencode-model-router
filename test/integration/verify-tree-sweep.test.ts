@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,9 @@ import { removeDirWhenReleased } from "../helpers/remove-dir";
 // 5. Re-review 2: a process created after the current holder of the server's pid is never matched as a recorded root.
 // 6. Re-review 3 and L4, through the sweep's own PowerShell functions with a stubbed snapshot: a root is pinned only when
 //    the process holding its pid was created before the snapshot; `Pin` runs under the script's 'Stop' preference.
+// 7. #229: a live server pid is judged by its holder's creation against the recorded roots' starts (never the
+//    uptime-derived start); a slot recorded through a junction is matched as the pool's path; a dead root's child
+//    created after this process started is reported, never killed.
 
 const isWin = process.platform === "win32";
 const HOST = fileURLToPath(new URL("../fixtures/exec/host.mjs", import.meta.url));
@@ -58,6 +61,19 @@ const HOLDER = [
   "  c.unref();",
   "  process.stdout.write(JSON.stringify({ pid: c.pid }) + '\\n');",
   "}, 1000);",
+  "setInterval(() => {}, 1000);",
+].join("\n");
+/**
+ * #229: a live "server" that, 500 ms after it started, runs argv[2..] as a root (LAUNCH: it leaves a child naming the slot
+ * and exits, as a cmd.exe root whose checks still run), prints the root once it exited, and stays.
+ */
+const LIVE_SERVER = [
+  "const { spawn } = require('node:child_process');",
+  "setTimeout(() => {",
+  "  const startedAtMs = Date.now();",
+  "  const c = spawn(process.execPath, process.argv.slice(2), { stdio: 'ignore' });",
+  "  c.on('exit', () => process.stdout.write(JSON.stringify({ pid: c.pid, startedAtMs }) + '\\n'));",
+  "}, 500);",
   "setInterval(() => {}, 1000);",
 ].join("\n");
 
@@ -102,6 +118,7 @@ function layout() {
   writeFileSync(join(root, "launch.cjs"), LAUNCH);
   writeFileSync(join(root, "server.cjs"), SERVER);
   writeFileSync(join(root, "holder.cjs"), HOLDER);
+  writeFileSync(join(root, "live-server.cjs"), LIVE_SERVER);
   return { root, slotsDir, slot, other, home: join(root, "home") };
 }
 
@@ -349,7 +366,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
       "$byId = @{}; $byParent = @{}",
       `$byId[${p.pid}] = New-Object PSObject -Property @{ ProcessId = ${p.pid}; ParentProcessId = 999999; CreationDate = [DateTimeOffset]::FromUnixTimeMilliseconds(${p.startedAtMs - 3000}).UtcDateTime; CommandLine = (Text '${b64(join(l.slot, "hold.cjs"))}'); ExecutablePath = $null }`,
       `$slot = Text '${b64(l.slot)}'`,
-      `Sweep 0 ${p.pid} ${p.startedAtMs - 5000} ${p.startedAtMs + 5000} ${p.startedAtMs + 5000} ${p.startedAtMs + 60_000} 999999 '${b64("npm test")}'`,
+      `Sweep 0 ${p.pid} ${p.startedAtMs - 5000} ${p.startedAtMs + 5000} ${p.startedAtMs + 5000} ${p.startedAtMs + 60_000} 999999 '${b64("npm test")}' ${p.startedAtMs + 60_000}`,
     ].join("; ");
     expect(sweepFunctions(stub(p.startedAtMs - 2000))).toEqual([`gone 0 ${p.pid}`]);
     expect(alive(p.pid)).toBe(true);
@@ -363,4 +380,134 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const pin = "function Pin($id, $from, $to) { Say ('preference ' + $ErrorActionPreference); return 'gone' }";
     expect(sweepFunctions(`${pin}; EndTree 0 1 0 1; Say ('after ' + $ErrorActionPreference)`)).toEqual(["preference Stop", "gone 0 1", "after Stop"]);
   }, 60_000);
+
+  it("#229: a live server whose uptime-derived start is 10 s off keeps its tree; a later owner of its pid does not; one in between parks", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    // A live server whose root exited and left a child naming the slot: its verification is still in flight.
+    const serverAt = Date.now();
+    const server = spawn(process.execPath, [join(l.root, "live-server.cjs"), join(l.root, "launch.cjs"), join(l.slot, "hold.cjs"), join(l.slot, "live.pid")], {
+      stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    });
+    children.push(server);
+    const serverPid = server.pid ?? 0;
+    pids.push(serverPid);
+    const liveRoot = JSON.parse(await firstLine(server)) as { pid: number; startedAtMs: number };
+    const liveChild = Number(readFileSync(join(l.slot, "live.pid"), "utf8"));
+    pids.push(liveChild);
+    // A dead server's root (exited) that left a child naming the slot, then a process created after it holds a server pid.
+    const launchedAt = Date.now();
+    const launcher = spawn(process.execPath, [join(l.root, "launch.cjs"), join(l.slot, "hold.cjs"), join(l.slot, "orphan.pid")], { stdio: "ignore", windowsHide: true });
+    children.push(launcher);
+    const launcherPid = launcher.pid ?? 0;
+    await new Promise((r) => launcher.on("exit", r));
+    const orphan = Number(readFileSync(join(l.slot, "orphan.pid"), "utf8"));
+    pids.push(orphan);
+    const holder = await hold(l.other, "holder");
+    const early = await deadPid();
+    const rec = (pid: number, startedAtMs: number) =>
+      ({ pid, startedAtMs, pgid: null, command: "npm test", deadlineMs: 600_000, exitedAtMs: null, startTicks: null });
+    const live = (pid: number, serverStartedAtMs: number, roots: ReturnType<typeof rec>[]) => ({
+      serverPid: pid, serverStartedAtMs, serverStartTicks: null, serverPidLive: true, recordedUntilMs: null, serverPidHeldSinceMs: null,
+      slotPath: l.slot, roots,
+    });
+    const r = await killRecordedTrees({
+      until: Date.now(),
+      groups: [
+        // Created before its root: the live server, its recorded start 10 s after or before its creation.
+        live(serverPid, serverAt + 10_000, [rec(liveRoot.pid, liveRoot.startedAtMs)]),
+        live(serverPid, serverAt - 10_000, [rec(liveRoot.pid, liveRoot.startedAtMs)]),
+        // The same holder between a root recorded before it and one after it (a clock step): not told apart, parked.
+        live(serverPid, serverAt, [rec(early, serverAt - 5000), rec(liveRoot.pid, liveRoot.startedAtMs)]),
+        // Created after every root, even with a recorded start matching its creation: a later owner of the pid.
+        live(holder.pid, holder.startedAtMs, [rec(launcherPid, launchedAt)]),
+      ],
+    });
+    const state = JSON.stringify({ r, serverPid, liveRoot, liveChild, holder, orphan, launcherPid });
+    expect(r.groups[0], state).toEqual({ serverAlive: true, killed: [], alive: [] });
+    expect(r.groups[1], state).toEqual({ serverAlive: true, killed: [], alive: [] });
+    expect(r.groups[2], state).toEqual({ serverAlive: false, killed: [], alive: [early, liveRoot.pid], reason: expect.stringContaining(`server pid ${serverPid} `) });
+    expect(r.groups[3], state).toEqual({ serverAlive: false, killed: [orphan], alive: [] });
+    expect(await waitFor(() => !alive(orphan), 10_000)).toBe(true);
+    // Nothing outside the dead server's tree was ended: the live server, its tree, the later owner, an unrelated process.
+    expect(alive(liveChild)).toBe(true);
+    expect(alive(serverPid)).toBe(true);
+    expect(alive(holder.pid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, SWEEP_TIMEOUT_MS + 60_000);
+
+  it("#229: ServerHeld orders the holder against the roots' starts at the clock slack; an unknown creation time is never 'dead'", () => {
+    // Roots at S and S + 1 s: sweepDeadWindows passes S - 50 and S + 1050 (the 50 ms clock slack).
+    const S = 1_700_000_000_000;
+    const first = S - 50;
+    const last = S + 1050;
+    const at = (pid: number, ms: number | null): string =>
+      `$byId[${pid}] = New-Object PSObject -Property @{ ProcessId = ${pid}; CreationDate = ${ms === null ? "$null" : `[DateTimeOffset]::FromUnixTimeMilliseconds(${ms}).UtcDateTime`} }`;
+    const body = [
+      "$byId = @{}; $byParent = @{}",
+      at(1, first - 1), at(2, first), at(3, S + 500), at(4, last), at(5, last + 1), at(6, null),
+      ...[1, 2, 3, 4, 5, 6, 7].map((pid) => `Say ('${pid} ' + (ServerHeld ${pid} ${first} ${last}))`),
+      // Low 1: no creation time is 'unknown' even against bounds below zero (it was 'dead': -1 is after -50).
+      "Say ('6n ' + (ServerHeld 6 -1050 -50))",
+    ].join("; ");
+    expect(sweepFunctions(body)).toEqual([
+      "1 alive", // created before the earliest root (beyond the slack): the live server
+      "2 unknown", "3 unknown", "4 unknown", // within the slack or between the roots: not told apart
+      "5 dead", // created after every root (beyond the slack): a later owner
+      "6 unknown", // no creation time
+      "7 dead", // no process holds the pid
+      "6n unknown",
+    ]);
+  }, 60_000);
+
+  it("#229: a slot recorded through a junction is matched as the pool's path of the slot", async () => {
+    const l = layout();
+    const alias = join(l.root, "alias");
+    symlinkSync(l.slotsDir, alias, "junction");
+    // A dead root (exited) left a child naming the slot by the pool's path; the journal spells the slot through the junction.
+    const launchedAt = Date.now();
+    const launcher = spawn(process.execPath, [join(l.root, "launch.cjs"), join(l.slot, "hold.cjs"), join(l.slot, "kid.pid")], { stdio: "ignore", windowsHide: true });
+    children.push(launcher);
+    const launcherPid = launcher.pid ?? 0;
+    await new Promise((r) => launcher.on("exit", r));
+    const kid = Number(readFileSync(join(l.slot, "kid.pid"), "utf8"));
+    pids.push(kid);
+    // After the root: a later owner of the dead server's pid is created after every recorded root (#229).
+    const server = await deadPid();
+    const outside = await hold(l.other, "outside");
+    const dying = createVerifyTrees({ home: l.home, self: { pid: server, hostname: hostname(), token: "dead-server" }, selfStartedAtMs: launchedAt - 60_000, isAlive: () => true });
+    dying.journal(PLAN, "T1", 1, { name: "slot-1", path: join(alias, "slot-1") }).spawned({ pid: launcherPid, startedAtMs: launchedAt, pgid: null, deadlineMs: 600_000 }, "npm test");
+    dying.dispose?.();
+    const sweep = await createVerifyTrees({ home: l.home, self: processIdentity(), selfStartedAtMs: Date.now(), isAlive: alive })
+      .sweep(PLAN, { slotsDir: l.slotsDir });
+    expect(sweep.refused).toEqual([]);
+    expect(sweep.killed, JSON.stringify({ sweep, kid, launcherPid })).toContain(kid);
+    expect(sweep.alive).toEqual([]);
+    expect(await waitFor(() => !alive(kid), 10_000)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, SWEEP_TIMEOUT_MS + 60_000);
+
+  it("#229: a dead root's child created after this process started, while the run could still start processes, is reported, never killed", async () => {
+    const l = layout();
+    const kid = await hold(l.slot, "kid");
+    const outside = await hold(l.other, "outside");
+    // The (stubbed) snapshot: a dead root 999998 (no process holds it) with `kid` as its child, naming the slot.
+    const stub = (until: number, seen: number): string => [
+      `$snap = ${Date.now()}`,
+      "$byId = @{}; $byParent = @{}",
+      `$byParent[999998] = @(New-Object PSObject -Property @{ ProcessId = ${kid.pid}; ParentProcessId = 999998; CreationDate = [DateTimeOffset]::FromUnixTimeMilliseconds(${kid.startedAtMs}).UtcDateTime; CommandLine = (Text '${b64(join(l.slot, "hold.cjs"))}'); ExecutablePath = $null })`,
+      `$slot = Text '${b64(l.slot)}'`,
+      `Sweep 0 999998 ${kid.startedAtMs - 60_000} ${kid.startedAtMs - 50_000} ${until} ${until} 999999 '${b64("npm test")}' ${seen}`,
+    ].join("; ");
+    // This process started 1 s before `kid`; the dead server's run could start processes for another minute.
+    expect(sweepFunctions(stub(kid.startedAtMs - 1000, kid.startedAtMs + 60_000))).toEqual([`after 0 ${kid.pid}`]);
+    expect(alive(kid.pid)).toBe(true);
+    // The run had ended before `kid` (and after this process's start): not looked at, as before.
+    expect(sweepFunctions(stub(kid.startedAtMs - 1000, kid.startedAtMs - 500))).toEqual([]);
+    expect(alive(kid.pid)).toBe(true);
+    // Control: created before this process started, within the run, naming the slot: ended.
+    expect(sweepFunctions(stub(Date.now() + 1000, Date.now() + 1000))).toEqual([`killed 0 ${kid.pid}`]);
+    expect(await waitFor(() => !alive(kid.pid), 10_000)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
 });

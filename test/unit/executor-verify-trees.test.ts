@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -219,6 +219,27 @@ describe("sweep (activation)", () => {
     expect(log).toHaveBeenCalledWith("info", expect.stringContaining("ended 2 process tree(s)"), undefined);
   });
 
+  it.each([
+    ["another case", (e: Env): string => e.slot.path.toUpperCase()],
+    ["a junction (a directory symlink on POSIX) to the slots directory", (e: Env): string => {
+      mkdirSync(e.slot.path, { recursive: true });
+      const alias = join(e.h, "alias");
+      symlinkSync(e.slotsDir, alias, process.platform === "win32" ? "junction" : "dir");
+      return join(alias, "slot-1");
+    }],
+  ])("#229: a slot recorded through %s is matched as the pool's path of the slot, never as the recorded text", async (_name, spelling) => {
+    const e = env();
+    const recordedPath = spelling(e);
+    expect(recordedPath).not.toBe(e.slot.path);
+    leftByDeadServer(e, [root(11)], dead, "T1", 2, { name: "slot-1", path: recordedPath });
+    expect(JSON.parse(readFileSync(fileOf(e.h), "utf8")).slot.path).toBe(recordedPath);
+    const kill = killer(() => clear);
+    const r = await createVerifyTrees({ home: e.h, self, isAlive: () => false, kill, ...WIN }).sweep(PLAN, { slotsDir: e.slotsDir });
+    expect(r).toEqual({ alive: [], killed: [], cleared: 1, refused: [] });
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(kill.mock.calls[0]?.[0].groups[0]?.slotPath).toBe(join(e.slotsDir, "slot-1"));
+  });
+
   it("a kill that is not confirmed is reported with the PIDs that may still run; the file stays for the next sweep", async () => {
     const e = env();
     leftByDeadServer(e);
@@ -235,6 +256,28 @@ describe("sweep (activation)", () => {
     const r = await createVerifyTrees({ home: e.h, self, isAlive: () => false, kill, log: () => {}, ...WIN }).sweep(PLAN, { slotsDir: e.slotsDir });
     expect(r.alive).toEqual([{ slot: "slot-1", taskId: "T1", n: 2, serverPid: 4242, pids: [12, 40], late: [40], reason: "r" }]);
     expect(r.killed).toEqual([11]);
+  });
+
+  it("#229: the processes started after this process started are reported apart too (`after`)", async () => {
+    const e = env();
+    leftByDeadServer(e);
+    const kill = killer(() => ({ serverAlive: false, killed: [], alive: [12, 40, 41], late: [40], after: [41], reason: "r" }));
+    const r = await createVerifyTrees({ home: e.h, self, isAlive: () => false, kill, log: () => {}, ...WIN }).sweep(PLAN, { slotsDir: e.slotsDir });
+    expect(r.alive).toEqual([{ slot: "slot-1", taskId: "T1", n: 2, serverPid: 4242, pids: [12, 40, 41], late: [40], after: [41], reason: "r" }]);
+    expect(existsSync(fileOf(e.h))).toBe(true);
+  });
+
+  it("#229: a journal whose root starts before the epoch is never acted on (refused as no journal record)", async () => {
+    const e = env();
+    mkdirSync(planDir(e.h), { recursive: true });
+    writeFileSync(fileOf(e.h), JSON.stringify({
+      version: 1, platform: "win32", server: { pid: 4242, token: "tok-dead", hostname: "host-a", startedAtMs: 7, startTicks: null },
+      heartbeatMs: 2000, planId: PLAN, taskId: "T1", n: 2, slot: e.slot, roots: [{ ...recorded(11), startedAtMs: -1000 }],
+    }));
+    const kill = killer(() => ({ serverAlive: false, killed: [11], alive: [] }));
+    const r = await createVerifyTrees({ home: e.h, self, isAlive: () => false, kill, log: () => {}, ...WIN }).sweep(PLAN, { slotsDir: e.slotsDir });
+    expect(kill).not.toHaveBeenCalled();
+    expect(r.refused).toEqual([{ file: "T1#2.json", reason: "not a journal record; removed" }]);
   });
 
   it("a kill that throws, or reports no reason, still parks with the recorded roots", async () => {
@@ -354,6 +397,11 @@ describe("sweep (activation)", () => {
       ["a slot path whose name is another slot's", (e: Env) => ({ slot: { name: "slot-1", path: join(e.slotsDir, "slot-2") } }), "the slot path is not"],
       ["a slot outside the plan's slots directory", (e: Env) => ({ slot: { name: "slot-1", path: join(e.h, "elsewhere", "slot-1") } }), "the slot path is not"],
       ["a name that is no slot name", (e: Env) => ({ slot: { name: "evil", path: join(e.slotsDir, "evil") } }), "the slot path is not"],
+      // #229: the sweep matches `resolve(slotsDir, name)`, so a name that is not a plain slot name is refused, even with
+      // the path that name gives.
+      ["a traversal-shaped name ..\\slot-1", (e: Env) => ({ slot: { name: "..\\slot-1", path: join(e.slotsDir, "..\\slot-1") } }), "the slot path is not"],
+      ["an absolute name C:\\x", (e: Env) => ({ slot: { name: "C:\\x", path: join(e.slotsDir, "C:\\x") } }), "the slot path is not"],
+      ["a traversal-shaped name slot-1/..", (e: Env) => ({ slot: { name: "slot-1/..", path: join(e.slotsDir, "slot-1/..") } }), "the slot path is not"],
       ["a server that started after its own root", () => ({ server: { pid: 4242, token: "tok-dead", hostname: "host-a", startedAtMs: 5000, startTicks: null } }), "started after"],
     ])("%s", async (_name, over, why) => {
       const e = env();
@@ -469,6 +517,9 @@ describe("parseVerifyTreeRecord (shape)", () => {
     ["a root with a bad group", { ...valid, roots: [{ ...valid.roots[0], pgid: 0 }] }],
     ["a root with a bad deadline", { ...valid, roots: [{ ...valid.roots[0], deadlineMs: -1 }] }],
     ["a root with a bad exit", { ...valid, roots: [{ ...valid.roots[0], exitedAtMs: "soon" }] }],
+    // #229: a root's start is a time (never before the epoch).
+    ["a root with a negative start", { ...valid, roots: [{ ...valid.roots[0], startedAtMs: -1 }] }],
+    ["a root with a start that is not a number", { ...valid, roots: [{ ...valid.roots[0], startedAtMs: "2" }] }],
     ["a root that is not an object", { ...valid, roots: [5] }],
   ])("rejects %s", (_name, record) => {
     expect(parseVerifyTreeRecord(JSON.stringify(record), PLAN)).toBeNull();

@@ -65,6 +65,11 @@ export interface AliveVerifyTree {
    * processes: maybe the user's own (an editor or a shell opened on the slot). Present only when non-empty.
    */
   readonly late?: readonly number[];
+  /**
+   * #229: the part of `pids` started where a recorded root's child would be, after this process started but while the
+   * recorded run could still start processes: the dead server's run, or maybe the user's own. Present only when non-empty.
+   */
+  readonly after?: readonly number[];
   readonly reason: string;
 }
 
@@ -138,7 +143,8 @@ const isTicks = (n: unknown): n is number | null => n === null || (typeof n === 
 function parseRoot(v: unknown): RecordedRoot | null {
   if (typeof v !== "object" || v === null) return null;
   const r = v as Record<string, unknown>;
-  if (!isId(r.pid) || typeof r.startedAtMs !== "number" || !Number.isFinite(r.startedAtMs) || !(r.pgid === null || isId(r.pgid))) return null;
+  // #229: a root's start is a time (Date.now() at spawn): never negative.
+  if (!isId(r.pid) || !isTime(r.startedAtMs) || !(r.pgid === null || isId(r.pgid))) return null;
   if (typeof r.command !== "string" || !(r.deadlineMs === null || isTime(r.deadlineMs)) || !(r.exitedAtMs === null || isTime(r.exitedAtMs))) return null;
   if (!isTicks(r.startTicks)) return null;
   return { pid: r.pid, startedAtMs: r.startedAtMs, pgid: r.pgid, command: r.command, deadlineMs: r.deadlineMs, exitedAtMs: r.exitedAtMs, startTicks: r.startTicks };
@@ -412,7 +418,9 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
             serverPid: server.pid, serverStartedAtMs: server.startedAtMs, serverStartTicks: server.startTicks, serverPidLive,
             recordedUntilMs: beatAtMs === null ? null : beatAtMs + record.heartbeatMs + JOURNAL_HEARTBEAT_SLACK_MS,
             serverPidHeldSinceMs: heldSinceMs,
-            slotPath: record.slot.path, roots: record.roots,
+            // #229: the pool's path of the slot, which `refusalOf` proved the recorded one is (a junction or another case
+            // spelling is matched as that path, never as the recorded text).
+            slotPath: resolve(opts.slotsDir, record.slot.name), roots: record.roots,
           },
         });
       }
@@ -448,9 +456,11 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
         opts.signal?.removeEventListener("abort", onAbort);
       }
       for (const [i, c] of candidates.entries()) {
-        const parkWith = (pids: readonly number[], reason: string, late?: readonly number[]): void => {
+        const parkWith = (pids: readonly number[], reason: string, late?: readonly number[], after?: readonly number[]): void => {
           const base = { slot: c.record.slot.name, taskId: c.record.taskId, n: c.record.n, serverPid: c.record.server.pid, pids, reason };
-          alive.push(late === undefined || late.length === 0 ? base : { ...base, late });
+          alive.push({
+            ...base, ...(late === undefined || late.length === 0 ? {} : { late }), ...(after === undefined || after.length === 0 ? {} : { after }),
+          });
         };
         const roots = c.record.roots.map((r) => r.pid);
         if (stoppedBy !== undefined) {
@@ -478,7 +488,7 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
           cleared += 1;
           continue;
         }
-        parkWith(g.alive, g.reason ?? "the kill could not be confirmed", g.late);
+        parkWith(g.alive, g.reason ?? "the kill could not be confirmed", g.late, g.after);
       }
       return { alive, killed, cleared, refused };
     },
