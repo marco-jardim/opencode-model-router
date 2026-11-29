@@ -3,7 +3,8 @@
 // activation (B5). The harness is a trimmed copy of test/unit/executor-runtime.test.ts: the real LedgerStore in a temp
 // dir, the real Scheduler, CapacityController and RecoveryService; typed doubles for everything else. All time comes
 // from TestClock; a "restart" disposes the runtime and builds a new one with a fresh launcher (a new process).
-import { mkdtemp } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -2521,6 +2522,44 @@ describe("#189 R2-pre-3 interplay: resetSlotContents and a stale index.lock", ()
     }));
     expect(x.verbs()).not.toContain("rev-parse --git-path index.lock");
     expect(x.verbs().filter((v) => v === "reset --hard HEAD")).toHaveLength(1);
+  });
+
+  /**
+   * #239: T1's relaunch (attempt 2) runs in the slot T1's lost attempt left and completes; its commit fails on the slot's
+   * own `index.lock` (a real file, the path git names). `trees` is what the restart sweep reported.
+   */
+  async function commitOnLockedSlot(trees?: (slot: string) => VerifyTreeSweep): Promise<{ h: Harness; lock: string; commits: () => number }> {
+    let lock = "";
+    // A reset failure that does not name the lock: only the commit's removal is under test.
+    const x = await resetFailing("fatal: could not reset the index", trees, (_cwd, name) => (name === "index.lock" && lock !== "" ? lock : `.git/${name}`));
+    lock = join(x.h.root, "slot-git", "index.lock");
+    await mkdir(join(x.h.root, "slot-git"), { recursive: true });
+    await writeFile(lock, "");
+    const mark = x.h.git.calls.length;
+    x.h.git.failOn = { verb: "commit", stderr: lockedIn("", lock) };
+    const run = await x.h.runOf("T1", 2);
+    x.h.hosts.contexts.set("ses-c2", { messages: [{ role: "user", text: run.req.prompt, outcome: null }], toolInFlight: false });
+    await run.child("ses-c2");
+    run.complete("Done.");
+    await until(() => x.h.logs.some((l) => l.includes("task T1 git commit failed")), "the commit failure");
+    return { h: x.h, lock, commits: () => x.h.git.verbsSince(mark).filter((v) => v.startsWith("commit ")).length };
+  }
+
+  it("#239 (L7): a commit never removes the index.lock of a slot that may still run a dead server's verification", async () => {
+    const x = await commitOnLockedSlot((slot) => ({
+      alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242], reason: "exit 3" }], killed: [], cleared: 0, refused: [],
+    }));
+    expect(existsSync(x.lock)).toBe(true);
+    expect(x.h.git.calls.map((c) => c.args.join(" "))).not.toContain("rev-parse --git-path index.lock");
+    expect(x.commits()).toBe(1);
+    expect(x.h.logs.some((l) => l.includes("the index.lock of slot slot-1 is kept: a dead server's verification may still run there"))).toBe(true);
+  });
+
+  it("#239 (L7): control: with no dead server's verification in the slot, the commit removes that lock and retries once", async () => {
+    const x = await commitOnLockedSlot();
+    expect(existsSync(x.lock)).toBe(false);
+    expect(x.h.git.calls.map((c) => c.args.join(" "))).toContain("rev-parse --git-path index.lock");
+    expect(x.commits()).toBe(2);
   });
 });
 

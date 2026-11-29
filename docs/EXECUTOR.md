@@ -587,15 +587,23 @@ holding the dead server's PID was created, and before the sweep's process snapsh
 and whose command line names its command or the slot; and a child of a recorded root that exited, created before that
 root's run ended (its exit, else its deadline plus the kill grace, and at most 5 s after the dead server's last journal
 heartbeat: a journal with roots in flight has its modification time refreshed every 2 s) and naming the slot on its
-command line; each with its tree. The slot is matched by the pool's path of the slot, whatever spelling (a junction,
-another case) the journal recorded. A server PID that still answers is judged by the creation time of the process
-holding it, against the journal's roots: created before the earliest root it is the live server, and its trees are
-left alone; created after every root it is a later owner of the PID, so the server is dead; created in between (a
-wall-clock step) it cannot be told apart, so nothing is killed and the work parks. On POSIX: a recorded process group
+command line; each with its tree. A tree is never found by following parent PIDs at kill time (`taskkill /T` does,
+and a reused parent PID would lead it to an unrelated process): it is the snapshot's descendants, each created after
+its parent, plus what they started since the snapshot (up to three rounds, each once those processes exited). Every
+process is pinned by a handle, its start re-checked against the snapshot's record of it, and ended through that
+handle, deepest first. Creation times are WMI's, with the UTC offset each one carries, so the hour a DST change repeats
+does not shift them. The slot is matched by the pool's path of the slot, whatever spelling (a junction, another case)
+the journal recorded. A server PID that still answers is judged by the creation time of the process holding it,
+against the journal's roots: created before the earliest root it is the live server, and its trees are left alone;
+created after every root it is a later owner of the PID, so the server is dead; created in between (a wall-clock
+step) it cannot be told apart, so nothing is killed and the work parks. On POSIX: a recorded process group
 whose leader has the start recorded at spawn (its `/proc` start ticks on Linux, its `ps` start on macOS, in whole
 seconds); a leader whose start cannot be read parks the work. Any other process found where a recorded tree would be
 (a later owner of a root's PID, a process not naming the slot, a child created after this server started while the dead
-server's run could still start processes) is reported, never killed. A kill that cannot be confirmed parks the
+server's run could still start processes, or one naming the slot created after both while the root's PID is free or
+held by a newer process, since a root may outlive its server; in a tree, a child not created after its parent, unless
+it predates the root's recorded start and does not name the slot; a process whose start disagrees with the snapshot)
+is reported, never killed. A kill that cannot be confirmed parks the
 slot's recovered work as `verify-tree-alive` (counted as `recovered-work-parked`) with one blocking `F-` item naming
 the PIDs; a journal that cannot be read, or that fails
 validation (its slot is not the plan's, its name is not its attempt), parks its task and is kept. This parks work, it

@@ -69,7 +69,9 @@ export interface AliveVerifyTree {
   readonly late?: readonly number[];
   /**
    * #229: the part of `pids` started where a recorded root's child would be, after this process started but while the
-   * recorded run could still start processes: the dead server's run, or maybe the user's own. Present only when non-empty.
+   * recorded run could still start processes: the dead server's run, or maybe the user's own. #239: also one naming the
+   * slot started later, while the root's pid is free or held by a newer process (a root that outlived its server).
+   * Present only when non-empty.
    */
   readonly after?: readonly number[];
   readonly reason: string;

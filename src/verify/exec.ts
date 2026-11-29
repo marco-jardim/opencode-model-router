@@ -861,7 +861,8 @@ export interface RecordedGroupKill {
   /**
    * #229: the part of `alive` created where a recorded root's child would be, after this process started but while the
    * recorded run could still start processes: the dead server's run, or a later owner of the root's pid (maybe the
-   * user's own). Present only when non-empty.
+   * user's own). #239: also one naming the slot created later, while the root's pid is free or its holder is newer (a
+   * root that outlived its server). Present only when non-empty.
    */
   after?: number[];
   /** Set with a non-empty `alive`: why the kill is not confirmed. */
@@ -1035,11 +1036,16 @@ function unconfirmedGroup(g: RecordedTreeGroup, killed: readonly number[], other
  *   created. Of these, a child created after the root's run ended (its recorded exit, else its deadline plus the kill
  *   grace and taskkill's bound: M1) and before `until` is reported, never killed; one created after `until` while the
  *   run could still start processes (#229: the dead server outlived this process's start) is reported too, never
- *   killed; one created after both is not looked at; one created before both is killed with its tree only when its
- *   command line names the slot, else reported. Each target is pinned by a handle and its start time re-checked before
- *   taskkill, and seen exited after it. Processes whose parent died before the sweep (a grandchild of an exited child)
- *   cannot be attributed and are not reached. A server pid that still answers is judged by its holder's creation time
- *   against the roots' starts (`RecordedTreeGroup.serverPidLive`).
+ *   killed; one created after both is reported only when it names the slot and the root's PID is free or held by a
+ *   process created after it (#239: a dead root that outlived its server), else not looked at; one created before both
+ *   is killed with its tree only when its command line names the slot, else reported. #239: a tree is the snapshot's
+ *   descendants each created after its parent (never `taskkill /T`, which follows parent PIDs, also reused ones), plus
+ *   what those processes started since; a child not created after its parent (or at an unknown time) is reported, never
+ *   killed, unless it was created before the target's window and does not name the slot. Each target is pinned by a
+ *   handle and its start time re-checked against its record, ended through that handle, and seen exited after it.
+ *   Processes whose parent died before the sweep (a grandchild of an exited child) cannot be attributed and are not
+ *   reached. A server pid that still answers is judged by its holder's creation time against the roots' starts
+ *   (`RecordedTreeGroup.serverPidLive`).
  * - POSIX (`killDeadGroups`): `kill(-pgid)` only when the group's leader shows the start recorded at spawn (L5): its
  *   /proc start ticks on Linux, its `ps` start seconds on macOS (#192, {@link processStart}). A group id is not reused
  *   while its group has a member, so a leader with another start means the recorded group is gone. A group whose leader
@@ -1218,7 +1224,11 @@ const DEAD_SWEEP_FUNCTIONS: readonly string[] = [
   // A match must end at a path or argument boundary: the slot slot-1 is not named by a path in slot-10.
   "$stops = @([char]32, [char]34, [char]39, [char]92)",
   "function Say($s) { [Console]::Out.WriteLine($s) }",
-  "function Ms($d) { if ($null -eq $d) { return [long]-1 }; ([DateTimeOffset]$d).ToUnixTimeMilliseconds() }",
+  // #239: a CreationDate is WMI's DMTF text (`yyyymmddHHMMSS.mmmmmm+UUU`: the local wall time and its offset in minutes
+  // at that instant), converted with its own offset, so a local time in the hour a DST change repeats keeps its instant.
+  // A [datetime] (Process.StartTime, Get-Date) carries its instant and goes through UTC. Whole milliseconds, truncated as
+  // `ToUnixTimeMilliseconds` truncates; -1 when there is no time or it cannot be read.
+  "function Ms($d) { if ($null -eq $d) { return [long]-1 }; if ($d -is [string]) { if (-not ($d -match '^(\\d{14})\\.(\\d{3})\\d{3}([+-]\\d{3})$')) { return [long]-1 }; $w = [DateTime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture); return [long](([DateTimeOffset]::new($w, [TimeSpan]::Zero)).ToUnixTimeMilliseconds() + [long]$Matches[2] - 60000 * [long]$Matches[3]) }; ([DateTimeOffset]($d.ToUniversalTime())).ToUnixTimeMilliseconds() }",
   "function Norm($s) { ([string]$s).ToLowerInvariant().Replace([char]47, [char]92) }",
   "function Text($b) { Norm ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))) }",
   "function Has($line, $needle) { if ($null -eq $line -or $needle.Length -eq 0) { return $false }; $l = Norm $line; $i = $l.IndexOf($needle); while ($i -ge 0) { $j = $i + $needle.Length; if ($j -ge $l.Length -or $stops -contains $l[$j]) { return $true }; $i = $l.IndexOf($needle, $i + 1) }; return $false }",
@@ -1227,27 +1237,50 @@ const DEAD_SWEEP_FUNCTIONS: readonly string[] = [
   // ('dead'); between them or at an unknown time (a clock step) it cannot be told apart ('unknown': nothing is killed).
   "function ServerHeld($id, $first, $last) { $s = $byId[[int]$id]; if ($null -eq $s) { return 'dead' }; $t = Ms $s.CreationDate; if ($t -lt 0) { return 'unknown' }; if ($t -lt $first) { return 'alive' }; if ($t -gt $last) { return 'dead' }; return 'unknown' }",
   // L4: `gone` only when no process holds the pid any more (ArgumentException), or the one holding it started outside the
-  // window; any other failure (access denied) is `alive`. It runs under the script's own preference ('Stop').
-  "function Pin($id, $from, $to) { try { $p = [Diagnostics.Process]::GetProcessById([int]$id); $null = $p.Handle; $s = Ms $p.StartTime; if ($s -ge $from -and $s -le $to) { return $p }; return 'gone' } catch [ArgumentException] { return 'gone' } catch { try { $null = [Diagnostics.Process]::GetProcessById([int]$id); return 'alive' } catch [ArgumentException] { return 'gone' } catch { return 'alive' } } }",
-  // Not `Kill`: that is PowerShell's alias of Stop-Process, which wins over a function of that name. PowerShell 5.1 turns
-  // a redirected native stderr line into an error record, which 'Stop' would make terminating: only the taskkill call runs
-  // under 'SilentlyContinue' (its own script block), and only the target's exit decides `killed`.
-  "function EndTree($g, $id, $from, $to) { $p = Pin $id $from $to; if ($p -isnot [Diagnostics.Process]) { Say ($p + ' ' + $g + ' ' + $id); return }; & { $ErrorActionPreference = 'SilentlyContinue'; & taskkill.exe /pid $p.Id /T /F *> $null }; $null = $p.WaitForExit(5000); $p.Refresh(); if ($p.HasExited) { Say ('killed ' + $g + ' ' + $p.Id) } else { Say ('alive ' + $g + ' ' + $p.Id) } }",
+  // window; any other failure (access denied) is `alive`. It runs under the script's own preference ('Stop'). #239: one
+  // started outside the window but no later than `$seen` (when the snapshot or query that recorded the pid ran) is the
+  // process recorded there, its start disagreeing with its record: `unattributed`, never pinned.
+  "function Pin($id, $from, $to, $seen) { try { $p = [Diagnostics.Process]::GetProcessById([int]$id); $null = $p.Handle; $s = Ms $p.StartTime; if ($s -ge $from -and $s -le $to) { return $p }; if ($null -ne $seen -and $s -le $seen) { return 'unattributed' }; return 'gone' } catch [ArgumentException] { return 'gone' } catch { try { $null = [Diagnostics.Process]::GetProcessById([int]$id); return 'alive' } catch [ArgumentException] { return 'gone' } catch { return 'alive' } } }",
+  // #239 (P21-1): the descendants of `$id` as the snapshot shows them, breadth first; `$when` gets each one's recorded
+  // creation time. A child is admitted only when it was created after its parent (whole milliseconds). One created
+  // before is the child of an earlier owner of its parent's PID (or a clock stepped back); with the same millisecond or
+  // an unknown time the order cannot be told: none of them is admitted (nor what it started), and each goes to `$left`.
+  // Such a child is `unattributed` (it parks the slot, never killed) unless it was created before `$from` (the start of
+  // the target's recorded window) and does not name the slot. Nothing walks parent PIDs at kill time, as `taskkill /T`
+  // does (it would reach such a child).
+  "function Tree($g, $id, $t0, $from, $when, $left) { $todo = New-Object System.Collections.Queue; $when[[int]$id] = [long]$t0; $todo.Enqueue([int]$id); while ($todo.Count -gt 0) { $q = $todo.Dequeue(); $pt = $when[$q]; $kids = $byParent[$q]; if ($null -eq $kids) { continue }; foreach ($c in $kids) { $k = [int]$c.ProcessId; if ($when.ContainsKey($k) -or $left.ContainsKey($k)) { continue }; $t = Ms $c.CreationDate; if ($pt -ge 0 -and $t -gt $pt) { $when[$k] = $t; $k; $todo.Enqueue($k); continue }; $left[$k] = $true; if ($t -lt 0 -or $t -ge $from -or (Has $c.CommandLine $slot)) { Say ('unattributed ' + $g + ' ' + $k) } } } }",
+  // Not `Kill`: that is PowerShell's alias of Stop-Process, which wins over a function of that name. #239: the target is
+  // pinned against its window and its record's creation time `$at` (+-1 ms), each process of its snapshot tree against its
+  // own record (+-1 ms, and no later than the snapshot); a start that disagrees with the record parks (`Pin`). They are
+  // ended through those handles, deepest first; a pinned PID is not reused while its handle is open. Then, up to three
+  // rounds: wait for every pinned process to exit (one 5 s bound in all; an exited process starts nothing more), and
+  // query what they started: a child created after its pinned parent is pinned (against its record, no later than the
+  // query) and ended too; any other child is `unattributed` as in `Tree`. A tree still growing after three rounds, or
+  // that cannot be queried, is not confirmed; neither is a process that did not exit within the bound.
+  "function EndTree($g, $id, $from, $to, $at) { $lo = $from; $hi = $to; $known = $null -ne $at -and [long]$at -ge 0; if ($known) { $lo = [Math]::Max([long]$from, [long]$at - 1); $hi = [Math]::Min([long]$to, [long]$at + 1) }; $p = Pin $id $lo $hi $snap; if ($p -isnot [Diagnostics.Process]) { Say ($p + ' ' + $g + ' ' + $id); return }; $t0 = Ms $p.StartTime; if ($known) { $t0 = [long]$at }; $when = @{}; $left = @{}; $pins = New-Object System.Collections.ArrayList; $null = $pins.Add($p); foreach ($k in @(Tree $g $id $t0 $from $when $left)) { $w = $when[$k]; $q = Pin $k ($w - 1) ([Math]::Min($w + 1, $snap)) $snap; if ($q -is [Diagnostics.Process]) { $null = $pins.Add($q) } else { Say ($q + ' ' + $g + ' ' + $k) } }; $born = @{}; foreach ($q in $pins) { $born[$q.Id] = Ms $q.StartTime }; for ($i = $pins.Count - 1; $i -ge 0; $i--) { try { $pins[$i].Kill() } catch { $null = $_ } }; $end = [DateTime]::UtcNow.AddMilliseconds(5000); $open = $true; for ($n = 0; $n -lt 3; $n++) { foreach ($q in $pins) { $null = $q.WaitForExit([int][Math]::Max(0, ($end - [DateTime]::UtcNow).TotalMilliseconds)) }; $qs = Ms (Get-Date); $f = 'ParentProcessId=' + (@($born.Keys) -join ' OR ParentProcessId='); try { $found = @(Get-WmiObject -Class Win32_Process -Filter $f -Property ProcessId,ParentProcessId,CreationDate) } catch { break }; $new = New-Object System.Collections.ArrayList; foreach ($m in $found) { $k = [int]$m.ProcessId; if ($born.ContainsKey($k) -or $left.ContainsKey($k)) { continue }; $pt = $born[[int]$m.ParentProcessId]; if ($null -eq $pt) { continue }; $t = Ms $m.CreationDate; if ($t -le $pt) { $left[$k] = $true; $s = $byId[$k]; if ($t -lt 0 -or $t -ge $from -or $null -eq $s -or (Has $s.CommandLine $slot)) { Say ('unattributed ' + $g + ' ' + $k) }; continue }; $q = Pin $k ([Math]::Max($pt, $t - 1)) ([Math]::Min($qs, $t + 1)) $qs; if ($q -is [Diagnostics.Process]) { $born[$k] = Ms $q.StartTime; $null = $pins.Add($q); $null = $new.Add($q) } elseif ($q -ne 'gone' -or $t -gt $qs) { $left[$k] = $true; if ($q -eq 'gone') { $q = 'alive' }; Say ($q + ' ' + $g + ' ' + $k) } }; if ($new.Count -eq 0) { $open = $false; break }; foreach ($q in $new) { try { $q.Kill() } catch { $null = $_ } } }; foreach ($q in $pins) { $null = $q.WaitForExit([int][Math]::Max(0, ($end - [DateTime]::UtcNow).TotalMilliseconds)); $q.Refresh() }; if ($p.HasExited -and -not $open) { Say ('killed ' + $g + ' ' + $p.Id) } else { Say ('alive ' + $g + ' ' + $p.Id) }; for ($i = 1; $i -lt $pins.Count; $i++) { if (-not $pins[$i].HasExited) { Say ('alive ' + $g + ' ' + $pins[$i].Id) } } }",
   // The console host Windows started for a dead cmd.exe root: no work of the verification, it exits with its last client.
   "$conhost = Norm ([Environment]::SystemDirectory + '\\conhost.exe')",
   // A root is created before the current holder of the server's pid (a later owner of that pid is no parent of it), and
   // before the snapshot (a pid reused since is never pinned as the root). #229: a dead root's child created after
   // $until (this process's start) but before $seen (the end of the root's run, when that is later) is reported
   // (`after`), never killed; a child created after the current holder of the root's pid is that holder's. Without $seen
-  // nothing past $until is looked at (fail safe: no `after` range).
-  "function Sweep($g, $id, $from, $rootTo, $bound, $until, $server, $cmd, $seen) { if ($null -eq $seen) { $seen = $until }; $h = $byId[[int]$server]; if ($null -ne $h) { $ht = Ms $h.CreationDate; if ($ht -ge 0 -and $ht -lt $rootTo) { $rootTo = $ht } }; $r = $byId[[int]$id]; if ($null -ne $r) { $t = Ms $r.CreationDate; if ($t -ge $from -and $t -le $rootTo -and $r.ParentProcessId -eq $server) { if ((Has $r.CommandLine (Text $cmd)) -or (Has $r.CommandLine $slot)) { EndTree $g $id $from ([Math]::Min($rootTo, $snap)) } else { Say ('unattributed ' + $g + ' ' + $id) }; return }; if ($t -ge 0 -and $t -lt $until) { $until = $t }; if ($t -ge 0 -and $t -lt $seen) { $seen = $t }; if ($bound -gt $until) { $bound = $until } }; $kids = $byParent[[int]$id]; if ($null -eq $kids) { return }; foreach ($c in $kids) { try { $t = Ms $c.CreationDate; if ($t -lt $from -or $t -gt $seen) { continue }; if ($null -ne $c.ExecutablePath -and (Norm $c.ExecutablePath) -eq $conhost) { continue }; if ($t -gt $until) { Say ('after ' + $g + ' ' + $c.ProcessId); continue }; if ($t -gt $bound) { Say ('late ' + $g + ' ' + $c.ProcessId); continue }; if (Has $c.CommandLine $slot) { EndTree $g $c.ProcessId $from $bound } else { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } catch { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } }",
+  // nothing past $until is looked at (fail safe: no `after` range). #239: past $seen, while the root's pid is free or its
+  // holder ($heldAt) is newer than the child, a child naming the slot is `after` too: a dead root that outlived its
+  // server may have started it after this process started, past the run's recorded end. A holder whose creation time
+  // is unknown may be anyone's parent: nothing at or after $from is killed ($until, $seen and $bound below it), and
+  // every later child naming the slot is `after`. The target's recorded creation time goes to EndTree (its pin).
+  "function Sweep($g, $id, $from, $rootTo, $bound, $until, $server, $cmd, $seen) { if ($null -eq $seen) { $seen = $until }; $h = $byId[[int]$server]; if ($null -ne $h) { $ht = Ms $h.CreationDate; if ($ht -ge 0 -and $ht -lt $rootTo) { $rootTo = $ht } }; $heldAt = [long]::MaxValue; $r = $byId[[int]$id]; if ($null -ne $r) { $t = Ms $r.CreationDate; if ($t -ge $from -and $t -le $rootTo -and $r.ParentProcessId -eq $server) { if ((Has $r.CommandLine (Text $cmd)) -or (Has $r.CommandLine $slot)) { EndTree $g $id $from ([Math]::Min($rootTo, $snap)) $t } else { Say ('unattributed ' + $g + ' ' + $id) }; return }; if ($t -ge 0) { $heldAt = $t; if ($t -lt $until) { $until = $t }; if ($t -lt $seen) { $seen = $t } } else { $until = [Math]::Min($until, $from - 1); $seen = [Math]::Min($seen, $from - 1) }; if ($bound -gt $until) { $bound = $until } }; $kids = $byParent[[int]$id]; if ($null -eq $kids) { return }; foreach ($c in $kids) { try { $t = Ms $c.CreationDate; if ($t -lt $from) { continue }; if ($null -ne $c.ExecutablePath -and (Norm $c.ExecutablePath) -eq $conhost) { continue }; if ($t -gt $seen) { if ($t -lt $heldAt -and (Has $c.CommandLine $slot)) { Say ('after ' + $g + ' ' + $c.ProcessId) }; continue }; if ($t -gt $until) { Say ('after ' + $g + ' ' + $c.ProcessId); continue }; if ($t -gt $bound) { Say ('late ' + $g + ' ' + $c.ProcessId); continue }; if (Has $c.CommandLine $slot) { EndTree $g $c.ProcessId $from $bound $t } else { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } catch { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } }",
 ];
 
-/** M2: the one process snapshot of a sweep, and its time (taken first: every process in the snapshot was created before). */
+/**
+ * M2: the one process snapshot of a sweep, and its time (taken first: a process pinned with a start no later than it is
+ * the one the snapshot saw). #239: through WMI (`Get-WmiObject`), whose CreationDate is the DMTF text with its UTC offset
+ * (`Ms`); CIM's is a local [datetime] built by the CIM layer, which may not tell the two instants of a repeated hour apart.
+ */
 const DEAD_SWEEP_SNAPSHOT: readonly string[] = [
   "$snap = Ms (Get-Date)",
   "$byId = @{}; $byParent = @{}",
-  "foreach ($q in @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine,ExecutablePath)) { $byId[[int]$q.ProcessId] = $q; $k = [int]$q.ParentProcessId; if (-not $byParent.ContainsKey($k)) { $byParent[$k] = New-Object System.Collections.ArrayList }; $null = $byParent[$k].Add($q) }",
+  "foreach ($q in @(Get-WmiObject -Class Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine,ExecutablePath)) { $byId[[int]$q.ProcessId] = $q; $k = [int]$q.ParentProcessId; if (-not $byParent.ContainsKey($k)) { $byParent[$k] = New-Object System.Collections.ArrayList }; $null = $byParent[$k].Add($q) }",
 ];
 
 /** Test-only: the sweep script's head (preference, language-mode check, functions), without its snapshot or groups. */
@@ -1368,7 +1401,8 @@ function readDeadSweep(output: string, groups: readonly RecordedTreeGroup[], fai
     const s = m === null ? undefined : seen[Number(m[2])];
     if (m === null || s === undefined) continue;
     const list = { killed: s.killed, alive: s.notEnded, unattributed: s.unattributed, late: s.late, after: s.after }[m[1] as "killed" | "alive" | "unattributed" | "late" | "after"];
-    list.push(Number(m[3]));
+    // A process reported twice (a tree's child met again by a follow-up round) is listed once.
+    if (!list.includes(Number(m[3]))) list.push(Number(m[3]));
   }
   const why = failure ?? "no marker";
   return {
@@ -1387,8 +1421,9 @@ function readDeadSweep(output: string, groups: readonly RecordedTreeGroup[], fai
         };
       }
       const reasons = [
-        ...(s.notEnded.length > 0 ? [`taskkill did not end pid ${s.notEnded.join(", ")}`] : []),
-        ...(s.unattributed.length > 0 ? [`pid ${s.unattributed.join(", ")} started by a recorded root does not name the slot`] : []),
+        ...(s.notEnded.length > 0 ? [`the kill of pid ${s.notEnded.join(", ")} could not be confirmed`] : []),
+        // #239: also a tree's child not created after its parent, and a process whose start disagrees with its record.
+        ...(s.unattributed.length > 0 ? [`pid ${s.unattributed.join(", ")} could not be attributed to a recorded tree (its command line does not name the slot, it was not created after its parent, or its start disagrees with the process snapshot), never killed`] : []),
         ...(s.late.length > 0 ? [`pid ${s.late.join(", ")} was started after the recorded run could still start processes (a later owner of its pid?), never killed`] : []),
         ...(s.after.length > 0 ? [`pid ${s.after.join(", ")} was started after this process started (by the dead server's run or a later owner of its pid?), never killed`] : []),
       ];
