@@ -1855,8 +1855,8 @@ export interface ExecutorRuntime {
   /** Refresh after capture; lifts guard 6; re-evaluates the ready set. */
   onRouterToolCall(sessionID: string): void;
   onHostEvent(e: HostSessionEvent): void;
-  /** stop only for plan children */
-  onRetryHook(i: { sessionID: string; stepKey: string; error: HostError }): { stop: boolean };
+  /** stop only for plan children. `providerID`: the hook's own `model.providerID` (#190, ADR 0007 D13), when the host gave one. */
+  onRetryHook(i: { sessionID: string; stepKey: string; error: HostError; providerID?: string }): { stop: boolean };
   /** Also used by RecoveryService; ignores closed attempts. */
   onChildEnd(taskId: TaskId, attempt: number, end: ChildEnd): Promise<void>;
   /** The Appendix B plan line (+ the stale suffix, 4361-4362). */

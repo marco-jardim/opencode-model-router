@@ -1854,7 +1854,8 @@ describe("plan executor wiring in the v2 adapter (3.1.7: W2, W4, W5, W6, M41)", 
     const handed = { runtime: x.runtime as unknown as V2Executor["runtime"], launcher: x.launcher };
     expect(host.onExecutor(handed)).toBe(true);
     await w.tick();
-    // The window: adopted, its retry hook not registered yet. Nothing started, so no plan child exists whose retry it misses.
+    // The window: adopted, its retry hook not registered yet, and not started: no recovered plan child exists yet whose retry
+    // it misses. A plan action reaching the runtime now waits for the start (#190 L2, the start gate in create.ts).
     expect(w.f.sessionHooks.retry).toBeUndefined();
     expect(x.runtime.start).not.toHaveBeenCalled();
     register.resolve();
@@ -2016,6 +2017,24 @@ describe("plan executor wiring in the v2 adapter (3.1.7: W2, W4, W5, W6, M41)", 
     started("l8");
     await vi.waitFor(() => expect(keys("step.started")).toHaveLength(5));
     expect(keys("step.started")).toEqual([`${S}:1`, `${S}:2`, `${S}:2`, `${S}:3`, `${S}:3`]);
+  });
+
+  it("#190 (ADR 0007 D13): a retry hook passes its own model.providerID to the runtime; a hook without a model passes none", async () => {
+    const x = fakeExecutor();
+    const w = await startWired({ executor: x.factory });
+    const rate = { type: "APIError", message: "rate limited", status: 429 };
+    // no step.started was processed: the hook's own model is the only provider the runtime can know
+    await w.f.sessionHooks.retry({ sessionID: PLAN_CHILD, model: { providerID: "openai", id: "gpt-x" }, error: rate, attempt: 2, decision: { retry: true, delay: 2000 } });
+    expect(x.runtime.onRetryHook).toHaveBeenLastCalledWith({
+      sessionID: PLAN_CHILD, stepKey: `${PLAN_CHILD}:1`, error: { type: "APIError", status: 429, message: "rate limited" }, providerID: "openai",
+    });
+    await w.f.sessionHooks.retry({ sessionID: "other-child", error: rate, attempt: 2, decision: { retry: true, delay: 2000 } });
+    expect(x.runtime.onRetryHook).toHaveBeenLastCalledWith({
+      sessionID: "other-child", stepKey: "other-child:1", error: { type: "APIError", status: 429, message: "rate limited" },
+    });
+    // an empty provider id names no provider
+    await w.f.sessionHooks.retry({ sessionID: "third-child", model: { providerID: "", id: "m" }, error: rate, attempt: 2, decision: { retry: true, delay: 2000 } });
+    expect(x.runtime.onRetryHook.mock.lastCall?.[0]).not.toHaveProperty("providerID");
   });
 
   it("the orchestrator's own idle events reach the emitter (W6, M34)", async () => {

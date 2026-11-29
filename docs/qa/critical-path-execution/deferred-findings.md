@@ -15,33 +15,34 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 35 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
-QA-4.2-31 and R2-pre-2 by #189, Recovery-R1-m1, Recovery-R1-m2 and the phase-6.1 N1 and N2 rows by #190), 16 are
-obsolete or superseded, 67 are open (9 of them re-checked in the code or docs today, 2 re-probed on OpenCode 2.4.2 on
-2026-11-28, 56 not re-verified).
+118 findings. 39 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
+QA-4.2-31 and R2-pre-2 by #189, Recovery-R1-m1, Recovery-R1-m2, the phase-6.1 N1 and N2 rows and QA-5.1-29, -32, -33
+and -34 by #190), 16 are obsolete or superseded, 63 are open (9 of them re-checked in the code or docs today, 2
+re-probed on OpenCode 2.4.2 on 2026-11-28, 52 not re-verified).
 
 Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
 `won't fix`), G-14 is fixed (S11 passed on 2.4.2 with the updated test; triage `none`), and rows 1.2-r3-a and 1.2-r3-b
-record what 2.4.2 showed (still open, in #191). No other row was re-checked for this update.
+record what 2.4.2 showed (still open, in #191). No other row was re-checked for this update. Updated again the same
+day for #190: QA-5.1-29, -32, -33 and -34 are fixed (#210, `e22fbfd5`; triage `none`), which empties N4.
 
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
-| Executor fail-closed | 34 | 13 | 19 | 2 |
+| Executor fail-closed | 34 | 10 | 22 | 2 |
 | Observation accuracy | 15 | 12 | 2 | 1 |
 | POSIX | 2 | 2 | 0 | 0 |
 | Test hygiene | 18 | 13 | 5 | 0 |
 | Docs | 24 | 9 | 6 | 9 |
-| Other | 25 | 18 | 3 | 4 |
-| **Total** | **118** | **67** | **35** | **16** |
+| Other | 25 | 17 | 4 | 4 |
+| **Total** | **118** | **63** | **39** | **16** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in seven open proposed issues, below) | 31 |
+| `file issue` (in six open proposed issues, below) | 27 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
 | `won't fix` (reason in the row) | 45 |
-| none: already fixed | 35 |
+| none: already fixed | 39 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
@@ -51,7 +52,7 @@ Proposed issues (the `file issue (Nx)` tag in the table):
 | N1 | Executor: slot release, lock release and purge fail open | 0 (filed as #187; its 5 findings are fixed) |
 | N2 | Executor: integration lineage, regression runs, breaker window and failing-file reporting | 0 (filed as #188; its 5 findings are fixed) |
 | N3 | Executor: restart and recovery edge cases | 6 (QA-4.2-31 and R2-pre-2 are fixed by #189, the phase-6.1 N1 and N2 rows by #190) |
-| N4 | Executor: start, adopt, hot reload and dispose lifecycle | 4 (Recovery-R1-m1 and Recovery-R1-m2 are fixed by #190) |
+| N4 | Executor: start, adopt, hot reload and dispose lifecycle | 0 (filed as #190; its 6 findings are fixed: Recovery-R1-m1, Recovery-R1-m2 and QA-5.1-29, -32, -33 and -34) |
 | N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 2 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a and 1.2-r3-b stay open, not observable keyless) |
 | N6 | Plan executor on POSIX | 2 |
 | N7 | Test hygiene: flaky and vacuous tests, coverage leftovers, missing smoke points | 11 |
@@ -148,11 +149,11 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | QA-4.2-42 | phase-4.2.md:453 | `sameToplevel` uses plain `realpathSync`; an 8.3 short-name toplevel marks this repository's plans foreign (fail-closed). | other | minor (re-check) | open: checked `src/executor/recovery.ts:120-123` | file issue (N3) |
 | QA-4.2-43 | phase-4.2.md:455 | Coverage skip lists cite raw line numbers instead of function names. | test hygiene | minor (re-check) | open, not verified | file issue (N7) |
 | QA-5.1-28 | phase-5.1.md:221 | `purge` ignores `reported` slots (EBUSY, lock mismatch) and still removes the refs and the ledger. | executor fail-closed | minor (deferred) | fixed since #187: purge refuses, refs and ledger kept, while the gc leaves a slot of the plan behind, and names the way out; a slot whose deletion began (`removing` marker) is finished by the next gc without the unsaved-work check | none |
-| QA-5.1-29 | phase-5.1.md:222 | A hot-reload copy that starts while the old copy still has `/plan` registered reads it as a user command. | other | minor (deferred) | open, not verified | file issue (N4) |
+| QA-5.1-29 | phase-5.1.md:222 | A hot-reload copy that starts while the old copy still has `/plan` registered reads it as a user command. | other | minor (deferred) | fixed since #190: each router copy records the `/plan` it registers in a process-wide registry, removed only after its registrations are disposed, and the user-command check ignores a `/plan` a live router copy registered (#210, `e22fbfd5`) | none |
 | QA-5.1-30 | phase-5.1.md:223 | A verdict in the dispose micro-window, or a check failure before a cut, is re-verified, not journaled. | executor fail-closed | minor (deferred) | open, not verified | won't fix (fails safe: re-verified, never lost) |
-| QA-5.1-32 | phase-5.1.md:225 | An `adopt` that throws partway leaves the executor adopted but not started. | executor fail-closed | minor (deferred) | open, not verified | file issue (N4) |
-| QA-5.1-33 | phase-5.1.md:226 | Start begins before the retry hook is awaited; `runtime.start()` does not check `disposed`. | executor fail-closed | minor (deferred), pre-existing | open, not verified | file issue (N4) |
-| QA-5.1-34 | phase-5.1.md:227 | A narrow window where one early host retry of a plan child is not stopped. | executor fail-closed | minor (deferred) | open, not verified | file issue (N4) |
+| QA-5.1-32 | phase-5.1.md:225 | An `adopt` that throws partway leaves the executor adopted but not started. | executor fail-closed | minor (deferred) | fixed since #190: `adopt` no longer throws partway; a wiring failure removes what was registered, un-adopts the executor and returns false, and the caller disposes it (#210, `e22fbfd5`) | none |
+| QA-5.1-33 | phase-5.1.md:226 | Start begins before the retry hook is awaited; `runtime.start()` does not check `disposed`. | executor fail-closed | minor (deferred), pre-existing | fixed since #190: the adapter starts the runtime only once the retry hook is registered and never after dispose began, and `runtime.start()` does nothing after dispose (#210, `e22fbfd5`) | none |
+| QA-5.1-34 | phase-5.1.md:227 | A narrow window where one early host retry of a plan child is not stopped. | executor fail-closed | minor (deferred) | fixed since #190: the runtime starts only once the retry hook is registered, so no plan child it launches or recovers has a host retry the hook does not see (#210, `e22fbfd5`) | none |
 | 5.1-progress | phase-5.1.md:228 | "Now I'll run the tests" is not taken as a progress note (`checker.ts:85`); shared with dispatches. | other | not recorded | open, not verified | won't fix (shared heuristic, not a plan-task gap per the report) |
 | QA-0.P-25 | preflight.md:228 | Handover §4.1 says a new worktree gets authority only by glob or restart; a refresh after a config change also re-registers. | docs | minor | obsolete: dogfood ended 2026-11-27 (6.2.5); the DF-1 pre-flight re-check is not verified | won't fix (obsolete) |
 | QA-0.P-26 | preflight.md:230 | Plan DF-2 pre-flight misquotes the unknown-key notice ("…key: executor"). | docs | minor | obsolete: DF-2 is over | won't fix (obsolete) |

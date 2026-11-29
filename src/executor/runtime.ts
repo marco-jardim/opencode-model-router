@@ -6039,7 +6039,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         for (const [k, child] of [...adoptedHeld]) if (child === sid) adoptedHeld.delete(k);
       }
       if (e.type === "step.started") {
-        boundedSet(providerBySession, sid, e.providerID);
+        // #190: an empty provider id names no provider; the one already known (e.g. from the retry hook) stays.
+        if (e.providerID !== "") boundedSet(providerBySession, sid, e.providerID);
         const st = stepState.get(sid);
         if (st === undefined) boundedSet(stepState, sid, { k: 1, open: true });
         else if (!st.open) {
@@ -6092,9 +6093,13 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
   }
 
-  function onRetryHook(i: { sessionID: string; stepKey: string; error: HostError }): { stop: boolean } {
+  function onRetryHook(i: { sessionID: string; stepKey: string; error: HostError; providerID?: string }): { stop: boolean } {
     try {
-      const provider = providerBySession.get(i.sessionID) ?? "unknown";
+      // #190 (ADR 0007 D13): the hook may run before its step's `step.started`; its own `model.providerID` labels its
+      // signals and sets the session's provider, else the provider `step.started` recorded.
+      const own = i.providerID !== undefined && i.providerID !== "" ? i.providerID : null;
+      if (own !== null) boundedSet(providerBySession, i.sessionID, own);
+      const provider = own ?? providerBySession.get(i.sessionID) ?? "unknown";
       let stop = false;
       for (const p of plans.values()) {
         if (p.disposed || p.passive) continue;

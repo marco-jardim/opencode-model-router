@@ -4225,6 +4225,65 @@ describe("Q results that touch live children and the integration listener's edge
   });
 });
 
+describe("#190: a retry hook before its step's step.started names its own provider (ADR 0007 D13)", () => {
+  const QUOTA = { type: "provider.quota", status: 402, message: "usage limit reached" };
+  const decreases = async (h: Harness): Promise<string[]> =>
+    (await h.metrics()).flatMap((m) => (m.name === "capacity" && m.change === "decrease" ? [m.provider] : []));
+
+  it("reduces the hook's provider, never \"unknown\"; the same step's retry.scheduled does not reduce it again", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    // no step.started of ses-c1 was processed: the hook's own model.providerID is the only provider known
+    expect(h.runtime.onRetryHook({ sessionID: "ses-c1", stepKey: "ses-c1:1", error: ERR_RATE_LIMIT, providerID: PROVIDER })).toEqual({ stop: false });
+    await until(async () => (await decreases(h)).length === 1, "capacity decrease");
+    // the late step.started, then the host's retry.scheduled of the same step
+    h.runtime.onHostEvent({ type: "step.started", sessionID: "ses-c1", providerID: PROVIDER, modelID: "model-1", stepKey: "ses-c1:1", at: h.clock.iso() });
+    h.runtime.onHostEvent({ type: "retry", sessionID: "ses-c1", stepKey: "ses-c1:1", source: "scheduled", error: ERR_RATE_LIMIT, at: h.clock.iso() });
+    await pause(30);
+    expect(await decreases(h)).toEqual([PROVIDER]);
+  });
+
+  it("while the hook's provider is paused, the first early hook of a plan child is stopped", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    h.runtime.onHostEvent({ type: "step.started", sessionID: "ses-other", providerID: PROVIDER, modelID: "model-1", at: h.clock.iso() });
+    h.runtime.onHostEvent({ type: "execution.failed", sessionID: "ses-other", error: QUOTA, at: h.clock.iso() });
+    await until(() => h.parts().policy.raised.length === 1, "usage-limit item");
+    // ses-c1's step.started is not processed yet; its first retry hook already names the paused provider
+    expect(h.runtime.onRetryHook({ sessionID: "ses-c1", stepKey: "ses-c1:1", error: ERR_RATE_LIMIT, providerID: PROVIDER })).toEqual({ stop: true });
+  });
+
+  it("a usage-limit hook before step.started raises one item naming the provider; the later step.failed raises nothing more", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    h.runtime.onRetryHook({ sessionID: "ses-c1", stepKey: "ses-c1:1", error: QUOTA, providerID: PROVIDER });
+    await until(() => h.parts().policy.raised.length === 1, "usage-limit item");
+    h.runtime.onHostEvent({ type: "step.started", sessionID: "ses-c1", providerID: PROVIDER, modelID: "model-1", stepKey: "ses-c1:1", at: h.clock.iso() });
+    h.runtime.onHostEvent({ type: "step.failed", sessionID: "ses-c1", stepKey: "ses-c1:1", error: QUOTA, at: h.clock.iso() });
+    await pause(30);
+    expect(h.parts().policy.raised).toHaveLength(1);
+    expect(h.parts().policy.raised[0]).toMatchObject({ kind: "usage-limit", text: expect.stringContaining(`provider ${PROVIDER} paused until`) });
+    expect(h.parts().policy.raised[0]?.text).not.toContain("unknown");
+  });
+
+  it("a step-2 hook with provider B after a step-1 step.started with provider A goes to B", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    h.runtime.onHostEvent({ type: "step.started", sessionID: "ses-c1", providerID: PROVIDER, modelID: "model-1", stepKey: "ses-c1:1", at: h.clock.iso() });
+    h.runtime.onHostEvent({ type: "step.ended", sessionID: "ses-c1", stepKey: "ses-c1:1", at: h.clock.iso() });
+    h.runtime.onRetryHook({ sessionID: "ses-c1", stepKey: "ses-c1:2", error: ERR_RATE_LIMIT, providerID: "prov-b" });
+    await until(async () => (await decreases(h)).length === 1, "capacity decrease");
+    // the session's provider is B now: step 2's own retry.scheduled is B's and the same step, so no second decrease
+    h.runtime.onHostEvent({ type: "retry", sessionID: "ses-c1", stepKey: "ses-c1:2", source: "scheduled", error: ERR_RATE_LIMIT, at: h.clock.iso() });
+    await pause(30);
+    expect(await decreases(h)).toEqual(["prov-b"]);
+  });
+});
+
 describe("usage-limit pauses and paused phases", () => {
   const QUOTA = { type: "provider.quota", status: 402, message: "usage limit reached" };
 

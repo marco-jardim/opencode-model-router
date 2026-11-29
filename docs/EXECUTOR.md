@@ -166,6 +166,10 @@ events of its plan children, the retry stop for those children and the launcher 
 same order as one assembled at start (runtime, then launcher, before the lease registry and the child runner go); completed
 runtime/pool disposal releases the claim (the adapter's bounded wait below does not). An executor that finishes assembling
 after its copy began to dispose is not adopted: it is disposed at once, and that also releases the claim.
+A plan action that changes state (compile, approve, answer, pause, abort and the others) that reaches an executor its
+adapter has not started yet waits for that start, at most 10 s (`START_WAIT_MS`), and is then refused with `the plan
+executor is still starting; call again` (`E_PLAN_STATE`), or with `E_DISPOSED` when the executor is disposed meanwhile;
+reads (`status`, `ready`, export) never wait.
 An earlier configuration or repository-discovery reason is preserved when the child runner is also missing.
 
 The executor home is **`<git common dir>\omr-executor`** (`EXECUTOR_HOME_DIRNAME = "omr-executor"`), shared by the

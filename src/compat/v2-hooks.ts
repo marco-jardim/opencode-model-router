@@ -4441,7 +4441,12 @@ export async function registerV2Hooks(
             const sessionID = String(event.sessionID);
             // QA-3.1-21: the step's `step.started` may still wait in the event loop: the key must name this step, not the last one
             openExecutorStepForHook(sessionID);
-            const { stop } = built.runtime.onRetryHook({ sessionID, stepKey: executorStepKey(sessionID), error: toHostError(event.error) });
+            // #190 (ADR 0007 D13): the hook's own model names the provider, so a signal before `step.started` is not "unknown".
+            const providerID = (event.model as { providerID?: unknown } | undefined)?.providerID;
+            const { stop } = built.runtime.onRetryHook({
+              sessionID, stepKey: executorStepKey(sessionID), error: toHostError(event.error),
+              ...(typeof providerID === "string" && providerID !== "" ? { providerID } : {}),
+            });
             // QA-3.1-8: a retry is pending only when neither the executor nor the host's own decision (`{retry: false}` for a
             // usage limit, C10) stops it; a stopped one no longer keeps the step open.
             const hostRetries = (event.decision as { retry?: unknown } | undefined)?.retry !== false;
