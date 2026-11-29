@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows: a tree kill's PowerShell no longer keeps a temp dir busy (#256).** OpenCode v1: the same fix applies.
+
 ### Security
 
 - **The tree kill of a timed-out or aborted command no longer runs `taskkill /T` (#256).** On Windows, a verification

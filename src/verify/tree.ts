@@ -63,34 +63,46 @@ let treeKillWarned = false;
  * process group (git is spawned detached, so it leads its own group). execFile's own abort/timeout
  * ends git only. `spawnedFrom`/`spawnedTo`: Date.now() around git's spawn (the window of its pin). `exited`: git's `exit`
  * was seen (L1: then nothing is killed, its pid may be another process's). M1: a kill that could not end the tree
- * (Constrained Language Mode, no PowerShell) or could not see it to its end is logged, once per process.
+ * (Constrained Language Mode, no PowerShell) or could not see it to its end is logged, once per process. Resolves once
+ * the Windows tree kill reported (its PowerShell has exited, within its bound), at once elsewhere: `exits` waits for it
+ * (#256 follow-up), so a dispose leaves no tree-kill PowerShell running either.
  */
-function killGitTree(child: ChildProcess, spawnedFrom: number, spawnedTo: number, exited: () => boolean): void {
+function killGitTree(child: ChildProcess, spawnedFrom: number, spawnedTo: number, exited: () => boolean): Promise<void> {
   const pid = child.pid;
-  if (pid === undefined) return; // Never started; its `error` rejects the call.
+  if (pid === undefined) return Promise.resolve(); // Never started; its `error` rejects the call.
   if (isWin) {
-    try {
-      killLiveTree(child, liveRoot(pid, spawnedFrom, spawnedTo), (report) => {
-        const shortfall = treeKillShortfall(report, pid, exited());
-        const what = [
-          ...(shortfall.unavailable === undefined ? [] : [`tree kill unavailable: ${shortfall.unavailable}; only git was killed`]),
-          ...(shortfall.incomplete.length === 0 ? [] : [`tree kill incomplete: ${shortfall.incomplete.join("; ")}`]),
-        ];
-        if (what.length === 0 || treeKillWarned) return;
-        treeKillWarned = true;
-        console.warn(`[model-router] snapshot git: ${what.join("; ")} (logged once per process)`);
-      }, { live: () => !exited() });
-    } catch {
-      // exec.ts without the tree kill (a test's mock of it): git alone, through its handle.
-      child.kill();
-    }
-    return;
+    return new Promise<void>((reported) => {
+      try {
+        killLiveTree(child, liveRoot(pid, spawnedFrom, spawnedTo), (report) => {
+          try {
+            const shortfall = treeKillShortfall(report, pid, exited());
+            const what = [
+              ...(shortfall.unavailable === undefined ? [] : [`tree kill unavailable: ${shortfall.unavailable}; only git was killed`]),
+              ...(shortfall.incomplete.length === 0 ? [] : [`tree kill incomplete: ${shortfall.incomplete.join("; ")}`]),
+            ];
+            if (what.length > 0 && !treeKillWarned) {
+              treeKillWarned = true;
+              console.warn(`[model-router] snapshot git: ${what.join("; ")} (logged once per process)`);
+            }
+          } finally {
+            reported();
+          }
+        }, { live: () => !exited() });
+      } catch {
+        // exec.ts without the tree kill (a test's mock of it): git alone, through its handle.
+        try {
+          child.kill();
+        } catch { /* Exited meanwhile. */ }
+        reported();
+      }
+    });
   }
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
     child.kill("SIGKILL");
   }
+  return Promise.resolve();
 }
 
 /**
@@ -139,14 +151,17 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
     return;
   }
   if (opts.lowPriority && isWin && child.pid !== undefined) lowerPriority(child.pid);
+  /** #256 follow-up: the tree kill a stop started (resolved once it reported); none yet. */
+  let treeKill: Promise<void> = Promise.resolve();
   const exits = opts.exits;
   if (exits !== undefined) {
-    const exited = new Promise<void>((done) => {
+    // Held until git closed and, when a stop started one, its tree kill reported: its PowerShell is gone too.
+    const released = new Promise<void>((done) => {
       child.once("close", () => done());
       child.once("error", () => done());
-    });
-    exits.add(exited);
-    void exited.then(() => exits.delete(exited));
+    }).then(() => treeKill);
+    exits.add(released);
+    void released.then(() => exits.delete(released));
   }
   const chunks: Buffer[] = [];
   let bytes = 0;
@@ -162,7 +177,7 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
   };
   const stop = (why: string) => {
     if (settled) return;
-    killGitTree(child, spawnedFrom, spawnedTo, () => exited);
+    treeKill = killGitTree(child, spawnedFrom, spawnedTo, () => exited);
     settle(new Error(`git ${why}`));
   };
   const onAbort = () => stop("aborted");

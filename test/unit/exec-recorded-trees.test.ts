@@ -244,7 +244,9 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     expect(script).not.toContain('"');
     expect(script).not.toContain("slots\\p1");
     expect(script).not.toContain("npm test");
-    expect(state.cwd).toBe(tmpdir());
+    // QA-G-9: never the host's cwd; #256 follow-up: nor a temp dir a waiting PowerShell would keep busy. LocalAppData;
+    // without it (POSIX, where this stand-in runs too), a bare executable name falls back to the temp dir.
+    expect(state.cwd).toBe(process.env.LOCALAPPDATA ?? process.env.SystemRoot ?? tmpdir());
   });
 
   it("M1: a dead root's children are bounded by its deadline and its exit, and the bound is passed per root", async () => {

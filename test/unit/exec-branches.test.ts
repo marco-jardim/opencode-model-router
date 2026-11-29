@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -55,7 +55,7 @@ const state = vi.hoisted(() => ({
   /** The last direct child spawned through exec.ts (not a stand-in). */
   lastChild: undefined as ChildProcess | undefined,
   /** #256: every other `spawn` (the tree kill's PowerShell included) and every `spawnSync`, with its arguments. */
-  spawns: [] as Array<{ file: string; args: string[] }>,
+  spawns: [] as Array<{ file: string; args: string[]; cwd: unknown; child: ChildProcess }>,
   spawnSyncs: [] as Array<{ file: string; args: string[] }>,
 }));
 
@@ -75,7 +75,7 @@ vi.mock("node:child_process", async (importOriginal) => {
     }
     const child = real.spawn(file, args, options);
     state.lastChild = child;
-    state.spawns.push({ file, args: [...args] });
+    state.spawns.push({ file, args: [...args], cwd: options.cwd, child });
     return child;
   };
   const spawnSync = ((file: string, args: readonly string[], options: object) => {
@@ -420,8 +420,8 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
     try {
       await t.childExited();
       expect(state.standInPid).toBeGreaterThan(0);
-      // QA-G-9: never the host's cwd (the user's project).
-      expect(state.standInCwd).toBe(tmpdir());
+      // QA-G-9: never the host's cwd (the user's project); #256 follow-up: nor a temp dir it could keep busy.
+      expect(state.standInCwd).toBe(process.env.LOCALAPPDATA);
       writeFileSync(join(t.dir, "release"), "");
       expect(await pending).toEqual({ code: 0, stdout: "", stderr: "", timedOut: false });
       // dispose() ended the hung stand-in rather than leaving it for 60 s.
@@ -583,6 +583,87 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
       if (!childExited()) child.kill();
     }
   }, 30_000);
+
+  it("#256 follow-up: an async tree kill never holds a temp dir, even while the event loop is blocked (the home-guard's synchronous rmSync)", async () => {
+    // tmpdir() follows TEMP/TMP (test/setup/home-guard.ts), as os.tmpdir() does: point it at a scratch temp dir.
+    const scratch = mkdtempSync(join(tmpdir(), "omr-exec-br-cwd-"));
+    const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+    const before = Date.now();
+    const root = spawn(process.execPath, ["-e", STAY, scratch], { stdio: "ignore", windowsHide: true });
+    const after = Date.now();
+    const exited = (): boolean => root.exitCode !== null || root.signalCode !== null;
+    let report: Promise<LiveTreeKill> | undefined;
+    process.env.TEMP = scratch;
+    process.env.TMP = scratch;
+    try {
+      expect(tmpdir()).toBe(scratch);
+      report = new Promise((resolve) => { endLiveTrees([liveRoot(root.pid ?? 0, before, after)], 60_000, resolve, { live: () => !exited() }); });
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    try {
+      // The loop blocked while the kill's PowerShell starts and waits for its `kill`, as the guard's afterAll blocks it
+      // (rmSync retries synchronously): nothing can answer the handshake or end the script meanwhile.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
+      let removal = "removed";
+      try {
+        rmSync(scratch, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+      } catch (error) {
+        removal = String(error);
+      }
+      const kill = state.spawns.find((s) => /powershell\.exe$/i.test(s.file));
+      expect(removal, JSON.stringify({ cwd: kill?.cwd })).toBe("removed");
+      // QA-G-9 still holds: never the host's cwd (the user's project); and never a temp dir (a caller's or a test's).
+      expect(kill?.cwd).toBe(process.env.LOCALAPPDATA);
+      // Once the loop runs again the handshake completes and the tree kill ends the root.
+      expect(await report).toMatchObject({ ended: [root.pid] });
+      expect(await waitFor(exited, 10_000)).toBe(true);
+    } finally {
+      if (!exited()) root.kill();
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    }
+  }, 60_000);
+
+  it("#256 follow-up: a kill skipped once pinned (its child exited) ends its PowerShell at once: stdin closed, then its handle", async () => {
+    const before = Date.now();
+    const root = spawn(process.execPath, ["-e", STAY], { stdio: "ignore", windowsHide: true });
+    const after = Date.now();
+    let checks = 0;
+    try {
+      // Still the caller's child before the spawn; seen exited once pinned: the kill is skipped at the handshake.
+      const report = await new Promise<LiveTreeKill>((resolve) => {
+        endLiveTrees([liveRoot(root.pid ?? 0, before, after)], 60_000, resolve, { live: () => checks++ === 0 });
+      });
+      expect(report).toEqual({ ended: [], unpinned: [], incomplete: [], skipped: true });
+      const kill = state.spawns.find((s) => /powershell\.exe$/i.test(s.file));
+      expect(kill?.child.stdin?.destroyed).toBe(true);
+      expect(await waitFor(() => kill?.child.exitCode !== null || kill?.child.signalCode !== null, 3000)).toBe(true);
+      // Nothing was killed.
+      expect(root.exitCode).toBeNull();
+      expect(root.signalCode).toBeNull();
+    } finally {
+      root.kill();
+    }
+  }, 60_000);
+
+  it("#256 follow-up: the handshake script exits without killing anything when its stdin closes without `kill`", () => {
+    const before = Date.now();
+    const root = spawn(process.execPath, ["-e", STAY], { stdio: "ignore", windowsHide: true });
+    const after = Date.now();
+    try {
+      const script = liveTreeKillScriptForTests([liveRoot(root.pid ?? 0, before, after)]);
+      const out = execFileSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { input: "", encoding: "utf8", windowsHide: true, timeout: 60_000 });
+      expect(out.split(/\r?\n/).filter((line) => line !== "")).toEqual(["pinned 1", "ended"]);
+      expect(root.exitCode).toBeNull();
+      expect(root.signalCode).toBeNull();
+    } finally {
+      root.kill();
+    }
+  }, 60_000);
 
   it("#256 L2: a run's `onSettle` waits for its tree kill, which may still be ending the root after the grace settled the run", async () => {
     const t = liveTree();
