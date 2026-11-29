@@ -306,12 +306,21 @@ function built(plugin: Awaited<ReturnType<typeof boot>>) {
   return { ...plugin.state.executor, deps: plugin.deps };
 }
 
-async function waitForChild(child: ReturnType<typeof scriptedRunner>, executor: ReturnType<typeof built>): Promise<void> {
+/**
+ * A wait that covers a plan's first launch after start (recovery, integration worktree, slot, launch) or one task's
+ * integration (rebase, check, fast-forward). Each is ~45 sequential executor git calls, and every hardened call first runs
+ * its own driver listing (`withRepositoryDrivers`): ~90 git processes. Measured on Windows: 7.3 s (A7's launch) and 7.4 s
+ * (A12's integration), 95% of it in git processes, no timer. The Windows CI runner runs this file ~1.4-1.5x slower (A7
+ * 17.2 s there, 12.3 s here; A12's other steps 17.7 s, 11.9 s here), about 11 s: past a 10 s wait.
+ */
+const GIT_WORK_MS = 30_000;
+
+async function waitForChild(child: ReturnType<typeof scriptedRunner>, executor: ReturnType<typeof built>, timeout = 10_000): Promise<void> {
   await vi.waitFor(async () => {
     const ledger = await executor.deps.store.read("plan-a");
     const board = await executor.runtime.status("plan-a", "root");
     expect(child.calls, `${board}\n${JSON.stringify({ status: ledger.status, tasks: ledger.tasks, inbox: ledger.inbox })}`).toHaveLength(1);
-  }, { timeout: 10_000 });
+  }, { timeout });
 }
 
 // QA-62C-5: pure string rendering, no assembly: runs on every platform.
@@ -493,9 +502,10 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     booting = "b";
     // The hot reload: B starts while A still holds the claim.
     const child = scriptedRunner(tracked.clock);
-    const children: string[] = [];
+    // `created`: the children whose `onCreated` returned, the point where the host runner moves and prompts a child.
+    const children: string[] = [], created: string[] = [];
     const run = child.runner.run;
-    child.runner.run = request => run({ ...request, onCreated: async id => { children.push(id); await request.onCreated(id); } });
+    child.runner.run = request => run({ ...request, onCreated: async id => { children.push(id); await request.onCreated(id); created.push(id); } });
     const b = await boot(fixture.repo, child.runner);
     expect(b.state.executor).toBeNull();
     expect(b.access.unavailable()).toContain("another plan executor already owns this repository in this process");
@@ -521,6 +531,10 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: 10_000 });
     const planChild = children[0]!;
     await vi.waitFor(() => expect(deps.launcher.inFlight().map(flight => flight.childSessionID)).toContain(planChild), { timeout: 10_000 });
+    // The launcher lists the child as soon as `onCreated` starts; the runtime journals it (`attempt-child`, which the retry
+    // hook's ownership check reads) before `onCreated` returns. The host runs the child, so its steps and their retries,
+    // only after that: a retry sent before it is one no host sends.
+    await vi.waitFor(() => expect(created).toContain(planChild), { timeout: 10_000 });
     const turnState = b.turnState;
     if (turnState === undefined) throw new Error("no v2 turn-state registry");
     const instructions = turnState.providers.find(provider => provider.order === 61);
@@ -927,7 +941,8 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     await seed(fixture, a); await seed(fixture, b);
     const child = scriptedRunner(tracked.clock); child.capture();
     const plugin = await boot(fixture.repo, child.runner), executor = built(plugin);
-    await waitForChild(child, executor);
+    // Start recovers both plans, then plan-a's first launch: ~45 executor git calls (GIT_WORK_MS).
+    await waitForChild(child, executor, GIT_WORK_MS);
     await vi.waitFor(() => expect(planInputs.has("plan-b")).toBe(true), { timeout: 10_000 });
     expect(await executor.runtime.status("plan-b", "root")).toContain("Refused:");
     const poolA = executor.deps.slotsFor!("plan-a"), poolB = executor.deps.slotsFor!("plan-b");
@@ -941,7 +956,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect((await poolA.get("slot-1"))?.state).toBe("leased");
     expect(executor.deps.launcher.inFlight()).toHaveLength(1);
     expect(await poolB.get("slot-1")).toBeNull();
-  }, 30_000);
+  }, 60_000);
 
   it.each(["completed", "aborted"] as const)("A6: %s collects exactly once after quiescence, keeping paused B's slots", async status => {
     const fixture = await repository();
@@ -1001,7 +1016,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     });
     const plugin = await boot(fixture.repo, child.runner), executor = built(plugin);
     child.capture(); await executor.runtime.approve("plan-a", "root"); executor.runtime.onRouterToolCall("root");
-    await waitForChild(child, executor);
+    await waitForChild(child, executor, GIT_WORK_MS);
     const input = planInputs.get("plan-a"), collab = collaborators.get("plan-a");
     if (input === undefined || collab === undefined) throw new Error("A collaborators missing");
     await input.writer.append([
@@ -1015,11 +1030,12 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect(input.writer.ledger.phases[0]?.paused).toBe(true);
     await executor.runtime.answer("plan-a", "B-1", "continue", "root");
     expect(input.writer.ledger.phases[0]?.paused).toBe(false);
-    // Deliberately no resume/enqueue/lease-release nudge: answering the breaker must kick the real queue.
-    await vi.waitFor(() => expect(input.writer.ledger.tasks.T1?.state).toBe("integrated"), { timeout: 10_000 });
+    // Deliberately no resume/enqueue/lease-release nudge: answering the breaker must kick the real queue. Its rebase, check
+    // and fast-forward are ~47 executor git calls (GIT_WORK_MS).
+    await vi.waitFor(() => expect(input.writer.ledger.tasks.T1?.state).toBe("integrated"), { timeout: GIT_WORK_MS });
     // Completion may already have collected the worktree; the integration ref is the durable result.
     expect(git(fixture.repo, "show", `${value.integration.branch}:result.txt`)).toBe("verified work");
-  }, 45_000);
+  }, 90_000);
 });
 
 /** The real `src/v2.ts` setup over a recording host: the tools and commands it registers, and what `/router` prompts. */
