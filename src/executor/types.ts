@@ -1801,7 +1801,10 @@ export interface TaskLauncher {
    * to resume `childSessionID`. A no-op when nothing is held for it (a resume took it over, or it was never held).
    */
   releaseBinding?(childSessionID: string): void;
-  /** Aborts every owned signal; journals nothing (recovery closes those attempts as lost). */
+  /**
+   * Aborts every owned signal; journals nothing (recovery closes those attempts as lost). #235: settles every launch at once
+   * (an unsettled confirmation as unconfirmed, the completion as interrupted) and keeps no flight or timer.
+   */
   dispose(): Promise<void>;
 }
 
