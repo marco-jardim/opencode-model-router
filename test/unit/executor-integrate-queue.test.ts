@@ -15,7 +15,7 @@ import { removeDirWhenReleased } from "../helpers/remove-dir.js";
 // 60 s per test and hook: a hang fails fast instead of blocking the file (an await that never settles; a microtask busy loop
 // would starve the timer too, so the idle-lane guard below bounds ledger reads directly).
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
-import { ExecutorError } from "../../src/executor/types";
+import { ExecutorError, leaseHolderID } from "../../src/executor/types";
 import { LFS_LEFT_PATHS_MAX, lfsPointersLeftText, type LfsPointersLeft } from "../../src/executor/lfs-restore";
 import { createRepoLockFactory, LOCK_HEARTBEAT_MS, LOCK_HEARTBEAT_RETRY_MS, LOCK_HEARTBEAT_WARN_FAILURES } from "../../src/executor/integrate/queue";
 import { createPhaseSuiteRunner, fileOfSuiteId } from "../../src/executor/integrate/phase-suite";
@@ -1449,14 +1449,24 @@ class PoolDouble implements SlotPool {
   async cleanForChecks(): Promise<{ drifted: boolean }> { return { drifted: false }; }
   /** Called synchronously at the start of every release (test hook). */
   onRelease: ((slot: string) => void) | null = null;
-  async release(slot: string): Promise<void> {
+  /** #221: the expected owner of each release, by call (undefined: none named). */
+  readonly releasedFor: Array<string | undefined> = [];
+  /** #221: the ledger the records' owners follow (set by `Env.open`): a task slot is leased to the task the ledger names. */
+  ledger: (() => Readonly<LedgerV1>) | null = null;
+  /** #221: record overrides by slot (another owner, a ready record, ...); undefined fields keep the default. */
+  readonly records = new Map<string, Partial<SlotRecord>>();
+  async release(slot: string, expectedOwner?: string): Promise<void> {
     this.released.push(slot);
+    this.releasedFor.push(expectedOwner);
     this.onRelease?.(slot);
   }
   async get(slot: string): Promise<SlotRecord | null> {
-    return { schema: 1, slot, path: slotPath(slot), kind: slot === "integration" ? "integration" : slot === "ci" ? "ci" : "task", planId: PLAN_ID,
-      repoKey: "repo-key", state: "leased", owner: null, commit: this.w.slotCommit.get(slot) ?? null, managers: [], manifests: {},
-      createdAt: T0, updatedAt: T0 };
+    const kind = slot === "integration" ? "integration" : slot === "ci" ? "ci" : "task";
+    const task = kind === "task" ? Object.values(this.ledger?.().tasks ?? {}).find(t => t.slot === slot) : undefined;
+    return { schema: 1, slot, path: slotPath(slot), kind, planId: PLAN_ID,
+      repoKey: "repo-key", state: "leased", owner: task === undefined ? null : leaseHolderID(PLAN_ID, task.id),
+      commit: this.w.slotCommit.get(slot) ?? null, managers: [], manifests: {},
+      createdAt: T0, updatedAt: T0, ...this.records.get(slot) };
   }
   async list(): Promise<SlotRecord[]> { return []; }
   async gc(): Promise<{ removed: string[]; reported: string[] }> { return { removed: [], reported: [] }; }
@@ -1693,6 +1703,7 @@ class Env {
     const holder = holderOf("s1", 100, "host-a", this.clock.iso());
     const inner = first && draft !== null ? await this.store.create(draft, holder) : await this.store.open(PLAN_ID, holder);
     this.writer = new CrashWriter(inner, this.w);
+    this.pool.ledger = () => this.writer.inner.ledger;
     this.w.openStep = () => this.writer.openIntegration().some(o => o.edge === "start");
     this.queue = createIntegrationQueue({
       planId: PLAN_ID, writer: this.writer, git: this.git, igit: this.igit, pool: this.pool, leases: this.leases, checks: this.checks,
@@ -3894,6 +3905,101 @@ describe("task entry edge cases", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// #221: a task's ledger slot is used only while the pool leases it to that task
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("#221: the queue uses a task's ledger slot only while the pool leases it to that task", () => {
+  const OTHER = leaseHolderID(PLAN_ID, "T9");
+  const refusals = (env: Env, id: string): InboxItem[] =>
+    env.ledger.inbox.filter(i => i.taskId === id && i.severity === "blocking" && i.text.startsWith(`Integration refused task ${id}:`));
+  /** Nothing went through `slot` since `mark`: no git write in it, no reset, no check and no release. */
+  function untouched(env: Env, slot: string, mark = { writes: 0, resets: 0, checks: 0, released: 0 }): void {
+    expect(env.w.writes.slice(mark.writes).filter(w => w.cwd === slotPath(slot))).toEqual([]);
+    expect(env.pool.resets.slice(mark.resets).filter(r => r.slot === slot)).toEqual([]);
+    expect(env.w.checkLog.slice(mark.checks).filter(c => c.slot === slot)).toEqual([]);
+    expect(env.pool.released.slice(mark.released)).not.toContain(slot);
+  }
+  const marks = (env: Env) => ({ writes: env.w.writes.length, resets: env.pool.resets.length, checks: env.w.checkLog.length,
+    released: env.pool.released.length });
+
+  it.each([
+    ["another task holds it", (env: Env) => { env.pool.records.set("slot-1", { owner: OTHER }); }, `leased to ${OTHER}`],
+    ["it is back in the pool", (env: Env) => { env.pool.records.set("slot-1", { state: "ready", owner: null }); }, "ready in the pool"],
+    ["its record is gone", (env: Env) => {
+      const real = env.pool.get.bind(env.pool);
+      env.pool.get = async slot => (slot === "slot-1" ? null : real(slot));
+    }, "gone from the pool"],
+  ])("dequeue: a verified task whose slot %s is refused before any entry, with one blocking item", async (_what, arrange, why) => {
+    const env = await setup({ tasks: 1 });
+    arrange(env);
+    env.queue.enqueue(["T1"]);
+    await env.until(() => refusals(env, "T1").length === 1, "the refusal");
+    await env.settle();
+    // Every later resume or unpause enqueues it again: no second item while this one is open.
+    env.queue.enqueue(["T1"]);
+    await env.settle();
+    expect(env.ledger.inbox).toHaveLength(1);
+    const item = refusals(env, "T1")[0];
+    expect(item?.text).toContain(`its slot slot-1 is ${why}, not leased to T1`);
+    expect(item?.text).toContain("T1 stays verified and out of the queue");
+    expect(env.state("T1")).toBe("verified");
+    expect(env.ledger.status).toBe("running");
+    expect(env.queue.queued()).toEqual([]);
+    expect(await env.steps()).toEqual([]);
+    untouched(env, "slot-1");
+    expect(env.leases.released).not.toContain("T1");
+    env.assertInvariants();
+  });
+
+  it("dequeue: a batch integrates the task that holds its slot; the one whose slot another task holds is refused", async () => {
+    const env = await setup({ tasks: 2, batchMax: 4 });
+    env.pool.records.set("slot-2", { owner: OTHER });
+    env.queue.enqueue(["T1", "T2"]);
+    await env.until(() => env.state("T1") === "integrated" && env.quiet() && refusals(env, "T2").length === 1, "T1 integrated, T2 refused");
+    expect(env.state("T2")).toBe("verified");
+    expect(env.ledger.inbox).toHaveLength(1);
+    expect(env.w.checkLog.map(c => c.slot)).toEqual(["slot-1"]);
+    expect(env.pool.releasedFor[env.pool.released.indexOf("slot-1")]).toBe(leaseHolderID(PLAN_ID, "T1"));
+    untouched(env, "slot-2");
+    env.assertInvariants();
+  });
+
+  it("resume: an open entry whose slot another task took is rolled back without touching it; the requeued task is refused", async () => {
+    const env = await pausedTaskEnv();
+    env.pool.records.set("slot-1", { owner: OTHER });
+    const mark = marks(env);
+    const report = await env.queue.resume();
+    expect(report.rolledBack).toEqual(["T1"]);
+    expect(await lastRollbackEnd(env)).toEqual({ v: 1, reset: null });
+    await env.writer.append([{ type: "status-changed", from: "paused", to: "running", reason: "unpause" }]);
+    env.queue.enqueue([]); // wakes the lanes
+    await env.until(() => refusals(env, "T1").length === 1, "the refusal");
+    await env.settle();
+    expect(refusals(env, "T1")[0]?.text).toContain(`its slot slot-1 is leased to ${OTHER}, not leased to T1`);
+    expect(env.state("T1")).toBe("integrating");
+    expect(env.writer.openIntegration()).toEqual([]);
+    expect((await env.steps("task")).filter(s => s === "task:rebase:start")).toHaveLength(1);
+    untouched(env, "slot-1", mark);
+    env.assertInvariants();
+  });
+
+  it("abort: an orphan whose slot another task took is cancelled without a reset, and its release names the task", async () => {
+    const env = await orphanEnv(1, 1);
+    env.pool.records.set("slot-1", { owner: OTHER });
+    const mark = marks(env);
+    const before = env.pool.releasedFor.length;
+    await env.queue.abort();
+    expect(env.state("T1")).toBe("cancelled");
+    expect(await lastRollbackEnd(env)).toEqual({ v: 1, reset: null });
+    expect(env.w.writes.slice(mark.writes).filter(w => w.cwd === slotPath("slot-1"))).toEqual([]);
+    expect(env.pool.resets.slice(mark.resets)).toEqual([]);
+    // The pool refuses a release for T1 of a slot T9 holds (pool.release's expected owner, executor-slots.test.ts).
+    expect(env.pool.releasedFor.slice(before)).toEqual([leaseHolderID(PLAN_ID, "T1")]);
+    env.assertInvariants();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // resume (4.8): rollback git edge cases, open revert / tag / land / suite entries
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -4680,7 +4786,8 @@ describe("serial lane: rare arms", () => {
     const env = await setup({ tasks: 1 });
     const real = env.pool.get.bind(env.pool);
     let calls = 0;
-    env.pool.get = async slot => (++calls === 2 ? null : real(slot));
+    // #221: the dequeue's owner check, the rebase's lease, then the checks' lease (the record is gone by then).
+    env.pool.get = async slot => (++calls === 3 ? null : real(slot));
     env.queue.enqueue(["T1"]);
     await env.until(() => env.ledger.status === "paused", "the pause");
     expect((await env.steps("task")).slice(-1)).toEqual(["task:rebase:end/ok"]);
@@ -4694,7 +4801,7 @@ describe("serial lane: rare arms", () => {
     const real = env.pool.get.bind(env.pool);
     env.pool.get = async slot => {
       const r = await real(slot);
-      return r === null ? null : { ...r, owner: "ses-owner", commit: null };
+      return r === null ? null : { ...r, owner: leaseHolderID(PLAN_ID, "T1"), commit: null };
     };
     env.queue.enqueue(["T1"]);
     await env.until(() => env.state("T1") === "integrated" && env.quiet());

@@ -40,6 +40,7 @@ import {
 import { createScheduler } from "../../src/executor/schedule.js";
 import type { VerifyTreeSweep } from "../../src/executor/verify-trees.js";
 import { defaultSlotsDir } from "../../src/executor/slots/pool.js";
+import { ownerCheckQueue, type OwnerCheckQueue } from "../helpers/owner-check-queue.js";
 import {
   ExecutorError,
   formatInboxId,
@@ -1503,6 +1504,19 @@ async function advance(h: Harness, ms: number): Promise<void> {
 
 function endsOf(events: readonly ExecutorEvent[], taskId: TaskId): ExecutorEvent[] {
   return events.filter((e) => e.type === "attempt-ended" && e.taskId === taskId);
+}
+
+/** #221: the next attachments run the real integration queue (over recording doubles) instead of the QueueDouble. */
+function ownerCheckQueues(h: Harness): OwnerCheckQueue[] {
+  const made: OwnerCheckQueue[] = [];
+  const collaborators = h.deps.collaborators;
+  h.deps.collaborators = (i) => {
+    const c = collaborators(i);
+    const q = ownerCheckQueue(i, h.slots, h.clock);
+    made.push(q);
+    return { ...c, queue: q.queue };
+  };
+  return made;
 }
 
 async function untilEnqueued(h: Harness, id: TaskId): Promise<void> {
@@ -3769,6 +3783,30 @@ describe("R2: a completed/verifying/verified task whose slot lost its marker", (
     expect(h.git.calls.slice(mark).some((c) => c.args.join(" ") === `switch --detach ${HEAD_SHA}` && c.cwd === slotPathOf(fresh))).toBe(true);
     expect(openFailures(h)).toEqual([]);
     expect(h.verifier.calls).toEqual(["T1#1"]);
+  });
+
+  it("#221 step 9: verified, marker foreign, re-provisioning failed: the real queue refuses T1 and never touches the other task's slot", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    const run = await h.running("T1", 1, "ses-c1");
+    run.complete("Done.");
+    await untilEnqueued(h, "T1");
+    const old = need(h.task("T1").slot, "slot of T1");
+    foreignMarker(h, old);
+    noBranch(h);
+    const queues = ownerCheckQueues(h);
+    const mark = h.log.length;
+    await h.restart();
+    const refused = (): InboxItem[] =>
+      openFailures(h).filter((i) => i.severity === "blocking" && i.text.startsWith("Integration refused task T1:"));
+    await until(() => refused().length === 1, "the queue's refusal of T1");
+    expect(refused()[0]?.text).toContain(`its slot ${old} is leased to omr:${PLAN_ID}:T9, not leased to T1`);
+    expect(h.task("T1")).toMatchObject({ state: "verified", slot: old });
+    expect(h.slots.records.get(old)).toMatchObject({ state: "leased", owner: `omr:${PLAN_ID}:T9` });
+    expect(h.slots.released).not.toContain(old);
+    expect(h.log.slice(mark).filter((l) => /^slots\.(reset|cleanForChecks|release):/.test(l) && l.endsWith(`:${old}`))).toEqual([]);
+    expect(queues.flatMap((q) => q.calls)).toEqual([]);
+    expect(queues.at(-1)?.queue.queued()).toEqual([]);
   });
 
   it("QA-4.2-13: completed, marker missing, no task branch, no commit with the attempt's trailer: failed ('slot lost before commit'), counted, retried on a fresh slot", async () => {

@@ -32,6 +32,7 @@ import {
   ExecutorError,
   TASK_TRANSITIONS,
   formatInboxId,
+  leaseHolderID,
   nextInboxNumber,
   type BatchBuilder,
   type Clock,
@@ -1209,10 +1210,70 @@ class Queue implements IntegrationQueue {
   // Small reads and event helpers
   // -------------------------------------------------------------------------------------------------------------
 
-  private async slotLease(slot: string, owner: string): Promise<SlotLease> {
+  /**
+   * The lease of a task or batch entry's slot, whose ledger owner is `taskId` (QA-3.2-21). #221: only while the pool still
+   * leases it to that task; a record gone, back in the pool or another owner's is never rebased, checked or rolled back.
+   */
+  private async slotLease(slot: string, taskId: TaskId | null): Promise<SlotLease> {
     const rec = await this.d.pool.get(slot);
     if (rec === null) throw new ExecutorError("E_SLOT_BROKEN", "slot not found", { slot });
-    return { slot, path: rec.path, planId: this.d.planId, owner: rec.owner ?? owner, commit: rec.commit ?? "" };
+    const owner = taskId === null ? null : leaseHolderID(this.d.planId, taskId);
+    if (owner === null || rec.state !== "leased" || rec.owner !== owner) {
+      throw new ExecutorError("E_SLOT_BROKEN", `slot ${slot} is not leased to ${taskId ?? "a task of the entry"}`,
+        { slot, taskId, state: rec.state });
+    }
+    return { slot, path: rec.path, planId: this.d.planId, owner, commit: rec.commit ?? "" };
+  }
+
+  /** The task of a task or batch entry whose ledger slot is `slot` (QA-3.2-21), or null when none of them holds it. */
+  private slotTask(entry: IntegrationEntry, slot: string): TaskId | null {
+    return entry.taskIds.find(id => this.ledger.tasks[id]?.slot === slot) ?? null;
+  }
+
+  /**
+   * #221: why the pool's record of `slot` is not leased to `taskId` (gone, back in the pool or another owner's), or null
+   * when it is. A lookup that fails answers null: the entry's own reads (`slotLease`) then fail closed on that slot.
+   */
+  private async slotNotOwned(taskId: TaskId, slot: string): Promise<string | null> {
+    try {
+      const rec = await this.d.pool.get(slot);
+      if (rec === null) return "gone from the pool";
+      if (rec.state !== "leased") return `${rec.state} in the pool`;
+      return rec.owner === leaseHolderID(this.d.planId, taskId) ? null : `leased to ${rec.owner ?? "no owner"}`;
+    } catch (e) {
+      this.d.logger.warn(`integration queue: slot lookup of ${slot} (${taskId}) failed: ${message(e)}`);
+      return null;
+    }
+  }
+
+  /**
+   * #221: the ids whose ledger slot the pool still leases to them. Any other id in state `want` leaves the queue before
+   * any journal line or git step, with one blocking item naming it and its slot, which the queue never rebases, checks,
+   * rolls back or releases. The item is not raised again while an identical one is open (each resume and unpause
+   * enqueues again). An id that left `want` is kept: the dequeue drops it after the repo-lock wait (QA-3.2-32).
+   */
+  private async ownSlots(ids: readonly TaskId[], want: TaskState): Promise<TaskId[]> {
+    const keep: TaskId[] = [];
+    for (const id of ids) {
+      const t = this.ledger.tasks[id];
+      const slot = t?.state === want ? t.slot : null;
+      const why = slot === null ? null : await this.slotNotOwned(id, slot);
+      if (slot === null || why === null) {
+        keep.push(id);
+        continue;
+      }
+      this.dropQueued(id);
+      const now = this.d.clock.iso();
+      const before = this.ledger.inbox.length;
+      const next = await this.append(l => {
+        const state = l.tasks[id]?.state ?? "unknown";
+        const text = clipText(`Integration refused task ${id}: its slot ${slot} is ${why}, not leased to ${id}. The queue did not rebase, check, roll back or release ${slot}; ${id} stays ${state} and out of the queue.${state === "verified" ? " Restart the executor so recovery re-provisions its slot from its branch." : ""}`);
+        return l.inbox.some(i => i.answer === null && i.taskId === id && i.text === text) ? []
+          : [this.inboxEvent(l, "failure", "blocking", id, text, now)];
+      });
+      this.notifyInbox(this.newInbox(next, before));
+    }
+    return keep;
   }
 
   private async integrationSlot(): Promise<SlotLease> {
@@ -1375,12 +1436,15 @@ class Queue implements IntegrationQueue {
     return out;
   }
 
-  private async runTaskEntry(ids: TaskId[], requeue: boolean): Promise<void> {
-    const l0 = this.ledger;
-    for (const id of ids) {
+  private async runTaskEntry(taskIds: TaskId[], requeue: boolean): Promise<void> {
+    for (const id of taskIds) {
       this.taskWaits.get(id)?.end("dequeued");
       this.taskWaits.delete(id);
     }
+    // #221: a task whose ledger slot the pool no longer leases to it is refused here, before any journal line or git step.
+    const ids = await this.ownSlots(taskIds, requeue ? "integrating" : "verified");
+    if (ids.length === 0) return;
+    const l0 = this.ledger;
     const observation = this.pendingService(l0, ids, l0.tasks[ids[0] ?? ""]?.phase ?? null, "rebase");
     const head = l0.integration.head;
     const lastId = ids[ids.length - 1];
@@ -1535,7 +1599,7 @@ class Queue implements IntegrationQueue {
     if (slotId === null) throw new ExecutorError("E_INVALID_INPUT", "stack task has no slot", { taskId: lastId ?? null });
     let plan = given ?? await this.stackPlan(T, head);
     if (live.open === null) await this.start(live, "rebase", { v: 1, onto: head, tasks: plan }, { slot: slotId });
-    const lease = await this.slotLease(slotId, lastId ?? live.entry.id);
+    const lease = await this.slotLease(slotId, lastId ?? null);
     const stacked: RangeDetail[] = [];
     const deferred: TaskId[] = [];
     let prev = head;
@@ -1651,7 +1715,7 @@ class Queue implements IntegrationQueue {
     }
     const slotId = live.entry.slot;
     if (slotId === null) throw new ExecutorError("E_INVALID_INPUT", "entry has no slot", { entry: live.entry.id });
-    const lease = await this.slotLease(slotId, live.entry.id);
+    const lease = await this.slotLease(slotId, this.slotTask(live.entry, slotId));
     let n = 0;
     for (;;) {
       await this.start(live, step, { v: 1, base: head, candidate, tasks }, { candidate });
@@ -1771,7 +1835,8 @@ class Queue implements IntegrationQueue {
     if (this.disposed) return;
     for (const id of ids) {
       const slot = slots.get(id) ?? null;
-      if (slot !== null) await this.d.pool.release(slot).catch((e: unknown) => this.d.logger.warn(`integration queue: slot release failed: ${message(e)}`));
+      // #221: released only for its task: the pool refuses a slot another owner holds.
+      if (slot !== null) await this.d.pool.release(slot, leaseHolderID(this.d.planId, id)).catch((e: unknown) => this.d.logger.warn(`integration queue: slot release failed: ${message(e)}`));
       this.d.leases.releaseTask(id);
       this.safe(() => this.d.listener.onIntegrated(id));
     }
@@ -2691,10 +2756,11 @@ class Queue implements IntegrationQueue {
       if (entry.slot === null) return null;
       // QA-3.2-21: the slot is reset to the tip of the task that owns it (the latest `entry.slot` may belong to a sub-batch's
       // last task, not the batch's). A slot no task of the entry owns any more was released: it is not ours to touch.
+      // #221: nor is one the pool no longer leases to that task (gone, back in the pool or another task's).
       const slot = entry.slot;
-      const owner = entry.taskIds.find(id => this.ledger.tasks[id]?.slot === slot);
-      if (owner === undefined) return null;
-      const lease = await this.slotLease(slot, entry.id).catch(() => null);
+      const owner = this.slotTask(entry, slot);
+      if (owner === null) return null;
+      const lease = await this.slotLease(slot, owner).catch(() => null);
       if (lease === null) return null;
       await this.guardWrite(null, lease.path, "slot");
       await this.d.git.rebaseAbort(lease.path).catch(() => undefined);
@@ -3048,7 +3114,8 @@ class Queue implements IntegrationQueue {
         this.tags.length = 0;
         this.suites.length = 0;
         for (const r of released) {
-          if (r.slot !== null) await this.d.pool.release(r.slot).catch((e: unknown) => this.d.logger.warn(`integration queue: slot release failed: ${message(e)}`));
+          // #221: released only for its task: the pool refuses a slot another owner holds.
+          if (r.slot !== null) await this.d.pool.release(r.slot, leaseHolderID(this.d.planId, r.id)).catch((e: unknown) => this.d.logger.warn(`integration queue: slot release failed: ${message(e)}`));
           this.d.leases.releaseTask(r.id);
         }
       } finally {
