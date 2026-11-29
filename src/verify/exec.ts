@@ -46,9 +46,9 @@
  *   ends what a dead server left running with `killRecordedTrees`.
  */
 import { execFile, spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { constants as osConstants, setPriority, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import type { SlotEnv } from "../executor/slots/env";
 import type { ArgvSeam, ExecOptions, ExecSeam, SpawnedProcess } from "./types";
 
@@ -716,6 +716,34 @@ function unrefStream(stream: object | null): void {
 
 let powershell = DEFAULT_POWERSHELL;
 
+/**
+ * The cwd of every helper PowerShell (the orphan sweep, the dead-tree sweep, the tree kill). Never the host's cwd: that
+ * is the user's project, and PowerShell writes its module-analysis cache relative to its cwd when it cannot resolve
+ * LocalAppData (QA-G-9: a redirected USERPROFILE, as the tests' home guard and the e2e harness do). Never the temp
+ * directory either (#256 follow-up): that may be a caller's or a test's own directory, and a PowerShell still running
+ * there keeps it busy (EBUSY), as the tree kill's handshake did while a synchronous `rmSync` blocked the event loop that
+ * would have answered it. LocalAppData first: never removed, not the temp directory (that is its `Temp` child), and a
+ * cache written relative to it lands where PowerShell keeps it anyway, so a cmdlet sweep finds it warm (measured under
+ * the home guard: 0.65 s per start there, ~31 s in the temp or the Windows directory, which keep no usable cache). Then
+ * the Windows directory, the PowerShell executable's own directory, and only without any of them the temp directory.
+ * A candidate is used only when it is an existing absolute directory outside the temp directory.
+ */
+function helperCwd(): string {
+  const temp = tmpdir();
+  const usable = (dir: string | undefined): dir is string => {
+    if (dir === undefined || dir === "" || !isAbsolute(dir)) return false;
+    const below = relative(temp, dir);
+    if (below === "" || (!below.startsWith("..") && !isAbsolute(below))) return false;
+    try {
+      return statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const candidates = [process.env.LOCALAPPDATA, process.env.SystemRoot, isAbsolute(powershell) ? dirname(powershell) : undefined];
+  return candidates.find(usable) ?? temp;
+}
+
 /** Test-only: run the sweeper with another executable; undefined restores the default. */
 export function setSweeperExecutableForTests(file: string | undefined): void {
   powershell = file ?? DEFAULT_POWERSHELL;
@@ -975,8 +1003,8 @@ export function endLiveTrees(roots: readonly LiveRoot[], timeoutMs: number, done
     return;
   }
   const ps = spawn(powershell, [...POWERSHELL_ARGS, liveTreeKillScript(roots, true)], {
-    // QA-G-9: never the host's cwd (the user's project).
-    cwd: tmpdir(),
+    // QA-G-9 and #256 follow-up: neither the host's cwd (the user's project) nor a temp dir.
+    cwd: helperCwd(),
     windowsHide: true,
     stdio: ["pipe", "pipe", "ignore"],
   });
@@ -995,7 +1023,10 @@ export function endLiveTrees(roots: readonly LiveRoot[], timeoutMs: number, done
     if (Number(pinned[1]) === 0) return;
     if (!live()) {
       // L1: the child exited before its pin was confirmed; once libuv closed its handle, the pid could be reused
-      // before the pin, so the pinned process may not be the child. Nothing is killed.
+      // before the pin, so the pinned process may not be the child. Nothing is killed. #256 follow-up: the script
+      // must not linger in its wait: its stdin is closed (it then exits on its own, no `kill` read; destroyed, not
+      // ended, so libuv does not flush the pipe, QA-1.2-19) and it is ended through its handle.
+      ps.stdin?.destroy();
       ps.kill();
       finish(undefined, true);
       return;
@@ -1009,6 +1040,7 @@ export function endLiveTrees(roots: readonly LiveRoot[], timeoutMs: number, done
   ps.on("error", (e) => finish(`spawn error: ${e.message}`));
   ps.on("close", (code, signal) => finish(exitFailure(code, signal)));
   limit = setTimeout(() => {
+    ps.stdin?.destroy();
     ps.kill();
     finish(`timed out after ${timeoutMs} ms`);
   }, timeoutMs);
@@ -1022,7 +1054,7 @@ export function endLiveTrees(roots: readonly LiveRoot[], timeoutMs: number, done
  */
 function endLiveTreesSync(roots: readonly LiveRoot[], timeoutMs: number): LiveTreeKill {
   const r = spawnSync(powershell, [...POWERSHELL_ARGS, liveTreeKillScript(roots, false)], {
-    cwd: tmpdir(),
+    cwd: helperCwd(),
     windowsHide: true,
     stdio: ["ignore", "pipe", "ignore"],
     encoding: "utf8",
@@ -1149,7 +1181,8 @@ function armSweeper(pid: number, spawnedAt: number, exitedAt: number): Sweeper {
     ps = spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
       // QA-G-9: not the host's cwd (the user's project). PowerShell writes its
       // module analysis cache relative to its cwd when LocalAppData is missing.
-      cwd: tmpdir(),
+      // #256 follow-up: nor a temp dir it would keep busy while it waits (helperCwd).
+      cwd: helperCwd(),
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });
@@ -1788,8 +1821,8 @@ function sweepDeadWindows(input: RecordedTreeKillInput, groups: readonly Recorde
     let ps: ChildProcess;
     try {
       ps = spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
-        // QA-G-9: never the host's cwd (the user's project).
-        cwd: tmpdir(),
+        // QA-G-9 and #256 follow-up: neither the host's cwd (the user's project) nor a temp dir (helperCwd).
+        cwd: helperCwd(),
         windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       });

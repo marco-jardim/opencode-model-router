@@ -738,12 +738,12 @@ describe("process lifecycle around the direct child's exit", () => {
       h.kill();
       // It normally died with the host (libuv's job), so its pid may be another process's by now: only once proven ours.
       await killOwned([standInRecord]);
-      // The stand-in sweeper's cwd is the guarded tmpdir (src/verify/exec.ts:646), not a dir this file removes: a
-      // survivor is reported by the home-guard's afterAll, which cannot remove that tmpdir. So it fails here, with its
-      // PID, but only after the test's own assertions passed (a throw in this finally would mask them).
+      // The stand-in sweeper's cwd is LocalAppData (exec.ts helperCwd), not a dir this file removes, so a
+      // survivor would go unnoticed: it fails here, with its PID, but only after the test's own assertions passed (a
+      // throw in this finally would mask them).
       const standInGone = standIn <= 0 || (await waitForExit(standIn, 10_000));
       await t.release();
-      if (passed && !standInGone) throw new Error(`stand-in sweeper ${standIn} (cwd: ${tmpdir()}) is still alive 10 s after being killed`);
+      if (passed && !standInGone) throw new Error(`stand-in sweeper ${standIn} is still alive 10 s after being killed`);
     }
   }, 60000);
 
@@ -774,11 +774,11 @@ describe("process lifecycle around the direct child's exit", () => {
       h.kill();
       // It normally died with the host (libuv's job), so its pid may be another process's by now: only once proven ours.
       await killOwned([standInRecord]);
-      // The stand-in's cwd is the guarded tmpdir (src/verify/exec.ts:646): a survivor is reported by the home-guard's
-      // afterAll, so it fails here too, but only after the test's own assertions passed (see the first sweeper test).
+      // The stand-in's cwd is LocalAppData (exec.ts helperCwd): a survivor fails here too, but only after the
+      // test's own assertions passed (see the first sweeper test).
       const standInGone = standIn <= 0 || (await waitForExit(standIn, 10_000));
       await t.release();
-      if (passed && !standInGone) throw new Error(`stand-in sweeper ${standIn} (cwd: ${tmpdir()}) is still alive 10 s after being killed`);
+      if (passed && !standInGone) throw new Error(`stand-in sweeper ${standIn} is still alive 10 s after being killed`);
     }
   }, 60000);
 
@@ -809,11 +809,11 @@ describe("process lifecycle around the direct child's exit", () => {
       h.kill();
       // It normally died with the host (libuv's job), so its pid may be another process's by now: only once proven ours.
       await killOwned([standInRecord]);
-      // The stand-in's cwd is the guarded tmpdir (src/verify/exec.ts:646): a survivor is reported by the home-guard's
-      // afterAll, so it fails here too, but only after the test's own assertions passed (see the first sweeper test).
+      // The stand-in's cwd is LocalAppData (exec.ts helperCwd): a survivor fails here too, but only after the
+      // test's own assertions passed (see the first sweeper test).
       const standInGone = standIn <= 0 || (await waitForExit(standIn, 10_000));
       await t.release();
-      if (passed && !standInGone) throw new Error(`stand-in sweeper ${standIn} (cwd: ${tmpdir()}) is still alive 10 s after being killed`);
+      if (passed && !standInGone) throw new Error(`stand-in sweeper ${standIn} is still alive 10 s after being killed`);
     }
   }, 60000);
 });

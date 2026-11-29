@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -12,6 +12,18 @@ import { execGit, type SnapshotGitOptions } from "../../src/verify/tree";
 // QA-G-6: real git, real processes. A `core.fsmonitor` hook is a process git spawns (through its
 // shell) on `git status`; here it records its PID and never exits, standing in for a hung
 // fsmonitor hook or filter (git-lfs). Ending the snapshot's git must end it too.
+
+/** #256 follow-up: every process spawned through node:child_process (git, the tree kill's PowerShell), as spawned. */
+const spawned = vi.hoisted(() => [] as Array<{ file: string; cwd: unknown; child: ChildProcess }>);
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  const record = ((file: string, args: readonly string[], options: SpawnOptions) => {
+    const child = real.spawn(file, args, options);
+    spawned.push({ file, cwd: options?.cwd, child });
+    return child;
+  }) as typeof real.spawn;
+  return { ...real, spawn: record };
+});
 
 const dirs: string[] = [];
 /**
@@ -167,6 +179,29 @@ describe("QA-G-6: the snapshot's git is ended with its whole tree", () => {
       setTreeKillSnapshotForTests(undefined);
       older.kill();
     }
+  }, 40_000);
+
+  it.runIf(process.platform === "win32")("#256 follow-up: once `exits` settled (what dispose waits for), the tree kill's PowerShell is gone too, and its cwd is no temp dir", async () => {
+    const { repo, hookPid, hookRecord } = repoWithHungHook();
+    const controller = new AbortController();
+    const exits = new Set<Promise<void>>();
+    const pending = execGit(["--no-pager", "status", "--porcelain=v1"], { ...options(repo, controller.signal), exits });
+    pending.catch(() => undefined);
+    expect(await waitFor(() => hookPid() > 0, 20_000)).toBe(true);
+    const pid = hookPid();
+    track(hookRecord());
+    spawned.length = 0;
+    controller.abort();
+    await expect(pending).rejects.toThrow(/aborted/);
+    // What stopDispatchCaptures (dispose, #161) waits for: git's close AND its tree kill's report.
+    await Promise.all([...exits]);
+    const kills = spawned.filter((s) => /powershell\.exe$/i.test(s.file));
+    expect(kills).toHaveLength(1);
+    expect(kills.map((k) => k.child.exitCode !== null || k.child.signalCode !== null)).toEqual([true]);
+    // Never a temp dir (a test's, removed after its file: EBUSY while a PowerShell runs there), nor the host's cwd.
+    expect(kills[0]?.cwd).toBe(process.env.LOCALAPPDATA);
+    expect(await waitFor(() => !alive(pid), 10_000)).toBe(true);
+    forget(pid);
   }, 40_000);
 
   it.runIf(process.platform === "win32")("#256 M1: a tree kill that cannot run (no PowerShell, Constrained Language Mode) is logged, once per process", async () => {
