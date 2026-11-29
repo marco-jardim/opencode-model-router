@@ -5,7 +5,7 @@
 // from TestClock; a "restart" disposes the runtime and builds a new one with a fresh launcher (a new process).
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Plugin } from "@opencode/plugin";
 import type { ToolContext } from "@opencode/plugin/promise/tool";
@@ -485,6 +485,8 @@ class GitDouble implements GitRunner {
   trailerOffBranch = false;
   /** R2-pre-3 (#187): this verb exits 128 with `stderr` (as git does when it cannot do the work). */
   failOn: { verb: string; stderr: string } | null = null;
+  /** `rev-parse --git-path <name>` (the slot's lock path, #229: a lock is removed only when git's failure quotes it). */
+  gitPathOf: (cwd: string, name: string) => string = (_cwd, name) => `.git/${name}`;
   async run(args: readonly string[], o: ProcOpts): Promise<ProcessResult> {
     this.calls.push({ args: [...args], cwd: o.cwd });
     const verb = args[0] ?? "";
@@ -498,6 +500,7 @@ class GitDouble implements GitRunner {
       return ok(found ? `${this.trailerCommit}\n` : "");
     }
     if (verb === "log") return ok(this.headBody);
+    if (verb === "rev-parse" && args[1] === "--git-path") return ok(`${this.gitPathOf(o.cwd, args[2] ?? "")}\n`);
     if (verb === "rev-parse") return ok(`${this.head}\n`);
     if (verb === "commit") this.headBody = `${args.filter((_, i) => args[i - 1] === "-m").join("\n\n")}\n`;
     return ok();
@@ -2246,6 +2249,23 @@ describe("#189 R2-pre-2: a dead server's verification trees are swept before rec
     expect(text).toContain(`then /plan resume ${PLAN_ID} (the resume sweeps again)`);
   });
 
+  it("#229: the item lists the processes started after this server started apart too, as the run's or maybe the user's own", async () => {
+    const reason = "taskkill did not end pid 4242; pid 4444 was started after this process started (by the dead server's run or a later owner of its pid?), never killed";
+    const x = await verifyingThenRestart((slot) => [
+      { alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242, 4444], after: [4444], reason }], killed: [], cleared: 0, refused: [] },
+    ]);
+    for (let i = 0; i < 3; i++) x.h.runtime.onLeaseReleased();
+    await x.h.runtime.settled();
+    expect(x.h.verifier.calls).toEqual([]);
+    expect(await parkedRows(x.h)).toEqual([{ taskId: "T1", n: "1", work: "reverify", reason: "verify-tree-alive" }]);
+    const text = treeItems(x.h, x.slot).filter((i) => i.answer === null)[0]?.text ?? "";
+    // The failed kill is named in the PID list; the `after` one is not, but apart, with what to do about it.
+    expect(text).toContain(`ran in slot ${x.slot} may still be running (pid 4242): ${reason}`);
+    expect(text).toContain("; pid 4444 started after this server started, while the dead server's run could still start processes, so they may be that run's or your own processes");
+    expect(text).toContain("check them before ending them");
+    expect(text).not.toContain("pid 4242, 4444");
+  });
+
   it("re-review 1: dispose stops the verification journals' heartbeat", async () => {
     const x = await verifyingThenRestart(() => [{ alive: [], killed: [], cleared: 0, refused: [] }]);
     await untilEnqueued(x.h, "T1");
@@ -2382,6 +2402,9 @@ describe("#189 R2-pre-2: a dead server's verification trees are swept before rec
 
 describe("#189 R2-pre-3 interplay: resetSlotContents and a stale index.lock", () => {
   const LOCKED = "fatal: Unable to create 'C:/omr-rt/.git/worktrees/s/index.lock': File exists.";
+  /** #229: git's message for the slot's own lock (GitDouble's `--git-path index.lock` in `cwd`), as git spells it. */
+  const lockedIn = (cwd: string, path = resolve(cwd, ".git", "index.lock")): string =>
+    `fatal: Unable to create '${path.replace(/\\/g, "/")}': File exists.`;
 
   it.each([false, true])("a reset failing on index.lock removes the lock once and retries; one that still fails is reported (persistent=%s)", async (persistent) => {
     const h = await mk(planOf([task("T1")]));
@@ -2396,7 +2419,7 @@ describe("#189 R2-pre-3 interplay: resetSlotContents and a stale index.lock", ()
       if (!fail) return run(args, o);
       failures += 1;
       h.git.calls.push({ args: [...args], cwd: o.cwd });
-      return { code: 128, signal: null, stdout: "", stderr: LOCKED, truncated: false, durationMs: 0 };
+      return { code: 128, signal: null, stdout: "", stderr: lockedIn(o.cwd), truncated: false, durationMs: 0 };
     };
     // The launcher is provably dead and no tool was in flight: the child is lost at once and its slot reset (R4).
     h.engine(REPO, { self: { pid: 200, hostname: "host-a", token: "after-kill" }, isAlive: () => false });
@@ -2428,18 +2451,21 @@ describe("#189 R2-pre-3 interplay: resetSlotContents and a stale index.lock", ()
   }
 
   /** T1 runs, the process dies with a provably dead launcher: the restart resets T1's slot (R4), every reset failing with `stderr`. */
-  async function resetFailing(stderr: string, trees?: (slot: string) => VerifyTreeSweep): Promise<{ h: Harness; verbs: () => string[] }> {
+  async function resetFailing(
+    stderr: string | ((cwd: string) => string), trees?: (slot: string) => VerifyTreeSweep, gitPath?: (cwd: string, name: string) => string,
+  ): Promise<{ h: Harness; verbs: () => string[] }> {
     const h = await mk(planOf([task("T1")]));
     h.deps.self = { pid: 100, hostname: "host-a", token: "before-kill" };
     await h.begin();
     await h.running("T1", 1, "ses-c1");
     const slot = need(h.task("T1").slot, "slot of T1");
     await h.crash();
+    if (gitPath !== undefined) h.git.gitPathOf = gitPath;
     const run = h.git.run.bind(h.git);
     h.git.run = async (args, o) => {
       if (args.join(" ") !== "reset --hard HEAD") return run(args, o);
       h.git.calls.push({ args: [...args], cwd: o.cwd });
-      return { code: 128, signal: null, stdout: "", stderr, truncated: false, durationMs: 0 };
+      return { code: 128, signal: null, stdout: "", stderr: typeof stderr === "string" ? stderr : stderr(o.cwd), truncated: false, durationMs: 0 };
     };
     if (trees !== undefined) {
       h.deps.verifyTrees = { journal: () => ({ spawned() {}, exited() {}, settled() {} }), sweep: async () => trees(slot), purge: async () => {} };
@@ -2454,6 +2480,24 @@ describe("#189 R2-pre-3 interplay: resetSlotContents and a stale index.lock", ()
   it("L7: a failure that only mentions index.lock (not git's `Unable to create '…index.lock': File exists`) never removes it", async () => {
     const x = await resetFailing("fatal: the index.lock of this worktree is held by another git");
     expect(x.verbs()).not.toContain("rev-parse --git-path index.lock");
+    expect(x.verbs().filter((v) => v === "reset --hard HEAD")).toHaveLength(1);
+  });
+
+  it("#229: a lock path with an apostrophe is git's leftover index.lock too: removed once, the step retried", async () => {
+    // The slot's git dir lies below a directory with an apostrophe; git quotes that lock.
+    const lock = join(tmpdir(), "omr-rt", "it's here", ".git", "worktrees", "s", "index.lock");
+    const hint = "\n\nAnother git process seems to be running in this repository, e.g.\nan editor opened by 'git commit'. Please make sure all processes";
+    const x = await resetFailing((cwd) => `${lockedIn(cwd, lock)}${hint}`, undefined, () => lock);
+    const verbs = x.verbs();
+    const resets = verbs.flatMap((v, i) => (v === "reset --hard HEAD" ? [i] : []));
+    expect(resets.length).toBeGreaterThanOrEqual(2);
+    expect(verbs.slice(resets[0]! + 1, resets[1]!)).toContain("rev-parse --git-path index.lock");
+  });
+
+  it("#229: a ref lock git names `…/t/index.lock` (a task id `index`) is not the slot's lock: kept, the step not retried", async () => {
+    const x = await resetFailing((cwd) => lockedIn(cwd, resolve(cwd, ".git", "refs", "heads", "omr", PLAN_ID, "t", "index.lock")));
+    // git's wording, so the slot's lock path is asked; it is not the lock git named, so nothing is removed or retried.
+    expect(x.verbs()).toContain("rev-parse --git-path index.lock");
     expect(x.verbs().filter((v) => v === "reset --hard HEAD")).toHaveLength(1);
   });
 

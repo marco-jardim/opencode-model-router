@@ -795,14 +795,20 @@ export interface RecordedRoot {
 /** The roots one journal (one attempt in one slot) recorded, and the server that recorded them. */
 export interface RecordedTreeGroup {
   readonly serverPid: number;
-  /** The server's process start (ms epoch). */
+  /**
+   * The server's process start (ms epoch, derived from its uptime). Windows does not judge the holder of the server's pid
+   * by it (#229): a wall-clock step or a slow startup moves it away from the kernel's creation time.
+   */
   readonly serverStartedAtMs: number;
   /** POSIX: the server's /proc start ticks; null when not recorded. */
   readonly serverStartTicks: number | null;
   /**
-   * The server pid answered a liveness probe. The sweep then checks the process holding it by its start (Windows: its
-   * creation time within SERVER_START_SLACK_MS of `serverStartedAtMs`; POSIX: its start ticks) and leaves the group alone
-   * when that is the server; any other process holding the pid is a later owner, so the server is dead (L8).
+   * The server pid answered a liveness probe. The sweep then checks the process holding it (L8). POSIX: by its start
+   * ticks (the server's leave the group alone; others are a later owner of the pid, so the server is dead). Windows
+   * (#229): by its creation time against the recorded roots' starts, which the server made after its own creation and
+   * a later owner of its pid only follows: created before the earliest root, it is the live server (the group is left
+   * alone); created after every root, a later owner (the server is dead); in between, or at an unknown time (a clock
+   * step), it cannot be told apart, so nothing of the group is killed and it stays unconfirmed.
    */
   readonly serverPidLive: boolean;
   /**
@@ -817,7 +823,10 @@ export interface RecordedTreeGroup {
    * the dead server's child, so it is never matched as a recorded root.
    */
   readonly serverPidHeldSinceMs: number | null;
-  /** The slot the verification ran in; a dead root's child is attributed by naming it on its command line. */
+  /**
+   * The slot the verification ran in, as the pool spells it (#229: the executor passes `join(slotsDir, name)`, not the
+   * recorded spelling); a dead root's child is attributed by naming it on its command line.
+   */
   readonly slotPath: string;
   readonly roots: readonly RecordedRoot[];
 }
@@ -846,6 +855,12 @@ export interface RecordedGroupKill {
    * processes: maybe the user's own (a launcher that reused the root's pid). Present only when non-empty.
    */
   late?: number[];
+  /**
+   * #229: the part of `alive` created where a recorded root's child would be, after this process started but while the
+   * recorded run could still start processes: the dead server's run, or a later owner of the root's pid (maybe the
+   * user's own). Present only when non-empty.
+   */
+  after?: number[];
   /** Set with a non-empty `alive`: why the kill is not confirmed. */
   reason?: string;
 }
@@ -876,8 +891,6 @@ export const RECORDED_ROOT_SPAWN_MS = 10_000;
  * pid created later was started by a later owner of that pid: reported, never killed.
  */
 const DEAD_ROOT_CHILD_SLACK_MS = TASKKILL_TIMEOUT_MS;
-/** Windows: how far the recorded server start may lie from the creation time of the process holding its pid (L8). */
-export const SERVER_START_SLACK_MS = 5000;
 /** POSIX: how long a SIGKILLed process group may take to be seen empty. */
 const GROUP_GONE_MS = 2000;
 /** Printed by the dead-tree sweep once it ran to its end. */
@@ -886,7 +899,8 @@ const DEAD_SWEEP_MARKER = "swept";
 function validRoot(r: RecordedRoot): boolean {
   const id = (n: unknown): boolean => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
   const time = (n: unknown): boolean => typeof n === "number" && Number.isFinite(n) && n >= 0;
-  return id(r.pid) && Number.isFinite(r.startedAtMs) && (r.pgid === null || id(r.pgid)) && typeof r.command === "string"
+  // #229: a start before the epoch is no time the server recorded (it would also reach ServerHeld as a negative bound).
+  return id(r.pid) && time(r.startedAtMs) && (r.pgid === null || id(r.pgid)) && typeof r.command === "string"
     && (r.deadlineMs === null || time(r.deadlineMs)) && (r.exitedAtMs === null || time(r.exitedAtMs))
     && (r.startTicks === null || (Number.isSafeInteger(r.startTicks) && r.startTicks >= 0));
 }
@@ -922,12 +936,15 @@ function unconfirmedGroup(g: RecordedTreeGroup, killed: readonly number[], other
  * - Windows (`sweepDeadWindows`, armSweeper's technique, one PowerShell and one process snapshot for every group): a
  *   recorded root still running is killed with its tree only when its creation time lies in its spawn window, its parent
  *   is the dead server and its command line names its command or the slot. A root that exited is gone, so its PID may be
- *   recycled: only its children are looked at, those created after its start, before `until` and before a later owner
- *   of the PID was created. Of these, a child created after the root's run ended (its recorded exit, else its deadline
- *   plus the kill grace and taskkill's bound: M1) is reported, never killed; one created before is killed with its tree
- *   only when its command line names the slot, else reported. Each target is pinned by a handle and its start time
- *   re-checked before taskkill, and seen exited after it. Processes whose parent died before the sweep (a grandchild of
- *   an exited child) cannot be attributed and are not reached.
+ *   recycled: only its children are looked at, those created after its start and before a later owner of the PID was
+ *   created. Of these, a child created after the root's run ended (its recorded exit, else its deadline plus the kill
+ *   grace and taskkill's bound: M1) and before `until` is reported, never killed; one created after `until` while the
+ *   run could still start processes (#229: the dead server outlived this process's start) is reported too, never
+ *   killed; one created after both is not looked at; one created before both is killed with its tree only when its
+ *   command line names the slot, else reported. Each target is pinned by a handle and its start time re-checked before
+ *   taskkill, and seen exited after it. Processes whose parent died before the sweep (a grandchild of an exited child)
+ *   cannot be attributed and are not reached. A server pid that still answers is judged by its holder's creation time
+ *   against the roots' starts (`RecordedTreeGroup.serverPidLive`).
  * - POSIX (`killDeadGroups`): `kill(-pgid)` only when /proc shows the group's leader with the recorded start ticks (L5).
  *   A group id is not reused while its group has a member, so a leader with other ticks means the recorded group is
  *   gone. A group whose leader exited, a root without recorded ticks or a system without /proc cannot be confirmed:
@@ -1052,7 +1069,10 @@ const DEAD_SWEEP_FUNCTIONS: readonly string[] = [
   "function Norm($s) { ([string]$s).ToLowerInvariant().Replace([char]47, [char]92) }",
   "function Text($b) { Norm ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))) }",
   "function Has($line, $needle) { if ($null -eq $line -or $needle.Length -eq 0) { return $false }; $l = Norm $line; $i = $l.IndexOf($needle); while ($i -ge 0) { $j = $i + $needle.Length; if ($j -ge $l.Length -or $stops -contains $l[$j]) { return $true }; $i = $l.IndexOf($needle, $i + 1) }; return $false }",
-  "function ServerAlive($id, $from, $to) { $s = $byId[[int]$id]; if ($null -eq $s) { return $false }; $t = Ms $s.CreationDate; return ($t -ge $from -and $t -le $to) }",
+  // #229: the holder of the server's pid, ordered against the recorded roots' starts ($first: the earliest, $last: the
+  // latest, each with the clock slack): created before them all it is the server ('alive'), after them all a later owner
+  // ('dead'); between them or at an unknown time (a clock step) it cannot be told apart ('unknown': nothing is killed).
+  "function ServerHeld($id, $first, $last) { $s = $byId[[int]$id]; if ($null -eq $s) { return 'dead' }; $t = Ms $s.CreationDate; if ($t -lt 0) { return 'unknown' }; if ($t -lt $first) { return 'alive' }; if ($t -gt $last) { return 'dead' }; return 'unknown' }",
   // L4: `gone` only when no process holds the pid any more (ArgumentException), or the one holding it started outside the
   // window; any other failure (access denied) is `alive`. It runs under the script's own preference ('Stop').
   "function Pin($id, $from, $to) { try { $p = [Diagnostics.Process]::GetProcessById([int]$id); $null = $p.Handle; $s = Ms $p.StartTime; if ($s -ge $from -and $s -le $to) { return $p }; return 'gone' } catch [ArgumentException] { return 'gone' } catch { try { $null = [Diagnostics.Process]::GetProcessById([int]$id); return 'alive' } catch [ArgumentException] { return 'gone' } catch { return 'alive' } } }",
@@ -1063,8 +1083,11 @@ const DEAD_SWEEP_FUNCTIONS: readonly string[] = [
   // The console host Windows started for a dead cmd.exe root: no work of the verification, it exits with its last client.
   "$conhost = Norm ([Environment]::SystemDirectory + '\\conhost.exe')",
   // A root is created before the current holder of the server's pid (a later owner of that pid is no parent of it), and
-  // before the snapshot (a pid reused since is never pinned as the root).
-  "function Sweep($g, $id, $from, $rootTo, $bound, $until, $server, $cmd) { $h = $byId[[int]$server]; if ($null -ne $h) { $ht = Ms $h.CreationDate; if ($ht -ge 0 -and $ht -lt $rootTo) { $rootTo = $ht } }; $r = $byId[[int]$id]; if ($null -ne $r) { $t = Ms $r.CreationDate; if ($t -ge $from -and $t -le $rootTo -and $r.ParentProcessId -eq $server) { if ((Has $r.CommandLine (Text $cmd)) -or (Has $r.CommandLine $slot)) { EndTree $g $id $from ([Math]::Min($rootTo, $snap)) } else { Say ('unattributed ' + $g + ' ' + $id) }; return }; if ($t -ge 0 -and $t -lt $until) { $until = $t }; if ($bound -gt $until) { $bound = $until } }; $kids = $byParent[[int]$id]; if ($null -eq $kids) { return }; foreach ($c in $kids) { try { $t = Ms $c.CreationDate; if ($t -lt $from -or $t -gt $until) { continue }; if ($null -ne $c.ExecutablePath -and (Norm $c.ExecutablePath) -eq $conhost) { continue }; if ($t -gt $bound) { Say ('late ' + $g + ' ' + $c.ProcessId); continue }; if (Has $c.CommandLine $slot) { EndTree $g $c.ProcessId $from $bound } else { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } catch { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } }",
+  // before the snapshot (a pid reused since is never pinned as the root). #229: a dead root's child created after
+  // $until (this process's start) but before $seen (the end of the root's run, when that is later) is reported
+  // (`after`), never killed; a child created after the current holder of the root's pid is that holder's. Without $seen
+  // nothing past $until is looked at (fail safe: no `after` range).
+  "function Sweep($g, $id, $from, $rootTo, $bound, $until, $server, $cmd, $seen) { if ($null -eq $seen) { $seen = $until }; $h = $byId[[int]$server]; if ($null -ne $h) { $ht = Ms $h.CreationDate; if ($ht -ge 0 -and $ht -lt $rootTo) { $rootTo = $ht } }; $r = $byId[[int]$id]; if ($null -ne $r) { $t = Ms $r.CreationDate; if ($t -ge $from -and $t -le $rootTo -and $r.ParentProcessId -eq $server) { if ((Has $r.CommandLine (Text $cmd)) -or (Has $r.CommandLine $slot)) { EndTree $g $id $from ([Math]::Min($rootTo, $snap)) } else { Say ('unattributed ' + $g + ' ' + $id) }; return }; if ($t -ge 0 -and $t -lt $until) { $until = $t }; if ($t -ge 0 -and $t -lt $seen) { $seen = $t }; if ($bound -gt $until) { $bound = $until } }; $kids = $byParent[[int]$id]; if ($null -eq $kids) { return }; foreach ($c in $kids) { try { $t = Ms $c.CreationDate; if ($t -lt $from -or $t -gt $seen) { continue }; if ($null -ne $c.ExecutablePath -and (Norm $c.ExecutablePath) -eq $conhost) { continue }; if ($t -gt $until) { Say ('after ' + $g + ' ' + $c.ProcessId); continue }; if ($t -gt $bound) { Say ('late ' + $g + ' ' + $c.ProcessId); continue }; if (Has $c.CommandLine $slot) { EndTree $g $c.ProcessId $from $bound } else { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } catch { Say ('unattributed ' + $g + ' ' + $c.ProcessId) } } }",
 ];
 
 /** M2: the one process snapshot of a sweep, and its time (taken first: every process in the snapshot was created before). */
@@ -1083,7 +1106,8 @@ export function deadSweepFunctionsForTests(): string {
  * Windows PowerShell sweep of every group (see `killRecordedTrees`), in the style of `armSweeper`: Windows PowerShell 5.1
  * at normal priority, FullLanguage mode required (exit 3 otherwise), single quotes only in the script (every caller
  * text is base64), ONE process snapshot filtered in memory, bounded by `timeoutMs` and `signal` (M2). Per process it looked
- * at it prints `killed|alive|unattributed|late|gone <group> <pid>`, per group `server-alive <group>` (its server lives) and
+ * at it prints `killed|alive|unattributed|late|after|gone <group> <pid>`, per group `server-alive <group>` (its server
+ * lives), `server-unknown <group>` (the holder of its server's pid cannot be told apart from the server, #229) and
  * `group <group>` once the group is done, and `swept` at its end. A group without its marker confirms nothing.
  */
 function sweepDeadWindows(input: RecordedTreeKillInput, groups: readonly RecordedTreeGroup[]): Promise<RecordedTreeKill> {
@@ -1099,21 +1123,27 @@ function sweepDeadWindows(input: RecordedTreeKillInput, groups: readonly Recorde
       // caps this by the holder its snapshot finds).
       const rootTo = Math.ceil(Math.min(r.startedAtMs + RECORDED_ROOT_SPAWN_MS, g.serverPidHeldSinceMs ?? Infinity));
       const until = Math.ceil(Math.max(input.until, r.startedAtMs) + SWEEP_CLOCK_SLACK_MS);
-      // M1: the newest creation time of a process the root itself started: its exit, its deadline, and (re-review 1) the
-      // server's last heartbeat, past which nothing recorded the root.
-      const ends = [until];
+      // M1: the newest creation time of a process the root itself started (the end of its run): its exit, its deadline,
+      // and (re-review 1) the server's last heartbeat, past which nothing recorded the root. Unknown without any of them.
+      const ends: number[] = [];
       if (r.deadlineMs !== null) ends.push(Math.ceil(r.startedAtMs + r.deadlineMs + KILL_GRACE_MS + DEAD_ROOT_CHILD_SLACK_MS));
       if (r.exitedAtMs !== null) ends.push(Math.ceil(r.exitedAtMs + SWEEP_CLOCK_SLACK_MS));
       if (g.recordedUntilMs !== null) ends.push(Math.ceil(g.recordedUntilMs));
-      return `Sweep ${gi} ${r.pid} ${from} ${rootTo} ${Math.min(...ends)} ${until} ${server} '${b64(r.command)}'`;
+      const runEnd = ends.length === 0 ? Number.MAX_SAFE_INTEGER : Math.min(...ends);
+      // Killed only up to `until`; #229: a child created after it but within the run (the dead server outlived this
+      // process's start) is reported, never killed, so `seen` reaches the run's end.
+      return `Sweep ${gi} ${r.pid} ${from} ${rootTo} ${Math.min(until, runEnd)} ${until} ${server} '${b64(r.command)}' ${Math.max(until, runEnd)}`;
     });
     if (sweeps.length > 0) {
       lines.push(`$slot = Text '${b64(g.slotPath.replace(/[\\/]+$/, ""))}'`);
       const body = sweeps.join("; ");
       if (g.serverPidLive) {
-        const from = Math.floor(g.serverStartedAtMs - SERVER_START_SLACK_MS);
-        const to = Math.ceil(g.serverStartedAtMs + SERVER_START_SLACK_MS);
-        lines.push(`if (ServerAlive ${server} ${from} ${to}) { Say ('server-alive ${gi}') } else { ${body} }`);
+        // L8, #229: the holder of the server's pid is judged against the roots' starts, never the uptime-derived
+        // `serverStartedAtMs` (see `RecordedTreeGroup.serverPidLive`).
+        const starts = g.roots.map((r) => r.startedAtMs);
+        const first = Math.floor(Math.min(...starts) - SWEEP_CLOCK_SLACK_MS);
+        const last = Math.ceil(Math.max(...starts) + SWEEP_CLOCK_SLACK_MS);
+        lines.push(`$held = ServerHeld ${server} ${first} ${last}; if ($held -eq 'alive') { Say ('server-alive ${gi}') } elseif ($held -eq 'unknown') { Say ('server-unknown ${gi}') } else { ${body} }`);
       } else {
         lines.push(body);
       }
@@ -1168,39 +1198,50 @@ function sweepDeadWindows(input: RecordedTreeKillInput, groups: readonly Recorde
 
 function readDeadSweep(output: string, groups: readonly RecordedTreeGroup[], failure: string | undefined): RecordedTreeKill {
   const seen = groups.map(() => ({
-    serverAlive: false, done: false, killed: [] as number[], notEnded: [] as number[], unattributed: [] as number[], late: [] as number[],
+    serverAlive: false, serverUnknown: false, done: false,
+    killed: [] as number[], notEnded: [] as number[], unattributed: [] as number[], late: [] as number[], after: [] as number[],
   }));
   // Each group's own marker decides; the final DEAD_SWEEP_MARKER only shows the script ran to its end.
   for (const line of output.split(/\r?\n/)) {
-    const marker = /^(server-alive|group) (\d+)$/.exec(line);
+    const marker = /^(server-alive|server-unknown|group) (\d+)$/.exec(line);
     if (marker !== null) {
       const s = seen[Number(marker[2])];
       if (s !== undefined && marker[1] === "group") s.done = true;
+      else if (s !== undefined && marker[1] === "server-unknown") s.serverUnknown = true;
       else if (s !== undefined) s.serverAlive = true;
       continue;
     }
-    const m = /^(killed|alive|unattributed|late) (\d+) (\d+)$/.exec(line);
+    const m = /^(killed|alive|unattributed|late|after) (\d+) (\d+)$/.exec(line);
     const s = m === null ? undefined : seen[Number(m[2])];
     if (m === null || s === undefined) continue;
-    (m[1] === "killed" ? s.killed : m[1] === "alive" ? s.notEnded : m[1] === "unattributed" ? s.unattributed : s.late).push(Number(m[3]));
+    const list = { killed: s.killed, alive: s.notEnded, unattributed: s.unattributed, late: s.late, after: s.after }[m[1] as "killed" | "alive" | "unattributed" | "late" | "after"];
+    list.push(Number(m[3]));
   }
   const why = failure ?? "no marker";
   return {
     groups: groups.map((g, i): RecordedGroupKill => {
       const s = seen[i];
       if (s === undefined || !s.done) {
-        const unconfirmed = unconfirmedGroup(g, s?.killed ?? [], s === undefined ? [] : [...s.notEnded, ...s.unattributed, ...s.late], why);
-        return s === undefined || s.late.length === 0 ? unconfirmed : { ...unconfirmed, late: s.late };
+        const unconfirmed = unconfirmedGroup(g, s?.killed ?? [], s === undefined ? [] : [...s.notEnded, ...s.unattributed, ...s.late, ...s.after], why);
+        return s === undefined ? unconfirmed : { ...unconfirmed, ...(s.late.length === 0 ? {} : { late: s.late }), ...(s.after.length === 0 ? {} : { after: s.after }) };
       }
       if (s.serverAlive) return { serverAlive: true, killed: [], alive: [] };
+      if (s.serverUnknown) {
+        // #229: nothing of the group was looked at, so every recorded root may still run.
+        return {
+          serverAlive: false, killed: [], alive: [...new Set(g.roots.map((r) => r.pid))],
+          reason: `the process holding server pid ${g.serverPid} was created neither before nor after the recorded roots started (a clock step?), so it may be the live server: nothing was killed`,
+        };
+      }
       const reasons = [
         ...(s.notEnded.length > 0 ? [`taskkill did not end pid ${s.notEnded.join(", ")}`] : []),
         ...(s.unattributed.length > 0 ? [`pid ${s.unattributed.join(", ")} started by a recorded root does not name the slot`] : []),
         ...(s.late.length > 0 ? [`pid ${s.late.join(", ")} was started after the recorded run could still start processes (a later owner of its pid?), never killed`] : []),
+        ...(s.after.length > 0 ? [`pid ${s.after.join(", ")} was started after this process started (by the dead server's run or a later owner of its pid?), never killed`] : []),
       ];
-      const alive = [...new Set([...s.notEnded, ...s.unattributed, ...s.late])];
-      const late = s.late.length === 0 ? {} : { late: s.late };
-      return reasons.length === 0 ? { serverAlive: false, killed: s.killed, alive, ...late } : { serverAlive: false, killed: s.killed, alive, ...late, reason: reasons.join("; ") };
+      const alive = [...new Set([...s.notEnded, ...s.unattributed, ...s.late, ...s.after])];
+      const apart = { ...(s.late.length === 0 ? {} : { late: s.late }), ...(s.after.length === 0 ? {} : { after: s.after }) };
+      return reasons.length === 0 ? { serverAlive: false, killed: s.killed, alive, ...apart } : { serverAlive: false, killed: s.killed, alive, ...apart, reason: reasons.join("; ") };
     }),
   };
 }

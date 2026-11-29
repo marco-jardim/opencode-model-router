@@ -52,7 +52,9 @@ describe("commitTaskInSlot: index.lock and error arms", () => {
     const dir = await mkdtemp(join(tmpdir(), "omr-rt-lock-"));
     const lockPath = join(dir, "index.lock");
     await writeFile(lockPath, "");
-    const git = new ScriptedGit([LOCK_ERR, { stdout: `${lockPath}\n` }, { stdout: " M a.ts\n" }, {}, {}, {}, { stdout: `${SHA}\n` }]);
+    // #229: git quotes the absolute lock path, and only that lock is removed.
+    const lockErr = { code: 128, stderr: `fatal: Unable to create '${lockPath}': File exists.` };
+    const git = new ScriptedGit([lockErr, { stdout: `${lockPath}\n` }, { stdout: " M a.ts\n" }, {}, {}, {}, { stdout: `${SHA}\n` }]);
     const out = await commitTaskInSlot(git, { slot: lease("C:/elsewhere"), branch: "b", message: "m", timeoutMs: 1000 });
     expect(out).toEqual({ changed: true, commit: SHA });
     expect(existsSync(lockPath)).toBe(false);
@@ -86,7 +88,7 @@ describe("commitTaskInSlot: index.lock and error arms", () => {
     expect(err instanceof ExecutorError ? err.code : null).toBe("E_GIT");
     // A second lock failure after one removal is not retried again (the `!lockRemoved` arm of commitTaskInSlot's step).
     const dir = await mkdtemp(join(tmpdir(), "omr-rt-lock-"));
-    const git2 = new ScriptedGit([LOCK_ERR, { stdout: "index.lock" }, LOCK_ERR]);
+    const git2 = new ScriptedGit([LOCK_ERR, { stdout: ".git/index.lock" }, LOCK_ERR]);
     const err2 = await commitTaskInSlot(git2, { slot: lease(dir), branch: "b", message: "m", timeoutMs: 1000 }).then(
       () => null,
       (e: unknown) => e,
@@ -94,6 +96,27 @@ describe("commitTaskInSlot: index.lock and error arms", () => {
     expect(err2 instanceof ExecutorError ? err2.code : null).toBe("E_GIT");
     expect(git2.calls).toEqual(["status --porcelain", "rev-parse --git-path index.lock", "status --porcelain"]);
     await rm(dir, { recursive: true, force: true });
+  });
+
+  it("#229: a ref lock git names `…/t/index.lock` (a task id `index`), or `…/search-index.lock`, never removes the slot's index.lock", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omr-rt-lock-"));
+    try {
+      await mkdir(join(dir, ".git"), { recursive: true });
+      const slotLock = join(dir, ".git", "index.lock");
+      await writeFile(slotLock, "");
+      for (const ref of ["index", "search-index"]) {
+        const refLock = `${join(dir, ".git", "refs", "heads", "omr", PLAN_ID, "t", ref).replace(/\\/g, "/")}.lock`;
+        const git = new ScriptedGit([{ code: 128, stderr: `fatal: Unable to create '${refLock}': File exists.` }, { stdout: ".git/index.lock\n" }]);
+        const err = await commitTaskInSlot(git, { slot: lease(dir), branch: "b", message: "m", timeoutMs: 1000 }).then(() => null, (e: unknown) => e);
+        expect(err instanceof ExecutorError ? err.code : null).toBe("E_GIT");
+        // `index`: git's wording, so the slot's lock path is asked, but it is not the lock git named: no removal, no retry.
+        // `search-index`: not `index.lock` as a whole segment, so the lock is not even looked up.
+        expect(git.calls).toEqual(ref === "index" ? ["status --porcelain", "rev-parse --git-path index.lock"] : ["status --porcelain"]);
+        expect(existsSync(slotLock)).toBe(true);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("classifies a missing identity as E_IDENTITY (commitTaskInSlot step: identity arm)", async () => {

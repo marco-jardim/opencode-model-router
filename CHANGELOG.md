@@ -53,6 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server tool, reasoning or blank text part, and there is still at most one router hint per request; with no such part
   there is none. Requests without server tool parts are unchanged. OpenCode v1 is unchanged.
 
+### Fixed
+
+- **OpenCode v2: the restart sweep of a dead server's verification trees no longer takes a live server for dead
+  (#229).** On Windows a server PID that still answers is judged by the creation time of the process holding it,
+  against the journal's roots instead of a start derived from uptime, so a wall-clock step at boot or a startup over
+  5 s no longer lets the sweep end a live server's checks: created before the earliest root it is the live server,
+  created after every root a later owner of the PID, and in between nothing is killed and the slot's work parks. The
+  slot is matched by the pool's path, whatever spelling (a junction, another case) the journal recorded. A dead root's
+  child created after this server started, while the dead server's run could still start processes, is now reported
+  instead of skipped, never killed, and listed apart in the item. A stale `index.lock` whose path contains an
+  apostrophe is now recognised and removed, and only the lock git named is removed: a ref lock such as
+  `…/t/index.lock` (a task id `index`) or `…/t/search-index.lock` no longer removes the slot's `index.lock`.
+  OpenCode v1 is unchanged.
+
 ## [2.11.0] - 2026-11-28
 
 ### Added

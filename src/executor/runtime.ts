@@ -1,8 +1,8 @@
 // ExecutorRuntime (plan task 3.1.6): per-plan tick, per-task pipeline, lifecycle rows, liveness, metrics.
 // Plan task 4.2.5: restart recovery (`recoverPlan`), R1a probation watch, integration resume per activation, D11 trailer.
-import { lstatSync as slotLstatSync, readdirSync } from "node:fs";
+import { lstatSync as slotLstatSync, readdirSync, realpathSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { ROUTER_BUDGET_NOTE_PREFIX } from "../router/prompts";
 import { observeV2, type ObservationValue, type V2Observations } from "../compat/v2-observations";
 import { attachSlotObservations, detachSlotObservations, observeSchedulerLedger } from "./observations";
@@ -24,6 +24,7 @@ import {
   planRefPrefix,
   restoreSlotWork,
   STALE_INDEX_LOCK_PATTERN,
+  staleIndexLockPath,
   sanitizeGitDiagnostic,
   snapshotSlotWork,
   slotCommitIdentityArgs,
@@ -354,13 +355,32 @@ function hasTrailer(body: string, trailer: string): boolean {
   return body.split(/\r?\n/).some((line) => line.trim() === trailer);
 }
 
-/** D11: removes the slot's leftover `index.lock`; false when its path is not known. Never throws. */
-async function removeIndexLock(git: GitRunner, o: { cwd: string; timeoutMs: number }): Promise<boolean> {
+/** #229: whether two spellings of a lock path name one file (resolved, case-folded on Windows, else both real paths). */
+function sameLockPath(a: string, b: string): boolean {
+  const fold = (p: string): string => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  if (fold(a) === fold(b)) return true;
   try {
+    return fold(realpathSync.native(a)) === fold(realpathSync.native(b));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * D11: removes the slot's leftover `index.lock`; false when its path is not known. #229: only when `failure` (git's) quotes
+ * that very lock: a ref lock that git names `…/t/index.lock` (a task id `index`) leaves the slot's lock alone. Never throws.
+ */
+async function removeIndexLock(git: GitRunner, o: { cwd: string; timeoutMs: number }, failure: string): Promise<boolean> {
+  try {
+    const quoted = staleIndexLockPath(failure);
+    if (quoted === null) return false;
     const r = await git.run(["rev-parse", "--git-path", "index.lock"], o);
     const rel = r.stdout.trim();
     if (r.code !== 0 || rel === "") return false;
-    await rm(isAbsolute(rel) ? rel : join(o.cwd, rel), { force: true });
+    const path = isAbsolute(rel) ? rel : join(o.cwd, rel);
+    // git quotes an absolute path; a relative one is taken in the slot.
+    if (!sameLockPath(resolve(o.cwd, quoted), path)) return false;
+    await rm(path, { force: true });
     return true;
   } catch {
     return false;
@@ -382,9 +402,10 @@ export async function commitTaskInSlot(
   let lockRemoved = false;
   const step = async (args: readonly string[]): Promise<string> => {
     let r = await git.run(args, o);
-    if (r.code !== 0 && !lockRemoved && INDEX_LOCK_PATTERN.test(`${r.stderr}\n${r.stdout}`)) {
+    const failure = `${r.stderr}\n${r.stdout}`;
+    if (r.code !== 0 && !lockRemoved && INDEX_LOCK_PATTERN.test(failure)) {
       lockRemoved = true;
-      if (await removeIndexLock(git, o)) r = await git.run(args, o);
+      if (await removeIndexLock(git, o, failure)) r = await git.run(args, o);
     }
     if (r.code !== 0) {
       throw gitCommitFailure(args.includes("commit") ? "commit" : args[0] ?? "", r);
@@ -1918,7 +1939,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         timeoutMs: GIT_TIMEOUT_MS,
         ...(slot.base === undefined || slot.base === null ? {} : { base: slot.base }),
         fallbackRef: orphanRefName(p.planId, slot.slot, d.clock.now(), orphanTag()),
-        removeIndexLock: () => removeSlotIndexLock(p, slot.slot, o),
+        removeIndexLock: (failure) => removeSlotIndexLock(p, slot.slot, o, failure),
         ...(d.commitIdentity === undefined ? {} : { identity: d.commitIdentity }),
       });
       wipFailRaised.delete(`${p.planId}/${slot.slot}`);
@@ -4751,12 +4772,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     // Re-review 5: a `late` process was started after the recorded run could still start processes, so it may be the
     // user's own (an editor or a shell on the slot); it is listed apart from the ones the kill failed on.
     const late = new Set(a.late ?? []);
-    const failed = a.pids.filter((pid) => !late.has(pid));
+    // #229: an `after` process was started after this process started, while the dead server's run could still start
+    // processes: the run's, or the user's own; listed apart too.
+    const after = new Set((a.after ?? []).filter((pid) => !late.has(pid)));
+    const failed = a.pids.filter((pid) => !late.has(pid) && !after.has(pid));
     const pids = failed.length === 0 ? "" : ` (pid ${failed.join(", ")})`;
     const lateText = late.size === 0
       ? ""
       : `; pid ${[...late].join(", ")} started after the dead server's run could still start processes, so they may be your own processes (an editor or a shell on the slot): check them before ending them`;
-    return `the verification of ${a.taskId ?? "a task"}${a.n === null ? "" : `#${a.n}`} that a dead server${a.serverPid === null ? "" : ` (pid ${a.serverPid})`} ran in slot ${key} may still be running${pids}: ${a.reason}${lateText}; the slot's recovered work waits so it cannot overlap those processes: end them, then ${resume}`;
+    const afterText = after.size === 0
+      ? ""
+      : `; pid ${[...after].join(", ")} started after this server started, while the dead server's run could still start processes, so they may be that run's or your own processes (an editor or a shell on the slot): check them before ending them`;
+    return `the verification of ${a.taskId ?? "a task"}${a.n === null ? "" : `#${a.n}`} that a dead server${a.serverPid === null ? "" : ` (pid ${a.serverPid})`} ran in slot ${key} may still be running${pids}: ${a.reason}${lateText}${afterText}; the slot's recovered work waits so it cannot overlap those processes: end them, then ${resume}`;
   }
 
   /** The `treesAlive` key an open item of `verifyTreeItemText` names, or null for any other item. */
@@ -5371,7 +5398,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       const failed: string[] = [];
       for (const args of [["reset", "--hard", "HEAD"], ["clean", "-fd"]]) {
         let r = await d.git.run(args, o);
-        if (r.code !== 0 && INDEX_LOCK_PATTERN.test(`${r.stderr}\n${r.stdout}`) && (await removeSlotIndexLock(p, lease.slot, o))) {
+        const failure = `${r.stderr}\n${r.stdout}`;
+        if (r.code !== 0 && INDEX_LOCK_PATTERN.test(failure) && (await removeSlotIndexLock(p, lease.slot, o, failure))) {
           r = await d.git.run(args, o);
         }
         if (r.code === 0) continue;
@@ -5400,7 +5428,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * #189 L7: removes the stale `index.lock` of `slotName`: never in a slot a dead server's verification may still run in
    * (its git may hold the lock), and at most once per reset of the slot (its snapshot's removal included). Never throws.
    */
-  async function removeSlotIndexLock(p: PlanRt, slotName: string, o: { cwd: string; timeoutMs: number }): Promise<boolean> {
+  async function removeSlotIndexLock(p: PlanRt, slotName: string, o: { cwd: string; timeoutMs: number }, failure: string): Promise<boolean> {
     if (slotTreesAlive(p, slotName)) {
       d.log("warn", `the index.lock of slot ${slotName} is kept: a dead server's verification may still run there`);
       return false;
@@ -5410,7 +5438,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       if (budget.used) return false;
       budget.used = true;
     }
-    return removeIndexLock(d.git, o);
+    return removeIndexLock(d.git, o, failure);
   }
 
   /**
