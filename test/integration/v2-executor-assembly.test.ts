@@ -14,7 +14,7 @@ import * as ledgerModule from "../../src/executor/ledger";
 import * as provisionModule from "../../src/executor/slots/provision";
 import * as poolModule from "../../src/executor/slots/pool";
 import * as execModule from "../../src/verify/exec";
-import { executorDefaults, isLedgerV1, ledgerViolations, type ChildRunner, type ChildRunRequest, type Clock, type HostSessionEvent, type LedgerV1, type MetricPayload, type RetainedContextInfo, type TaskNode } from "../../src/executor/types";
+import { executorDefaults, isLedgerV1, LAUNCH_HEADER_PATTERN, ledgerViolations, type ChildRunner, type ChildRunRequest, type Clock, type HostSessionEvent, type LedgerV1, type MetricPayload, type RetainedContextInfo, type TaskNode } from "../../src/executor/types";
 import * as runtimeModule from "../../src/executor/runtime";
 import * as recoveryModule from "../../src/executor/recovery";
 import * as turnStateModule from "../../src/compat/turn-state";
@@ -632,6 +632,72 @@ describe.runIf(process.platform === "win32" || process.platform === "linux")("as
       release();
     }
   }, 45_000);
+
+  it("#235: a dispose while a launch waits for a host call that ignores the abort hands the claim over at once; the next executor of the process launches", async () => {
+    const fixture = await repository();
+    const tracked = await configure(fixture.root, fixture.slotsRoot);
+    const value = plan(fixture);
+    value.tasks.T1 = assemblyTask("T1");
+    await seed(fixture, value);
+    // A's runner: the host call creates no child and does not honour the abort until the test lets it go (the promise
+    // adapter of OpenCode 2.0.31 to 2.4.1 ignores request options, see `untilAborted` in src/compat/v2-client.ts).
+    const stalled = scriptedRunner(tracked.clock);
+    let entered = () => {};
+    const launching = new Promise<void>(resolve => { entered = resolve; });
+    let letGo = () => {};
+    const gone = new Promise<void>(resolve => { letGo = resolve; });
+    stalled.runner.run = async () => { entered(); await gone; throw new Error("the host call ended without a child"); };
+    const a = await boot(fixture.repo, stalled.runner), first = built(a);
+    stalled.capture();
+    await first.runtime.approve("plan-a", "root");
+    first.runtime.onRouterToolCall("root");
+    await launching;
+    expect(first.deps.launcher.inFlight()).toMatchObject([{ taskId: "T1", attempt: 1, childSessionID: null }]);
+    // A hot reload: B starts while A holds the repository claim, then A disposes with its launch still unconfirmed.
+    const child = scriptedRunner(tracked.clock);
+    child.capture();
+    const b = await boot(fixture.repo, child.runner);
+    expect(b.state.executor).toBeNull();
+    try {
+      const disposing = a.dispose();
+      // The claim goes to B at once (not at A's confirmation timeout): B recovers plan-a and launches T1 again.
+      await vi.waitFor(() => {
+        b.access.runtime()?.onRouterToolCall("root");
+        expect(child.calls.map(request => LAUNCH_HEADER_PATTERN.exec(request.prompt)?.slice(1, 4)), b.access.unavailable())
+          .toEqual([["plan-a", "T1", "2"]]);
+      }, { timeout: 10_000 });
+      await disposing;
+      // A's launcher keeps nothing: no flight, and the attempt it never confirmed is closed as lost.
+      expect(first.deps.launcher.inFlight()).toEqual([]);
+      expect((await first.deps.store.read("plan-a")).tasks.T1?.attempts[0]).toMatchObject({ n: 1, outcome: "lost", childSessionID: null });
+    } finally {
+      letGo();
+    }
+  }, 45_000);
+
+  it("#235: a dispose with a running child whose run rejects on the abort (as the host runner's does) leaves no flight or timer", async () => {
+    const fixture = await repository();
+    const tracked = await configure(fixture.root, fixture.slotsRoot);
+    const value = plan(fixture);
+    value.tasks.T1 = assemblyTask("T1");
+    await seed(fixture, value);
+    const child = scriptedRunner(tracked.clock);
+    const run = child.runner.run;
+    child.runner.run = async request => { await run(request); throw new Error("the child was interrupted"); };
+    const plugin = await boot(fixture.repo, child.runner), executor = built(plugin);
+    child.capture();
+    await executor.runtime.approve("plan-a", "root");
+    executor.runtime.onRouterToolCall("root");
+    await waitForChild(child, executor);
+    await vi.waitFor(() => expect(executor.deps.launcher.inFlight()).toMatchObject([{ taskId: "T1", childSessionID: expect.any(String) }]),
+      { timeout: 10_000 });
+    await plugin.dispose();
+    // Before #235 the launch stayed in flight, with its end-grace timer, and its end reached the disposed runtime later.
+    expect(executor.deps.launcher.inFlight()).toEqual([]);
+    expect(tracked.pending.size).toBe(0);
+    const next = await boot(fixture.repo, scriptedRunner(tracked.clock).runner);
+    expect(next.state.executor).not.toBeNull();
+  }, 30_000);
 
   it("A3: tools and /plan explain a non-repository, without creating an executor home", async () => {
     const fixture = await repository(false);

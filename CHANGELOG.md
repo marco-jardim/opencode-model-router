@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenCode v2: a reload during a plan launch no longer keeps the next executor waiting (#235).** A plugin dispose
+  (a hot reload, `/router-reload`) while a launch had no confirmed child waited for the host call to give up; a host
+  call that ignores the abort held the repository claim until the 30 s confirmation timeout. The new copy could not
+  take over until then. A launch with a running child kept its flight and a 5 s timer after the dispose. Now the
+  dispose ends every launch at once: the unconfirmed attempt is closed as lost and the claim is handed over.
+  OpenCode v1 is unchanged.
 - **OpenCode v2: the provider of a capacity signal from the retry hook (#190).** A retry hook that ran before its
   step's `session.step.started` was processed labelled its rate-limit or usage-limit signal `unknown`: it reduced or
   paused an `unknown` provider, raised `provider unknown paused …`, and kept the real provider from being reduced for

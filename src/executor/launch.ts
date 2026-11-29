@@ -483,7 +483,8 @@ export function createTaskLauncher(d: TaskLauncherDeps): TaskLauncher {
     } catch {
       decision = "refuse";
     }
-    if (decision === "refuse") throw new Error("[model-router] late child refused");
+    // #235: a late child the runtime adopts while the launcher disposes is never bound or registered (dispose settled it).
+    if (decision === "refuse" || disposed) throw new Error("[model-router] late child refused");
     adopt(l, child);
     bindChild(l, child);
     d.bookkeeping.registerInFlight(l.req.taskId, l.req.attempt, child);
@@ -643,9 +644,20 @@ export function createTaskLauncher(d: TaskLauncherDeps): TaskLauncher {
         held.delete(child);
         evictBinding(child);
       }
-      for (const l of launches.values()) {
+      // #235: every launch ends with the launcher. Its child is aborted, and what the runner has not settled yet settles now:
+      // the confirmation (unconfirmed) and the completion (interrupted), with its timers, in-flight row and binding.
+      // Before, both waited for the runner (or a grace timer). A host call that ignores the abort before it creates the
+      // child kept the runtime's dispose, and the repository claim the next executor of the process waits for, until the
+      // confirmation timeout.
+      const endedAt = d.clock.iso();
+      for (const l of [...launches.values()]) {
         if (l.cancelReason === null) l.cancelReason = "dispose";
         l.controller.abort();
+        unconfirm(l, "threw", "the launcher is disposed");
+        settleCompletion(l, { kind: "interrupted", childSessionID: l.childId, reason: l.cancelReason, endedAt });
+        clearTimers(l);
+        launches.delete(l.key);
+        if (l.childId !== null && byChild.get(l.childId) === l) byChild.delete(l.childId);
       }
     },
   };
