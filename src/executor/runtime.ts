@@ -891,6 +891,16 @@ export const VERIFY_TREE_ALIVE = "verify-tree-alive";
  * a task id, the key of one attempt's journal whose slot is not known.
  */
 const VERIFY_TREES_ANY = "*";
+/** #252: what a verification-tree item names in place of the task when the journal gives none. */
+const VERIFY_TREE_NO_TASK = "a task";
+/**
+ * #252: the slot an open item of a slot's unconfirmed kill names. The item keeps only its text (an item raised by an earlier
+ * build too), so the key is read back from it; the task part is built from the same words the text is, a task id or
+ * `VERIFY_TREE_NO_TASK`.
+ */
+const VERIFY_TREE_SLOT_ITEM = new RegExp(
+  `^the verification of (?:${VERIFY_TREE_NO_TASK}(?:#\\d+)?|\\S+) that a dead server.*? ran in slot (\\S+) may still be running`,
+);
 /** L6: the answer journaled on a verification-tree item once a sweep confirmed its slot clear. */
 export const VERIFY_TREE_RESOLVED = "resolved: the sweep found nothing of the dead server left running";
 /** QA-4.2-3: how long closing a plan waits for its integration queue to dispose (a hung queue never blocks a close). */
@@ -4793,7 +4803,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       return `the verification process journal of plan ${p.planId} could not be swept (${a.reason}); every recovered verification of the plan waits so it cannot overlap a dead server's checks: fix the cause, then ${resume}`;
     }
     if (a.slot === "") {
-      return `the verification process journal of ${a.taskId ?? "a task"}${a.n === null ? "" : `#${a.n}`} in plan ${p.planId} could not be swept (${a.reason}); its recovered work waits so it cannot overlap a dead server's checks: fix the cause, then ${resume}`;
+      return `the verification process journal of ${a.taskId ?? VERIFY_TREE_NO_TASK}${a.n === null ? "" : `#${a.n}`} in plan ${p.planId} could not be swept (${a.reason}); its recovered work waits so it cannot overlap a dead server's checks: fix the cause, then ${resume}`;
     }
     // Re-review 5: a `late` process was started after the recorded run could still start processes, so it may be the
     // user's own (an editor or a shell on the slot); it is listed apart from the ones the kill failed on.
@@ -4809,7 +4819,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     const afterText = after.size === 0
       ? ""
       : `; pid ${[...after].join(", ")} started after this server started, while the dead server's run could still start processes, so they may be that run's or your own processes (an editor or a shell on the slot): check them before ending them`;
-    return `the verification of ${a.taskId ?? "a task"}${a.n === null ? "" : `#${a.n}`} that a dead server${a.serverPid === null ? "" : ` (pid ${a.serverPid})`} ran in slot ${key} may still be running${pids}: ${a.reason}${lateText}${afterText}; the slot's recovered work waits so it cannot overlap those processes: end them, then ${resume}`;
+    return `the verification of ${a.taskId ?? VERIFY_TREE_NO_TASK}${a.n === null ? "" : `#${a.n}`} that a dead server${a.serverPid === null ? "" : ` (pid ${a.serverPid})`} ran in slot ${key} may still be running${pids}: ${a.reason}${lateText}${afterText}; the slot's recovered work waits so it cannot overlap those processes: end them, then ${resume}`;
   }
 
   /** The `treesAlive` key an open item of `verifyTreeItemText` names, or null for any other item. */
@@ -4817,8 +4827,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     if (text.startsWith(`the verification process journal of plan ${p.planId} could not be swept (`)) return VERIFY_TREES_ANY;
     const task = /^the verification process journal of (\S+?)(?:#\d+)? in plan (\S+) could not be swept \(/.exec(text);
     if (task !== null) return task[2] === p.planId ? `${VERIFY_TREES_ANY}${task[1]}` : null;
-    const slot = /^the verification of \S+ that a dead server.*? ran in slot (\S+) may still be running/.exec(text);
-    return slot?.[1] ?? null;
+    // #252: a journal with a slot but no task names "a task", two words.
+    return VERIFY_TREE_SLOT_ITEM.exec(text)?.[1] ?? null;
   }
 
   /** L6: an open item of a key the last sweep confirmed clear is closed (journaled as answered). Never throws. */

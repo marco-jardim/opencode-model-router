@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **OpenCode v2: the item of a dead server's verification in a slot closes once the slot is clear, also without a
+  task (#252).** For a process journal that names its slot but no task, the blocking `F-` item says `the verification
+  of a task`; the close check read only a one-word task id there, so a later sweep that found the slot clear left that
+  item open. It now reads both and closes it. OpenCode v1 is unchanged.
+- **OpenCode v2: a local LFS restore no longer leaves an unnamed `.omr-lfs-*` file after a failed put-back (#252).**
+  When a restore failed and a replaced file could not be put back, the pointer copy kept beside it stayed in the work
+  tree, named nowhere (after a failed replacement or a changed index entry). The file keeps its restored content, and
+  the copy is git's pointer blob, so the copy is now removed; one that cannot be is named in the warning, as other
+  temporary files are. OpenCode v1 is unchanged.
+
 ## [2.13.0] - 2026-11-29
 
 ### Added
