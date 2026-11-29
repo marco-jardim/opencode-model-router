@@ -5,15 +5,20 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { KILL_GRACE_MS, SWEEP_TIMEOUT_MS, orphanSweepFunctionsForTests, runArgv, runShell, setSweeperExecutableForTests, trackingForTests } from "../../src/verify/exec";
+import {
+  KILL_GRACE_MS, SWEEP_TIMEOUT_MS, endLiveTrees, liveRoot, liveTreeKillScriptForTests, orphanSweepFunctionsForTests, runArgv, runShell,
+  setSweeperExecutableForTests, setTreeKillSnapshotForTests, trackingForTests, type LiveTreeKill,
+} from "../../src/verify/exec";
 import { KILL_OWNED_TIMEOUT_MS, killOwned, ownedPid, ownedPidFile, type OwnedPid } from "../helpers/owned-process";
+import { claimAsChild } from "../helpers/reused-parent";
 
 // Branches of src/verify/exec.ts that test/unit/exec.test.ts reaches only in a
 // separate host process (test/fixtures/exec/host.mjs), where coverage is not
 // collected, or not at all. Real processes throughout; the only substitutions
 // are the orphan sweeper (a node stand-in in place of PowerShell, spawned in
-// this process so the sweep's code paths are measured) and, in one test, a
-// failing taskkill.
+// this process so the sweep's code paths are measured), in one test a missing
+// tree-kill executable, and (#256) the tree kill's snapshot amended with a
+// reused parent pid (helpers/reused-parent).
 
 const STAND_IN = "omr-stand-in-sweeper";
 /** The node tee of `state.tee`: argv is the real executable, the copy file, then exec.ts's arguments. */
@@ -49,8 +54,9 @@ const state = vi.hoisted(() => ({
   tee: undefined as { powershell: string; out: string } | undefined,
   /** The last direct child spawned through exec.ts (not a stand-in). */
   lastChild: undefined as ChildProcess | undefined,
-  /** Make the next `taskkill` report a failure without running it. */
-  taskkillFails: false,
+  /** #256: every other `spawn` (the tree kill's PowerShell included) and every `spawnSync`, with its arguments. */
+  spawns: [] as Array<{ file: string; args: string[] }>,
+  spawnSyncs: [] as Array<{ file: string; args: string[] }>,
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -69,17 +75,14 @@ vi.mock("node:child_process", async (importOriginal) => {
     }
     const child = real.spawn(file, args, options);
     state.lastChild = child;
+    state.spawns.push({ file, args: [...args] });
     return child;
   };
-  const execFile = (file: string, args: readonly string[], options: object, done: (err: Error | null) => void): ChildProcess | undefined => {
-    if (state.taskkillFails && /taskkill(\.exe)?$/i.test(file)) {
-      state.taskkillFails = false;
-      setImmediate(() => done(new Error("taskkill failed (simulated)")));
-      return undefined;
-    }
-    return real.execFile(file, args, options, done);
-  };
-  return { ...real, spawn, execFile };
+  const spawnSync = ((file: string, args: readonly string[], options: object) => {
+    state.spawnSyncs.push({ file, args: [...args] });
+    return real.spawnSync(file, args, options);
+  }) as typeof real.spawnSync;
+  return { ...real, spawn, spawnSync };
 });
 
 const isWin = process.platform === "win32";
@@ -96,7 +99,9 @@ const dirs: string[] = [];
 
 afterEach(() => {
   setSweeperExecutableForTests(undefined);
-  state.taskkillFails = false;
+  setTreeKillSnapshotForTests(undefined);
+  state.spawns = [];
+  state.spawnSyncs = [];
   state.lastChild = undefined;
   state.standInPid = 0;
   state.standInChild = undefined;
@@ -150,6 +155,37 @@ function earlyExit() {
       if (!(await waitFor(() => !alive(holder.pid), 5000))) await killOwned([holder]);
     },
   };
+}
+
+/** A node process that stays 90 s, then exits on its own. */
+const STAY = "const end = Date.now() + 90000; setInterval(() => { if (Date.now() > end) process.exit(0); }, 200);";
+
+/**
+ * #256: a run's direct child (root.cjs) that starts a kid (kid.cjs) and stays; each writes its pid file in `dir`. Both
+ * are known only by pid: recorded the first time their pid file is read, and cleaned up only once their creation time
+ * and command line (naming `dir`) prove them still the test's (helpers/owned-process).
+ */
+function liveTree() {
+  const dir = mkdtempSync(join(tmpdir(), "omr-exec-br-"));
+  dirs.push(dir);
+  writeFileSync(join(dir, "kid.cjs"), `require('node:fs').writeFileSync(process.argv[2], String(process.pid)); ${STAY}`);
+  writeFileSync(join(dir, "root.cjs"), [
+    "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const path = require('node:path');",
+    "const dir = process.argv[2];",
+    "fs.writeFileSync(path.join(dir, 'root.pid'), String(process.pid));",
+    "spawn(process.execPath, [path.join(dir, 'kid.cjs'), path.join(dir, 'kid.pid')], { stdio: 'ignore' });",
+    STAY,
+  ].join("\n"));
+  const seen = new Map<string, OwnedPid>();
+  const pidOf = (name: "root" | "kid"): number => {
+    const known = seen.get(name);
+    if (known !== undefined) return known.pid;
+    const record = ownedPidFile(join(dir, `${name}.pid`), dir);
+    if (record === undefined) return 0;
+    seen.set(name, record);
+    return record.pid;
+  };
+  return { dir, args: [join(dir, "root.cjs"), dir], pidOf, owned: (): OwnedPid[] => [...seen.values()] };
 }
 
 /** Use a node stand-in as the sweeper. */
@@ -444,15 +480,253 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
     }
   }, 30_000);
 
-  it("falls back to a direct kill when taskkill fails on a live direct child", async () => {
-    state.taskkillFails = true;
+  const MISSING_POWERSHELL = join(tmpdir(), "omr-no-such-powershell.exe");
+  it.each([
+    // No PowerShell at all: its spawn fails.
+    ["a missing PowerShell", () => setSweeperExecutableForTests(MISSING_POWERSHELL), /spawn error: [^\]]*ENOENT[^\]]*/],
+    // One that fails at once (node refuses PowerShell's arguments).
+    ["a failing PowerShell", () => setSweeperExecutableForTests(process.execPath), /exit \d+/],
+    // Constrained Language Mode (AppLocker/WDAC): the script exits 3 before it pins anything.
+    ["PowerShell under Constrained Language Mode", () => standIn("process.exit(3);"), /PowerShell is not in FullLanguage mode \(exit 3\)/],
+  ])("#256 M1: %s kills the live direct child alone, through its handle, and the run says only the command was killed", async (_name, use, why) => {
+    use();
     const start = Date.now();
-    const r = await runArgv(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: tmpdir(), timeoutMs: 500 });
+    const pending = runArgv(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: tmpdir(), timeoutMs: 500 });
+    const child = state.lastChild;
+    const r = await pending;
     expect(r.timedOut).toBe(true);
     expect(r.code).not.toBe(0);
-    expect(state.taskkillFails).toBe(false);
+    // Its tree may still run (taskkill, native, was not stopped by Constrained Language Mode): the run says so.
+    expect(r.stderr).toMatch(new RegExp(`\\[tree kill unavailable: ${why.source}; only the command was killed\\]`));
+    // The tree kill was attempted, then the child alone was killed through its handle (never taskkill).
+    expect(state.spawns.some((s) => /taskkill/i.test([s.file, ...s.args].join(" ")))).toBe(false);
+    expect(child?.exitCode !== null || child?.signalCode !== null).toBe(true);
     expect(Date.now() - start).toBeLessThan(KILL_GRACE_MS + 5000);
   }, 20_000);
+
+  it("#256 M1: a tree the kill could not see to its end adds a `tree kill incomplete` note to the run", async () => {
+    const t = liveTree();
+    standIn([
+      "const fs = require('node:fs');",
+      "const root = Number(fs.readFileSync(require('node:path').join(process.argv[1], 'root.pid'), 'utf8'));",
+      "process.stdout.write('pinned 1\\n');",
+      "let input = '';",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (s) => {",
+      "  input += s;",
+      "  if (!input.includes('kill')) return;",
+      "  process.stdout.write('incomplete ' + root + ' the process snapshot failed\\nended\\n');",
+      "  process.exit(0);",
+      "});",
+    ].join("\n"), t.dir);
+    const controller = new AbortController();
+    const pending = runArgv(process.execPath, t.args, { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
+    try {
+      expect(await waitFor(() => t.pidOf("root") > 0 && t.pidOf("kid") > 0, 30_000)).toBe(true);
+      controller.abort();
+      const r = await pending;
+      expect(r.timedOut).toBe(true);
+      expect(r.stderr).toContain(`[tree kill incomplete: pid ${t.pidOf("root")} (the process snapshot failed)]`);
+      // The kill ran (no failure): nothing says it was unavailable. It did not end the root, so the root was killed alone.
+      expect(r.stderr).not.toMatch(/tree kill unavailable/);
+      expect(await waitFor(() => !alive(t.pidOf("root")), 10_000)).toBe(true);
+    } finally {
+      controller.abort();
+      await pending;
+      await killOwned(t.owned());
+    }
+  }, 60_000);
+
+  it.each([
+    ["exits before its pin is confirmed: the kill is skipped outright, nothing is killed", true],
+    ["is still the caller's child once pinned: the kill goes ahead (the control)", false],
+  ])("#256 L1: a child that %s", async (_name, exitsFirst) => {
+    const dir = mkdtempSync(join(tmpdir(), "omr-exec-br-"));
+    dirs.push(dir);
+    // The stand-in prints `pinned 1` only once `go` exists, then records what it reads on stdin.
+    standIn([
+      "const fs = require('node:fs'); const path = require('node:path'); const dir = process.argv[1];",
+      "const t = setInterval(() => { if (!fs.existsSync(path.join(dir, 'go'))) return; clearInterval(t); process.stdout.write('pinned 1\\n'); }, 20);",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (s) => { fs.appendFileSync(path.join(dir, 'stdin.txt'), s); if (s.includes('kill')) { process.stdout.write('ended\\n'); process.exit(0); } });",
+      "setTimeout(() => process.exit(0), 20000);",
+    ].join("\n"), dir);
+    const before = Date.now();
+    const child = spawn(process.execPath, ["-e", STAY, dir], { stdio: "ignore", windowsHide: true });
+    const root = liveRoot(child.pid ?? 0, before, Date.now());
+    const childExited = (): boolean => child.exitCode !== null || child.signalCode !== null;
+    let pinned = 0;
+    const report = new Promise<LiveTreeKill>((resolve) => {
+      endLiveTrees([root], 30_000, resolve, { live: () => !childExited(), onPinned: () => { pinned++; } });
+    });
+    try {
+      expect(await waitFor(() => state.standInPid > 0)).toBe(true);
+      if (exitsFirst) {
+        child.kill();
+        expect(await waitFor(childExited)).toBe(true);
+      }
+      writeFileSync(join(dir, "go"), "");
+      const r = await report;
+      const stdin = existsSync(join(dir, "stdin.txt")) ? readFileSync(join(dir, "stdin.txt"), "utf8") : "";
+      if (exitsFirst) {
+        expect(r).toEqual({ ended: [], unpinned: [], incomplete: [], skipped: true });
+        expect(stdin).not.toContain("kill");
+        expect(pinned).toBe(0);
+        // The stand-in was ended without ever being told to kill.
+        await standInGone();
+      } else {
+        expect(r).toEqual({ ended: [], unpinned: [], incomplete: [] });
+        expect(stdin).toBe("kill\n");
+        expect(pinned).toBe(1);
+      }
+    } finally {
+      if (!childExited()) child.kill();
+    }
+  }, 30_000);
+
+  it("#256 L2: a run's `onSettle` waits for its tree kill, which may still be ending the root after the grace settled the run", async () => {
+    const t = liveTree();
+    // Pins the root, then reports only after the kill grace settled the run (and the grace killed the pinned root).
+    standIn([
+      "process.stdout.write('pinned 1\\n');",
+      "let input = '';",
+      "process.stdin.setEncoding('utf8');",
+      `process.stdin.on('data', (s) => { input += s; if (input.includes('kill')) setTimeout(() => { process.stdout.write('ended\\n'); process.exit(0); }, ${KILL_GRACE_MS + 1500}); });`,
+    ].join("\n"), t.dir);
+    const settles: number[] = [];
+    const controller = new AbortController();
+    const pending = runArgv(process.execPath, t.args, { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal, onSettle: (root) => { settles.push(root.pid); } });
+    const child = state.lastChild;
+    try {
+      expect(await waitFor(() => t.pidOf("root") > 0 && t.pidOf("kid") > 0, 30_000)).toBe(true);
+      controller.abort();
+      const r = await pending;
+      expect(r.timedOut).toBe(true);
+      // L1: once pinned, the grace killed the root directly again (the stand-in kills nothing).
+      expect(r.stderr).toContain(`[output streams force-closed ${KILL_GRACE_MS} ms after the kill: the process did not exit]`);
+      expect(await waitFor(() => child?.exitCode !== null || child?.signalCode !== null, 5000)).toBe(true);
+      // The run settled while its tree kill still runs: the journal keeps the root.
+      expect(settles).toEqual([]);
+      await standInGone();
+      expect(settles).toEqual([t.pidOf("root")]);
+    } finally {
+      controller.abort();
+      await pending;
+      await killOwned(t.owned());
+    }
+  }, 60_000);
+
+  it("#256: a live run's abort ends its tree with the shared tree kill, never taskkill /T; a process older than a tree member that the snapshot names as its child survives", async () => {
+    const t = liveTree();
+    // Created before the tree: its parent pid can name a member only through reuse of that pid.
+    const older = spawn(process.execPath, ["-e", STAY, t.dir], { stdio: "ignore", windowsHide: true });
+    const controller = new AbortController();
+    const pending = runArgv(process.execPath, t.args, { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
+    try {
+      expect(await waitFor(() => t.pidOf("root") > 0 && t.pidOf("kid") > 0, 30_000)).toBe(true);
+      const root = t.pidOf("root");
+      const kid = t.pidOf("kid");
+      setTreeKillSnapshotForTests(claimAsChild(older.pid ?? 0, kid));
+      state.spawns = [];
+      controller.abort();
+      const r = await pending;
+      expect(r.timedOut).toBe(true);
+      expect(await waitFor(() => !alive(root), 15_000)).toBe(true);
+      expect(await waitFor(() => !alive(kid), 15_000)).toBe(true);
+      // `taskkill /T` would have followed its parent pid to it; the tree kill never does.
+      expect(older.exitCode).toBeNull();
+      expect(older.signalCode).toBeNull();
+      // One tree kill: the shared script for this root, pinned by the window around its spawn; no taskkill anywhere.
+      const kills = state.spawns.filter((s) => / Live \d+ \d+ \d+; /.test(s.args.at(-1) ?? ""));
+      expect(kills.map((s) => /powershell\.exe$/i.test(s.file))).toEqual([true]);
+      const script = kills[0]?.args.at(-1) ?? "";
+      const pin = /; Live (\d+) (\d+) (\d+); /.exec(script);
+      expect(pin?.[1]).toBe(String(root));
+      expect(Number(pin?.[2])).toBeLessThanOrEqual(Number(pin?.[3]));
+      expect(script).toBe(liveTreeKillScriptForTests([{ pid: root, createdFrom: Number(pin?.[2]), createdTo: Number(pin?.[3]) }]));
+      expect(state.spawns.some((s) => /taskkill/i.test([s.file, ...s.args].join(" ")))).toBe(false);
+    } finally {
+      setTreeKillSnapshotForTests(undefined);
+      if (older.exitCode === null && older.signalCode === null) older.kill();
+      controller.abort();
+      await pending;
+      await killOwned(t.owned());
+    }
+  }, 90_000);
+
+  it("#256: the exit hook ends each in-flight run's tree with one synchronous tree kill, never taskkill /T; the older process survives", async () => {
+    const t = liveTree();
+    const older = spawn(process.execPath, ["-e", STAY, t.dir], { stdio: "ignore", windowsHide: true });
+    const pending = runArgv(process.execPath, t.args, { cwd: tmpdir(), timeoutMs: 60_000 });
+    try {
+      expect(await waitFor(() => t.pidOf("root") > 0 && t.pidOf("kid") > 0, 30_000)).toBe(true);
+      const root = t.pidOf("root");
+      const kid = t.pidOf("kid");
+      setTreeKillSnapshotForTests(claimAsChild(older.pid ?? 0, kid));
+      state.spawnSyncs = [];
+      const hooks = process.listeners("exit").filter(l => l.name === "killTrackedProcesses");
+      expect(hooks.length).toBeGreaterThan(0);
+      // What runs when opencode exits mid-run: synchronous, so the tree kill ran to its end before it returned.
+      hooks[hooks.length - 1]!(0);
+      expect(state.spawnSyncs.map((s) => /powershell\.exe$/i.test(s.file))).toEqual([true]);
+      const script = state.spawnSyncs[0]?.args.at(-1) ?? "";
+      expect(script).toMatch(new RegExp(`; Live ${root} \\d+ \\d+; `));
+      expect(script).not.toMatch(/taskkill/i);
+      // No handshake: every root's handle is still open while the (synchronous) hook runs.
+      expect(script).not.toContain("ReadLine");
+      expect(await waitFor(() => !alive(root), 10_000)).toBe(true);
+      expect(await waitFor(() => !alive(kid), 10_000)).toBe(true);
+      expect(older.exitCode).toBeNull();
+      expect(older.signalCode).toBeNull();
+      expect((await pending).code).not.toBe(0);
+    } finally {
+      setTreeKillSnapshotForTests(undefined);
+      if (older.exitCode === null && older.signalCode === null) older.kill();
+      await pending;
+      await killOwned(t.owned());
+    }
+  }, 90_000);
+});
+
+describe("#256: the tree kill's script", () => {
+  it("is armSweeper's head and snapshot byte for byte, pins each valid root, calls no cmdlet and never taskkill", () => {
+    const { functions, snapshot } = orphanSweepFunctionsForTests();
+    const script = liveTreeKillScriptForTests([
+      { pid: 4242, createdFrom: 1_700_000_000_000, createdTo: 1_700_000_000_100 },
+      { pid: 0, createdFrom: 1, createdTo: 2 },
+      { pid: 77, createdFrom: Number.NaN, createdTo: 2 },
+    ]);
+    expect(script.startsWith(`${functions}; `)).toBe(true);
+    expect(script).toContain("; Live 4242 1700000000000 1700000000100; [Console]::Out.WriteLine('pinned ' + $roots.Count); ");
+    expect(script).not.toMatch(/Live (0|77) /);
+    // L1: the asynchronous kill waits for `kill` once its roots are pinned; the exit hook's (synchronous) does not.
+    expect(script).toContain(`if ($roots.Count -gt 0 -and [Console]::In.ReadLine() -eq 'kill') { ${snapshot}; Stop-Trees $roots }`);
+    const sync = liveTreeKillScriptForTests([{ pid: 4242, createdFrom: 1, createdTo: 2 }], false);
+    expect(sync).toContain(`if ($roots.Count -gt 0) { ${snapshot}; Stop-Trees $roots }`);
+    expect(sync).not.toContain("ReadLine");
+    for (const s of [script, sync]) {
+      expect(s.endsWith("[Console]::Out.WriteLine('ended')")).toBe(true);
+      expect(s).not.toMatch(/taskkill/i);
+      // Single quotes only, so Node's argument quoting cannot alter it.
+      expect(s).not.toContain('"');
+      // Every Verb-Noun command it names is a function it defines itself: the shared functions, and the cmdlet-free
+      // stand-ins of the three cmdlets EndRoot and the snapshot call (a cmdlet costs a module discovery, ~16 s).
+      const defined = new Set([...s.matchAll(/function ([A-Za-z]+(?:-[A-Za-z]+)?)/g)].map((m) => m[1]));
+      const named = new Set([...s.matchAll(/\b[A-Z][a-z]+-[A-Z][A-Za-z]+\b/g)].map((m) => m[0]));
+      expect([...named].filter((n) => !defined.has(n))).toEqual([]);
+      expect([...named].sort()).toEqual(["Get-Date", "Get-WmiObject", "New-Object", "Stop-Trees"]);
+      // N1: no alias either (`sleep`, `select`, `where`, `%`, `?`, `kill`...): no pipeline, no call operator, and every
+      // word in command position (after `;`, `{`, `(` or `=`, string literals and brackets removed) is a keyword or a
+      // function the script defines.
+      let bare = s.replace(/'(?:[^']|'')*'/g, "''");
+      for (let previous = ""; previous !== bare;) [previous, bare] = [bare, bare.replace(/\[[^[\]]*\]/g, "")];
+      expect(bare).not.toMatch(/[|&]/);
+      const keywords = new Set(["if", "elseif", "else", "for", "foreach", "while", "do", "try", "catch", "finally", "function", "return", "break", "continue", "exit", "param", "throw"]);
+      const commands = [...bare.matchAll(/(?:^|[;{(=])\s*([A-Za-z%?][\w-]*)/g)].map((m) => m[1] ?? "");
+      expect(commands.filter((c) => !keywords.has(c.toLowerCase()) && !defined.has(c))).toEqual([]);
+      expect(commands).toContain("Live");
+    }
+  });
 });
 
 describe.runIf(!isWin)("QA-G-5: a normal exit ends what the run left in its process group (POSIX)", () => {
@@ -498,7 +772,9 @@ describe("kill and exit-hook edges", () => {
     expect(isTracked(pid)).toBe(false);
     const hooks = process.listeners("exit").filter(l => l.name === "killTrackedProcesses");
     expect(hooks.length).toBeGreaterThan(0);
-    // This module's hook is the last installed; with nothing tracked it spawns no taskkill.
+    // This module's hook is the last installed; with nothing tracked it spawns no tree kill.
+    state.spawnSyncs = [];
     expect(() => hooks[hooks.length - 1](0)).not.toThrow();
+    expect(state.spawnSyncs).toEqual([]);
   });
 });

@@ -1,12 +1,13 @@
 // Impure, bounded Git fingerprint adapter. Never interpolates paths into a shell.
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { constants as osConstants, setPriority } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { extname, resolve } from "node:path";
 import { scrubText } from "../guard/scrub";
 import * as tools from "../router/git-tools";
 import { ABSENT_DIGEST, FILE_DIGEST_PREFIX, LINK_DIGEST_PREFIX, type TreeSnapshot, type ChangedFile } from "./dispatch";
+import { killLiveTree, liveRoot, treeKillShortfall } from "./exec";
 
 /** Each git process of a snapshot. */
 export const SNAPSHOT_GIT_TIMEOUT_MS = 10_000;
@@ -52,23 +53,37 @@ function lowerPriority(pid: number): boolean {
 }
 
 const isWin = process.platform === "win32";
-/** exec.ts's rule: Windows tools by absolute path, never looked up in the (project) cwd. */
-const TASKKILL = process.env.SystemRoot ? join(process.env.SystemRoot, "System32", "taskkill.exe") : "taskkill.exe";
-const TASKKILL_TIMEOUT_MS = 5000;
+/** #256 M1: a tree kill that fell short has been logged (once per process). */
+let treeKillWarned = false;
 
 /**
  * QA-G-6: end git and everything it spawned (fsmonitor hooks, filters such as git-lfs), the same
- * way exec.ts kills a verification tree: `taskkill /T /F` on Windows, the process group on POSIX
- * (git is spawned detached, so it leads its own group). execFile's own abort/timeout ends git only.
- * Kept here rather than imported from exec.ts: several tests mock exec.ts while calling this module.
+ * way exec.ts kills a verification tree: on Windows through pinned handles (exec.ts `killLiveTree`,
+ * #256: never `taskkill /T`, which follows parent PIDs at kill time, reused ones too), on POSIX the
+ * process group (git is spawned detached, so it leads its own group). execFile's own abort/timeout
+ * ends git only. `spawnedFrom`/`spawnedTo`: Date.now() around git's spawn (the window of its pin). `exited`: git's `exit`
+ * was seen (L1: then nothing is killed, its pid may be another process's). M1: a kill that could not end the tree
+ * (Constrained Language Mode, no PowerShell) or could not see it to its end is logged, once per process.
  */
-function killGitTree(child: ChildProcess): void {
+function killGitTree(child: ChildProcess, spawnedFrom: number, spawnedTo: number, exited: () => boolean): void {
   const pid = child.pid;
   if (pid === undefined) return; // Never started; its `error` rejects the call.
   if (isWin) {
-    execFile(TASKKILL, ["/pid", String(pid), "/T", "/F"], { windowsHide: true, timeout: TASKKILL_TIMEOUT_MS }, (err) => {
-      if (err) child.kill();
-    });
+    try {
+      killLiveTree(child, liveRoot(pid, spawnedFrom, spawnedTo), (report) => {
+        const shortfall = treeKillShortfall(report, pid, exited());
+        const what = [
+          ...(shortfall.unavailable === undefined ? [] : [`tree kill unavailable: ${shortfall.unavailable}; only git was killed`]),
+          ...(shortfall.incomplete.length === 0 ? [] : [`tree kill incomplete: ${shortfall.incomplete.join("; ")}`]),
+        ];
+        if (what.length === 0 || treeKillWarned) return;
+        treeKillWarned = true;
+        console.warn(`[model-router] snapshot git: ${what.join("; ")} (logged once per process)`);
+      }, { live: () => !exited() });
+    } catch {
+      // exec.ts without the tree kill (a test's mock of it): git alone, through its handle.
+      child.kill();
+    }
     return;
   }
   try {
@@ -107,14 +122,18 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
   }
   const nice = opts.lowPriority && !isWin;
   let child: ChildProcess;
+  let spawnedFrom = 0;
+  let spawnedTo = 0;
   try {
     // #141: a refused or missing executable throws here and rejects like a spawn error, with nothing spawned.
     const git = opts.executable ?? tools.gitExecutable(tools.workRootGuards(opts.cwd));
+    spawnedFrom = Date.now();
     // GIT_NO_LAZY_FETCH (git >= 2.44): a partial clone's missing object fails the read instead of fetching it.
     child = spawn(nice ? "nice" : git, nice ? ["-n", "10", "--", git, ...args] : [...args], {
       cwd: opts.cwd, windowsHide: true, detached: !isWin, stdio: ["ignore", "pipe", "ignore"],
       env: { ...(opts.env ?? process.env), GIT_NO_LAZY_FETCH: "1" },
     });
+    spawnedTo = Date.now();
   } catch (e) {
     fail(e);
     return;
@@ -132,6 +151,7 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
   const chunks: Buffer[] = [];
   let bytes = 0;
   let settled = false;
+  let exited = false;
   const settle = (error?: unknown, stdout?: string) => {
     if (settled) return;
     settled = true;
@@ -142,7 +162,7 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
   };
   const stop = (why: string) => {
     if (settled) return;
-    killGitTree(child);
+    killGitTree(child, spawnedFrom, spawnedTo, () => exited);
     settle(new Error(`git ${why}`));
   };
   const onAbort = () => stop("aborted");
@@ -154,6 +174,8 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
     else chunks.push(chunk);
   });
   child.on("error", (e) => settle(e));
+  // #256 L1: from here libuv has closed git's handle, so its pid is no longer reserved for it.
+  child.on("exit", () => { exited = true; });
   child.on("close", (code, signal) => {
     if (code === 0) settle(undefined, Buffer.concat(chunks).toString("utf8"));
     else settle(code === null ? new Error(`git exited with ${signal}`) : new GitExitError(code));

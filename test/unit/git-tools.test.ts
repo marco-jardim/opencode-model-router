@@ -15,6 +15,8 @@ import {
 } from "../../src/router/git-tools";
 import { sensitiveGitPathspecs, SENSITIVE_PATH_PATTERNS } from "../../src/router/sensitive-paths";
 import { createGitRunner, withRepositoryDrivers } from "../../src/executor/git";
+import { setTreeKillSnapshotForTests } from "../../src/verify/exec";
+import { claimAsChild } from "../helpers/reused-parent";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -1530,7 +1532,7 @@ describe("shell-free git inspection", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("could not terminate git directly"));
     expect(child.kill).toHaveBeenCalled();
   });
-  it.skipIf(!WIN)("falls back when taskkill emits an error (R2-8)", async () => {
+  it.skipIf(!WIN)("falls back when the tree kill emits an error (R2-8, #256)", async () => {
     vi.useFakeTimers();
     const child = Object.assign(new childProcess.ChildProcess(), { pid: 987654, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
     const killer = new childProcess.ChildProcess();
@@ -1539,12 +1541,75 @@ describe("shell-free git inspection", () => {
     const result = runBoundedProcess(process.execPath, [], root, { timeoutMs: 10 });
     const rejected = expect(result).rejects.toThrow("timed out");
     await vi.advanceTimersByTimeAsync(10);
-    killer.emit("error", new Error("taskkill unavailable"));
+    // #256: the kill is the shared tree kill (Windows PowerShell), not taskkill; and git is not killed before it reported.
+    const [file, args] = vi.mocked(childProcess.spawn).mock.calls[1] ?? [];
+    expect(String(file)).toMatch(/powershell\.exe$/i);
+    expect(String((args as readonly string[] | undefined)?.at(-1))).toMatch(/; Live 987654 \d+ \d+; /);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(child.kill).not.toHaveBeenCalled();
+    killer.emit("error", new Error("PowerShell unavailable"));
     child.emit("exit", 1);
     await vi.advanceTimersByTimeAsync(1_500);
     await rejected;
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("taskkill failed to start"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("router_git: the tree kill failed (spawn error: PowerShell unavailable); terminating git directly"));
     expect(child.kill).toHaveBeenCalled();
+  });
+  it.runIf(WIN)("#256: an abort ends the descendant through pinned handles, never taskkill /T; an older process the snapshot names as its child survives", async () => {
+    const pidFile = join(root, "child.pid");
+    // Created before the descendant: its parent pid can name it only through reuse of that pid.
+    const older = childProcess.spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true });
+    const controller = new AbortController();
+    const script = "const {spawn}=require('node:child_process'); const fs=require('node:fs'); const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(child.pid)); setInterval(()=>{},1000);";
+    const result = runBoundedProcess(process.execPath, ["-e", script, pidFile], root, { signal: controller.signal });
+    const settled = result.catch(error => String(error));
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(pidFile) && Date.now() < deadline) await new Promise(done => setTimeout(done, 20));
+      expect(existsSync(pidFile)).toBe(true);
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      setTreeKillSnapshotForTests(claimAsChild(older.pid ?? 0, pid));
+      controller.abort();
+      expect(await settled).toContain("aborted");
+      const stoppedBy = Date.now() + 15_000;
+      while (alive(pid) && Date.now() < stoppedBy) await new Promise(done => setTimeout(done, 20));
+      expect(alive(pid)).toBe(false);
+      // `taskkill /T` would have followed its parent pid to it; the tree kill never does.
+      expect(older.exitCode).toBeNull();
+      expect(older.signalCode).toBeNull();
+      const calls = vi.mocked(childProcess.spawn).mock.calls.map(([file, args]) => [String(file), ...((args ?? []) as readonly string[])]);
+      const parent = vi.mocked(childProcess.spawn).mock.results[1]?.value as childProcess.ChildProcess | undefined;
+      expect(calls.filter(call => /powershell\.exe$/i.test(call[0] ?? "")).map(call => call.at(-1))).toEqual([expect.stringMatching(new RegExp(`; Live ${parent?.pid} \\d+ \\d+; `))]);
+      expect(calls.some(call => /taskkill/i.test(call.join(" ")))).toBe(false);
+    } finally {
+      setTreeKillSnapshotForTests(undefined);
+      older.kill();
+      controller.abort();
+      await settled;
+    }
+  }, 60_000);
+  it.runIf(WIN)("#256 L1: a stop after the child's exit spawns no tree kill and kills nothing (its pid may be another process's)", async () => {
+    const child = Object.assign(new childProcess.ChildProcess(), { pid: 987654, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
+    vi.mocked(childProcess.spawn).mockReturnValueOnce(child);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const controller = new AbortController();
+    const settled = runBoundedProcess(process.execPath, [], root, { signal: controller.signal }).catch(error => String(error));
+    child.emit("exit", 0);
+    controller.abort();
+    expect(await settled).toContain("aborted");
+    await new Promise(done => setTimeout(done, 100));
+    expect(vi.mocked(childProcess.spawn)).toHaveBeenCalledTimes(1);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+  it("a second `error` of the child (a failing kill) finds a listener instead of throwing", async () => {
+    const child = Object.assign(new childProcess.ChildProcess(), { pid: undefined, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
+    vi.mocked(childProcess.spawn).mockReturnValueOnce(child);
+    const result = runBoundedProcess(process.execPath, [], root);
+    expect(() => {
+      child.emit("error", new Error("spawn failed"));
+      child.emit("error", new Error("kill failed"));
+    }).not.toThrow();
+    await expect(result).rejects.toThrow("spawn failed");
   });
   it("reports the index listing size cap with actionable alternatives (R2-6)", async () => {
     repository();

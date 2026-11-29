@@ -108,6 +108,8 @@ describe("spawn hooks (#189 R2-pre-2)", () => {
     const h = hooks();
     const r = await runShell(`"${node}" -e "setInterval(() => {}, 1000)"`, { timeoutMs: 300, ...h });
     expect(r.timedOut).toBe(true);
+    // #256 L2: on Windows the settle waits for the tree kill's report, which can follow the run's (its follow-up rounds).
+    for (const end = Date.now() + 15_000; h.events.length < 3 && Date.now() < end;) await new Promise((done) => setTimeout(done, 50));
     expect(h.events.map(([e]) => e)).toEqual(["spawn", "exit", "settle"]);
     expect(h.events[0]?.[1].deadlineMs).toBe(300);
     const s = hooks();

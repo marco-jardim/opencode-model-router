@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { execFileSync } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { ownedPidFile, type OwnedPid } from "../helpers/owned-process";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
+import { claimAsChild } from "../helpers/reused-parent";
+import { setTreeKillSnapshotForTests } from "../../src/verify/exec";
 import { execGit, type SnapshotGitOptions } from "../../src/verify/tree";
 
 // QA-G-6: real git, real processes. A `core.fsmonitor` hook is a process git spawns (through its
@@ -141,6 +143,63 @@ describe("QA-G-6: the snapshot's git is ended with its whole tree", () => {
     expect(await waitFor(() => !alive(pid), 3000)).toBe(true);
     forget(pid);
   }, 40_000);
+
+  it.runIf(process.platform === "win32")("#256: an abort ends git's tree through pinned handles, never taskkill /T: a process older than the hook that the snapshot names as the hook's child survives", async () => {
+    // Created before the hook: its parent pid can name the hook only through reuse of that pid.
+    const older = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+    try {
+      const { repo, hookPid, hookRecord } = repoWithHungHook();
+      const controller = new AbortController();
+      const pending = execGit(["--no-pager", "status", "--porcelain=v1"], options(repo, controller.signal));
+      pending.catch(() => undefined);
+      expect(await waitFor(() => hookPid() > 0, 20_000)).toBe(true);
+      const pid = hookPid();
+      track(hookRecord());
+      setTreeKillSnapshotForTests(claimAsChild(older.pid ?? 0, pid));
+      controller.abort();
+      await expect(pending).rejects.toThrow(/aborted/);
+      expect(await waitFor(() => !alive(pid), 10_000)).toBe(true);
+      forget(pid);
+      // `taskkill /T` would have followed its parent pid to it; the tree kill never does.
+      expect(older.exitCode).toBeNull();
+      expect(older.signalCode).toBeNull();
+    } finally {
+      setTreeKillSnapshotForTests(undefined);
+      older.kill();
+    }
+  }, 40_000);
+
+  it.runIf(process.platform === "win32")("#256 M1: a tree kill that cannot run (no PowerShell, Constrained Language Mode) is logged, once per process", async () => {
+    // Fresh module instances: the once-per-process flag is this test's own.
+    vi.resetModules();
+    const exec = await import("../../src/verify/exec");
+    const tree = await import("../../src/verify/tree");
+    exec.setSweeperExecutableForTests(join(tmpdir(), "omr-no-such-powershell.exe"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const treeKillWarnings = () => warn.mock.calls.map(call => String(call[0])).filter(text => text.includes("tree kill"));
+    try {
+      for (let round = 0; round < 2; round++) {
+        // A plain repository, aborted at once: git alone is killed (its tree would be left running), and it has none.
+        const dir = mkdtempSync(join(tmpdir(), "omr-tree-kill-"));
+        dirs.push(dir);
+        execFileSync("git", ["init", "-q", dir], { stdio: "ignore" });
+        const controller = new AbortController();
+        const pending = tree.execGit(["--no-pager", "status", "--porcelain=v1"], options(dir, controller.signal));
+        pending.catch(() => undefined);
+        controller.abort();
+        await expect(pending).rejects.toThrow(/aborted/);
+        if (round === 0) expect(await waitFor(() => treeKillWarnings().length > 0, 10_000)).toBe(true);
+        else await sleep(1000);
+      }
+      expect(treeKillWarnings()).toHaveLength(1);
+      // Unavailable while git still ran; `incomplete` if git had exited first (it did not fail to end git, N3).
+      expect(treeKillWarnings()[0]).toMatch(/^\[model-router\] snapshot git: tree kill (unavailable: spawn error: .*ENOENT.*; only git was killed|incomplete: pid \d+ \(spawn error: .*ENOENT.*\)) \(logged once per process\)$/);
+    } finally {
+      exec.setSweeperExecutableForTests(undefined);
+      warn.mockRestore();
+      vi.resetModules();
+    }
+  }, 60_000);
 
   it("resolves stdout, rejects a non-zero exit, output past maxBuffer and an already-aborted signal", async () => {
     const dir = mkdtempSync(join(tmpdir(), "omr-tree-kill-"));

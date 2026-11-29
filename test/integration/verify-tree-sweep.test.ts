@@ -6,8 +6,12 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { processIdentity } from "../../src/executor/process-identity";
 import { createVerifyTrees, VERIFY_TREES_DIRNAME } from "../../src/executor/verify-trees";
-import { SWEEP_TIMEOUT_MS, deadSweepFunctionsForTests, killRecordedTrees, orphanSweepFunctionsForTests } from "../../src/verify/exec";
+import {
+  SWEEP_TIMEOUT_MS, deadSweepFunctionsForTests, endLiveTrees, killRecordedTrees, liveRoot, liveTreeKillScriptForTests, orphanSweepFunctionsForTests,
+  setTreeKillSnapshotForTests, type LiveRoot, type LiveTreeKill,
+} from "../../src/verify/exec";
 import { killOwned, ownedPid, type OwnedPid } from "../helpers/owned-process";
+import { claimAsChild } from "../helpers/reused-parent";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 
 // #189 R2-pre-2, Windows end to end with real processes and the real PowerShell sweep.
@@ -34,6 +38,10 @@ import { removeDirWhenReleased } from "../helpers/remove-dir";
 //    a root whose pid it names as its parent survives, a root that exited has only its tree ended, what a root started
 //    since the snapshot is ended too, and one root's failure never stops the next root; a tree not seen to its end (a
 //    failed snapshot or query, a tree still growing) is reported `incomplete`.
+// 10. #256: the tree kill of a live process (exec.ts `endLiveTrees`: a verification's timeout, abort and exit hook, the
+//    snapshot's git, router_git and router_run) ends it the same way, through the same functions and snapshot, with no
+//    cmdlet: a process older than a tree member whose pid the snapshot names as its parent survives, and a root whose pid
+//    a process created outside its window holds is never killed.
 
 const isWin = process.platform === "win32";
 const HOST = fileURLToPath(new URL("../fixtures/exec/host.mjs", import.meta.url));
@@ -872,6 +880,117 @@ describe.runIf(isWin)("#246: the orphan sweeper of a live run ends its roots' tr
     expect(orphanSweep(["$snap = Ms (Get-Date)", "$byParent = @{}", grow, pin("r", rootProc.pid), "Stop-Trees @($r)"].join("; ")))
       .toEqual([String(rootProc.pid), `incomplete ${rootProc.pid} still growing after three rounds`]);
     for (const p of [rootProc, ...kids]) expect(await waitFor(() => !alive(p.pid), 10_000), String(p.pid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+});
+
+describe.runIf(isWin)("#256: the tree kill of a live process ends its tree through pinned handles, never taskkill /T (Windows, real PowerShell)", () => {
+  afterEach(() => setTreeKillSnapshotForTests(undefined));
+
+  const endTrees = (roots: readonly LiveRoot[]): Promise<LiveTreeKill> =>
+    new Promise((resolve) => { endLiveTrees(roots, 60_000, resolve); });
+  const exited = (c: ChildProcess): boolean => c.exitCode !== null || c.signalCode !== null;
+  /** The tree kill's own script (exec.ts, the exit hook's form: no handshake), between `head` and `tail`; its output lines. */
+  const treeKill = (head: string, roots: readonly LiveRoot[], tail = ""): string[] =>
+    execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${head}${liveTreeKillScriptForTests(roots, false)}${tail}`], {
+      encoding: "utf8", windowsHide: true, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+    }).split(/\r?\n/).filter((line) => line !== "");
+
+  /** A live root (holder.cjs) this test spawned, pinned by the window around its spawn, and the kid it starts after 1 s. */
+  async function liveTree(l: ReturnType<typeof layout>, name: string): Promise<{ proc: ChildProcess; root: LiveRoot; kid: number }> {
+    const kidFile = join(l.slot, `${name}-kid.pid`);
+    const before = Date.now();
+    const proc = spawn(process.execPath, [join(l.root, "holder.cjs"), join(l.slot, "hold.cjs"), kidFile], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const after = Date.now();
+    children.push(proc);
+    const { pid: kid } = JSON.parse(await firstLine(proc)) as { pid: number };
+    own(l, kid);
+    expect(await waitFor(() => existsSync(kidFile))).toBe(true);
+    return { proc, root: liveRoot(proc.pid ?? 0, before, after), kid };
+  }
+
+  it("ends a live root and its real descendant; processes older than a tree member whose pid the snapshot names as their parent survive", async () => {
+    const l = layout();
+    // Created before the tree: their parent pids can name its members only through reuse of those pids.
+    const older = await hold(l.other, "older");
+    const oldest = await hold(l.other, "oldest");
+    const outside = await hold(l.other, "outside");
+    const t = await liveTree(l, "a");
+    setTreeKillSnapshotForTests([claimAsChild(older.pid, t.kid), claimAsChild(oldest.pid, t.root.pid)].join("; "));
+    const report = await endTrees([t.root]);
+    const state = JSON.stringify({ report, root: t.root, kid: t.kid, older, oldest });
+    // The top of the tree is reported: the root, ended last (its kid was ended with it).
+    expect(report, state).toEqual({ ended: [t.root.pid], unpinned: [], incomplete: [] });
+    expect(await waitFor(() => exited(t.proc), 10_000), state).toBe(true);
+    expect(await waitFor(() => !alive(t.kid), 10_000), state).toBe(true);
+    // `taskkill /T` would have followed their parent pids to them; the tree kill never does.
+    expect(alive(older.pid), state).toBe(true);
+    expect(alive(oldest.pid), state).toBe(true);
+    expect(alive(outside.pid), state).toBe(true);
+  }, 120_000);
+
+  it("ends several roots' trees with one PowerShell and one snapshot (the exit hook's form)", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    const a = await liveTree(l, "a");
+    const b = await liveTree(l, "b");
+    const report = await endTrees([a.root, b.root]);
+    const state = JSON.stringify({ report, a: a.root, b: b.root });
+    expect(report.failure, state).toBeUndefined();
+    expect([...report.ended].sort((x, y) => x - y), state).toEqual([a.root.pid, b.root.pid].sort((x, y) => x - y));
+    for (const t of [a, b]) {
+      expect(await waitFor(() => exited(t.proc), 10_000), state).toBe(true);
+      expect(await waitFor(() => !alive(t.kid), 10_000), state).toBe(true);
+    }
+    expect(alive(outside.pid), state).toBe(true);
+  }, 120_000);
+
+  it("never kills a root whose pid a process created outside the root's window holds (a later owner of the pid)", async () => {
+    const l = layout();
+    const later = await hold(l.other, "later");
+    // A root created, and gone, well before `later` existed: its pid now names `later`.
+    const stale: LiveRoot = { pid: later.pid, createdFrom: later.startedAtMs - 60_000, createdTo: later.startedAtMs - 30_000 };
+    expect(treeKill("", [stale])).toEqual([`unpinned ${later.pid} gone`, "pinned 0", "ended"]);
+    // M1: the report keeps it (a run notes a root that could not be pinned, unless it was simply gone).
+    expect(await endTrees([stale])).toEqual({ ended: [], unpinned: [{ pid: later.pid, why: "gone" }], incomplete: [] });
+    expect(alive(later.pid)).toBe(true);
+  }, 120_000);
+
+  it("calls no cmdlet: with module autoloading off it still ends the tree, while a cmdlet fails there", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    const t = await liveTree(l, "c");
+    const off = "$PSModuleAutoLoadingPreference = 'None'; ";
+    // The control: under that preference a cmdlet of a module not loaded yet cannot even be found.
+    expect(() => execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${off}$ErrorActionPreference = 'Stop'; $null = Get-WmiObject -Class Win32_OperatingSystem`], {
+      stdio: "pipe", windowsHide: true, timeout: 60_000,
+    })).toThrow();
+    const startedAt = Date.now();
+    const out = treeKill(off, [t.root]);
+    const state = JSON.stringify({ out, ms: Date.now() - startedAt, root: t.root, kid: t.kid });
+    expect(out, state).toEqual(["pinned 1", String(t.root.pid), "ended"]);
+    expect(await waitFor(() => exited(t.proc), 10_000), state).toBe(true);
+    expect(await waitFor(() => !alive(t.kid), 10_000), state).toBe(true);
+    expect(alive(outside.pid), state).toBe(true);
+    // N1: the stand-ins take only the parameters the shared functions pass; any other call fails loudly ('Stop').
+    for (const call of ["$null = Get-Date -Format 'o'", "$null = Get-WmiObject Win32_Process", "$null = Get-WmiObject -Class Win32_Process", "$null = New-Object -TypeName System.Collections.Queue -ArgumentList 4"]) {
+      expect(() => treeKill(off, [], `; ${call}`), call).toThrow();
+    }
+    // The forms they do support (the control): one line each.
+    expect(treeKill(off, [], "; [Console]::Out.WriteLine((Get-Date).Kind); [Console]::Out.WriteLine((New-Object System.Collections.Queue).GetType().Name); [Console]::Out.WriteLine(@(Get-WmiObject -Class Win32_Process -Filter ('ProcessId=' + $PID) -Property ProcessId,CreationDate).Count)"))
+      .toEqual(["pinned 0", "ended", "Utc", "Queue", "1"]);
+  }, 120_000);
+
+  it("L1: the asynchronous kill gets `kill` only while the root is still the caller's child; a root that exited first is not killed", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    const t = await liveTree(l, "d");
+    // The root's `exit` is seen before the pin is confirmed: the kill is skipped outright, its kid is never reached.
+    t.proc.kill();
+    expect(await waitFor(() => exited(t.proc), 10_000)).toBe(true);
+    const report = await new Promise<LiveTreeKill>((resolve) => { endLiveTrees([t.root], 60_000, resolve, { live: () => !exited(t.proc) }); });
+    expect(report).toEqual({ ended: [], unpinned: [], incomplete: [], skipped: true });
+    expect(alive(t.kid)).toBe(true);
     expect(alive(outside.pid)).toBe(true);
   }, 120_000);
 });
