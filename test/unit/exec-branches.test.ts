@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KILL_GRACE_MS, SWEEP_TIMEOUT_MS, orphanSweepFunctionsForTests, runArgv, runShell, setSweeperExecutableForTests, trackingForTests } from "../../src/verify/exec";
+import { KILL_OWNED_TIMEOUT_MS, killOwned, ownedPid, ownedPidFile, type OwnedPid } from "../helpers/owned-process";
 
 // Branches of src/verify/exec.ts that test/unit/exec.test.ts reaches only in a
 // separate host process (test/fixtures/exec/host.mjs), where coverage is not
@@ -33,6 +35,8 @@ const state = vi.hoisted(() => ({
   standIn: { script: "", args: [] as string[] },
   /** PID of the last stand-in started. */
   standInPid: 0,
+  /** The last stand-in itself: a test ends it through this handle, never by its pid. */
+  standInChild: undefined as ChildProcess | undefined,
   /** The cwd the last stand-in was spawned with (QA-G-9). */
   standInCwd: undefined as unknown,
   /** The arguments exec.ts passed the last stand-in (its -Command script last). */
@@ -58,6 +62,7 @@ vi.mock("node:child_process", async (importOriginal) => {
         ? real.spawn(process.execPath, ["-e", state.standIn.script, ...state.standIn.args], options)
         : real.spawn(process.execPath, ["-e", TEE, tee.powershell, tee.out, ...args], options);
       state.standInPid = standIn.pid ?? 0;
+      state.standInChild = standIn;
       state.standInCwd = options.cwd;
       state.standInArgs = [...args];
       return standIn;
@@ -78,6 +83,14 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 const isWin = process.platform === "win32";
+/**
+ * #246 N1's wait for the real sweeper's `pinned` marker, measured at --maxWorkers=2 (with verify-tree-sweep and
+ * executor-slots-git): 31.7 s from the run's start, nearly all of it Windows PowerShell 5.1 start-up (its first cmdlet
+ * costs ~16 s per start on a host with a long module path, doubled by the other worker's PowerShell starting at the same
+ * moment). The product bounds the sweeper only from the kill on (SWEEP_TIMEOUT_MS), so this wait is the test's own:
+ * the measurement with a 4x margin.
+ */
+const N1_PIN_WAIT_MS = 4 * 31_700;
 const TREE = fileURLToPath(new URL("../fixtures/exec/tree.cjs", import.meta.url));
 const dirs: string[] = [];
 
@@ -86,6 +99,7 @@ afterEach(() => {
   state.taskkillFails = false;
   state.lastChild = undefined;
   state.standInPid = 0;
+  state.standInChild = undefined;
   state.tee = undefined;
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
@@ -125,12 +139,15 @@ function earlyExit() {
       expect(await waitFor(() => !alive(pid("child")))).toBe(true);
       await sleep(300);
     },
-    /** Let the holder end on its own, and make sure it did. */
+    /**
+     * Let the holder end on its own, and make sure it did. Most tests had it killed already, so its pid may be another
+     * worker's by now: it is ended only once its creation time and command line (naming `dir`) prove it is the holder.
+     */
     async release(): Promise<void> {
       writeFileSync(join(dir, "release"), "");
-      if (!existsSync(file("holder"))) return;
-      const holder = pid("holder");
-      if (!(await waitFor(() => !alive(holder), 5000))) process.kill(holder);
+      const holder = ownedPidFile(file("holder"), dir);
+      if (holder === undefined) return;
+      if (!(await waitFor(() => !alive(holder.pid), 5000))) await killOwned([holder]);
     },
   };
 }
@@ -272,9 +289,20 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
   it("#246 N1: through the real sweeper, the top of each tree it ended: a live root, and the child of a root that exited", async () => {
     const dir = mkdtempSync(join(tmpdir(), "omr-exec-br-"));
     dirs.push(dir);
+    /** Every process of the run, by name, recorded the first time its pid file is read (at the file's mtime). */
+    const seen = new Map<string, OwnedPid>();
     const pidOf = (name: string): number => {
-      try { return Number(readFileSync(join(dir, `${name}.pid`), "utf8")); } catch { return 0; }
+      const known = seen.get(name);
+      if (known !== undefined) return known.pid;
+      const record = ownedPidFile(join(dir, `${name}.pid`), dir);
+      if (record === undefined) return 0;
+      seen.set(name, record);
+      return record.pid;
     };
+    /** When each phase ended, in ms after the run started: in every failure message, to tell which phase was slow. */
+    const phases: Record<string, number> = {};
+    const mark = (phase: string): void => { phases[phase] = Date.now() - startedAt; };
+    const why = (): string => `${JSON.stringify(phases)}\n${report()}`;
     const stay = "const end = Date.now() + 90000; setInterval(() => { if (Date.now() > end) process.exit(0); }, 200);";
     writeFileSync(join(dir, "kid.cjs"), `require('node:fs').writeFileSync(process.argv[2], String(process.pid)); ${stay}`);
     // Each root starts a kid; the `exits` root ends once released, after the sweeper pinned it.
@@ -301,36 +329,53 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
     // A sentinel outside the run's tree.
     const outside = spawn(process.execPath, ["-e", stay], { stdio: "ignore", windowsHide: true });
     const controller = new AbortController();
+    const startedAt = Date.now();
     const pending = runArgv(process.execPath, [join(dir, "child.cjs"), dir], { cwd: tmpdir(), timeoutMs: 60_000, signal: controller.signal });
     const report = (): string => (existsSync(out) ? readFileSync(out, "utf8") : "");
     try {
-      expect(await waitFor(() => pidOf("live-kid") > 0 && pidOf("exits-kid") > 0, 30_000)).toBe(true);
-      expect(await waitFor(() => !alive(pidOf("child")), 10_000)).toBe(true);
-      // The real sweeper armed and pinned both roots.
-      expect(await waitFor(() => report().includes("pinned 2"), SWEEP_TIMEOUT_MS), report()).toBe(true);
+      expect(await waitFor(() => pidOf("live-kid") > 0 && pidOf("exits-kid") > 0, 30_000), why()).toBe(true);
+      mark("kids");
+      expect(await waitFor(() => !alive(pidOf("child")), 10_000), why()).toBe(true);
+      mark("child exited");
+      // The real sweeper armed and pinned both roots (no product bound applies before the kill: see N1_PIN_WAIT_MS).
+      expect(await waitFor(() => report().includes("pinned 2"), N1_PIN_WAIT_MS), why()).toBe(true);
+      mark("pinned");
       // One root exits after it was pinned; its kid keeps running.
       writeFileSync(join(dir, "release-exits"), "");
-      expect(await waitFor(() => !alive(pidOf("exits")), 10_000)).toBe(true);
+      expect(await waitFor(() => !alive(pidOf("exits")), 10_000), why()).toBe(true);
       expect(alive(pidOf("exits-kid"))).toBe(true);
+      mark("abort");
       controller.abort();
       const r = await pending;
+      mark("settled");
       expect(r.timedOut).toBe(true);
       // The sweeper's own report, whatever the run's kill grace did with it.
-      expect(await waitFor(() => report().includes("[exit "), SWEEP_TIMEOUT_MS), report()).toBe(true);
+      expect(await waitFor(() => report().includes("[exit "), SWEEP_TIMEOUT_MS), why()).toBe(true);
+      mark("reported");
       const lines = report().split(/\r?\n/).filter((line) => line !== "");
       const byNumber = (a: number, b: number): number => a - b;
-      expect(lines.filter((line) => /^\d+$/.test(line)).map(Number).sort(byNumber), report()).toEqual([pidOf("live"), pidOf("exits-kid")].sort(byNumber));
-      expect(lines.filter((line) => line.startsWith("incomplete")), report()).toEqual([]);
-      expect(lines.at(-1)).toBe("[exit 0]");
+      expect(lines.filter((line) => /^\d+$/.test(line)).map(Number).sort(byNumber), why()).toEqual([pidOf("live"), pidOf("exits-kid")].sort(byNumber));
+      expect(lines.filter((line) => line.startsWith("incomplete")), why()).toEqual([]);
+      expect(lines.at(-1), why()).toBe("[exit 0]");
       for (const name of ["live", "live-kid", "exits-kid"]) expect(await waitFor(() => !alive(pidOf(name)), 10_000), name).toBe(true);
+      // The sentinel is this test's own child: its handle pins its pid, so this is the sentinel itself, before any cleanup.
+      expect(outside.exitCode, why()).toBeNull();
+      expect(outside.signalCode, why()).toBeNull();
       expect(alive(outside.pid ?? 0)).toBe(true);
     } finally {
-      for (const pid of [pidOf("live"), pidOf("live-kid"), pidOf("exits"), pidOf("exits-kid"), outside.pid ?? 0]) {
-        if (pid > 0 && alive(pid)) try { process.kill(pid); } catch { /* gone meanwhile */ }
-      }
+      // The sentinel through its handle; the run's processes, known only by pid and mostly ended by the sweep (their pids
+      // may be another worker's by now), only once their creation time and command line (naming `dir`) prove them ours.
+      if (outside.exitCode === null && outside.signalCode === null) outside.kill();
+      await killOwned([...seen.values()]);
       await pending;
     }
-  }, SWEEP_TIMEOUT_MS + 60_000);
+    // Load (#246 N1): the test's own bounded waits, in order: the kids 30 s, the child's exit 10 s, the pin
+    // N1_PIN_WAIT_MS, the `exits` root 10 s, the run's settle (KILL_GRACE_MS after the abort), the sweeper's report
+    // SWEEP_TIMEOUT_MS (the product's own limit after the kill, kept: measured 1.7 s), three ends 10 s each, then the
+    // cleanup's verifying PowerShell (KILL_OWNED_TIMEOUT_MS). The former SWEEP_TIMEOUT_MS + 60 s was less than their sum:
+    // under load the test once timed out with no wait past its own bound. With their sum (+ 10 s for the spawns), only an
+    // assertion can fail it, and its message carries `phases`, the time each phase ended.
+  }, 30_000 + 10_000 + N1_PIN_WAIT_MS + 10_000 + KILL_GRACE_MS + SWEEP_TIMEOUT_MS + 3 * 10_000 + KILL_OWNED_TIMEOUT_MS + 10_000);
 
   it("an armed sweeper is disposed (killed before it pinned) when the run settles naturally", async () => {
     const t = earlyExit();
@@ -392,7 +437,8 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
       expect(timers.mock.calls.some(([, ms]) => ms === SWEEP_TIMEOUT_MS)).toBe(true);
     } finally {
       timers.mockRestore();
-      if (state.standInPid > 0 && alive(state.standInPid)) process.kill(state.standInPid);
+      const standInChild = state.standInChild;
+      if (standInChild !== undefined && standInChild.exitCode === null && standInChild.signalCode === null) standInChild.kill();
       await t.release();
       await pending;
     }
@@ -411,14 +457,18 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
 
 describe.runIf(!isWin)("QA-G-5: a normal exit ends what the run left in its process group (POSIX)", () => {
   it.each([false, true])("a passing command's background grandchild is dead within 3 s of the settle (lowPriority %s)", async (lowPriority) => {
-    const r = await runShell("sleep 30 >/dev/null 2>&1 & echo $!", { cwd: tmpdir(), timeoutMs: 20_000, lowPriority });
+    // 30 s and a few random nanoseconds: the duration is the sentinel the cleanup finds on the grandchild's command line
+    // before it kills that pid (the group kill under test may have freed it for another process).
+    const sentinel = `sleep 30.${randomInt(100_000_000, 1_000_000_000)}`;
+    const r = await runShell(`${sentinel} >/dev/null 2>&1 & echo $!`, { cwd: tmpdir(), timeoutMs: 20_000, lowPriority });
     expect(r).toMatchObject({ code: 0, stderr: "", timedOut: false });
     const grandchild = Number(r.stdout.trim());
+    const seen = ownedPid(grandchild, sentinel);
     expect(grandchild).toBeGreaterThan(0);
     try {
       expect(await waitFor(() => !alive(grandchild), 3000)).toBe(true);
     } finally {
-      if (alive(grandchild)) process.kill(grandchild);
+      await killOwned([seen]);
     }
   }, 20_000);
 });

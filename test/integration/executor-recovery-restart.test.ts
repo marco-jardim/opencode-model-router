@@ -36,7 +36,8 @@ const SLOW = 900_000;
 
 let bundleDir = "";
 let bundlePath = "";
-const workDirs: Array<{ dir: string; pids: number[] }> = [];
+/** Each test's dir and the executor children it spawned (ended through their handles, never by a pid that may be reused). */
+const workDirs: Array<{ dir: string; children: ChildProcess[] }> = [];
 
 beforeAll(async () => {
   bundleDir = await mkdtemp(join(tmpdir(), "omr-recovery-restart-bundle-"));
@@ -65,7 +66,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   const todo = workDirs.splice(0);
-  for (const w of todo) await removeDirWhenReleased(w.dir, { pids: w.pids, deadlineMs: 30_000 });
+  for (const w of todo) await removeDirWhenReleased(w.dir, { children: w.children, deadlineMs: 30_000 });
 }, 120_000);
 
 afterAll(async () => {
@@ -132,7 +133,7 @@ interface ExecProc {
   exited: Promise<number | null>;
 }
 
-function startExec(configPath: string, work: { pids: number[] }, env: NodeJS.ProcessEnv): ExecProc {
+function startExec(configPath: string, work: { children: ChildProcess[] }, env: NodeJS.ProcessEnv): ExecProc {
   const child = spawn(process.execPath, [bundlePath, configPath], {
     cwd: REPO_ROOT,
     env,
@@ -141,7 +142,7 @@ function startExec(configPath: string, work: { pids: number[] }, env: NodeJS.Pro
   });
   const pid = child.pid;
   if (pid === undefined) throw new Error("executor child did not start");
-  work.pids.push(pid);
+  work.children.push(child);
   const lines: string[] = [];
   let buf = "";
   let err = "";
@@ -249,7 +250,7 @@ const FIXTURE = join(REPO_ROOT, "test", "fixtures", "cpx", "integrate", "node-ba
 
 interface World {
   dir: string;
-  work: { dir: string; pids: number[] };
+  work: { dir: string; children: ChildProcess[] };
   repo: string;
   c0: string;
   home: string;
@@ -262,7 +263,7 @@ interface World {
 
 async function makeWorld(tag: string): Promise<World> {
   const dir = realpathSync.native(await mkdtemp(join(tmpdir(), `omr-rr-${tag}-`)));
-  const work = { dir, pids: [] as number[] };
+  const work = { dir, children: [] as ChildProcess[] };
   workDirs.push(work);
   writeFileSync(join(dir, "gitconfig"), "");
   const emptyHome = join(dir, "empty-home");

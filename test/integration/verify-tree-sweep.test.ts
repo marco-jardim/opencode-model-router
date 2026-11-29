@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { processIdentity } from "../../src/executor/process-identity";
 import { createVerifyTrees, VERIFY_TREES_DIRNAME } from "../../src/executor/verify-trees";
 import { SWEEP_TIMEOUT_MS, deadSweepFunctionsForTests, killRecordedTrees, orphanSweepFunctionsForTests } from "../../src/verify/exec";
+import { killOwned, ownedPid, type OwnedPid } from "../helpers/owned-process";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 
 // #189 R2-pre-2, Windows end to end with real processes and the real PowerShell sweep.
@@ -86,14 +87,25 @@ const LIVE_SERVER = [
 ].join("\n");
 
 const dirs: string[] = [];
-const pids: number[] = [];
+/** Processes this file spawned itself: ended through their handles, never by pid. */
 const children: ChildProcess[] = [];
+/**
+ * Processes a test knows only by pid (grandchildren, detached roots). Most were ended by the sweep under test, and
+ * Windows reuses a freed pid at once for another worker's process (a `git` of executor-slots-git): each is ended only
+ * once its creation time and command line (the test's mkdtemp root) prove it is still the test's (helpers/owned-process).
+ */
+const owned: OwnedPid[] = [];
 
 afterEach(async () => {
-  for (const pid of pids.splice(0)) if (alive(pid)) try { process.kill(pid); } catch { /* gone meanwhile */ }
-  for (const c of children.splice(0)) if (c.exitCode === null) c.kill();
+  for (const c of children.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill();
+  await killOwned(owned.splice(0));
   for (const d of dirs.splice(0)) await removeDirWhenReleased(d);
-}, 60_000);
+}, 120_000); // the verifying PowerShell's own bound (KILL_OWNED_TIMEOUT_MS, 60 s), then each removal's 8 s
+
+/** Records processes the test knows only by pid, seen now: their command lines name `l.root`. */
+function own(l: { root: string }, ...ids: number[]): void {
+  for (const pid of ids) owned.push(ownedPid(pid, l.root));
+}
 
 function alive(pid: number): boolean {
   try {
@@ -136,7 +148,6 @@ async function hold(dir: string, name: string): Promise<{ pid: number; startedAt
   const child = spawn(process.execPath, [join(dir, "hold.cjs"), join(dir, `${name}.pid`)], { stdio: "ignore", windowsHide: true });
   children.push(child);
   const pid = child.pid ?? 0;
-  pids.push(pid);
   expect(await waitFor(() => existsSync(join(dir, `${name}.pid`)))).toBe(true);
   return { pid, startedAtMs };
 }
@@ -186,6 +197,16 @@ async function deadPid(): Promise<number> {
 
 interface ServerRoot { pid: number; startedAtMs: number; pgid: number | null; deadlineMs: number | null; command: string }
 
+/**
+ * Load: the first test's sweep, measured at --maxWorkers=2 (with executor-slots-git and exec-branches): 32.4 s. Nearly
+ * all of it is Windows PowerShell 5.1 start-up: its first cmdlet costs ~16 s per start on a host with a long module path,
+ * and this file's first sweep starts at the same moment as the other worker's first PowerShell, which doubles it. Under
+ * more load it once missed the product's 60 s budget (VERIFY_TREE_SWEEP_MS, "the sweep did not finish within 60000 ms").
+ * The test asserts attribution, not that budget (executor-verify-trees.test.ts covers the budget), so its sweep gets the
+ * measurement with a 4x margin; `sweepMs` stays in the failure message.
+ */
+const FIRST_SWEEP_BUDGET_MS = 4 * 32_400;
+
 describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's verification tree (Windows, real PowerShell)", () => {
   it("kills the slot's grandchild left by a server killed without its exit hook, and leaves an unattributable one alone", async () => {
     const l = layout();
@@ -200,7 +221,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const { server, roots } = JSON.parse(await firstLine(host)) as { server: number; roots: ServerRoot[] };
     const g0 = Number(readFileSync(inSlot.pidFile, "utf8"));
     const g1 = Number(readFileSync(decoy.pidFile, "utf8"));
-    pids.push(g0, g1);
+    own(l, g0, g1);
     expect(roots.map((r) => r.command).sort()).toEqual([inSlot.command, decoy.command].sort());
     expect(roots.every((r) => r.deadlineMs === 600_000)).toBe(true);
 
@@ -215,17 +236,19 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const journal = createVerifyTrees({ home: l.home, self: { pid: server, hostname: hostname(), token: "dead-server" }, selfStartedAtMs: serverStartedAtMs, isAlive: () => true })
       .journal(PLAN, "T1", 1, { name: "slot-1", path: l.slot });
     for (const r of roots) journal.spawned({ pid: r.pid, startedAtMs: r.startedAtMs, pgid: r.pgid, deadlineMs: r.deadlineMs }, r.command);
-    const sweep = await createVerifyTrees({ home: l.home, self: processIdentity(), selfStartedAtMs: Date.now(), isAlive: alive })
+    const sweepAt = Date.now();
+    const sweep = await createVerifyTrees({ home: l.home, self: processIdentity(), selfStartedAtMs: Date.now(), isAlive: alive, sweepTimeoutMs: FIRST_SWEEP_BUDGET_MS })
       .sweep(PLAN, { slotsDir: l.slotsDir });
+    const sweepMs = Date.now() - sweepAt;
 
-    expect(sweep.killed, JSON.stringify({ sweep, g0, g1, roots })).toContain(g0);
+    expect(sweep.killed, JSON.stringify({ sweep, sweepMs, g0, g1, roots })).toContain(g0);
     expect(await waitFor(() => !alive(g0), 10_000)).toBe(true);
     // Not attributable to the slot: reported (the runtime parks the slot's work), never killed.
     expect(alive(g1)).toBe(true);
     expect(sweep.killed).not.toContain(g1);
     expect(sweep.alive).toEqual([expect.objectContaining({ slot: "slot-1", taskId: "T1", n: 1, serverPid: server, pids: [g1] })]);
     expect(sweep.alive[0]?.reason).toContain(`pid ${g1} could not be attributed to a recorded tree (its command line does not name the slot`);
-  }, SWEEP_TIMEOUT_MS + 60_000);
+  }, FIRST_SWEEP_BUDGET_MS + 60_000);
 
   it("M1: a child naming the slot that a later owner of a dead root's pid started after the run's deadline is reported, never killed", async () => {
     const l = layout();
@@ -237,7 +260,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const launcherPid = launcher.pid ?? 0;
     await new Promise((r) => launcher.on("exit", r));
     const late = Number(readFileSync(join(l.slot, "late.pid"), "utf8"));
-    pids.push(late);
+    own(l, late);
     expect(await waitFor(() => !alive(launcherPid))).toBe(true);
     expect(alive(late)).toBe(true);
     // The dead server's journal names the launcher's pid as a root it spawned 30 s earlier with a 1 s deadline: whatever
@@ -267,7 +290,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     children.push(host);
     const [inSlot, unnamed, recycled] = JSON.parse(await firstLine(host)) as Array<{ pid: number; startedAtMs: number }>;
     if (inSlot === undefined || unnamed === undefined || recycled === undefined) throw new Error("the server started fewer roots");
-    pids.push(inSlot.pid, unnamed.pid, recycled.pid);
+    own(l, inSlot.pid, unnamed.pid, recycled.pid);
     expect(await waitFor(() => ["a", "b", "c"].every((n) => existsSync(join(n === "b" ? l.other : l.slot, `${n}.pid`))))).toBe(true);
     const server = host.pid ?? 0;
     execFileSync(TASKKILL, ["/pid", String(server), "/F"], { windowsHide: true, stdio: "ignore" });
@@ -310,7 +333,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const launcherPid = launcher.pid ?? 0;
     await new Promise((r) => launcher.on("exit", r));
     const late = Number(readFileSync(join(l.slot, "late.pid"), "utf8"));
-    pids.push(late);
+    own(l, late);
     expect(await waitFor(() => !alive(launcherPid))).toBe(true);
     // The dead server recorded the launcher's pid as a root 30 s earlier with a 10 min deadline (so the deadline does not
     // bound its children), and its journal's last heartbeat was 1 s later: it died long before `late` was created.
@@ -346,9 +369,8 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     });
     children.push(holder);
     const holderPid = holder.pid ?? 0;
-    pids.push(holderPid);
     const { pid: kid } = JSON.parse(await firstLine(holder)) as { pid: number };
-    pids.push(kid);
+    own(l, kid);
     expect(await waitFor(() => existsSync(join(l.slot, "kid.pid")))).toBe(true);
     const input = () => ({
       until: Date.now(),
@@ -411,10 +433,9 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     });
     children.push(server);
     const serverPid = server.pid ?? 0;
-    pids.push(serverPid);
     const liveRoot = JSON.parse(await firstLine(server)) as { pid: number; startedAtMs: number };
     const liveChild = Number(readFileSync(join(l.slot, "live.pid"), "utf8"));
-    pids.push(liveChild);
+    own(l, liveChild);
     // A dead server's root (exited) that left a child naming the slot, then a process created after it holds a server pid.
     const launchedAt = Date.now();
     const launcher = spawn(process.execPath, [join(l.root, "launch.cjs"), join(l.slot, "hold.cjs"), join(l.slot, "orphan.pid")], { stdio: "ignore", windowsHide: true });
@@ -422,7 +443,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const launcherPid = launcher.pid ?? 0;
     await new Promise((r) => launcher.on("exit", r));
     const orphan = Number(readFileSync(join(l.slot, "orphan.pid"), "utf8"));
-    pids.push(orphan);
+    own(l, orphan);
     const holder = await hold(l.other, "holder");
     const early = await deadPid();
     const rec = (pid: number, startedAtMs: number) =>
@@ -491,7 +512,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const launcherPid = launcher.pid ?? 0;
     await new Promise((r) => launcher.on("exit", r));
     const kid = Number(readFileSync(join(l.slot, "kid.pid"), "utf8"));
-    pids.push(kid);
+    own(l, kid);
     // After the root: a later owner of the dead server's pid is created after every recorded root (#229).
     const server = await deadPid();
     const outside = await hold(l.other, "outside");
@@ -574,7 +595,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     await Promise.all(launchers.map((x) => x.exited));
     const [inSlot, elsewhere] = launchers.map((x) => ({ pid: x.pid, at: x.at, kid: x.kid() }));
     if (inSlot === undefined || elsewhere === undefined) throw new Error("a launcher is missing");
-    pids.push(inSlot.kid, elsewhere.kid);
+    own(l, inSlot.kid, elsewhere.kid);
     expect(await waitFor(() => !alive(inSlot.pid) && !alive(elsewhere.pid))).toBe(true);
     // The journal recorded both roots 30 s earlier with a 10 min deadline; its last heartbeat was 1 s after that, long
     // before `until`: so `seen` is `until`, and both children were created after it.
@@ -678,9 +699,8 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     });
     children.push(rootProc);
     const rootPid = rootProc.pid ?? 0;
-    pids.push(rootPid);
     const { pid: kid } = JSON.parse(await firstLine(rootProc)) as { pid: number };
-    pids.push(kid);
+    own(l, kid);
     expect(await waitFor(() => existsSync(join(l.slot, "kid.pid")))).toBe(true);
     const body = [
       "$snap = Ms (Get-Date)",
@@ -740,9 +760,8 @@ describe.runIf(isWin)("#246: the orphan sweeper of a live run ends its roots' tr
     });
     children.push(rootProc);
     const rootPid = rootProc.pid ?? 0;
-    pids.push(rootPid);
     const { pid: kid } = JSON.parse(await firstLine(rootProc)) as { pid: number };
-    pids.push(kid);
+    own(l, kid);
     expect(await waitFor(() => existsSync(join(l.slot, "kid.pid")))).toBe(true);
     return { rootPid, kid };
   }

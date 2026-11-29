@@ -30,6 +30,7 @@ import { createProvisioner, planProvision, type Detection, type ProvisionHost, t
 import type { Clock, FileSystem, FsStat, ProcessResult, Spawner } from "../../src/executor/types";
 import { runArgv } from "../../src/verify/exec";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
+import { spawnSyncFailure } from "../helpers/spawn-failure";
 
 const RUN = process.env.RUN_OC_SMOKE_CPX === "1";
 const WIN = process.platform === "win32";
@@ -148,7 +149,7 @@ function nodeSpawner(): Spawner {
 
 function git(cwd: string, ...args: string[]): string {
   const r = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
-  if (r.error !== undefined || r.status !== 0) throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${r.error?.message ?? r.stderr}`);
+  if (r.error !== undefined || r.status !== 0) throw new Error(spawnSyncFailure(`git ${args.join(" ")} failed in ${cwd}`, r));
   return r.stdout.trim();
 }
 

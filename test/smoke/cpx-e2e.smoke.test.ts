@@ -11,6 +11,7 @@ import { assertG8IdleEpisodes, collectObservationFiles, G8_IDLE_CEILING_MS, reco
 import { freezeG8Plan, reconstructG8, workGraph, type GraphEdge, type PhaseGraph } from "./helpers/cpx-g8-oracle";
 import { assertRecoveryWakeSession, captureRestartAttempts, normalizedCommitSubjects, type RestartAttempt } from "./helpers/cpx-g9-oracle";
 import type { CpxReply, CpxRequest } from "./helpers/cpx-scripted-provider";
+import { spawnSyncFailure } from "../helpers/spawn-failure";
 import type { Attempt, ExecutorConfig, ExecutorEvent, LedgerV1 } from "../../src/executor/types";
 import { createLedgerStore, createNodeFileSystem } from "../../src/executor/ledger";
 import { detectManagers, planProvision } from "../../src/executor/slots/provision";
@@ -410,7 +411,7 @@ async function startE2eHost(options: HostOptions): Promise<RoutingHost> {
 
 function git(cwd: string, ...args: string[]): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: 30_000 });
-  if (result.error || result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.error?.message ?? result.stderr}`);
+  if (result.error || result.status !== 0) throw new Error(spawnSyncFailure(`git ${args.join(" ")}`, result));
   return result.stdout.trim();
 }
 

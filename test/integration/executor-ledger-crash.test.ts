@@ -24,7 +24,8 @@ interface Parked {
 
 let bundleDir = "";
 let bundlePath = "";
-const workDirs: Array<{ dir: string; pids: number[] }> = [];
+/** Each test's dir and the children it spawned (ended through their handles, never by a pid that may be reused). */
+const workDirs: Array<{ dir: string; children: ChildProcess[] }> = [];
 
 beforeAll(async () => {
   bundleDir = await mkdtemp(join(tmpdir(), "omr-ledger-crash-bundle-"));
@@ -53,7 +54,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   const todo = workDirs.splice(0);
-  for (const w of todo) await removeDirWhenReleased(w.dir, { pids: w.pids, deadlineMs: 20_000 });
+  for (const w of todo) await removeDirWhenReleased(w.dir, { children: w.children, deadlineMs: 20_000 });
 }, 60_000);
 
 afterAll(async () => {
@@ -61,11 +62,11 @@ afterAll(async () => {
 }, 60_000);
 
 /** Starts the child at `point` and resolves once it reports `READY`; it is still running (parked) then. */
-async function runToPoint(home: string, point: string, work: { dir: string; pids: number[] }): Promise<Parked> {
+async function runToPoint(home: string, point: string, work: { dir: string; children: ChildProcess[] }): Promise<Parked> {
   const child = spawn(process.execPath, [bundlePath, home, point], { cwd: REPO_ROOT, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   const pid = child.pid;
   if (pid === undefined) throw new Error("child did not start");
-  work.pids.push(pid);
+  work.children.push(child);
   let out = "";
   let err = "";
   child.stderr.setEncoding("utf8");
@@ -93,7 +94,7 @@ async function kill(p: Parked): Promise<void> {
 
 async function crashAt(point: string): Promise<{ home: string; parked: Parked }> {
   const dir = await mkdtemp(join(tmpdir(), "omr-ledger-crash-"));
-  const work = { dir, pids: [] as number[] };
+  const work = { dir, children: [] as ChildProcess[] };
   workDirs.push(work);
   const home = join(dir, "omr-executor");
   const parked = await runToPoint(home, point, work);
