@@ -772,7 +772,8 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(linux).toContain("Slots default to `<real home>/.omr-slots/<planId>`");
     expect(linux).toMatch(/OpenCode v1 is unchanged\.$/);
     expect(longProseLines(sectionOf(read("CHANGELOG.md"), "## [Unreleased]"))).toEqual([]);
-    const unreleased = currentReleaseNotes(read("CHANGELOG.md"), "2.9.0");
+    // From [Unreleased] through 2.9.0: the Linux entry (#192) moves into a dated release, the 2.9.0 notes stay where they are.
+    const unreleased = releaseNotesThrough(read("CHANGELOG.md"), "2.9.0");
     expect(flat(unreleased)).toContain("**OpenCode v2: the plan executor is Windows only in this release.**");
     expect(flat(unreleased)).toContain(`logs one notice per process, ${quoted}`);
     expect(flat(unreleased)).toContain("On platforms other than Windows it is inert:");
@@ -2637,6 +2638,17 @@ function currentReleaseNotes(changelog: string, release?: string): string {
   const heading = release === undefined ? /^## \[[^\]\n]+\] - \d{4}-\d{2}-\d{2}$/m : new RegExp(`^## \\[${release.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\] - \\d{4}-\\d{2}-\\d{2}$`, "m");
   const dated = heading.exec(text)?.[0];
   return [sectionOf(text, "## [Unreleased]"), dated === undefined ? "" : sectionOf(text, dated)].join("\n");
+}
+
+/** Every release section from `## [Unreleased]` through the dated section of `release`, inclusive; "" when either is missing. */
+function releaseNotesThrough(changelog: string, release: string): string {
+  const text = changelog.replace(/\r\n/g, "\n");
+  const heading = new RegExp(`^## \\[${release.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\] - \\d{4}-\\d{2}-\\d{2}$`, "m").exec(text);
+  const start = text.indexOf("## [Unreleased]");
+  if (heading === null || start === -1 || heading.index < start) return "";
+  const after = /^## \[/m.exec(text.slice(heading.index + heading[0].length));
+  const end = after === null ? text.length : heading.index + heading[0].length + after.index;
+  return text.slice(start, end);
 }
 
 function sectionOf(doc: string, heading: string): string {
