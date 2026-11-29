@@ -208,9 +208,9 @@ parent's directory.
   executor home cannot be resolved, no slots-root allowance is added (fail closed). When the directory OpenCode was
   started in lies outside every `routing.workRoots` entry, the worktrees are still listed and the executor home is still
   denied, but there is no executor slots-root allowance. See [Assembly and lifecycle](./EXECUTOR.md#assembly-and-lifecycle).
-  The plan executor is Windows and Linux only in this release: on other platforms it is inert, so role agents get no
-  slots-root allowance and no executor-home lookup runs. The executor home in the git common directory (a Windows or
-  Linux host may run the executor on a repository shared with it) is still denied, whether or not it exists yet: starting
+  The plan executor is Windows, Linux and macOS only in this release: on other platforms it is inert, so role agents get
+  no slots-root allowance and no executor-home lookup runs. The executor home in the git common directory (a host that
+  runs the executor may share the repository) is still denied, whether or not it exists yet: starting
   at the listed worktree, else the directory OpenCode was started in, the router walks up in git's order (at each level
   a `.git`, then a bare repository, then the parent directory) and reads the `.git` it finds (and the `commondir`; each
   at most 4 KiB, regular files only, a linked `.git` refused) to find `<git common dir>/omr-executor` on disk, without
@@ -218,15 +218,24 @@ parent's directory.
   around it is found too, and every home found is denied. Under WSL a `.git` or `commondir` that names a Windows drive
   path (`gitdir: D:/…`, as Git for Windows writes it) is read at the drive's automount path (`/mnt/d/…`, or below the
   `[automount] root` of `/etc/wsl.conf`). Letter case does not matter on a Windows drive, but the deny matches
-  case-sensitively: every `external_directory` rule that could reach a home there in another case is not granted
-  (one warning). When no repository is found, nothing is denied. When a repository is found but its executor home
+  case-sensitively, so such a home is also denied in every letter case: a second deny after it, with each ASCII letter
+  of the home's path written as `?` (the host's one-character wildcard), and every allow is kept. Only the rules that
+  deny cannot answer for are not granted (one warning): those that reach a home whose path is not ASCII (another
+  Unicode spelling of it is not covered), and those that lie inside a home. When no repository is found, nothing is
+  denied. When a repository is found but its executor home
   cannot be denied (a linked or unparsable `.git`, a pointer to a network or device path, a drive path outside WSL or
   missing below the automount root, or a home with no canonical form: a `.git` pointer naming no git directory, or a
   home path with a glob character (`[]{}?*`) or a `~N` segment), the router logs one warning and role agents get no
   `external_directory` rule at all (fail closed). On Linux, where the executor runs, git resolves the home; when git
-  fails, the same on-disk lookup decides, and under WSL the rules that could reach a home git resolves on a Windows
-  drive (`<automount root>/<drive>/…`) in another letter case are not granted either. That warning has its own key, so
-  it is logged next to an executor-home warning.
+  fails, the same on-disk lookup decides, and under WSL a home git resolves on a Windows drive
+  (`<automount root>/<drive>/…`) is denied in every letter case too. The warning for the rules not granted has its
+  own key, so it is logged next to an executor-home warning. On macOS, where the executor runs too, git resolves the
+  home the same way; APFS and HFS+ ignore letter case by default, so the home is denied in every letter case the same
+  way when some `external_directory` rule reaches it and an entry of its path below the highest such rule can be
+  spelled in another case: the router looks each entry (or its nearest existing parent) up again with its case swapped,
+  and a name the directory does not list as its own folds; a segment that is not ASCII, or a lookup that cannot tell,
+  counts as folding. The `routing.workRoots`, `routing.repoParents`, approved-repository and worktree rules are all
+  kept; the same withholding rules and warning key apply. On a case-sensitive volume nothing is added.
 - **Canonical long form.** Write `routing.workRoots` entries in their canonical long spelling: an 8.3 short segment
   (`PROGRA~1`) is refused, because the host compares spellings and a short name can alias another directory.
 - **Over-match.** `*` crosses separators: `D:/git/omr-rta-*` allows every directory starting with `omr-rta-`, nested
@@ -982,9 +991,10 @@ For execution of a written plan, see [the plan executor guide](EXECUTOR.md): `/p
 isolated slots, [leases and safety invariants](EXECUTOR.md#safety-model), recovery and the
 [owner checklist](EXECUTOR.md#owner-checklist-for-the-next-real-plan). It requires roles mode at start and enforced
 leases; plain role dispatches do not become plan tasks merely by running in the background. The plan executor is
-Windows and Linux only in this release: on platforms other than Windows and Linux `router_plan` and `/plan` are not
-registered, and when roles mode at start with enforced leases and verification not `never` would assemble it the router
-logs one notice per process, `plan executor requires Windows or Linux; router_plan and /plan are not registered`.
+Windows, Linux and macOS only in this release: on platforms other than Windows, Linux and macOS `router_plan` and
+`/plan` are not registered, and when roles mode at start with enforced leases and verification not `never` would
+assemble it the router logs one notice per process, `plan executor requires Windows, Linux or macOS; router_plan and
+/plan are not registered`.
 
 ## File leases
 

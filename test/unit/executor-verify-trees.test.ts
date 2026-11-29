@@ -98,6 +98,25 @@ describe("process journal (one file per attempt)", () => {
     expect(rec.roots.map((r: { startTicks: number | null }) => r.startTicks)).toEqual([777, null]);
   });
 
+  it("#192 PR4: on macOS (no /proc) the starts are read from ps, in whole seconds; a failing ps records none", () => {
+    const e = env();
+    const S = Date.UTC(2026, 10, 28, 22, 57, 3) / 1000;
+    const out: Record<number, string> = { [process.pid]: `${process.pid} Sat Nov 28 22:57:03 2026\n`, 11: "11 Sat Nov 28 22:57:04 2026\n" };
+    const ps = (pid: number): string | null => {
+      if (pid === 13) throw new Error("ps could not run");
+      return out[pid] ?? null;
+    };
+    const readProc = (): string => { throw new Error("no /proc on macOS"); };
+    const j = createVerifyTrees({ home: e.h, self, selfStartedAtMs: 5, isAlive: () => true, platform: "darwin", readProc, ps }).journal(PLAN, "T1", 2, e.slot);
+    j.spawned({ ...root(11), pgid: 11 }, "npm test");
+    j.spawned({ ...root(12), pgid: 12 }, "npm test"); // already gone: ps knows no such process
+    j.spawned({ ...root(13), pgid: 13 }, "npm test"); // ps fails: no start, so the sweep can only park its group
+    const rec = JSON.parse(readFileSync(fileOf(e.h), "utf8"));
+    expect(rec.platform).toBe("darwin");
+    expect(rec.server.startTicks).toBe(S);
+    expect(rec.roots.map((r: { startTicks: number | null }) => r.startTicks)).toEqual([S + 1, null, null]);
+  });
+
   it("refuses an id that is not a valid path segment", () => {
     const e = env();
     const vt = createVerifyTrees({ home: e.h, self, isAlive: () => true, ...WIN });

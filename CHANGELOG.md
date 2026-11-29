@@ -19,19 +19,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restore failed), the first 10 paths with the command that fixes it (`git lfs pull` or `git lfs checkout`). A full
   restore raises nothing; slots and other git calls raise no item; the warnings are logged as before. OpenCode v1 is
   unchanged.
+- **OpenCode v2: the plan executor runs on macOS (#192).** `router_plan` and `/plan` are registered on macOS as on
+  Windows and Linux. Other platforms stay inert: for such a config the router logs one notice per process, `plan
+  executor requires Windows, Linux or macOS; router_plan and /plan are not registered`. Slots default to
+  `<real home>/.omr-slots/<planId>`, as on Linux; a configured `routing.executor.slotsDir` must be its own real path
+  (`/private/tmp/…`, not `/tmp/…`). macOS has no `/proc`, so a verification records each process tree's start from
+  `/bin/ps` (whole seconds, UTC): after a restart a dead server's tree is killed only when its leader shows that start,
+  and the slot's recovered work parks when `ps` cannot tell or shows a start before the recorded one. When the volume
+  holding the executor home ignores letter case (APFS and HFS+ by default), the home is also denied in every letter
+  case (each ASCII letter of its path written as `?`) and every `external_directory` allow is kept; only for a home
+  whose path is not ASCII, or a rule inside the home, are the rules that reach it withheld, with a
+  `roles:executor-home-case` warning. A failed venv step names the Xcode Command Line Tools behind `/usr/bin/python3`.
+  macOS support is not exercised in CI: the darwin paths are covered only by seam tests on Windows and Linux, and the
+  darwin-only tests run only under `npm test` on a Mac. Reports from real Macs are welcome. OpenCode v1 is unchanged.
 - **OpenCode v2: the plan executor runs on Linux (#192).** `router_plan` and `/plan` are registered on Linux as on
-  Windows (roles mode at start, enforced leases, verification not `never`). macOS is not supported yet: it stays inert
-  and, for such a config, logs one notice per process, `plan executor requires Windows or Linux; router_plan and /plan
-  are not registered`. Slots default to `<real home>/.omr-slots/<planId>` (mode 0700, refused when another user owns
+  Windows (roles mode at start, enforced leases, verification not `never`); macOS follows in the entry above. Slots
+  default to `<real home>/.omr-slots/<planId>` (mode 0700, refused when another user owns
   it); a repository that is or contains the home directory must set `routing.executor.slotsDir`. Each slot runs its
   own install, as on Windows. Under WSL a repository whose toplevel or executor home is on a Windows drive (below
   the automount root, `/mnt/<drive>` by default) is refused at start with `the repository is on a Windows drive (…);
   run the plan executor from Windows`, a slots root there with `the executor slots root is on a Windows drive (…)`,
   and every repository when `/etc/wsl.conf` names an unusable `[automount] root`. Role agents on Linux resolve the
-  executor home through git and get the slots-root allowance. Under WSL the `external_directory` rules that could
-  reach a home on a Windows drive in another letter case are withheld also when git resolved it, with a warning of its
-  own. Only a one-letter drive mount below the automount root counts as a Windows drive, not the root itself or
-  `/mnt/wslg`. OpenCode v1 is unchanged.
+  executor home through git and get the slots-root allowance. Under WSL a home on a Windows drive is denied in every
+  letter case, also when git resolved it, and the `external_directory` allows that reach it are kept (withheld, with a
+  warning of its own, only as on macOS above). Only a one-letter drive mount below the automount root counts as a
+  Windows drive, not the root itself or `/mnt/wslg`. OpenCode v1 is unchanged.
 
 ### Fixed
 

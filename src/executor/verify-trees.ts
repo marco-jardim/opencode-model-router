@@ -2,16 +2,18 @@
 //
 // A plan-task verification records every root its check seams spawn (verify/exec.ts `onSpawn`/`onExit`/`onSettle`) in one
 // file per attempt, `<executor home>/verify-trees/<planId>/<taskId>#<n>.json`, together with the identity of the server that
-// ran it (pid, token, host name, process start and, on POSIX, its /proc start ticks), the platform and the slot. A server
-// that dies by a signal skips exec.ts's exit hook, so those trees can outlive it and overlap the re-verification of the next
-// activation (its clean, ports, locks). At activation the runtime sweeps the plan's files once: every file whose server is
+// ran it (pid, token, host name, process start and, on POSIX, its kernel start: /proc ticks on Linux, `ps` seconds on
+// macOS), the platform and the slot. A server that dies by a signal skips exec.ts's exit hook, so those trees can outlive
+// it and overlap the re-verification of the next activation (its clean, ports, locks). At activation the runtime sweeps the plan's files once: every file whose server is
 // dead (and is not this process) goes to ONE `killRecordedTrees` call, bounded as a whole; a file whose trees are proven
 // gone is removed, any other is reported so the runtime parks the slot's recovered work. A record that fails validation
 // is never acted on.
 import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { killRecordedTrees, readProcStart, type RecordedRoot, type RecordedTreeGroup, type RecordedTreeKill, type RecordedTreeKillInput } from "../verify/exec";
+import {
+  killRecordedTrees, processStart, type PsRunner, type RecordedRoot, type RecordedTreeGroup, type RecordedTreeKill, type RecordedTreeKillInput,
+} from "../verify/exec";
 import type { ProcessJournal, SpawnedProcess } from "../verify/types";
 import { assertPlanId, VERIFY_TREES_DIRNAME } from "./paths";
 import type { ProcessIdentity } from "./process-identity";
@@ -36,7 +38,7 @@ export interface VerifyTreeRecord {
   readonly version: 1;
   /** `process.platform` of the server: a record of another system (same host name, other pid space) is never acted on. */
   readonly platform: string;
-  /** The server that ran the verification; `startedAtMs` is its process start, `startTicks` its POSIX /proc start. */
+  /** The server that ran the verification; `startedAtMs` is its process start, `startTicks` its POSIX kernel start. */
   readonly server: {
     readonly pid: number; readonly token: string; readonly hostname: string; readonly startedAtMs: number; readonly startTicks: number | null;
   };
@@ -117,9 +119,10 @@ export interface VerifyTreesDeps {
   /** Test seam; default `killRecordedTrees`. */
   kill?(input: RecordedTreeKillInput): Promise<RecordedTreeKill>;
   log?(level: "info" | "warn" | "error", msg: string, detail?: string): void;
-  /** Test seams: the platform recorded and compared, and the POSIX /proc reader. */
+  /** Test seams: the platform recorded and compared, the Linux /proc reader and the macOS `ps` runner (#192). */
   platform?: NodeJS.Platform;
   readProc?(path: string): string;
+  ps?: PsRunner;
   /** M2: the bound of one sweep; default VERIFY_TREE_SWEEP_MS. */
   sweepTimeoutMs?: number;
   /** Test seam: the heartbeat interval; default JOURNAL_HEARTBEAT_MS. */
@@ -202,8 +205,8 @@ export function createVerifyTrees(d: VerifyTreesDeps): VerifyTrees {
   const kill = d.kill ?? ((input: RecordedTreeKillInput) => killRecordedTrees(input));
   const platform = d.platform ?? process.platform;
   const readProc = d.readProc ?? ((path: string) => readFileSync(path, "utf8"));
-  /** L5: POSIX start ticks of `pid` (null on Windows or when /proc cannot tell). */
-  const startTicksOf = (pid: number): number | null => (platform === "win32" ? null : readProcStart(readProc, pid)?.ticks ?? null);
+  /** L5: the POSIX start of `pid`, /proc ticks or (macOS) `ps` seconds; null on Windows or when it cannot be read. */
+  const startTicksOf = (pid: number): number | null => processStart(pid, { platform, readProc, ps: d.ps })?.ticks ?? null;
   const serverStartTicks = startTicksOf(process.pid);
   /** This process's journals with roots in flight, by file path (several journal objects of one attempt share one entry). */
   const files = new Map<string, JournalFile>();

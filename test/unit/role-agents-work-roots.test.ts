@@ -51,6 +51,8 @@ function options(directory: string, listWorktrees: (directory: string) => Promis
 
 const sep = process.platform === "win32" ? "\\" : "/";
 const slash = (path: string): string => path.replaceAll("\\", "/");
+/** #192 PR4: a volume that keeps letter case, so a macOS host folds no executor home (Linux never asks). */
+const KEEPS_CASE = { foldsCase: () => false } as const;
 
 describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
   it.each([
@@ -82,7 +84,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
       cfg.routing = { ...cfg.routing, leases: { mode }, executor: { slotsDir: slots } };
       cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
       const executorHome = vi.fn(async () => home);
-      const opts = { ...options(main, vi.fn(async () => [main])), executorHome, executorPlatform: false };
+      const opts = { ...options(main, vi.fn(async () => [main])), executorHome, executorPlatform: false, commonDir: KEEPS_CASE };
       const spawn = vi.spyOn(gitTools, "spawnBounded").mockRejectedValue(new Error("unexpected executor git"));
       const agents: Record<string, Record<string, unknown>> = {};
       const result = await registerRoleAgents(agents, cfg, opts);
@@ -113,7 +115,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
     const executorHome = vi.fn(async () => home);
-    const opts = { ...options(wt, vi.fn(async () => [wt])), executorHome, executorPlatform: false };
+    const opts = { ...options(wt, vi.fn(async () => [wt])), executorHome, executorPlatform: false, commonDir: KEEPS_CASE };
     const spawn = vi.spyOn(gitTools, "spawnBounded").mockRejectedValue(new Error("unexpected executor git"));
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.failed).toBe(false);
@@ -131,7 +133,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" }, executor: { slotsDir: slots } };
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
     const executorHome = vi.fn(async () => home);
-    const opts = { ...options(main, vi.fn(async () => [main])), executorHome, executorPlatform: false };
+    const opts = { ...options(main, vi.fn(async () => [main])), executorHome, executorPlatform: false, commonDir: KEEPS_CASE };
     const spawn = vi.spyOn(gitTools, "spawnBounded").mockRejectedValue(new Error("unexpected executor git"));
     const agents: Record<string, Record<string, unknown>> = {};
     const result = await registerRoleAgents(agents, cfg, opts);
@@ -154,7 +156,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" }, executor: { slotsDir: slots } };
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
     const executorHome = vi.fn(async () => join(main, ".git", "omr-executor"));
-    const opts = { ...options(main, vi.fn(async () => [main])), executorHome, executorPlatform: false };
+    const opts = { ...options(main, vi.fn(async () => [main])), executorHome, executorPlatform: false, commonDir: KEEPS_CASE };
     const spawn = vi.spyOn(gitTools, "spawnBounded").mockRejectedValue(new Error("unexpected executor git"));
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.failed).toBe(false);
@@ -173,7 +175,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     const cfg = rolesConfig(undefined);
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
-    const opts = { ...options(main, vi.fn(async () => [main])), executorPlatform: false };
+    const opts = { ...options(main, vi.fn(async () => [main])), executorPlatform: false, commonDir: KEEPS_CASE };
     const spawn = vi.spyOn(gitTools, "spawnBounded").mockRejectedValue(new Error("unexpected executor git"));
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.failed).toBe(false);
@@ -186,8 +188,10 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     expect(opts.warn).toHaveBeenCalledWith("roles:executor-home", expect.stringContaining("(fail closed)"));
   });
 
-  // #192: with the executor enabled (production enables it on Windows and Linux; elsewhere executorPlatform is false),
-  // POSIX grants the same default root as the pool, <real home>/.omr-slots.
+  // #192: with the executor enabled (production enables it on Windows, Linux and macOS; elsewhere executorPlatform is
+  // false), POSIX grants the same default root as the pool, <real home>/.omr-slots. These POSIX cases model a volume
+  // that keeps letter case (`foldsCase`): on macOS, where APFS ignores case by default, the allows that reach the home
+  // would be withheld instead (PR4; covered in common-dir.test.ts).
   it.skipIf(process.platform === "win32")("grants the default slots root under the canonical home on POSIX", async () => {
     const cfg = rolesConfig(undefined);
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
@@ -195,7 +199,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     const realHome = realpathSync.native(homedir());
     const main = "/repo", home = "/repo/.git/omr-executor";
     const opts = { ...options(main, vi.fn(async () => [main])), realpath: (path: string) => path,
-      executorHome: vi.fn(async () => home) };
+      executorHome: vi.fn(async () => home), commonDir: KEEPS_CASE };
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.externalDirectory).toEqual([join(main, "*"), join(realHome, ".omr-slots", "*")]);
     expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
@@ -208,7 +212,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
     const main = realpathSync.native(homedir()), home = join(main, ".git", "omr-executor");
     const opts = { ...options(main, vi.fn(async () => [main])), realpath: (path: string) => path,
-      executorHome: vi.fn(async () => home) };
+      executorHome: vi.fn(async () => home), commonDir: KEEPS_CASE };
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.externalDirectory).toEqual([join(main, "*")]);
     expect(result.externalDirectoryDenied).toEqual([join(home, "*")]);
@@ -225,7 +229,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     // No listed worktree contains the location, so its toplevel (and the default root it would select) is unknown.
     const main = "/repo", home = "/elsewhere/.git/omr-executor";
     const opts = { ...options(main, vi.fn(async () => ["/elsewhere"])), realpath: (path: string) => path,
-      executorHome: vi.fn(async () => home) };
+      executorHome: vi.fn(async () => home), commonDir: KEEPS_CASE };
     const result = await registerRoleAgents({}, cfg, opts);
     expect(result.externalDirectory).toEqual([join("/elsewhere", "*")]);
     expect(result.externalDirectory.some((pattern) => pattern.includes(".omr-slots"))).toBe(false);
@@ -244,7 +248,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     const home = join(wt, ".git", "omr-executor");
     const list = vi.fn(async () => [slash(wt)]);
     const executorHome = vi.fn(async () => home);
-    const opts = { ...options(outside, list), executorHome };
+    const opts = { ...options(outside, list), executorHome, commonDir: KEEPS_CASE };
     const cfg = rolesConfig([`${slash(base)}/omr-*`]);
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };
     cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
@@ -276,7 +280,7 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     for (const slotsDir of [slots, null]) {
       cfg.routing = { ...cfg.routing, leases: { mode: "enforce" }, executor: { slotsDir } };
       cfg.enforcement = { ...cfg.enforcement, verify: { require: "always" } };
-      const opts = { ...options(outside, vi.fn(async () => [slash(wt)])), executorHome: vi.fn(async () => home) };
+      const opts = { ...options(outside, vi.fn(async () => [slash(wt)])), executorHome: vi.fn(async () => home), commonDir: KEEPS_CASE };
       const agents: Record<string, Record<string, unknown>> = {};
       const result = await registerRoleAgents(agents, cfg, opts);
       expect(result.failed).toBe(false);

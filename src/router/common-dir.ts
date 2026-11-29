@@ -24,9 +24,9 @@
  * with the reason: a repository was found, but a common directory cannot be read (the caller fails closed). Every OS
  * access is a seam ({@link CommonDirDeps}). Errors never quote a pointer's text. Never throws.
  */
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { release } from "node:os";
-import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { bareShaped } from "./git-metadata-guard";
 import { errorMessage, isNetworkOrDevicePath, readBoundedRegularFile } from "./git-tools";
 
@@ -58,6 +58,11 @@ export interface CommonDirDeps {
   readonly realpath?: (path: string) => string;
   /** Git's bare repository shape (default {@link bareShaped}). */
   readonly bareShaped?: (dir: string) => boolean;
+  /**
+   * #192: whether the volume holding a path matches names in any letter case (default {@link namesFoldCase}). Not used by
+   * the walk; role agent registration asks it on darwin only, where APFS and HFS+ ignore case by default.
+   */
+  readonly foldsCase?: (path: string) => boolean;
 }
 
 /** Bound of the `.git` pointer and `commondir` files, as `gitPointers` bounds them (QA-P13-2-4). */
@@ -72,7 +77,7 @@ const WINDOWS_DRIVE = /^[A-Za-z]:[\\/]/;
 const VALID_HEAD = /^(?:ref:\s*refs\/|[0-9a-fA-F]{40})/;
 const NONE: CommonDirOnDisk = Object.freeze({ kind: "none" });
 
-type Seams = Required<CommonDirDeps>;
+type Seams = Required<Omit<CommonDirDeps, "foldsCase">>;
 /** The seams that tell WSL and its automount root. */
 type WslSeams = Pick<Seams, "platform" | "isWsl" | "readWslConf">;
 
@@ -231,10 +236,101 @@ export function onDrvfs(path: string, root: string): boolean {
  * case-insensitively. The host's own match is case-sensitive off win32, so a deny on `home` does not stop such an allow.
  */
 export function reachesFolded(pattern: string, home: string): boolean {
-  const globAt = pattern.search(/[*?[\]{}]/);
-  const prefix = foldedKey(globAt === -1 ? `${pattern}/` : pattern.slice(0, globAt));
+  const prefix = staticPrefixKey(pattern);
   const inside = `${foldedKey(home).replace(/\/+$/, "")}/`;
   return inside.startsWith(prefix) || prefix.startsWith(inside);
+}
+
+/** The static prefix of an `external_directory` pattern (before its first glob character, `<pattern>/` without one), folded. */
+function staticPrefixKey(pattern: string): string {
+  const globAt = pattern.search(/[*?[\]{}]/);
+  return foldedKey(globAt === -1 ? `${pattern}/` : pattern.slice(0, globAt));
+}
+
+/**
+ * #192 H1: an allow pattern whose static prefix lies at or below `home` once case is ignored. The folded deny
+ * ({@link foldedDenyPattern}) does not answer for such an allow, so the caller withholds it.
+ */
+export function insideFolded(pattern: string, home: string): boolean {
+  return staticPrefixKey(pattern).startsWith(`${foldedKey(home).replace(/\/+$/, "")}/`);
+}
+
+/** Whether every character of `path` is ASCII: then no Unicode normalization or full case folding respells it. */
+export function asciiPath(path: string): boolean {
+  return /^[\x00-\x7f]*$/.test(path);
+}
+
+/**
+ * #192 H1: an `external_directory` deny of `home` and everything below it in every ASCII letter case: each ASCII letter
+ * becomes `?`, the host's one-character wildcard (`permissionMatches`, read-only.ts, mirrors the host matcher). Placed
+ * after the literal deny, it stops a spelling such as `/USERS/me/repo/.GIT/omr-executor/…` that the case-sensitive
+ * literal deny misses, while every allow is kept. It also denies the few paths of the same shape (the same length, with
+ * the same non-letters at the same places), which only narrows. It does not cover a home spelled with other non-ASCII
+ * characters ({@link asciiPath}).
+ */
+export function foldedDenyPattern(home: string): string {
+  return join(home.replace(/[A-Za-z]/g, "?"), "*");
+}
+
+/**
+ * #192 L1 (macOS): whether `home` can be named in another letter case below the highest directory that an allow in
+ * `reaching` names (the complete segments of its static prefix): an entry of the home's path there folds case
+ * (`foldsCase`, asked for each one from the home up), or a segment there is not ASCII (NFC and NFD spellings). The
+ * home's own entry is always asked. Covers a case-sensitive volume mounted below one that ignores case, and the reverse.
+ */
+export function homeFoldsBelow(home: string, reaching: readonly string[], foldsCase: (path: string) => boolean): boolean {
+  const top = Math.min(...reaching.map((pattern) => {
+    const prefix = staticPrefixKey(pattern);
+    return prefix.slice(0, prefix.lastIndexOf("/") + 1).length;
+  }));
+  for (let current = home; ; current = dirname(current)) {
+    if (!asciiPath(basename(current)) || foldsCase(current)) return true;
+    const parent = dirname(current);
+    if (parent === current || `${foldedKey(parent).replace(/\/+$/, "")}/`.length <= top) return false;
+  }
+}
+
+/** `name` with the case of each ASCII letter swapped (`.git` -> `.GIT`, `Repo` -> `rEPO`). */
+function swappedCase(name: string): string {
+  return name.replace(/[A-Za-z]/g, (c) => (c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()));
+}
+
+/**
+ * #192 (macOS): whether the volume holding `path` matches names in any letter case, as APFS and HFS+ do by default. The
+ * nearest existing entry at or above `path` whose name has an ASCII letter is looked up again with the case of its
+ * letters swapped. No entry answers on a case-sensitive volume. When one does, the names fold, unless (L2) its directory
+ * lists the swapped name as an entry of its own (a case-sensitive volume holding both spellings). When that cannot be
+ * told (an error other than a missing entry, or no such name up to the root) the answer is true (fail closed). Never
+ * throws.
+ */
+export function namesFoldCase(path: string): boolean {
+  const missing = (error: unknown): boolean => codeOf(error) === "ENOENT" || codeOf(error) === "ENOTDIR";
+  for (let current = resolve(path); ; current = dirname(current)) {
+    const name = basename(current);
+    let exists = false;
+    if (/[A-Za-z]/.test(name)) {
+      try {
+        lstatSync(current);
+        exists = true;
+      } catch (error) {
+        if (!missing(error)) return true;
+      }
+    }
+    if (exists) {
+      const swapped = swappedCase(name);
+      try {
+        lstatSync(join(dirname(current), swapped));
+      } catch (error) {
+        return !missing(error);
+      }
+      try {
+        return !readdirSync(dirname(current)).includes(swapped);
+      } catch {
+        return true;
+      }
+    }
+    if (dirname(current) === current) return true;
+  }
 }
 
 /**

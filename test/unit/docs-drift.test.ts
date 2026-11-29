@@ -715,14 +715,47 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(section).not.toMatch(/not active yet|a later phase registers/);
   });
 
-  it("states the executor is Windows and Linux only in this release, with the one notice, in every guide (G-16, #192)", () => {
-    expect(EXECUTOR_PLATFORM_NOTICE).toBe("plan executor requires Windows or Linux; router_plan and /plan are not registered");
+  it("states the executor is Windows, Linux and macOS only in this release, with the one notice, in every guide (G-16, #192)", () => {
+    expect(EXECUTOR_PLATFORM_NOTICE).toBe("plan executor requires Windows, Linux or macOS; router_plan and /plan are not registered");
     const quoted = `\`${EXECUTOR_PLATFORM_NOTICE}\``;
     const flat = (text: string): string => text.replace(/\r?\n>\s?/g, " ").replace(/\s+/g, " ");
     const executor = flat(doc);
-    expect(executor).toContain("**Windows and Linux only in this release.** Execution slots default to `<drive>:\\.omr-slots\\<planId>` on Windows and to `<real home>/.omr-slots/<planId>` on Linux");
-    expect(executor).toContain("macOS is not supported yet");
+    expect(executor).toContain("**Windows, Linux and macOS only in this release.** Execution slots default to `<drive>:\\.omr-slots\\<planId>` on Windows and to `<real home>/.omr-slots/<planId>` on Linux and macOS");
+    expect(executor).not.toContain("macOS is not supported yet");
     expect(executor).not.toContain("**Windows only in this release.**");
+    expect(executor).not.toContain("**Windows and Linux only in this release.**");
+    // #192 PR4: the macOS notes say macOS is not exercised in CI (owner decision: no macOS job), name the darwin-only
+    // e2e check (which exists and runs on a Mac), the /private links, the case-folding deny with its warning key, the ps
+    // start of the sweep, and Python's stub.
+    const macNotes = flat(sectionOf(doc, "## macOS notes"));
+    // The code the macOS notes describe.
+    const exec = read("src/verify/exec.ts");
+    expect(macNotes).toContain("macOS support is not exercised in CI: no CI job runs on macOS, so the darwin paths are covered only by seam tests that run on Windows and Linux.");
+    expect(macNotes).toContain("the executor end-to-end run `test/integration/e2e/executor-linux.e2e-check.test.ts`, and the real `ps` and process-group checks) run only when `npm test` runs on a Mac.");
+    expect(macNotes).toContain("Reports from real Macs are welcome");
+    expect(macNotes).not.toMatch(/macos-latest|master pushes|shows first on master/);
+    expect(read("test/integration/e2e/executor-linux.e2e-check.test.ts")).toContain('describe.runIf(process.platform === "linux" || process.platform === "darwin")');
+    expect(read("test/unit/exec-recorded-trees.test.ts")).toContain('describe.runIf(process.platform === "darwin")');
+    expect(macNotes).toContain("a configured `routing.executor.slotsDir` must be its own real path, so write `/private/tmp/…`");
+    // H1 (review): the home is denied in every letter case and the allows are kept; only non-ASCII homes and rules inside
+    // a home are withheld (N2: the old text understated what was withheld).
+    expect(macNotes).toContain("the home is also denied in every letter case: a second deny with each ASCII letter written as `?`. Every allow is kept: the worktrees, `routing.workRoots`, `routing.repoParents` and approved repositories.");
+    expect(macNotes).toContain("Only when the home's path is not ASCII (another Unicode spelling is not covered), or a rule lies inside the home, are the rules that reach it not granted, and one warning (`roles:executor-home-case`) names them.");
+    expect(macNotes).not.toContain("typically the rule of the checkout that holds it");
+    expect(read("src/router/common-dir.ts")).toContain('return join(home.replace(/[A-Za-z]/g, "?"), "*");');
+    expect(read("src/router/read-only.ts")).toContain('.replace(/\\?/g, ".")');
+    expect(macNotes).toContain("each verification root's start is read from `/bin/ps` at spawn (`lstart`, in the C locale and UTC, whole seconds)");
+    // M1, L3: an earlier start parks; ps failing for a leader or a live server pid parks; no such process is a dead server.
+    expect(macNotes).toContain("A leader that started earlier than that is no later owner of the group id: the work parks.");
+    expect(macNotes).toContain("When `ps` cannot run or prints no start, for a group's leader or for the process holding a live server pid, the slot's recovered work parks as `verify-tree-alive` (fail closed); a server pid `ps` knows no process of is a dead server.");
+    expect(exec).toContain("const server = await psServerStart(ps, g.serverPid);");
+    expect(exec).toContain("if (darwin && leader.ticks < root.startTicks) {");
+    expect(exec).toContain("const ps = deps.ps ?? runPsAsync;");
+    expect(macNotes).toContain("`/usr/bin/python3` is a stub until the Xcode Command Line Tools are installed (`xcode-select --install`)");
+    expect(exec).toContain('const PS = "/bin/ps";');
+    expect(exec).toContain('["-o", "pgid=", "-o", "lstart=", "-p", String(pid)]');
+    expect(exec).toContain('const PS_ENV: NodeJS.ProcessEnv = { LC_ALL: "C", TZ: "UTC0" };');
+    expect(read("src/router/role-agents.ts")).toContain('platform === "darwin" ? "on a volume that ignores letter case,"');
     // #192: the Linux notes name the Linux e2e check, which exists, and the WSL refusals of the assembly table.
     const linuxNotes = flat(sectionOf(doc, "## Linux notes"));
     expect(linuxNotes).toContain("(`test/integration/e2e/executor-linux.e2e-check.test.ts`)");
@@ -731,8 +764,9 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(linuxNotes).toContain("`the executor slots root is on a Windows drive (…)`");
     expect(linuxNotes).toContain("`$HOME/.cache/omr-executor/locks` (mode 0700)");
     expect(executor).toContain("`router_plan` and `/plan` are not registered, `/router` does not list `/plan`");
-    expect(executor).toContain("so on platforms other than Windows and Linux the executor is inert on OpenCode v2");
+    expect(executor).toContain("on platforms other than Windows, Linux and macOS the executor is inert on OpenCode v2");
     expect(executor).not.toMatch(/on Linux and macOS the executor is inert/);
+    expect(executor).not.toMatch(/other than Windows and Linux/);
     expect(executor).toContain("role agents get no slots rule and no executor-home lookup runs, and no executor discovery runs at start");
     // QA-62C-1, QA-62C-14: the executor home is still denied off Windows, found on disk without git, even before it exists.
     expect(executor).toContain("whether or not it exists yet, is still denied to role agents whenever the git common directory resolves: the router finds `<git common dir>/omr-executor` on disk, without running git");
@@ -740,37 +774,73 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     // QA-62C-12: the notice condition is the one src/index.ts checks.
     expect(executor).toContain(`When roles mode at start with enforced leases and verification not \`never\` would assemble it, the router logs one notice per process: ${quoted}`);
     const roles = flat(read("docs/ROLES.md"));
-    expect(roles).toContain("The plan executor is Windows and Linux only in this release: on other platforms it is inert");
+    expect(roles).toContain("The plan executor is Windows, Linux and macOS only in this release: on other platforms it is inert");
     expect(roles).not.toMatch(/The plan executor is Windows only/);
+    expect(roles).not.toMatch(/The plan executor is Windows and Linux only/);
+    // #192 PR4: on macOS a home on a volume that ignores case is folded too, under the same warning key.
+    // H1 (review): the home is denied in every letter case (a `?` deny), and the allows are kept.
+    expect(roles).toContain("On macOS, where the executor runs too, git resolves the home the same way; APFS and HFS+ ignore letter case by default, so the home is denied in every letter case the same way when some `external_directory` rule reaches it and an entry of its path below the highest such rule can be spelled in another case");
+    expect(roles).toContain("The `routing.workRoots`, `routing.repoParents`, approved-repository and worktree rules are all kept; the same withholding rules and warning key apply. On a case-sensitive volume nothing is added.");
+    expect(roles).not.toContain("typically the rule of the checkout that holds it");
     // #192: on Linux git resolves the home; under WSL a home git resolves on a Windows drive is folded too, own warning key.
-    expect(roles).toContain("On Linux, where the executor runs, git resolves the home; when git fails, the same on-disk lookup decides, and under WSL the rules that could reach a home git resolves on a Windows drive (`<automount root>/<drive>/…`) in another letter case are not granted either. That warning has its own key");
+    expect(roles).toContain("On Linux, where the executor runs, git resolves the home; when git fails, the same on-disk lookup decides, and under WSL a home git resolves on a Windows drive (`<automount root>/<drive>/…`) is denied in every letter case too. The warning for the rules not granted has its own key");
     expect(read("src/router/role-agents.ts")).toContain('executorProblems.push(["roles:executor-home-case", ');
     expect(roles).not.toMatch(/on Linux and macOS `router_plan`/);
     // QA-62C-1, QA-62C-13, QA-62C-14: off Windows the executor home is still denied, found on disk without git, even before it exists.
     // QA-62C-15 (#192): in git's order (a bare repository too, and the repository around it), a drive pointer read under WSL, the
     // allows that reach a home on a Windows drive in another case withheld, and fail closed when a home cannot be denied.
     expect(roles).toContain("so role agents get no slots-root allowance and no executor-home lookup runs. The executor home in the git common directory");
-    expect(roles).toContain("is still denied, whether or not it exists yet: starting at the listed worktree, else the directory OpenCode was started in, the router walks up in git's order (at each level a `.git`, then a bare repository, then the parent directory) and reads the `.git` it finds (and the `commondir`; each at most 4 KiB, regular files only, a linked `.git` refused) to find `<git common dir>/omr-executor` on disk, without running git. A bare repository does not end the walk (its shape can be committed to a checkout): the repository around it is found too, and every home found is denied. Under WSL a `.git` or `commondir` that names a Windows drive path (`gitdir: D:/…`, as Git for Windows writes it) is read at the drive's automount path (`/mnt/d/…`, or below the `[automount] root` of `/etc/wsl.conf`). Letter case does not matter on a Windows drive, but the deny matches case-sensitively: every `external_directory` rule that could reach a home there in another case is not granted (one warning). When no repository is found, nothing is denied. When a repository is found but its executor home cannot be denied (a linked or unparsable `.git`, a pointer to a network or device path, a drive path outside WSL or missing below the automount root, or a home with no canonical form: a `.git` pointer naming no git directory, or a home path with a glob character (`[]{}?*`) or a `~N` segment), the router logs one warning and role agents get no `external_directory` rule at all (fail closed).");
+    expect(roles).toContain("is still denied, whether or not it exists yet: starting at the listed worktree, else the directory OpenCode was started in, the router walks up in git's order (at each level a `.git`, then a bare repository, then the parent directory) and reads the `.git` it finds (and the `commondir`; each at most 4 KiB, regular files only, a linked `.git` refused) to find `<git common dir>/omr-executor` on disk, without running git. A bare repository does not end the walk (its shape can be committed to a checkout): the repository around it is found too, and every home found is denied. Under WSL a `.git` or `commondir` that names a Windows drive path (`gitdir: D:/…`, as Git for Windows writes it) is read at the drive's automount path (`/mnt/d/…`, or below the `[automount] root` of `/etc/wsl.conf`). Letter case does not matter on a Windows drive, but the deny matches case-sensitively, so such a home is also denied in every letter case: a second deny after it, with each ASCII letter of the home's path written as `?` (the host's one-character wildcard), and every allow is kept. Only the rules that deny cannot answer for are not granted (one warning): those that reach a home whose path is not ASCII (another Unicode spelling of it is not covered), and those that lie inside a home. When no repository is found, nothing is denied. When a repository is found but its executor home cannot be denied (a linked or unparsable `.git`, a pointer to a network or device path, a drive path outside WSL or missing below the automount root, or a home with no canonical form: a `.git` pointer naming no git directory, or a home path with a glob character (`[]{}?*`) or a `~N` segment), the router logs one warning and role agents get no `external_directory` rule at all (fail closed).");
     expect(roles).not.toMatch(/the router walks up to the nearest repository and reads its `\.git`/);
     expect(roles).not.toMatch(/An executor home that already exists there/);
     // QA-62C-12: the scope and the notice condition src/index.ts checks.
-    expect(roles).toContain(`on platforms other than Windows and Linux \`router_plan\` and \`/plan\` are not registered, and when roles mode at start with enforced leases and verification not \`never\` would assemble it the router logs one notice per process, ${quoted}`);
-    const executorRows = read("docs/CONFIG_REFERENCE.md").split(/\r?\n/).filter((line) => line.startsWith("| `routing.executor."));
+    expect(roles).toContain(`on platforms other than Windows, Linux and macOS \`router_plan\` and \`/plan\` are not registered, and when roles mode at start with enforced leases and verification not \`never\` would assemble it the router logs one notice per process, ${quoted}`);
+    const configReference = read("docs/CONFIG_REFERENCE.md");
+    const executorRows = configReference.split(/\r?\n/).filter((line) => line.startsWith("| `routing.executor."));
     expect(executorRows.length).toBeGreaterThan(0);
-    for (const row of executorRows) expect(row, row.slice(0, 60)).toContain("Windows and Linux only");
+    for (const row of executorRows) expect(row, row.slice(0, 60)).toContain("Windows, Linux and macOS only");
+    // N1 (review): the short `executor.*` table states the same platforms and the same slots rules as the routing table.
+    const shortRows = configReference.split(/\r?\n/).filter((line) => line.startsWith("| `executor."));
+    expect(shortRows).toHaveLength(executorRows.length);
+    expect(shortRows[0]).toContain("**OpenCode v2 only** (every `executor.*` key; Windows, Linux and macOS only)");
+    const shortSlots = shortRows.find((row) => row.startsWith("| `executor.slotsDir`")) ?? "";
+    expect(shortSlots).toContain("each plan uses `<root>/<planId>` (`<root>\\<planId>` on Windows), fixed in its draft at compile, so plans never share a plan directory");
+    expect(shortSlots).toContain("`null` = computed: `<repository drive>:\\.omr-slots` on Windows, `<real home>/.omr-slots` on Linux and macOS");
+    expect(shortSlots).toContain("on Linux and macOS an absolute path other than `/`, without `//`, `*`, a `.` or `..` segment or a control character");
+    expect(shortSlots).toContain("The plan's slots directory must be its own real path (on macOS `/private/tmp/…`, not `/tmp/…`)");
+    expect(shortSlots).not.toContain("used verbatim");
+    expect(shortSlots).not.toContain("Must be an absolute drive path");
+    expect(configReference).not.toContain("same drive as the repository, neither inside");
+    expect(configReference).toContain("(`validateSlotsDir`: on Windows the repository's drive; everywhere neither inside nor an ancestor of the repository)");
     expect(executorRows.find((row) => row.startsWith("| `routing.executor.slotsDir`"))).toContain(
-      "`null` is computed as `<repo drive>:\\.omr-slots\\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux",
+      "`null` is computed as `<repo drive>:\\.omr-slots\\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux and macOS",
     );
+    expect(read("README.md")).toContain("It runs on Windows, Linux and macOS.");
     // #192: the [Unreleased] entry of the Linux executor.
     const marker = "**OpenCode v2: the plan executor runs on Linux (#192).**";
     const added = flat(changelogAdded(read("CHANGELOG.md"), marker));
     const linux = added.slice(added.indexOf(marker)).split(" - **")[0]!.trim();
     expect(linux.startsWith(marker)).toBe(true);
-    expect(linux).toContain(`macOS is not supported yet: it stays inert and, for such a config, logs one notice per process, ${quoted}`);
+    expect(linux).toContain("macOS follows in the entry above.");
+    expect(linux).not.toContain("macOS is not supported yet");
     expect(linux).toContain("Under WSL a repository whose toplevel or executor home is on a Windows drive");
     expect(linux).not.toMatch(/On Linux and macOS it is inert/);
     expect(linux).toContain("Slots default to `<real home>/.omr-slots/<planId>`");
     expect(linux).toMatch(/OpenCode v1 is unchanged\.$/);
+    // #192 PR4: the [Unreleased] entry of the macOS executor, with the notice, the ps start, the case withhold and the CI job.
+    const macMarker = "**OpenCode v2: the plan executor runs on macOS (#192).**";
+    const macAdded = flat(changelogAdded(read("CHANGELOG.md"), macMarker));
+    const mac = macAdded.slice(macAdded.indexOf(macMarker)).split(" - **")[0]!.trim();
+    expect(mac.startsWith(macMarker)).toBe(true);
+    expect(mac).toContain(`Other platforms stay inert: for such a config the router logs one notice per process, ${quoted}`);
+    expect(mac).toContain("a configured `routing.executor.slotsDir` must be its own real path (`/private/tmp/…`, not `/tmp/…`)");
+    expect(mac).toContain("a verification records each process tree's start from `/bin/ps` (whole seconds, UTC)");
+    expect(mac).toContain("and the slot's recovered work parks when `ps` cannot tell or shows a start before the recorded one");
+    expect(mac).toContain("the home is also denied in every letter case (each ASCII letter of its path written as `?`) and every `external_directory` allow is kept; only for a home whose path is not ASCII, or a rule inside the home, are the rules that reach it withheld, with a `roles:executor-home-case` warning");
+    expect(linux).toContain("Under WSL a home on a Windows drive is denied in every letter case, also when git resolved it, and the `external_directory` allows that reach it are kept");
+    expect(mac).toContain("macOS support is not exercised in CI: the darwin paths are covered only by seam tests on Windows and Linux, and the darwin-only tests run only under `npm test` on a Mac. Reports from real Macs are welcome. OpenCode v1 is unchanged.");
+    expect(mac).not.toMatch(/macos-latest|master pushes|shows first on master/);
+    expect(mac).toMatch(/OpenCode v1 is unchanged\.$/);
     expect(longProseLines(sectionOf(read("CHANGELOG.md"), "## [Unreleased]"))).toEqual([]);
     // From [Unreleased] through 2.9.0: the Linux entry (#192) moves into a dated release, the 2.9.0 notes stay where they are.
     const unreleased = releaseNotesThrough(read("CHANGELOG.md"), "2.9.0");

@@ -3157,7 +3157,7 @@ function collectTaggedRoutingNotices(rawRouting: unknown, cfg: RouterConfig): Ar
       ...sanitizeBackground(rawRouting.background).issues,
       ...sanitizeLeases(rawRouting.leases).issues,
       ...sanitizeOrphans(rawRouting.orphans).issues,
-      // QA-62C-2: the plan executor is inert off Windows and Linux (G-16), so its values are not validated there.
+      // QA-62C-2: the plan executor is inert off Windows, Linux and macOS (G-16), so its values are not validated there.
       ...(executorPlatformSupported() ? sanitizeExecutor(rawRouting.executor).issues : []),
     ]) {
       tagged.push({ message, v2Only: true });
@@ -3995,7 +3995,8 @@ function resolveExecutor(
 ): Readonly<ExecutorConfig> {
   const d = ROUTING_DEFAULTS.executor;
   const sanitized = sanitizeExecutor(raw);
-  // QA-62C-2: off Windows and Linux the executor is inert (G-16): invalid values still fall back to their defaults, silently.
+  // QA-62C-2: off Windows, Linux and macOS the executor is inert (G-16): invalid values still fall back to their defaults,
+  // silently.
   for (const issue of executorPlatformSupported() ? sanitized.issues : []) {
     if (warnedRoutingIssues.has(issue)) continue;
     warnedRoutingIssues.add(issue);

@@ -1,8 +1,10 @@
-// #192: the plan executor end to end on Linux (CI ubuntu). Nothing of the platform is mocked: the real platform gate,
-// start-up discovery (the WSL guard with this host's own seams), the default slots root under the home directory
-// (`<real home>/.omr-slots`, mode 0700), and the real pool, launcher, provisioner, runtime, integration queue and checks
-// on a real repository. Only the host child and the plan-task verifier are scripted. Linux only: the assembled suites
-// (v2-executor-assembly, v2-executor-resume) run on Windows and Linux, and the platform seam covers the inert platforms.
+// #192: the plan executor end to end on Linux (CI ubuntu) and macOS (PR4; no CI job: only `npm test` on a Mac). Nothing of
+// the platform is mocked: the real platform gate, start-up discovery (the WSL guard with this host's own seams), the
+// default slots root under the home directory (`<real home>/.omr-slots`, mode 0700), and the real pool, launcher,
+// provisioner, runtime, integration queue and checks on a real repository. Only the host child and the plan-task verifier
+// are scripted. POSIX only: the assembled suites (v2-executor-assembly, v2-executor-resume) run on Windows, Linux and
+// macOS, and the platform seam covers the inert platforms. On macOS the temp root is canonicalised (`/var/folders/…` is
+// `/private/var/folders/…`), as the default slots root is.
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
@@ -188,7 +190,9 @@ function task(id: string, patch: Partial<TaskNode> = {}): TaskNode {
   return taskNode(id, { route: { line: "[route class=implement needs=edit tier=fast]", role: "implementer", tier: "fast", pin: false }, ...patch });
 }
 
-describe.runIf(process.platform === "linux")("#192 the plan executor on Linux, end to end", () => {
+const POSIX_HOST = process.platform === "darwin" ? "macOS" : "Linux";
+
+describe.runIf(process.platform === "linux" || process.platform === "darwin")(`#192 the plan executor on ${POSIX_HOST}, end to end`, () => {
   it("is registered with no platform notice, runs a task in a slot under <real home>/.omr-slots and integrates it", async () => {
     const f = await fixture();
     await configure();
@@ -217,8 +221,10 @@ describe.runIf(process.platform === "linux")("#192 the plan executor on Linux, e
       expect(ledger.tasks.T1?.state, JSON.stringify({ status: ledger.status, task: ledger.tasks.T1, inbox: ledger.inbox })).toBe("integrated");
     }, { timeout: WAIT_MS });
 
-    // The slot lived in the default root under the (canonical) home directory, which is private.
+    // The slot lived in the default root under the (canonical) home directory, which is private. f.root is a native real
+    // path, so on macOS it is the /private/var/… spelling the pool requires of its slots directory.
     const slotsRoot = join(f.root, SLOTS_ROOT_DIRNAME);
+    expect(realpathSync.native(slotsRoot)).toBe(slotsRoot);
     expect(child.calls).toHaveLength(1);
     expect(child.calls[0]!.cwd.startsWith(`${join(slotsRoot, "plan-a")}/`)).toBe(true);
     expect((await stat(slotsRoot)).mode & 0o777).toBe(0o700);

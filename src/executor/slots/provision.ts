@@ -550,7 +550,7 @@ export function planProvision(slot: string, d: Detection, host: ProvisionHost, c
         const python = resolvePython(d, config, host);
         const venv = venvPython(slot, host.platform);
         const venvStep = step("pip", python.command, [...python.prefix, "-m", "venv", ".venv"], "pip venv");
-        steps.push(host.platform === "win32" ? venvStep : { ...venvStep, hint: pipVenvPosixHint(python.command) });
+        steps.push(host.platform === "win32" ? venvStep : { ...venvStep, hint: pipVenvPosixHint(python.command, host.platform) });
         const requirements = ["requirements.txt", "requirements-dev.txt"].filter((file) => file in d.manifests);
         if (requirements.length > 0) {
           steps.push(step("pip", venv, ["-m", "pip", "install", "--disable-pip-version-check", "--no-input",
@@ -618,11 +618,15 @@ const HINTS: Readonly<Record<Manager, string>> = {
 };
 
 /**
- * #192: the hint of a failed venv step on POSIX, naming the interpreter that ran it. Most often Debian/Ubuntu's Python
- * without its separately packaged venv module.
+ * #192: the hint of a failed venv step on POSIX, naming the interpreter that ran it. On Linux most often Debian/Ubuntu's
+ * Python without its separately packaged venv module; on macOS the `/usr/bin/python3` stub without the Xcode Command Line
+ * Tools (it only offers to install them).
  */
-export function pipVenvPosixHint(python: string): string {
-  return `${python} -m venv needs the venv module and ensurepip (on Debian or Ubuntu, install the python3-venv package, or pythonX.Y-venv for that version), or set executor.python or executor.provision`;
+export function pipVenvPosixHint(python: string, platform: NodeJS.Platform): string {
+  const remedy = platform === "darwin"
+    ? "on macOS, /usr/bin/python3 needs the Xcode Command Line Tools (xcode-select --install), or install Python 3, for example with Homebrew"
+    : "on Debian or Ubuntu, install the python3-venv package, or pythonX.Y-venv for that version";
+  return `${python} -m venv needs the venv module and ensurepip (${remedy}), or set executor.python or executor.provision`;
 }
 
 /** In-process chain per lock path: waiters in this process queue here, so they never poll the file against each other. */

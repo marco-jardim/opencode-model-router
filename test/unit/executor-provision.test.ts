@@ -856,6 +856,31 @@ describe("POSIX node layouts (injected file system)", () => {
     expect(corepackEntry("yarn.js", "/opt/node/bin/node", posixHost("/opt/node/bin", ["/opt/node/lib"]))).toBeUndefined();
   });
 
+  it("#192 PR4: macOS uses the same layouts, under Homebrew's Apple silicon prefix too (/opt/homebrew)", () => {
+    const BREW: Readonly<Record<string, string>> = {
+      "/opt/homebrew/bin/node": "/opt/homebrew/Cellar/node/22.11.0/bin/node",
+      "/opt/homebrew/lib/node_modules/corepack/dist/yarn.js": "/opt/homebrew/lib/node_modules/corepack/dist/yarn.js",
+      "/opt/homebrew/Cellar/node/22.11.0/lib/node_modules/corepack/dist/pnpm.js": "/opt/homebrew/Cellar/node/22.11.0/lib/node_modules/corepack/dist/pnpm.js",
+      "/opt/homebrew/bin/pnpm": "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs",
+      "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs": "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs",
+      // A launcher that is a shell script (a wrapper) is no node script: not run as `node <script>`.
+      "/opt/homebrew/bin/yarn": "/opt/homebrew/Cellar/yarn/1.22.22/bin/yarn",
+    };
+    const mac = (path: string, guards: readonly string[] = []): ProvisionHost => ({
+      env: { PATH: path }, platform: "darwin", guards, realFile: (p) => BREW[p] ?? FILES[p],
+    });
+    // corepack beside the node as found (<prefix>/lib) and beside its real path in the Cellar.
+    expect(corepackEntry("yarn.js", "/opt/homebrew/bin/node", mac("/opt/homebrew/bin"))).toBe("/opt/homebrew/lib/node_modules/corepack/dist/yarn.js");
+    expect(corepackEntry("pnpm.js", "/opt/homebrew/bin/node", mac("/opt/homebrew/bin")))
+      .toBe("/opt/homebrew/Cellar/node/22.11.0/lib/node_modules/corepack/dist/pnpm.js");
+    expect(linkedNodeScript("/opt/homebrew/bin/pnpm", mac("/opt/homebrew/bin"))).toBe("/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs");
+    expect(linkedNodeScript("/opt/homebrew/bin/yarn", mac("/opt/homebrew/bin"))).toBeUndefined();
+    expect(entryBesideLauncher("yarn", YARN_ENTRIES, mac("/opt/homebrew/bin"))).toBeUndefined();
+    // Intel Homebrew (/usr/local) as on Linux; the guards still apply.
+    expect(corepackEntry("pnpm.js", "/usr/local/bin/node", mac("/usr/local/bin"))).toBe("/usr/local/Cellar/node/22.1.0/lib/node_modules/corepack/dist/pnpm.js");
+    expect(corepackEntry("yarn.js", "/opt/homebrew/bin/node", mac("/opt/homebrew/bin", ["/opt/homebrew/lib"]))).toBeUndefined();
+  });
+
   it("follows the yarn launcher's link to yarn.js, skipping a launcher that is not a node script", () => {
     expect(entryBesideLauncher("yarn", YARN_ENTRIES, posixHost("/opt/node/bin"))).toBe("/opt/node/lib/node_modules/yarn/bin/yarn.js");
     expect(entryBesideLauncher("yarn", YARN_ENTRIES, posixHost("/usr/bin:/opt/node/bin"))).toBe("/opt/node/lib/node_modules/yarn/bin/yarn.js");
@@ -1029,7 +1054,7 @@ describe("createProvisioner", () => {
     // The hint is a structured field of the planned step, naming the interpreter that runs it; none on win32.
     const [venvStep] = planProvision(slot(1), detection(["pip"]), host(), AUTO);
     expect(venvStep?.label).toBe("pip venv");
-    expect(venvStep?.hint).toBe(WIN ? undefined : pipVenvPosixHint(join(bin, "python3")));
+    expect(venvStep?.hint).toBe(WIN ? undefined : pipVenvPosixHint(join(bin, "python3"), process.platform));
     const { spawner, provisioner, fs } = setup();
     const mkdirs: Array<{ mode?: number } | undefined> = [];
     const realMkdir = fs.mkdir.bind(fs);
@@ -1047,15 +1072,21 @@ describe("createProvisioner", () => {
       expect(message).toContain("check requirements*.txt and the Python version, or set executor.python or executor.provision");
       expect(message).not.toContain("python3-venv");
     } else {
-      expect(message).toContain(pipVenvPosixHint(join(bin, "python3")));
+      expect(message).toContain(pipVenvPosixHint(join(bin, "python3"), process.platform));
       expect(message).toContain(`${join(bin, "python3")} -m venv needs the venv module`);
     }
     expect(mkdirs.length).toBeGreaterThan(0);
     expect(mkdirs).toEqual(mkdirs.map(() => (WIN ? undefined : { mode: 0o700 })));
   });
 
-  it("#192: the hint names the interpreter it is given", () => {
-    expect(pipVenvPosixHint("/opt/py/bin/python3.12")).toMatch(/^\/opt\/py\/bin\/python3\.12 -m venv needs the venv module and ensurepip .*python3-venv/);
+  it("#192: the hint names the interpreter it is given, and the remedy of its platform", () => {
+    expect(pipVenvPosixHint("/opt/py/bin/python3.12", "linux")).toMatch(/^\/opt\/py\/bin\/python3\.12 -m venv needs the venv module and ensurepip .*python3-venv/);
+    // macOS (PR4): /usr/bin/python3 is a stub until the Xcode Command Line Tools are installed; no Debian package there.
+    const mac = pipVenvPosixHint("/usr/bin/python3", "darwin");
+    expect(mac).toBe("/usr/bin/python3 -m venv needs the venv module and ensurepip (on macOS, /usr/bin/python3 needs the Xcode "
+      + "Command Line Tools (xcode-select --install), or install Python 3, for example with Homebrew), or set executor.python or "
+      + "executor.provision");
+    expect(mac).not.toContain("python3-venv");
   });
 
   // Planning a POSIX step needs a POSIX host (/bin/sh); the ownership rule itself is covered with an injected port in
