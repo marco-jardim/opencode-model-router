@@ -1219,6 +1219,41 @@ describe("#189 (QA-4.2-31): a held task whose slot record vanished keeps its hol
     expect(await heldReprovisions(h)).toBe(0);
   });
 
+  it("a lease registry that throws: the re-provisioning is undone and the item names the failed lease step", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await completedThenCrash(h);
+    const old = need(h.task("T1").slot, "slot of T1");
+    await h.parts().writer.append([
+      { type: "task-slot", taskId: "T1", slot: old, branch: taskBranchName(PLAN_ID, "T1") },
+      tr("T1", "completed", "verifying", "committed"),
+    ]);
+    dropSlotMarker(h, old);
+    const reg = h.deps.leaseRegistry;
+    if (!(reg instanceof RegistryDouble)) throw new Error("registry double expected");
+    const acquire = reg.acquireWrite.bind(reg);
+    // The old tree's rebuild succeeds; taking the leases on the new tree throws.
+    reg.acquireWrite = (holder, writes) => {
+      if (holder.tree === slotPathOf(old)) return acquire(holder, writes);
+      throw new Error("registry exploded");
+    };
+    const logMark = h.log.length;
+    await h.restart();
+    await until(() => h.parts().policy.raised.some((i) => i.text.includes(SLOT_LOST)), "the slot-lost item");
+    await h.runtime.settled();
+
+    expect(h.log.slice(logMark).filter((l) => l.startsWith("slots.acquire:"))).toHaveLength(1);
+    expect(h.slots.released).toEqual([old, "slot-2"]);
+    expect(h.task("T1").slot).toBe(old);
+    expect(h.state("T1")).toBe("verifying");
+    expect(h.logs.some((l) => l.startsWith(`warn: re-provisioning T1 from ${taskBranchName(PLAN_ID, "T1")}: lease error`) && l.includes("registry exploded"))).toBe(true);
+    const items = h.parts().policy.raised.filter((i) => i.text.includes(SLOT_LOST));
+    expect(items).toHaveLength(1);
+    expect(items[0]?.text).toContain("taking its leases on the new slot failed (registry exploded)");
+    expect(items[0]?.text).not.toContain(RESTORE);
+    expect(h.verifier.calls).toEqual([]);
+    expect(await heldReprovisions(h)).toBe(0);
+  });
+
   it("a crash after the held re-provisioning: on restart T1 is held again on the new slot, never acquired twice; verified once after the release", async () => {
     const h = await mk(planOf([task("T1")]));
     const { reg } = await heldThenVanished(h, "verifying");
@@ -2389,6 +2424,58 @@ describe("#189 R2-pre-2: a dead server's verification trees are swept before rec
     await h.runtime.settled();
     expect(h.verifier.calls).toEqual([]);
     expect(h.ledger().inbox.some((i) => i.text.includes("could not be swept (sweep bug)"))).toBe(true);
+  });
+
+  it("merges one slot's journals, names a journal without attempt or server and a task's unreadable journal, and closes each item once its key is clear", async () => {
+    const late = "pid 5151 was started after the recorded run could still start processes, never killed";
+    const x = await verifyingThenRestart((slot) => [
+      { alive: [
+        // One slot, three journals: the same reason is said once, a different one is added; the PIDs are merged.
+        { slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242], reason: "taskkill did not end pid 4242" },
+        { slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242, 4343], reason: "taskkill did not end pid 4242" },
+        { slot, taskId: "T1", n: 1, serverPid: 777, pids: [4444], reason: "exit 3" },
+        // Another slot's journal that names no attempt or server, whose only process is a late one.
+        { slot: "slot-9", taskId: "T1", n: null, serverPid: null, pids: [5151], late: [5151], reason: late },
+        // A task's journal that could not be read: no slot, no attempt.
+        { slot: "", taskId: "T1", n: null, serverPid: null, pids: [], reason: "its journal could not be read: EACCES" },
+      ], killed: [], cleared: 0, refused: [] },
+      { alive: [{ slot: "", taskId: "T1", n: 1, serverPid: null, pids: [], reason: "its journal is truncated" }], killed: [], cleared: 0, refused: [] },
+    ]);
+    const open = (): string[] => x.h.ledger().inbox.filter((i) => i.answer === null && i.text.includes("dead server")).map((i) => i.text);
+    const resume = `then /plan resume ${PLAN_ID} (the resume sweeps again)`;
+    const unreadable = `the verification process journal of T1 in plan ${PLAN_ID} could not be swept (its journal could not be read: EACCES); its `
+      + `recovered work waits so it cannot overlap a dead server's checks: fix the cause, ${resume}`;
+    expect(x.h.verifier.calls).toEqual([]);
+    expect(await parkedRows(x.h)).toEqual([{ taskId: "T1", n: "1", work: "reverify", reason: "verify-tree-alive" }]);
+    expect(open()).toEqual([
+      `the verification of T1#1 that a dead server (pid 777) ran in slot ${x.slot} may still be running (pid 4242, 4343, 4444): taskkill did not `
+        + `end pid 4242; exit 3; the slot's recovered work waits so it cannot overlap those processes: end them, ${resume}`,
+      `the verification of T1 that a dead server ran in slot slot-9 may still be running: ${late}; pid 5151 started after the dead server's `
+        + "run could still start processes, so they may be your own processes (an editor or a shell on the slot): check them before ending them; "
+        + `the slot's recovered work waits so it cannot overlap those processes: end them, ${resume}`,
+      unreadable,
+    ]);
+    expect(x.h.ledger().inbox.filter((i) => i.text.includes("dead server")).map((i) => i.taskId)).toEqual(["T1", "T1", "T1"]);
+
+    // Only the task's journal is still unconfirmed: the slots' items close, the task's stays and its new one is raised; T1 still waits.
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await x.h.runtime.settled();
+    expect(x.h.verifier.calls).toEqual([]);
+    expect(open()).toEqual([
+      unreadable,
+      `the verification process journal of T1#1 in plan ${PLAN_ID} could not be swept (its journal is truncated); its recovered work waits so `
+        + `it cannot overlap a dead server's checks: fix the cause, ${resume}`,
+    ]);
+
+    // The third sweep finds nothing: every item is closed (the answered ones are left alone) and T1 is verified once.
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await untilEnqueued(x.h, "T1");
+    await x.h.runtime.settled();
+    expect(x.sweeps).toEqual([PLAN_ID, PLAN_ID, PLAN_ID]);
+    expect(x.h.verifier.calls).toEqual(["T1#1"]);
+    expect(open()).toEqual([]);
+    expect(x.h.ledger().inbox.filter((i) => i.text.includes("dead server")).map((i) => i.answer))
+      .toEqual(Array.from({ length: 4 }, () => "resolved: the sweep found nothing of the dead server left running"));
   });
 
   it("a journal that cannot be created leaves the verification unjournaled, never failed", async () => {

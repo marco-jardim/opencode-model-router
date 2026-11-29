@@ -380,7 +380,7 @@ async function rig(o: RigOptions = {}) {
   const store = createLedgerStore({ home: join(r.root, "home") });
   const clock = o.clock ?? createNodeClock();
   const launches: Launch[] = [];
-  const launcher = { throwNext: null as ExecutorError | null };
+  const launcher = { throwNext: null as Error | null };
   let owner: string | null = null;
   /** QA-PDF21-4: the acquires that found the slot ready (unleased) and reset it, as the real pool does. */
   const acquireResets: number[] = [];
@@ -1584,6 +1584,71 @@ describe("pdf2-1 (a): a budget end resumes the same attempt", () => {
     const wip = await refOf(h.r.top, wipRefName(PLAN, "T1"));
     expect(await sh(h.r.top, "show", `${wip}:b.txt`)).toBe("kept\n");
     expect((await h.ledger()).inbox.find((x) => x.taskId === "T1")?.text).toMatch(/E_NO_CONTEXT/);
+  }, TEST_MS);
+
+  it("3c. a resume whose launch throws an error without a code parks the task with that error and keeps its work", async () => {
+    const h = await rig();
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    await writeFile(join(h.r.slot, "b.txt"), "kept\n");
+    h.launcher.throwNext = new Error("spawn EMFILE");
+    await h.end(first, "ses-1", "NEED MORE: budget");
+    await untilState(h, "parked");
+    expect(h.launches).toHaveLength(1);
+    const wip = await refOf(h.r.top, wipRefName(PLAN, "T1"));
+    expect(await sh(h.r.top, "show", `${wip}:b.txt`)).toBe("kept\n");
+    const text = (await h.ledger()).inbox.find((x) => x.taskId === "T1")?.text ?? "";
+    expect(text).toContain("the resume of attempt 1 failed (spawn EMFILE)");
+    expect(text).not.toContain("E_NO_CONTEXT");
+  }, TEST_MS);
+
+  it("3d. an unconfirmed resume names the launcher's error in the park", async () => {
+    const h = await rig();
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    await h.end(first, "ses-1", "NEED MORE: budget");
+    const resumed = await h.launched(2);
+    resumed.confirm({ kind: "unconfirmed", reason: "threw", error: "the session is gone" });
+    await untilState(h, "parked");
+    expect((await h.ledger()).inbox.find((x) => x.taskId === "T1")?.text)
+      .toContain("the resume of attempt 1 was not confirmed (threw: the session is gone)");
+  }, TEST_MS);
+
+  it("3e. a budget end without a launch context parks the task and never calls the launcher", async () => {
+    const h = await rig();
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    const launch = vi.spyOn(h.deps.launcher, "launch");
+    const gate = vi.spyOn(h.deps.launcher, "gate").mockReturnValue({ ok: false, reason: "no-context", wake: { reason: "stale-context", stateKey: "resume-context" } });
+    await h.end(first, "ses-1", "NEED MORE: budget");
+    await untilState(h, "parked");
+    gate.mockRestore();
+    expect(launch).not.toHaveBeenCalled();
+    expect(h.launches).toHaveLength(1);
+    const l = await h.ledger();
+    expect(l.inbox.find((x) => x.taskId === "T1")?.text).toContain("the resume of attempt 1 failed (no launch context (E_NO_CONTEXT))");
+    expect(l.tasks.T1?.attempts[0]?.resumes ?? 0).toBe(0);
+  }, TEST_MS);
+
+  it("3f. a budget end while the plan is paused parks the task: nothing resumes while the plan does not run", async () => {
+    const h = await rig();
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    await writeFile(join(h.r.slot, "b.txt"), "kept\n");
+    await h.runtime.pause(PLAN, ORCH);
+    await h.end(first, "ses-1", "NEED MORE: budget");
+    await untilState(h, "parked");
+    expect(h.launches).toHaveLength(1);
+    const l = await h.ledger();
+    expect(l.status).toBe("paused");
+    expect(l.inbox.find((x) => x.taskId === "T1")?.text).toContain("the plan or the phase gate changed");
+    expect(l.tasks.T1?.attempts[0]?.resumes ?? 0).toBe(0);
+    const wip = await refOf(h.r.top, wipRefName(PLAN, "T1"));
+    expect(await sh(h.r.top, "show", `${wip}:b.txt`)).toBe("kept\n");
   }, TEST_MS);
 });
 

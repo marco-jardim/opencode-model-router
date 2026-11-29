@@ -1,11 +1,14 @@
 // Branch-coverage top-up for src/executor/slots/pool.ts: refusal paths, damaged records and platform twins.
 import { posix, win32 } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { checkV2ObservationStream, createV2Observations } from "../../src/compat/v2-observations";
 import type { GitOps, StatusEntry } from "../../src/executor/git";
-import { assertSafeSlotDir, createSlotPool, defaultSlotsDir, gcSlots, markerPath } from "../../src/executor/slots/pool";
+import { attachSlotObservations, detachSlotObservations } from "../../src/executor/observations";
+import { assertSafeSlotDir, countPlanMarkers, createSlotPool, defaultSlotsDir, gcSlots, markerPath } from "../../src/executor/slots/pool";
 import { detectManagers } from "../../src/executor/slots/provision";
 import type { Detection, Provisioner } from "../../src/executor/slots/provision";
-import { ExecutorError, GIT_ID_PATTERN, type Clock, type FileSystem, type FsStat, type SlotRecord } from "../../src/executor/types";
+import { ExecutorError, GIT_ID_PATTERN, type Clock, type FileSystem, type FsStat, type LedgerWriter, type SlotRecord } from "../../src/executor/types";
+import { buildDraft } from "../fixtures/cpx/ledger/builders";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Fakes (the same seams as executor-slots.test.ts)
@@ -681,5 +684,137 @@ describe("SlotPool reset and cleanForChecks edges", () => {
     await expect(h.pool.cleanForChecks("slot-1")).rejects.toMatchObject({
       code: "E_SLOT_BROKEN", message: expect.stringContaining("is not a real directory (junction)"),
     });
+  });
+});
+
+describe("countPlanMarkers (QA-5.1-22)", () => {
+  it("counts a plan's .json markers, 0 without its directory, 1 for a non-directory (fail closed); refuses a bad plan id", async () => {
+    const fs = memFs();
+    const x = { fs, markersDir: MARKERS, platform: "win32" as const };
+    await expect(countPlanMarkers(x, "../escape")).rejects.toMatchObject({ code: "E_INVALID_INPUT", message: "invalid plan id" });
+    expect(await countPlanMarkers(x, PLAN)).toBe(0);
+    fs.put(markerFile("slot-1"), JSON.stringify(record("slot-1")));
+    fs.put(markerFile("slot-2"), "not a slot record"); // unreadable markers count too
+    fs.put(sidecar("slot-1", "produced"), "[]");
+    fs.put(sidecar("slot-1", "bins"), "[]");
+    expect(await countPlanMarkers(x, PLAN)).toBe(2);
+    // A file where the plan's marker directory should be: its markers cannot be read, so they count as present.
+    const other = "p-20261010-def456";
+    fs.put(win32.join(MARKERS, other), "not a directory");
+    expect(await countPlanMarkers({ fs, markersDir: MARKERS }, other)).toBe(1);
+    expect(fs.removed).toEqual([]);
+  });
+});
+
+/**
+ * The pool's physical-slot observations (observations.ts, the v2 diagnostic stream) while `run` drives it: each row's
+ * action, detail and slot states, in order. Attached to the pool's clock and plan, as the runtime attaches them.
+ */
+async function observed(h: Harness, run: () => Promise<void>): Promise<Array<{ action: string; detail: unknown; states: string[] }>> {
+  const ledger = buildDraft(0, PLAN);
+  const unexpected = async (): Promise<never> => { throw new Error("diagnostics must not use the writer"); };
+  const writer: LedgerWriter = { planId: PLAN, ledger, append: unexpected, snapshot: unexpected, close: unexpected,
+    openIntegration: () => { throw new Error("diagnostic query"); }, wakeKeys: () => { throw new Error("diagnostic query"); } };
+  const lines: string[] = [];
+  const sink = createV2Observations({ write: (line) => { lines.push(line); } });
+  attachSlotObservations(sink, h.clock, writer);
+  try {
+    await run();
+  } finally {
+    detachSlotObservations(h.clock, writer);
+    await sink.close();
+  }
+  return checkV2ObservationStream(lines).flatMap((r) => {
+    if (r.family !== "scheduler") return [];
+    const state = r.state as { detail?: unknown; slots?: Array<{ slot: string; state: string }> };
+    return [{ action: r.action, detail: state.detail ?? null, states: (state.slots ?? []).map((s) => `${s.slot}:${s.state}`) }];
+  });
+}
+
+describe("SlotPool observations of refusals and failures", () => {
+  it("#221: a release for another owner, of an unknown slot or of a ready one changes nothing and is observed as unchanged", async () => {
+    const h = harness();
+    h.git.files = { "README.md": "x" };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    const rows = await observed(h, async () => {
+      await h.pool.release(lease.slot, "task-2");
+      expect(h.marker("slot-1")).toMatchObject({ state: "leased", owner: "task-1" });
+      await h.pool.release("slot-2");
+      await h.pool.release(lease.slot, "task-1");
+      expect(h.marker("slot-1")).toMatchObject({ state: "ready", owner: null });
+      await h.pool.release(lease.slot);
+    });
+    expect(h.warnings).toEqual(["slot slot-1 is leased to task-1, not task-2; it is not released"]);
+    expect(rows.filter((r) => r.action.startsWith("slot-release")).map((r) => [r.action, r.detail])).toEqual([
+      ["slot-release-start", { slot: "slot-1" }], ["slot-release-complete", { slot: "slot-1", result: "unchanged" }],
+      ["slot-release-start", { slot: "slot-2" }], ["slot-release-complete", { slot: "slot-2", result: "unchanged" }],
+      ["slot-release-start", { slot: "slot-1" }], ["slot-release-complete", { slot: "slot-1", result: "released" }],
+      ["slot-release-start", { slot: "slot-1" }], ["slot-release-complete", { slot: "slot-1", result: "unchanged" }],
+    ]);
+    expect(rows.at(-1)?.states).toEqual(["slot-1:ready"]);
+  });
+
+  it("a reset that fails twice is observed as a failed reset, then a failed acquisition, with the slot broken", async () => {
+    const h = harness();
+    h.git.files = { "README.md": "x" };
+    await h.pool.open();
+    await h.pool.acquire(PLAN, "task-1", C1);
+    await h.pool.release("slot-1");
+    h.git.checkoutDetach = async () => { /* HEAD stays where it was */ };
+    const rows = await observed(h, async () => {
+      await expect(h.pool.acquire(PLAN, "task-2", C2)).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
+    });
+    expect(h.marker("slot-1").state).toBe("broken");
+    const resets = rows.filter((r) => r.action.startsWith("slot-reset"));
+    expect(resets.map((r) => [r.action, r.detail])).toEqual([
+      ["slot-reset-start", { slot: "slot-1" }], ["slot-reset-end", { slot: "slot-1", result: "failed" }],
+    ]);
+    expect(rows.at(-1)).toEqual({ action: "slot-acquire-result", states: ["slot-1:broken"],
+      detail: { slot: "slot-1", kind: "task", taskId: null, mode: expect.any(String), result: "failed" } });
+  });
+
+  it("a failed install is observed as failed; a broken marker that cannot be written still breaks the slot in memory", async () => {
+    const h = harness();
+    await h.pool.open();
+    const install = h.prov.provision.bind(h.prov);
+    // The install fails, and from then on no marker can be written.
+    h.prov.provision = async (slot, detection, o) => {
+      h.fs.writeText = async (p) => { throw errno("EACCES", p); };
+      await install(slot, detection, o);
+      throw new ExecutorError("E_PROVISION", "pip install failed", { slot });
+    };
+    const rows = await observed(h, async () => {
+      await expect(h.pool.acquire(PLAN, "task-1", C1)).rejects.toMatchObject({ code: "E_PROVISION", message: "pip install failed" });
+    });
+    expect(h.warnings.filter((w) => w.startsWith("could not write the broken marker of slot-1: "))).toHaveLength(1);
+    // The marker still says provisioning; the pool's own record (what every later call reads) is broken, owner null.
+    expect(h.marker("slot-1").state).toBe("provisioning");
+    expect(await h.pool.get("slot-1")).toMatchObject({ state: "broken", owner: null });
+    expect(rows.filter((r) => r.action.startsWith("slot-provision")).map((r) => [r.action, r.detail])).toEqual([
+      ["slot-provision-start", { slot: "slot-1" }], ["slot-provision-end", { slot: "slot-1", result: "failed" }],
+    ]);
+    expect(rows.slice(-2)).toEqual([
+      { action: "slot-state", detail: { slot: "slot-1" }, states: ["slot-1:broken"] },
+      { action: "slot-acquire-result", states: ["slot-1:broken"], detail: { slot: "slot-1", kind: "task", taskId: null, mode: "create", result: "failed" } },
+    ]);
+  });
+
+  it("a gc re-reads each record after collecting: a kept slot and a collected one are each observed", async () => {
+    const h = harness();
+    h.git.files = { "README.md": "x" };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    await h.pool.release(lease.slot);
+    const rows = await observed(h, async () => {
+      expect(await h.pool.gc(async () => false)).toEqual({ removed: [], reported: [] });
+      expect(await h.pool.get("slot-1")).toMatchObject({ state: "ready" });
+      expect(await h.pool.gc(async () => true)).toEqual({ removed: [lease.path], reported: [] });
+      expect(await h.pool.get("slot-1")).toBeNull();
+    });
+    expect(rows.filter((r) => r.action === "slot-state")).toEqual([
+      { action: "slot-state", detail: { slot: "slot-1" }, states: ["slot-1:ready"] },
+      { action: "slot-state", detail: { slot: "slot-1" }, states: [] },
+    ]);
   });
 });
