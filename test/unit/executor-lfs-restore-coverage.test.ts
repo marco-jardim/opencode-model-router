@@ -359,6 +359,67 @@ describe("restoreLocalLfsObjects: the re-hash (#208)", () => {
   });
 });
 
+describe("restoreLocalLfsObjects: a pointer that cannot be put back (#252)", () => {
+  // The file keeps its restored content; its backup holds only the pointer (git's blob of the index entry): it is removed
+  // like any temporary file, and named in the warning when it cannot be. Before #252 a failed replacement and a changed
+  // entry left it in the work tree, unnamed.
+  const stages = ["replacement", "re-hash", "changed entry"] as const;
+  const reasons: Record<(typeof stages)[number], string> = {
+    "replacement": "EIO: scripted failure",
+    "re-hash": "git update-index failed (exit 128): fatal: scripted",
+    "changed entry": "re-hashing changed the index entry of a.bin",
+  };
+
+  for (const stage of stages) {
+    it(`after a failed ${stage}, the backup of a pointer that cannot be put back is removed, else named`, async () => {
+      const realRename = vi.mocked(fsp.rename).getMockImplementation();
+      const realRm = vi.mocked(fsp.rm).getMockImplementation();
+      if (realRename === undefined || realRm === undefined) throw new Error("the rename or rm seam lost its pass-through");
+      for (const removable of [true, false]) {
+        const a = lfsFile("a.bin", "alpha content\n");
+        // A failed replacement needs a second file: its replacement fails after a.bin's succeeded.
+        const b = stage === "replacement" ? lfsFile("b.bin", "beta content\n") : undefined;
+        calls = [];
+        answer = (sub, n) => {
+          if (stage === "re-hash" && sub[0] === "update-index") return result("", 128);
+          if (stage === "changed entry" && sub[0] === "ls-files" && n === 2) return result(listing().replace(blobId(a, "sha1"), "f".repeat(40)));
+          return undefined;
+        };
+        // a.bin's replacement is the only rename that succeeds: b.bin's replacement and a.bin's put-back fail.
+        let renames = 0;
+        vi.mocked(fsp.rename).mockImplementation(async (from, to) => {
+          if (++renames > 1) throw failure("EIO");
+          return realRename(from, to);
+        });
+        // a.bin's backup (the only file holding its pointer) cannot be removed when `removable` is false.
+        const removals: string[] = [];
+        vi.mocked(fsp.rm).mockImplementation(async (path, o) => {
+          const held = existsSync(path) && readFileSync(path, "utf8") === a;
+          if (held) removals.push(String(path));
+          if (held && !removable) throw failure("EIO");
+          return realRm(path, o);
+        });
+        const r = await restore();
+        const label = `${stage}, removable: ${removable}`;
+        const left = leftovers();
+        expect(removals, label).toHaveLength(1);
+        const backup = removals[0] ?? "";
+        expect(basename(backup), label).toMatch(/^\.omr-lfs-[0-9a-f]{12}$/);
+        expect(left, label).toEqual(removable ? [] : [basename(backup)]);
+        expect(r.restored, label).toEqual([]);
+        expect(r.warning, label).toBe(`local LFS restore in ${top}: ${reasons[stage]}; ${STAY}; 1 file(s) could not be put back and keep their `
+          + `content: a.bin (EIO: scripted failure)${removable ? "" : `; 1 temporary file(s) could not be removed: ${backup}`}`);
+        // a.bin keeps its restored content and is not counted as a pointer file; b.bin was never replaced.
+        expect(r.left, label).toEqual(b === undefined ? undefined : [{ reason: "error", count: 1, paths: ["b.bin"], detail: reasons[stage] }]);
+        expect(read("a.bin"), label).toBe("alpha content\n");
+        if (b !== undefined) expect(read("b.bin"), label).toBe(b);
+        for (const name of left) rmSync(join(top, name));
+        if (b !== undefined) { rmSync(join(top, "b.bin")); index.delete("b.bin"); }
+      }
+    });
+  }
+});
+
 describe("matchesLfsFetchPattern: pattern shapes (#208)", () => {
   it("strips a leading ./, reads a/** as everything below a, and [!x] as a negated class", () => {
     for (const [path, pattern, kind, want] of [

@@ -112,8 +112,8 @@ files as pointer files in your checkout
 also raises one info `L-` item (#227); the landing still succeeds. It gives their number and, for each reason (the
 object is not in the local store, the restore's bound was reached, or the restore failed), the first 10 paths and
 the command that fixes it there: `git lfs pull` or `git lfs checkout`. Slots raise no item. A temporary file
-(`.omr-lfs-*`) the restore cannot remove is named in its warning, and slots ignore that
-name, so a slot's commit never takes one. Hooks never run: the executor's `core.hooksPath` is an empty file, so git
+(`.omr-lfs-*`, also the pointer copy of a file that could not be put back, #252) the restore cannot remove is named
+in its warning, and slots ignore that name, so a slot's commit never takes one. Hooks never run: the executor's `core.hooksPath` is an empty file, so git
 finds no hook there and Git LFS cannot install its own (#215).
 
 ## Assembly and lifecycle

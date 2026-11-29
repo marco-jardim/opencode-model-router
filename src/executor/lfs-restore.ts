@@ -431,6 +431,12 @@ export async function restoreLocalLfsObjects(
   const replaced: Array<{ p: Planned; backup: string }> = [];
   // #227: planned files that are no pointer file after a failure (changed meanwhile, or not put back).
   const notPointer = new Set<string>();
+  // L2: a temporary or backup file still there after the retries is named in the warning (and `.omr-lfs-*` is in the slots'
+  // excludes, so `add -A` never stages it).
+  const leftover: string[] = [];
+  const removeAll = async (paths: readonly string[]) => {
+    for (const path of paths) await rmRetrying(path).catch(() => { leftover.push(path); });
+  };
   const putBack = async (which: ReadonlyArray<{ p: Planned; backup: string }>): Promise<string[]> => {
     const failed: string[] = [];
     for (const r of [...which].reverse()) {
@@ -440,6 +446,10 @@ export async function restoreLocalLfsObjects(
       } catch (error) {
         notPointer.add(r.p.path);
         failed.push(`${r.p.path} (${errorText(error)})`);
+        // #252: the file keeps its restored content, and its backup is no one's only copy: it holds the pointer the restore
+        // wrote from git's blob of the index entry (`pointerOf`, canonical, so its object's oid and size give it again).
+        // It goes like any temporary file: removed, else named.
+        await removeAll([r.backup]);
       }
     }
     return failed;
@@ -450,12 +460,6 @@ export async function restoreLocalLfsObjects(
     warning: `${warningOf(reason)}${failed.length === 0 ? "" : `; ${failed.length} file(s) could not be put back and keep their content: ${failed.join(", ")}`}`,
     ...leftAs("error", reason, of.filter(p => !notPointer.has(p.path)).map(p => p.path)),
   });
-  // L2: a temporary or backup file still there after the retries is named in the warning (and `.omr-lfs-*` is in the slots'
-  // excludes, so `add -A` never stages it).
-  const leftover: string[] = [];
-  const removeAll = async (paths: readonly string[]) => {
-    for (const path of paths) await rmRetrying(path).catch(() => { leftover.push(path); });
-  };
   const noting = (r: LfsRestoreResult): LfsRestoreResult => leftover.length === 0 ? r : {
     ...r,
     warning: `${r.warning ?? `local LFS restore in ${cwd}: restored ${r.restored.length} file(s)`}; `
@@ -521,7 +525,7 @@ export async function restoreLocalLfsObjects(
     } catch (again) {
       index = `; git's index still records the restored size of ${rehashed.flat().join(", ")} (${errorText(again)}): git status may show them modified`;
     }
-    await removeAll(replaced.map(r => r.backup));
+    // Every backup is gone: put back, or removed (else named) by `putBack`.
     const result = describe(errorText(error), failed, planned);
     return noting({ ...result, warning: `${result.warning ?? ""}${index}` });
   }

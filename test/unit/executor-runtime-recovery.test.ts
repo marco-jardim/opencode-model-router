@@ -2478,6 +2478,50 @@ describe("#189 R2-pre-2: a dead server's verification trees are swept before rec
       .toEqual(Array.from({ length: 4 }, () => "resolved: the sweep found nothing of the dead server left running"));
   });
 
+  it("#252: a slot's item whose journal names no task closes once its slot is clear, as a task's item does", async () => {
+    const resolved = "resolved: the sweep found nothing of the dead server left running";
+    // Journals with a slot and no task: one names its attempt, one does not.
+    const noTask = (slot: string, n: number | null, pid: number): VerifyTreeSweep["alive"][number] =>
+      ({ slot, taskId: null, n, serverPid: null, pids: [pid], reason: "exit 3" });
+    const unconfirmed = [noTask("slot-8", 2, 5050), noTask("slot-9", null, 5151)];
+    const x = await verifyingThenRestart((slot) => [
+      { alive: [{ slot, taskId: "T1", n: 1, serverPid: 777, pids: [4242], reason: "exit 3" }, ...unconfirmed], killed: [], cleared: 0, refused: [] },
+      // T1's slot is clear now; slot-8 and slot-9 are still unconfirmed.
+      { alive: unconfirmed, killed: [], cleared: 0, refused: [] },
+    ]);
+    const resume = `then /plan resume ${PLAN_ID} (the resume sweeps again)`;
+    const waits = `the slot's recovered work waits so it cannot overlap those processes: end them, ${resume}`;
+    const t1 = `the verification of T1#1 that a dead server (pid 777) ran in slot ${x.slot} may still be running (pid 4242): exit 3; ${waits}`;
+    // No task: "a task", two words, which the close check's `\S+` could not read (#252).
+    const numbered = `the verification of a task#2 that a dead server ran in slot slot-8 may still be running (pid 5050): exit 3; ${waits}`;
+    const bare = `the verification of a task that a dead server ran in slot slot-9 may still be running (pid 5151): exit 3; ${waits}`;
+    const open = (): string[] =>
+      [...new Set(x.h.ledger().inbox.filter((i) => i.answer === null && i.text.includes("dead server")).map((i) => i.text))];
+    const answers = (text: string): Array<string | null> => x.h.ledger().inbox.filter((i) => i.text === text).map((i) => i.answer);
+    expect(x.h.verifier.calls).toEqual([]);
+    expect(open()).toEqual([t1, numbered, bare]);
+    expect(x.h.ledger().inbox.filter((i) => i.text === numbered || i.text === bare).map((i) => i.taskId)).toEqual([null, null]);
+
+    // T1's slot is clear: its item closes and T1 is verified; the items of the slots still unconfirmed stay open.
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await untilEnqueued(x.h, "T1");
+    await x.h.runtime.settled();
+    expect(x.h.verifier.calls).toEqual(["T1#1"]);
+    expect(answers(t1)).toEqual([resolved]);
+    expect(open()).toEqual([numbered, bare]);
+
+    // The third sweep finds both slots clear: their items close too (before #252 they stayed open for good).
+    await x.h.runtime.resume(PLAN_ID, ORCH);
+    await x.h.runtime.settled();
+    expect(x.sweeps).toEqual([PLAN_ID, PLAN_ID, PLAN_ID]);
+    expect(open()).toEqual([]);
+    for (const text of [numbered, bare]) {
+      // Raised by each sweep that found the slot unconfirmed (this harness's policy records each raise); all closed.
+      expect(answers(text).length, text).toBeGreaterThan(0);
+      expect(answers(text).every((a) => a === resolved), text).toBe(true);
+    }
+  });
+
   it("a journal that cannot be created leaves the verification unjournaled, never failed", async () => {
     const h = await mk(planOf([task("T1")]));
     await completedThenCrash(h);
