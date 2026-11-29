@@ -25,6 +25,10 @@ import { removeDirWhenReleased } from "../helpers/remove-dir";
 // 7. #229: a live server pid is judged by its holder's creation against the recorded roots' starts (never the
 //    uptime-derived start); a slot recorded through a junction is matched as the pool's path; a dead root's child
 //    created after this process started is reported, never killed.
+// 8. #239: a tree is the snapshot's descendants each created at or after its parent (no `taskkill /T`), so a process
+//    older than the root whose pid it names as its parent survives; what the tree started since the snapshot is ended
+//    too; a child naming the slot of a dead root that outlived its server is reported past the run's end; a DMTF
+//    CreationDate is converted with its own UTC offset.
 
 const isWin = process.platform === "win32";
 const HOST = fileURLToPath(new URL("../fixtures/exec/host.mjs", import.meta.url));
@@ -208,7 +212,7 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     expect(alive(g1)).toBe(true);
     expect(sweep.killed).not.toContain(g1);
     expect(sweep.alive).toEqual([expect.objectContaining({ slot: "slot-1", taskId: "T1", n: 1, serverPid: server, pids: [g1] })]);
-    expect(sweep.alive[0]?.reason).toContain(`pid ${g1} started by a recorded root does not name the slot`);
+    expect(sweep.alive[0]?.reason).toContain(`pid ${g1} could not be attributed to a recorded tree (its command line does not name the slot`);
   }, SWEEP_TIMEOUT_MS + 60_000);
 
   it("M1: a child naming the slot that a later owner of a dead root's pid started after the run's deadline is reported, never killed", async () => {
@@ -359,24 +363,28 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const l = layout();
     const p = await hold(l.slot, "p");
     const outside = await hold(l.other, "outside");
-    // The (stubbed) snapshot saw a recorded root with p's pid, created 3 s before p, its parent the dead server (999999,
-    // held by no process in the stub), naming the slot. `p` itself took the pid after the snapshot.
-    const stub = (snap: number): string => [
+    // The (stubbed) snapshot saw a recorded root with p's pid, created 3 s before p (or, `real`, when p was), its parent
+    // the dead server (999999, held by no process in the stub), naming the slot. `p` itself took the pid after the snapshot.
+    const stub = (snap: number, real = false): string => [
       `$snap = ${snap}`,
       "$byId = @{}; $byParent = @{}",
-      `$byId[${p.pid}] = New-Object PSObject -Property @{ ProcessId = ${p.pid}; ParentProcessId = 999999; CreationDate = [DateTimeOffset]::FromUnixTimeMilliseconds(${p.startedAtMs - 3000}).UtcDateTime; CommandLine = (Text '${b64(join(l.slot, "hold.cjs"))}'); ExecutablePath = $null }`,
+      `$byId[${p.pid}] = New-Object PSObject -Property @{ ProcessId = ${p.pid}; ParentProcessId = 999999; CreationDate = ${real ? `(Get-Process -Id ${p.pid}).StartTime` : `[DateTimeOffset]::FromUnixTimeMilliseconds(${p.startedAtMs - 3000}).UtcDateTime`}; CommandLine = (Text '${b64(join(l.slot, "hold.cjs"))}'); ExecutablePath = $null }`,
       `$slot = Text '${b64(l.slot)}'`,
       `Sweep 0 ${p.pid} ${p.startedAtMs - 5000} ${p.startedAtMs + 5000} ${p.startedAtMs + 5000} ${p.startedAtMs + 60_000} 999999 '${b64("npm test")}' ${p.startedAtMs + 60_000}`,
     ].join("; ");
     expect(sweepFunctions(stub(p.startedAtMs - 2000))).toEqual([`gone 0 ${p.pid}`]);
     expect(alive(p.pid)).toBe(true);
-    // Control: a snapshot taken after p's creation pins it, and it is ended.
-    expect(sweepFunctions(stub(Date.now()))).toEqual([`killed 0 ${p.pid}`]);
+    // #239 (L2): a snapshot taken after p's creation saw p itself, so a start that disagrees with its record is no time
+    // conversion to trust: never pinned, it parks (`unattributed`).
+    expect(sweepFunctions(stub(Date.now()))).toEqual([`unattributed 0 ${p.pid}`]);
+    expect(alive(p.pid)).toBe(true);
+    // Control: the same snapshot with p's own creation time pins it, and it is ended.
+    expect(sweepFunctions(stub(Date.now(), true))).toEqual([`killed 0 ${p.pid}`]);
     expect(await waitFor(() => !alive(p.pid), 10_000)).toBe(true);
     expect(alive(outside.pid)).toBe(true);
   }, 120_000);
 
-  it("re-review L4: `Pin` runs under the script's 'Stop' preference; only the taskkill call runs under 'SilentlyContinue'", () => {
+  it("re-review L4: `Pin` runs under the script's 'Stop' preference, and EndTree never lowers it", () => {
     const pin = "function Pin($id, $from, $to) { Say ('preference ' + $ErrorActionPreference); return 'gone' }";
     expect(sweepFunctions(`${pin}; EndTree 0 1 0 1; Say ('after ' + $ErrorActionPreference)`)).toEqual(["preference Stop", "gone 0 1", "after Stop"]);
   }, 60_000);
@@ -491,23 +499,217 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     const l = layout();
     const kid = await hold(l.slot, "kid");
     const outside = await hold(l.other, "outside");
-    // The (stubbed) snapshot: a dead root 999998 (no process holds it) with `kid` as its child, naming the slot.
-    const stub = (until: number, seen: number): string => [
+    // The (stubbed) snapshot: a dead root 999998 with `kid` as its child, naming the slot (or not). `heldAt`: the creation
+    // of the process now holding 999998; null when none does.
+    const stub = (until: number, seen: number, o: { heldAt?: number | null | "unknown"; inSlot?: boolean } = {}): string => [
       `$snap = ${Date.now()}`,
       "$byId = @{}; $byParent = @{}",
-      `$byParent[999998] = @(New-Object PSObject -Property @{ ProcessId = ${kid.pid}; ParentProcessId = 999998; CreationDate = [DateTimeOffset]::FromUnixTimeMilliseconds(${kid.startedAtMs}).UtcDateTime; CommandLine = (Text '${b64(join(l.slot, "hold.cjs"))}'); ExecutablePath = $null })`,
+      ...(o.heldAt === undefined || o.heldAt === null ? [] : [
+        `$byId[999998] = New-Object PSObject -Property @{ ProcessId = 999998; ParentProcessId = 4; CreationDate = ${o.heldAt === "unknown" ? "$null" : `[DateTimeOffset]::FromUnixTimeMilliseconds(${o.heldAt}).UtcDateTime`}; CommandLine = 'holder'; ExecutablePath = $null }`,
+      ]),
+      // #239 (L2): kid's own creation time, which its pin checks.
+      `$byParent[999998] = @(New-Object PSObject -Property @{ ProcessId = ${kid.pid}; ParentProcessId = 999998; CreationDate = (Get-Process -Id ${kid.pid}).StartTime; CommandLine = (Text '${b64(join(o.inSlot === false ? l.other : l.slot, "hold.cjs"))}'); ExecutablePath = $null })`,
       `$slot = Text '${b64(l.slot)}'`,
       `Sweep 0 999998 ${kid.startedAtMs - 60_000} ${kid.startedAtMs - 50_000} ${until} ${until} 999999 '${b64("npm test")}' ${seen}`,
     ].join("; ");
-    // This process started 1 s before `kid`; the dead server's run could start processes for another minute.
-    expect(sweepFunctions(stub(kid.startedAtMs - 1000, kid.startedAtMs + 60_000))).toEqual([`after 0 ${kid.pid}`]);
-    expect(alive(kid.pid)).toBe(true);
-    // The run had ended before `kid` (and after this process's start): not looked at, as before.
-    expect(sweepFunctions(stub(kid.startedAtMs - 1000, kid.startedAtMs - 500))).toEqual([]);
+    // Every case that must kill nothing runs in one PowerShell (one start), each followed by its own marker line.
+    const after = [`after 0 ${kid.pid}`];
+    const cases: Array<[string, string, string[]]> = [
+      // This process started 1 s before `kid`; the dead server's run could start processes for another minute.
+      ["within the run", stub(kid.startedAtMs - 1000, kid.startedAtMs + 60_000), after],
+      // #239: the run's recorded end came before `kid` (the dead server died before this process started), but no
+      // process holds the root's pid, or one created after `kid` does: a root that outlived its server may have started it.
+      ["root pid free", stub(kid.startedAtMs - 1000, kid.startedAtMs - 500), after],
+      ["holder newer", stub(kid.startedAtMs - 1000, kid.startedAtMs - 500, { heldAt: kid.startedAtMs + 5000 }), after],
+      // A holder created before `kid` is its parent; a child not naming the slot is not the verification's: neither is
+      // looked at.
+      ["holder older", stub(kid.startedAtMs - 1000, kid.startedAtMs - 500, { heldAt: kid.startedAtMs - 200 }), []],
+      ["not the slot", stub(kid.startedAtMs - 1000, kid.startedAtMs - 500, { inSlot: false }), []],
+      // L3: a holder created at an unknown time may be anyone's parent: even within the run, before this process started,
+      // the child naming the slot is reported, never killed.
+      ["holder unknown, within the run", stub(Date.now() + 1000, Date.now() + 1000, { heldAt: "unknown" }), after],
+      ["holder unknown, past the run", stub(kid.startedAtMs - 1000, kid.startedAtMs - 500, { heldAt: "unknown" }), after],
+    ];
+    const out = sweepFunctions(cases.map(([, body], i) => `${body}; Say ('case ${i}')`).join("; "));
+    const byCase = cases.map((_, i) => out.slice(i === 0 ? 0 : out.indexOf(`case ${i - 1}`) + 1, out.indexOf(`case ${i}`)));
+    expect(Object.fromEntries(cases.map(([name], i) => [name, byCase[i]])), JSON.stringify(out))
+      .toEqual(Object.fromEntries(cases.map(([name, , want]) => [name, want])));
     expect(alive(kid.pid)).toBe(true);
     // Control: created before this process started, within the run, naming the slot: ended.
     expect(sweepFunctions(stub(Date.now() + 1000, Date.now() + 1000))).toEqual([`killed 0 ${kid.pid}`]);
     expect(await waitFor(() => !alive(kid.pid), 10_000)).toBe(true);
     expect(alive(outside.pid)).toBe(true);
   }, 120_000);
+
+  it("#239: a child naming the slot that an outliving dead root started after this process started, past the run's end, is reported", async () => {
+    const l = layout();
+    const server = await deadPid();
+    const outside = await hold(l.other, "outside");
+    // This process "started" here: after the dead server's last heartbeat, before either launcher below.
+    const until = Date.now();
+    await new Promise((r) => setTimeout(r, 200));
+    /**
+     * A launcher (a root that outlived its server) leaves HOLD running in `dir`, then exits: its pid is free (or held by a
+     * newer process). Both run at once, so neither takes the other's pid.
+     */
+    const launch = (dir: string, name: string): { pid: number; at: number; exited: Promise<unknown>; kid: () => number } => {
+      const at = Date.now();
+      const c = spawn(process.execPath, [join(l.root, "launch.cjs"), join(dir, "hold.cjs"), join(dir, `${name}.pid`)], { stdio: "ignore", windowsHide: true });
+      children.push(c);
+      return { pid: c.pid ?? 0, at, exited: new Promise((r) => c.on("exit", r)), kid: () => Number(readFileSync(join(dir, `${name}.pid`), "utf8")) };
+    };
+    const launchers = [launch(l.slot, "outlived"), launch(l.other, "elsewhere")];
+    await Promise.all(launchers.map((x) => x.exited));
+    const [inSlot, elsewhere] = launchers.map((x) => ({ pid: x.pid, at: x.at, kid: x.kid() }));
+    if (inSlot === undefined || elsewhere === undefined) throw new Error("a launcher is missing");
+    pids.push(inSlot.kid, elsewhere.kid);
+    expect(await waitFor(() => !alive(inSlot.pid) && !alive(elsewhere.pid))).toBe(true);
+    // The journal recorded both roots 30 s earlier with a 10 min deadline; its last heartbeat was 1 s after that, long
+    // before `until`: so `seen` is `until`, and both children were created after it.
+    const rec = (p: { pid: number; at: number }) =>
+      ({ pid: p.pid, startedAtMs: p.at - 30_000, pgid: null, command: "npm test", deadlineMs: 600_000, exitedAtMs: null, startTicks: null });
+    const r = await killRecordedTrees({
+      until,
+      groups: [{
+        serverPid: server, serverStartedAtMs: until - 60_000, serverStartTicks: null, serverPidLive: false, recordedUntilMs: inSlot.at - 29_000,
+        serverPidHeldSinceMs: null, slotPath: l.slot, roots: [rec(inSlot), rec(elsewhere)],
+      }],
+    });
+    const state = JSON.stringify({ r, inSlot, elsewhere });
+    // Reported apart (`after`), never killed; the one outside the slot is not the verification's and is not looked at.
+    expect(r.groups[0], state).toEqual({
+      serverAlive: false, killed: [], alive: [inSlot.kid], after: [inSlot.kid],
+      reason: `pid ${inSlot.kid} was started after this process started (by the dead server's run or a later owner of its pid?), never killed`,
+    });
+    expect(alive(inSlot.kid)).toBe(true);
+    expect(alive(elsewhere.kid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, SWEEP_TIMEOUT_MS + 60_000);
+
+  /** A stubbed snapshot entry for a real process: its real creation time, the given parent pid and command line. */
+  const entryOf = (pid: number, parent: number, commandLine: string): string =>
+    `New-Object PSObject -Property @{ ProcessId = ${pid}; ParentProcessId = ${parent}; CreationDate = (Get-Process -Id ${pid}).StartTime; CommandLine = (Text '${b64(commandLine)}'); ExecutablePath = $null }`;
+
+  it("#239 (P21-1, M1, L4): Tree admits only a child created after its parent; any other is reported unless older than the window", () => {
+    const slot = "C:\\slots\\p1\\slot-1";
+    const at = (pid: number, parent: number, ms: number | null, commandLine?: string): string =>
+      `$byId[${pid}] = New-Object PSObject -Property @{ ProcessId = ${pid}; ParentProcessId = ${parent}; CreationDate = ${ms === null ? "$null" : `[DateTimeOffset]::FromUnixTimeMilliseconds(${ms}).UtcDateTime`}; CommandLine = ${commandLine === undefined ? "$null" : `(Text '${b64(commandLine)}')`} }; if (-not $byParent.ContainsKey(${parent})) { $byParent[${parent}] = New-Object System.Collections.ArrayList }; $null = $byParent[${parent}].Add($byId[${pid}])`;
+    const S = 1_700_000_000_000;
+    // The target's recorded window starts 1 s before it.
+    const from = S - 1000;
+    const body = [
+      "$byId = @{}; $byParent = @{}",
+      `$slot = Text '${b64(slot)}'`,
+      at(10, 1, S),
+      at(11, 10, S + 100), // after its parent: admitted
+      at(12, 10, S - 100), // before its parent (an earlier owner of pid 10, or a clock step), within the window: reported
+      at(13, 10, S), // L4: the same millisecond as its parent: the order cannot be told, reported
+      at(17, 10, null), // no creation time: cannot be ordered, reported
+      at(19, 10, S - 5000), // before the window, not naming the slot: an earlier owner's child, left alone silently
+      at(20, 10, S - 5000, `node ${slot}\\x.js`), // before the window but naming the slot: reported
+      at(14, 11, S + 200),
+      at(15, 11, S + 50), // before its own parent 11 (though after 10): reported
+      at(16, 12, S + 300), // after its parent 12, which is not in the tree: never reached
+      at(18, 14, S + 150), // before its parent 14: reported
+      at(11, 14, S + 400), // pid 11 again, as a later child of 14 (a reused pid): met once
+      `$w = @{}; $x = @{}; Say ('tree ' + (@(Tree 0 10 ${S} ${from} $w $x) -join ' '))`,
+      "Say ('when ' + (@($w.Keys | Sort-Object) -join ' ')); Say ('left ' + (@($x.Keys | Sort-Object) -join ' '))",
+      // A target whose creation time is unknown orders none of its children (a bare `-1` reaches Tree as text: a number).
+      `$w = @{}; $x = @{}; Say ('unknown ' + (@(Tree 0 10 -1 ${from} $w $x) -join ' '))`,
+    ].join("; ");
+    expect(sweepFunctions(body)).toEqual([
+      "unattributed 0 12", "unattributed 0 13", "unattributed 0 17", "unattributed 0 20", "unattributed 0 15", "unattributed 0 18",
+      "tree 11 14",
+      "when 10 11 14",
+      "left 12 13 15 17 18 19 20",
+      "unattributed 0 11", "unattributed 0 12", "unattributed 0 13", "unattributed 0 17", "unattributed 0 20",
+      "unknown ",
+    ]);
+  }, 60_000);
+
+  it("#239 (P21-1, M1): a process older than the recorded root whose pid it names as its parent survives and parks; the root's tree is ended", async () => {
+    const l = layout();
+    // Created before the root: its parent pid can name the root only through reuse of that pid.
+    const older = await hold(l.slot, "older");
+    const rootProc = await hold(l.slot, "root");
+    const child = await hold(l.slot, "child");
+    const outside = await hold(l.other, "outside");
+    // The (stubbed) snapshot: the recorded root (its parent the dead server 999999, held by no process in the stub, naming
+    // the slot), and both `child` (created after the root) and `older` naming the root's pid as their parent.
+    const body = [
+      "$snap = Ms (Get-Date)",
+      "$byId = @{}; $byParent = @{}",
+      `$byId[${rootProc.pid}] = ${entryOf(rootProc.pid, 999999, join(l.slot, "hold.cjs"))}`,
+      `$byId[${older.pid}] = ${entryOf(older.pid, rootProc.pid, join(l.slot, "hold.cjs"))}`,
+      `$byId[${child.pid}] = ${entryOf(child.pid, rootProc.pid, join(l.slot, "hold.cjs"))}`,
+      `$byParent[${rootProc.pid}] = @($byId[${older.pid}], $byId[${child.pid}])`,
+      `$slot = Text '${b64(l.slot)}'`,
+      `$now = Ms (Get-Date); Sweep 0 ${rootProc.pid} ${rootProc.startedAtMs - 5000} $now $now $now 999999 '${b64("npm test")}' $now`,
+    ].join("; ");
+    // M1: `older` is never killed, but it was created within the root's window: reported (`unattributed`), so the group
+    // is not confirmed and the slot's work parks (a clock stepped back could have put the root's own child there).
+    expect(sweepFunctions(body), JSON.stringify({ older, rootProc, child })).toEqual([`unattributed 0 ${older.pid}`, `killed 0 ${rootProc.pid}`]);
+    expect(await waitFor(() => !alive(rootProc.pid), 10_000)).toBe(true);
+    expect(await waitFor(() => !alive(child.pid), 10_000)).toBe(true);
+    // `taskkill /T` would have followed the parent pid to it; the sweep never does.
+    expect(alive(older.pid)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("#239: what a recorded root started after the snapshot (absent from it) is ended with the root's tree", async () => {
+    const l = layout();
+    const outside = await hold(l.other, "outside");
+    // A recorded root (holder.cjs) that starts `kid` 1 s later: the stubbed snapshot lists the root, without children.
+    const startedAtMs = Date.now();
+    const rootProc = spawn(process.execPath, [join(l.root, "holder.cjs"), join(l.slot, "hold.cjs"), join(l.slot, "kid.pid")], {
+      stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    });
+    children.push(rootProc);
+    const rootPid = rootProc.pid ?? 0;
+    pids.push(rootPid);
+    const { pid: kid } = JSON.parse(await firstLine(rootProc)) as { pid: number };
+    pids.push(kid);
+    expect(await waitFor(() => existsSync(join(l.slot, "kid.pid")))).toBe(true);
+    const body = [
+      "$snap = Ms (Get-Date)",
+      "$byId = @{}; $byParent = @{}",
+      `$byId[${rootPid}] = ${entryOf(rootPid, 999999, `${process.execPath} ${join(l.root, "holder.cjs")} ${join(l.slot, "hold.cjs")} ${join(l.slot, "kid.pid")}`)}`,
+      `$slot = Text '${b64(l.slot)}'`,
+      `$now = Ms (Get-Date); Sweep 0 ${rootPid} ${startedAtMs - 5000} $now $now $now 999999 '${b64(process.execPath)}' $now`,
+    ].join("; ");
+    expect(sweepFunctions(body), JSON.stringify({ rootPid, kid })).toEqual([`killed 0 ${rootPid}`]);
+    expect(await waitFor(() => !alive(rootPid), 10_000)).toBe(true);
+    expect(await waitFor(() => !alive(kid), 10_000)).toBe(true);
+    expect(alive(outside.pid)).toBe(true);
+  }, 120_000);
+
+  it("#239: Ms converts a DMTF CreationDate with its own offset, so the hour a DST change repeats keeps both instants", () => {
+    const utc = Date.UTC(2026, 9, 25, 0, 30, 0, 123);
+    const body = [
+      // 02:30:00.123 local, twice on 2026-10-25 in central Europe: first at +02:00 (CEST), then at +01:00 (CET).
+      "Say (Ms '20261025023000.123456+120')",
+      "Say (Ms '20261025023000.123456+060')",
+      // A negative offset (EST); the microseconds are truncated to the millisecond, never rounded up.
+      "Say (Ms '20260308013000.999999-300')",
+      "Say (Ms '20261025023000.123456+000')",
+      // No time, or text that is not DMTF: unknown.
+      "Say (Ms $null)", "Say (Ms 'not a time')", "Say (Ms '20261025023000.123456')",
+      // A [datetime] keeps its instant, in UTC and in local time.
+      `$u = [DateTimeOffset]::FromUnixTimeMilliseconds(${utc}).UtcDateTime; Say (Ms $u); Say (Ms $u.ToLocalTime())`,
+      // WMI's text for this very process agrees with the kernel's start time.
+      "$me = Get-WmiObject -Class Win32_Process -Filter ('ProcessId=' + $PID) -Property CreationDate; Say ((Ms $me.CreationDate) - (Ms (Get-Process -Id $PID).StartTime))",
+    ].join("; ");
+    const out = sweepFunctions(body);
+    expect(out.slice(0, 9)).toEqual([
+      String(utc),
+      String(utc + 3_600_000),
+      String(Date.UTC(2026, 2, 8, 6, 30, 0, 999)),
+      String(Date.UTC(2026, 9, 25, 2, 30, 0, 123)),
+      "-1", "-1", "-1",
+      String(utc), String(utc),
+    ]);
+    // Whole milliseconds: at most 1 ms apart when WMI rounded its microseconds up.
+    expect(Math.abs(Number(out[9]))).toBeLessThanOrEqual(1);
+    expect(out).toHaveLength(10);
+  }, 60_000);
 });

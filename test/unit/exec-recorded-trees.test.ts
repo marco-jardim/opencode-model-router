@@ -167,10 +167,13 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     expect(state.spawned).toBe(1);
     expect(state.args.slice(0, 4)).toEqual(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     const script = scriptOf();
-    // M2: one CIM snapshot, filtered in memory.
-    expect(script.match(/Get-CimInstance/g)).toHaveLength(1);
-    expect(script).toContain("Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine,ExecutablePath");
-    expect(script).not.toContain("-Filter");
+    // M2: one snapshot of every process, filtered in memory. #239: through WMI, whose CreationDate carries its UTC offset.
+    expect(script).not.toContain("Get-CimInstance");
+    expect(script).toContain("@(Get-WmiObject -Class Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine,ExecutablePath)");
+    // #239: the only other query is EndTree's, of what the processes it pinned started since the snapshot (no command line).
+    expect(script.match(/Get-WmiObject/g)).toHaveLength(2);
+    expect(script.match(/-Filter/g)).toHaveLength(1);
+    expect(script).toContain("@(Get-WmiObject -Class Win32_Process -Filter $f -Property ProcessId,ParentProcessId,CreationDate)");
     expect(script).toContain(`$slot = Text '${b64("C:\\slots\\p1\\slot-1")}'`);
     expect(script).toContain(`$slot = Text '${b64("C:\\slots\\p1\\slot-2")}'`);
     expect(script).toContain("LanguageMode -ne 'FullLanguage') { exit 3 }");
@@ -247,13 +250,47 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     expect(script).toContain(`Sweep 0 333 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 100_050} ${T + 100_050} 77 '${b64("npm test")}' ${T + 150_000 + KILL_GRACE_MS + 5000}`);
     // Neither deadline, exit nor heartbeat: the run's end is unknown, so every later child of the root's pid is reported.
     expect(script).toContain(`Sweep 1 444 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 100_050} ${T + 100_050} 88 '${b64("npm test")}' ${Number.MAX_SAFE_INTEGER}`);
-    // In the script: past `until` a child is `after` (reported, never killed) and past `seen` (or the root pid's current
-    // holder) it is not looked at.
-    expect(script).toContain("if ($t -ge 0 -and $t -lt $seen) { $seen = $t }");
-    expect(script).toContain("if ($t -lt $from -or $t -gt $seen) { continue }");
+    // In the script: past `until` a child is `after` (reported, never killed); past `seen` (or the root pid's current
+    // holder) it is `after` only when it names the slot while the root's pid is free or its holder is newer (#239).
+    expect(script).toContain("if ($t -ge 0) { $heldAt = $t; if ($t -lt $until) { $until = $t }; if ($t -lt $seen) { $seen = $t } }");
+    expect(script).toContain("if ($t -lt $from) { continue }");
     expect(script).toContain("if ($t -gt $until) { Say ('after ' + $g + ' ' + $c.ProcessId); continue }; if ($t -gt $bound) { Say ('late ' ");
     // Without its last argument nothing past `until` is looked at (fail safe).
     expect(script).toContain("function Sweep($g, $id, $from, $rootTo, $bound, $until, $server, $cmd, $seen) { if ($null -eq $seen) { $seen = $until }; ");
+  });
+
+  it("#239: past the run's end, a child naming the slot is `after` while the root's pid is free or held by a newer process", async () => {
+    standIn("process.stdout.write('group 0\\ngroup 1\\nswept\\n')");
+    // The dead server's last heartbeat precedes this process's start: `seen` is `until`.
+    await killRecordedTrees(input({ groups: [group({ recordedUntilMs: T + 2000 }), group({ serverPid: 88, slotPath: "C:\\slots\\p1\\slot-2" })] }), { platform: "win32" });
+    const script = scriptOf();
+    expect(script).toContain(`Sweep 0 111 ${T - 50} ${T + RECORDED_ROOT_SPAWN_MS} ${T + 2000} ${T + 100_050} 77 '${b64("npm test")}' ${T + 100_050}`);
+    const sweep = script.slice(script.indexOf("function Sweep("), script.indexOf("$snap = "));
+    // No process holds the root's pid: every later child may be the root's (`$heldAt` stays the maximum). The holder that
+    // is not the recorded root bounds it: a child created after that holder is the holder's, never reported.
+    expect(sweep).toContain("$heldAt = [long]::MaxValue; $r = $byId[[int]$id]; ");
+    expect(sweep).toContain("return }; if ($t -ge 0) { $heldAt = $t; if ($t -lt $until) { $until = $t }; if ($t -lt $seen) { $seen = $t } }");
+    // L3: a holder created at an unknown time never switches the report off (`$heldAt` stays the maximum), and nothing at
+    // or after $from is killed: `until`, `seen` and `bound` go below it, so every later child naming the slot is `after`.
+    expect(sweep).toContain("} else { $until = [Math]::Min($until, $from - 1); $seen = [Math]::Min($seen, $from - 1) }; if ($bound -gt $until) { $bound = $until } }");
+    expect(sweep).toContain("if ($t -gt $seen) { if ($t -lt $heldAt -and (Has $c.CommandLine $slot)) { Say ('after ' + $g + ' ' + $c.ProcessId) }; continue }; ");
+    // N1: never the script-scope `$held` of `ServerHeld`.
+    expect(sweep).not.toMatch(/\$held\b/);
+    // Reported only: such a child never reaches EndTree.
+    expect(sweep.indexOf("if ($t -gt $seen) {")).toBeLessThan(sweep.indexOf("EndTree $g $c.ProcessId"));
+  });
+
+  it("#239: a CreationDate is converted with the UTC offset its DMTF text carries, never through the local time zone", async () => {
+    standIn("process.stdout.write('group 0\\ngroup 1\\nswept\\n')");
+    await killRecordedTrees(input(), { platform: "win32" });
+    const ms = scriptOf().split("; function Norm(")[0]?.slice(scriptOf().indexOf("function Ms(")) ?? "";
+    // The wall time as if UTC, plus the milliseconds (the first three of six digits: truncated), minus the offset.
+    expect(ms).toContain("'^(\\d{14})\\.(\\d{3})\\d{3}([+-]\\d{3})$'");
+    expect(ms).toContain("[DateTime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture)");
+    expect(ms).toContain("([DateTimeOffset]::new($w, [TimeSpan]::Zero)).ToUnixTimeMilliseconds() + [long]$Matches[2] - 60000 * [long]$Matches[3]");
+    // A [datetime] (a process's StartTime, Get-Date) goes through UTC; the local cast is gone.
+    expect(ms).toContain("([DateTimeOffset]($d.ToUniversalTime())).ToUnixTimeMilliseconds()");
+    expect(ms).not.toContain("([DateTimeOffset]$d)");
   });
 
   it("#229: an `after` child is listed apart with the processes that may still run, never as killed", async () => {
@@ -269,20 +306,48 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     });
   });
 
-  it("L4 + taskkill: `gone` only for a process that no longer exists; taskkill's stderr never aborts a kill", async () => {
+  it("L4: `gone` only for a process that no longer exists; #239: no taskkill, every kill through a pinned handle", async () => {
     standIn("process.stdout.write('group 0\\ngroup 1\\nswept\\n')");
     await killRecordedTrees(input(), { platform: "win32" });
     const script = scriptOf();
     expect(script).toContain("catch [ArgumentException] { return 'gone' }");
     expect(script).toMatch(/catch \{ try \{ \$null = \[Diagnostics\.Process\]::GetProcessById\(\[int\]\$id\); return 'alive' \}/);
-    // Re-review L4: only the taskkill call runs under 'SilentlyContinue' (its own script block); `Pin` runs before it under
-    // the script's 'Stop', so the preference never decides whether a failed lookup is `gone` or `alive`.
+    // #239 (P21-1): `taskkill /T` follows parent PIDs at kill time, reused ones too; the sweep never runs taskkill at all.
+    expect(script).not.toMatch(/taskkill/i);
     const endTree = script.slice(script.indexOf("function EndTree("), script.indexOf("$conhost = "));
-    expect(endTree).toContain("& { $ErrorActionPreference = 'SilentlyContinue'; & taskkill.exe /pid $p.Id /T /F *> $null }");
-    expect(endTree.match(/\$ErrorActionPreference/g)).toHaveLength(1);
-    expect(endTree.indexOf("$p = Pin $id $from $to")).toBeGreaterThan(0);
-    expect(endTree.indexOf("$p = Pin $id $from $to")).toBeLessThan(endTree.indexOf("$ErrorActionPreference"));
+    // Re-review L4: everything runs under the script's 'Stop' (no native call is left whose stderr it would turn fatal),
+    // so the preference never decides whether a failed lookup is `gone` or `alive`.
+    expect(endTree).not.toContain("$ErrorActionPreference");
     expect(script.startsWith("$ErrorActionPreference = 'Stop'; ")).toBe(true);
+    // The target, then each process of its snapshot tree, is pinned before anything is ended. L2: the target against its
+    // window and its record's creation time (+-1 ms), which Sweep passes; each tree process against its own record
+    // (+-1 ms), no later than the snapshot.
+    expect(endTree).toContain("if ($known) { $lo = [Math]::Max([long]$from, [long]$at - 1); $hi = [Math]::Min([long]$to, [long]$at + 1) }; $p = Pin $id $lo $hi $snap; ");
+    expect(script).toContain("EndTree $g $id $from ([Math]::Min($rootTo, $snap)) $t }");
+    expect(script).toContain("EndTree $g $c.ProcessId $from $bound $t }");
+    const pinned = endTree.indexOf("$p = Pin $id $lo $hi $snap");
+    expect(endTree).toContain("foreach ($k in @(Tree $g $id $t0 $from $when $left)) { $w = $when[$k]; $q = Pin $k ($w - 1) ([Math]::Min($w + 1, $snap)) $snap; ");
+    expect(endTree.indexOf("Tree $g $id $t0")).toBeGreaterThan(pinned);
+    expect(endTree.indexOf("Tree $g $id $t0")).toBeLessThan(endTree.indexOf(".Kill()"));
+    // L2: a start that disagrees with its record, by a process the snapshot (or query) saw, is `unattributed` (it parks).
+    expect(script).toContain("if ($s -ge $from -and $s -le $to) { return $p }; if ($null -ne $seen -and $s -le $seen) { return 'unattributed' }; return 'gone' }");
+    // Ended through the pinned handles, deepest first (the target, pinned first, last); a failed kill never aborts the rest.
+    expect(endTree).toContain("for ($i = $pins.Count - 1; $i -ge 0; $i--) { try { $pins[$i].Kill() } catch { $null = $_ } }");
+    // L1: each round first waits for every pinned process to exit (an exited process starts nothing more), then queries
+    // what they started: a child created after its pinned parent is pinned against its record, no later than the query;
+    // one not created after it (L4: the same millisecond too) is `unattributed` as in Tree. At most three rounds, else
+    // (or when the query fails) not confirmed.
+    expect(endTree).toContain("for ($n = 0; $n -lt 3; $n++) { foreach ($q in $pins) { $null = $q.WaitForExit(");
+    const round = endTree.slice(endTree.indexOf("for ($n = 0;"));
+    expect(round.indexOf("WaitForExit(")).toBeLessThan(round.indexOf("Get-WmiObject"));
+    expect(endTree).toContain("if ($t -le $pt) { $left[$k] = $true; $s = $byId[$k]; if ($t -lt 0 -or $t -ge $from -or $null -eq $s -or (Has $s.CommandLine $slot)) { Say ('unattributed ' + $g + ' ' + $k) }; continue }; ");
+    expect(endTree).toContain("$q = Pin $k ([Math]::Max($pt, $t - 1)) ([Math]::Min($qs, $t + 1)) $qs; ");
+    expect(endTree).toContain("if ($p.HasExited -and -not $open) { Say ('killed ' + $g + ' ' + $p.Id) } else { Say ('alive ' + $g + ' ' + $p.Id) }");
+    // The existing bound: 5 s of waiting for the whole tree.
+    expect(endTree.match(/\$end = \[DateTime\]::UtcNow\.AddMilliseconds\(5000\)/g)).toHaveLength(1);
+    // M1 + L4, Tree: only a child created after its parent is admitted; any other is `unattributed` (never killed),
+    // unless it was created before `$from` and does not name the slot.
+    expect(script).toContain("if ($pt -ge 0 -and $t -gt $pt) { $when[$k] = $t; $k; $todo.Enqueue($k); continue }; $left[$k] = $true; if ($t -lt 0 -or $t -ge $from -or (Has $c.CommandLine $slot)) { Say ('unattributed ' + $g + ' ' + $k) }");
     // Not `Kill`: PowerShell's alias of Stop-Process wins over a function of that name.
     expect(script).not.toMatch(/\bKill \$/);
   });
@@ -310,7 +375,7 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     expect(script).toContain("$h = $byId[[int]$server]; if ($null -ne $h) { $ht = Ms $h.CreationDate; if ($ht -ge 0 -and $ht -lt $rootTo) { $rootTo = $ht } }");
     expect(script).toContain("EndTree $g $id $from ([Math]::Min($rootTo, $snap))");
     expect(script.indexOf("$snap = Ms (Get-Date)")).toBeGreaterThan(0);
-    expect(script.indexOf("$snap = Ms (Get-Date)")).toBeLessThan(script.indexOf("Get-CimInstance"));
+    expect(script.indexOf("$snap = Ms (Get-Date)")).toBeLessThan(script.indexOf("@(Get-WmiObject -Class Win32_Process -Property"));
   });
 
   it("reads each group's result: killed, gone, late and unattributed processes; a live server's group is left alone", async () => {
@@ -318,10 +383,23 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
     expect(await killRecordedTrees(input(), { platform: "win32" })).toEqual({ groups: [
       {
         serverAlive: false, killed: [333], alive: [777, 666, 555], late: [555],
-        reason: "taskkill did not end pid 777; pid 666 started by a recorded root does not name the slot; pid 555 was started after the recorded run could still start processes (a later owner of its pid?), never killed",
+        reason: "the kill of pid 777 could not be confirmed; pid 666 could not be attributed to a recorded tree (its command line does not name the slot, it was not created after its parent, or its start disagrees with the process snapshot), never killed; pid 555 was started after the recorded run could still start processes (a later owner of its pid?), never killed",
       },
       { serverAlive: true, killed: [], alive: [] },
     ] });
+  });
+
+  it("#239 (M1): an `unattributed` tree process parks its group even when the target was killed, listed once", async () => {
+    // A killed target whose tree had a child not created after its parent, met again by a follow-up round.
+    standIn("process.stdout.write('unattributed 0 666\\nunattributed 0 666\\nkilled 0 333\\ngroup 0\\ngroup 1\\nswept\\n')");
+    const g = (await killRecordedTrees(input(), { platform: "win32" })).groups[0];
+    expect(g).toEqual({
+      serverAlive: false, killed: [333], alive: [666],
+      reason: "pid 666 could not be attributed to a recorded tree (its command line does not name the slot, it was not created after its parent, or its start disagrees with the process snapshot), never killed",
+    });
+    // A sweep that stops after it keeps it too.
+    standIn("process.stdout.write('unattributed 0 666\\nkilled 0 333\\n'); process.exit(1)");
+    expect((await killRecordedTrees(input(), { platform: "win32" })).groups[0]?.alive).toEqual([111, 222, 666]);
   });
 
   it("Constrained Language Mode (exit 3) confirms nothing and names every recorded root", async () => {
@@ -336,7 +414,7 @@ describe("killRecordedTrees: the Windows sweep (stand-in sweeper, every OS)", ()
   it("a sweep that stops after one group keeps that group's result and confirms nothing more for the rest", async () => {
     standIn("process.stdout.write('killed 0 111\\nalive 0 222\\ngroup 0\\nkilled 1 999\\n'); process.exit(1)");
     expect(await killRecordedTrees(input(), { platform: "win32" })).toEqual({ groups: [
-      { serverAlive: false, killed: [111], alive: [222], reason: "taskkill did not end pid 222" },
+      { serverAlive: false, killed: [111], alive: [222], reason: "the kill of pid 222 could not be confirmed" },
       // 999 (a child) was ended, but the root 333 was never confirmed: the group stays unconfirmed.
       { serverAlive: false, killed: [999], alive: [333], reason: "the sweep did not finish (exit 1)" },
     ] });

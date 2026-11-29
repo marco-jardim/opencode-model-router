@@ -119,6 +119,41 @@ describe("commitTaskInSlot: index.lock and error arms", () => {
     }
   });
 
+  it("#239 (L7): a given removeIndexLock decides the removal: a refusal (or a throw) keeps the lock and never retries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "omr-rt-lock-"));
+    try {
+      await mkdir(join(dir, ".git"), { recursive: true });
+      const slotLock = join(dir, ".git", "index.lock");
+      await writeFile(slotLock, "");
+      const refusals: Array<() => Promise<boolean>> = [
+        async () => false,
+        // A rejected promise, and (L5) a callback that throws before returning one: both refuse.
+        async () => { throw new Error("guard down"); },
+        () => { throw new Error("guard down (sync)"); },
+      ];
+      for (const refuse of refusals) {
+        const seen: string[] = [];
+        const git = new ScriptedGit([LOCK_ERR]);
+        const err = await commitTaskInSlot(git, {
+          slot: lease(dir), branch: "b", message: "m", timeoutMs: 1000,
+          removeIndexLock: (failure) => { seen.push(failure); return refuse(); },
+        }).then(() => null, (e: unknown) => e);
+        expect(err instanceof ExecutorError ? err.code : null).toBe("E_GIT");
+        // git's own failure text reaches the guard; the slot's lock path is never even asked, and nothing is retried.
+        expect(seen).toEqual([`${LOCK_ERR.stderr}\n`]);
+        expect(git.calls).toEqual(["status --porcelain"]);
+        expect(existsSync(slotLock)).toBe(true);
+      }
+      // A guard that removed it: the step is retried once.
+      const git = new ScriptedGit([LOCK_ERR, { stdout: "" }]);
+      const out = await commitTaskInSlot(git, { slot: lease(dir), branch: "b", message: "m", timeoutMs: 1000, removeIndexLock: async () => true });
+      expect(out).toEqual({ changed: false });
+      expect(git.calls).toEqual(["status --porcelain", "status --porcelain"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("classifies a missing identity as E_IDENTITY (commitTaskInSlot step: identity arm)", async () => {
     const git = new ScriptedGit([{ stdout: " M a.ts\n" }, {}, {}, { code: 128, stderr: "Author identity unknown\n" }]);
     const err = await commitTaskInSlot(git, { slot: lease("C:/s"), branch: "b", message: "m", timeoutMs: 1000 }).then(

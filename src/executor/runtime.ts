@@ -391,21 +391,28 @@ async function removeIndexLock(git: GitRunner, o: { cwd: string; timeoutMs: numb
  * M38: commit the slot's changes on the task branch. `{changed: false}` when the tree is clean.
  * D11: with `trailer` every commit carries it as its own paragraph, and a clean tree whose HEAD carries this attempt's
  * trailer (a crash after the commit, before row 21) returns that commit instead of `{changed: false}`. A step that fails
- * on a leftover `index.lock` removes it once and is retried (the caller holds the plan's lock).
+ * on a leftover `index.lock` removes it once and is retried (the caller holds the plan's lock). #239 (L7): the removal is
+ * `i.removeIndexLock` (given git's failure text) when given; the runtime passes its `removeSlotIndexLock`, which keeps
+ * the lock while a dead server's verification may still run in the slot. Without it the lock git named is removed.
  * Throws `E_IDENTITY` (no git identity) or `E_GIT`.
  */
 export async function commitTaskInSlot(
   git: GitRunner,
-  i: { slot: SlotLease; branch: string; message: string; timeoutMs: number; trailer?: string; identity?: ResolveCommitIdentity },
+  i: {
+    slot: SlotLease; branch: string; message: string; timeoutMs: number; trailer?: string; identity?: ResolveCommitIdentity;
+    removeIndexLock?: (failure: string) => Promise<boolean>;
+  },
 ): Promise<{ changed: false } | { changed: true; commit: string }> {
   const o = { cwd: i.slot.path, timeoutMs: i.timeoutMs };
+  const remove = i.removeIndexLock ?? ((failure: string) => removeIndexLock(git, o, failure));
   let lockRemoved = false;
   const step = async (args: readonly string[]): Promise<string> => {
     let r = await git.run(args, o);
     const failure = `${r.stderr}\n${r.stdout}`;
     if (r.code !== 0 && !lockRemoved && INDEX_LOCK_PATTERN.test(failure)) {
       lockRemoved = true;
-      if (await removeIndexLock(git, o, failure)) r = await git.run(args, o);
+      // A callback that throws, synchronously or not, refuses the removal.
+      if (await Promise.resolve().then(() => remove(failure)).catch(() => false)) r = await git.run(args, o);
     }
     if (r.code !== 0) {
       throw gitCommitFailure(args.includes("commit") ? "commit" : args[0] ?? "", r);
@@ -3736,6 +3743,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
     try {
       if (p.disposed) return;
+      const slotLease = lease;
       r = await commitTaskInSlot(d.git, {
         slot: lease,
         branch,
@@ -3743,6 +3751,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         timeoutMs: GIT_TIMEOUT_MS,
         ...(d.commitIdentity === undefined ? {} : { identity: d.commitIdentity }),
         ...(att === undefined ? {} : { trailer: attemptTrailer(p.planId, taskId, n, att.nonce) }),
+        // #239 (L7): never while a dead server's verification may still run in the slot (its git may hold the lock).
+        removeIndexLock: (failure) => removeSlotIndexLock(p, slotLease.slot, { cwd: slotLease.path, timeoutMs: GIT_TIMEOUT_MS }, failure),
       });
     } catch (e) {
       if (p.disposed) return;

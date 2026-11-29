@@ -87,6 +87,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apostrophe is now recognised and removed, and only the lock git named is removed: a ref lock such as
   `…/t/index.lock` (a task id `index`) or `…/t/search-index.lock` no longer removes the slot's `index.lock`.
   OpenCode v1 is unchanged.
+- **OpenCode v2: the restart sweep of a dead server's verification trees no longer kills by parent PID (#239).** On
+  Windows it ended each tree with `taskkill /T`, which follows parent PIDs when it runs, so a process whose parent PID
+  was reused by a recorded process could be ended with that tree. A tree is now the process snapshot's descendants,
+  each created after its parent, plus what they started since the snapshot; each process is pinned by a handle, its
+  start re-checked against the snapshot, and ended through that handle, deepest first. A process that does not exit
+  leaves the slot's work parked, and so does, never killed, a child not created after its parent (unless it predates
+  the recorded run and does not name the slot) or a process whose start disagrees with the snapshot. A child naming the
+  slot that a dead root started after its server died and after this server started is now reported, never killed,
+  and listed apart in the item, while no process, one created at an unknown time, or a newer one holds the root's PID.
+  Creation times are read with the UTC offset WMI gives for each, so the hour a DST change repeats no longer shifts
+  them. A commit's removal of a stale `index.lock` is now refused while a dead server's verification may still run in
+  the slot, as a reset's already was. OpenCode v1 is unchanged.
 
 ## [2.11.0] - 2026-11-28
 
