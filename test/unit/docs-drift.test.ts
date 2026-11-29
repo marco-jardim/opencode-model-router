@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { describe, it, expect, vi } from "vitest";
@@ -715,14 +715,23 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(section).not.toMatch(/not active yet|a later phase registers/);
   });
 
-  it("states the executor is Windows only in this release, with the one notice, in every guide (G-16)", () => {
-    expect(EXECUTOR_PLATFORM_NOTICE).toBe("plan executor requires Windows; router_plan and /plan are not registered");
+  it("states the executor is Windows and Linux only in this release, with the one notice, in every guide (G-16, #192)", () => {
+    expect(EXECUTOR_PLATFORM_NOTICE).toBe("plan executor requires Windows or Linux; router_plan and /plan are not registered");
     const quoted = `\`${EXECUTOR_PLATFORM_NOTICE}\``;
     const flat = (text: string): string => text.replace(/\r?\n>\s?/g, " ").replace(/\s+/g, " ");
     const executor = flat(doc);
-    expect(executor).toContain("**Windows only in this release.** Execution slots need a drive-letter path");
+    expect(executor).toContain("**Windows and Linux only in this release.** Execution slots default to `<drive>:\\.omr-slots\\<planId>` on Windows and to `<real home>/.omr-slots/<planId>` on Linux");
+    expect(executor).toContain("macOS is not supported yet");
+    expect(executor).not.toContain("**Windows only in this release.**");
+    // #192: the Linux notes name the Linux e2e check, which exists, and the WSL refusals of the assembly table.
+    const linuxNotes = flat(sectionOf(doc, "## Linux notes"));
+    expect(linuxNotes).toContain("(`test/integration/e2e/executor-linux.e2e-check.test.ts`)");
+    expect(existsSync(new URL("../integration/e2e/executor-linux.e2e-check.test.ts", import.meta.url))).toBe(true);
+    expect(linuxNotes).toContain("`the repository is on a Windows drive (<path> is below the WSL automount root <root>); run the plan executor from Windows`");
+    expect(linuxNotes).toContain("`the executor slots root is on a Windows drive (…)`");
+    expect(linuxNotes).toContain("`$HOME/.cache/omr-executor/locks` (mode 0700)");
     expect(executor).toContain("`router_plan` and `/plan` are not registered, `/router` does not list `/plan`");
-    expect(executor).toContain("so on platforms other than Windows the executor is inert on OpenCode v2");
+    expect(executor).toContain("so on platforms other than Windows and Linux the executor is inert on OpenCode v2");
     expect(executor).not.toMatch(/on Linux and macOS the executor is inert/);
     expect(executor).toContain("role agents get no slots rule and no executor-home lookup runs, and no executor discovery runs at start");
     // QA-62C-1, QA-62C-14: the executor home is still denied off Windows, found on disk without git, even before it exists.
@@ -731,7 +740,11 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     // QA-62C-12: the notice condition is the one src/index.ts checks.
     expect(executor).toContain(`When roles mode at start with enforced leases and verification not \`never\` would assemble it, the router logs one notice per process: ${quoted}`);
     const roles = flat(read("docs/ROLES.md"));
-    expect(roles).toContain("The plan executor is Windows only in this release: on other platforms it is inert");
+    expect(roles).toContain("The plan executor is Windows and Linux only in this release: on other platforms it is inert");
+    expect(roles).not.toMatch(/The plan executor is Windows only/);
+    // #192: on Linux git resolves the home; under WSL a home git resolves on a Windows drive is folded too, own warning key.
+    expect(roles).toContain("On Linux, where the executor runs, git resolves the home; when git fails, the same on-disk lookup decides, and under WSL the rules that could reach a home git resolves on a Windows drive (`<automount root>/<drive>/…`) in another letter case are not granted either. That warning has its own key");
+    expect(read("src/router/role-agents.ts")).toContain('executorProblems.push(["roles:executor-home-case", ');
     expect(roles).not.toMatch(/on Linux and macOS `router_plan`/);
     // QA-62C-1, QA-62C-13, QA-62C-14: off Windows the executor home is still denied, found on disk without git, even before it exists.
     // QA-62C-15 (#192): in git's order (a bare repository too, and the repository around it), a drive pointer read under WSL, the
@@ -741,10 +754,24 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(roles).not.toMatch(/the router walks up to the nearest repository and reads its `\.git`/);
     expect(roles).not.toMatch(/An executor home that already exists there/);
     // QA-62C-12: the scope and the notice condition src/index.ts checks.
-    expect(roles).toContain(`on platforms other than Windows \`router_plan\` and \`/plan\` are not registered, and when roles mode at start with enforced leases and verification not \`never\` would assemble it the router logs one notice per process, ${quoted}`);
+    expect(roles).toContain(`on platforms other than Windows and Linux \`router_plan\` and \`/plan\` are not registered, and when roles mode at start with enforced leases and verification not \`never\` would assemble it the router logs one notice per process, ${quoted}`);
     const executorRows = read("docs/CONFIG_REFERENCE.md").split(/\r?\n/).filter((line) => line.startsWith("| `routing.executor."));
     expect(executorRows.length).toBeGreaterThan(0);
-    for (const row of executorRows) expect(row, row.slice(0, 60)).toContain("Windows only");
+    for (const row of executorRows) expect(row, row.slice(0, 60)).toContain("Windows and Linux only");
+    expect(executorRows.find((row) => row.startsWith("| `routing.executor.slotsDir`"))).toContain(
+      "`null` is computed as `<repo drive>:\\.omr-slots\\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux",
+    );
+    // #192: the [Unreleased] entry of the Linux executor.
+    const marker = "**OpenCode v2: the plan executor runs on Linux (#192).**";
+    const added = flat(changelogAdded(read("CHANGELOG.md"), marker));
+    const linux = added.slice(added.indexOf(marker)).split(" - **")[0]!.trim();
+    expect(linux.startsWith(marker)).toBe(true);
+    expect(linux).toContain(`macOS is not supported yet: it stays inert and, for such a config, logs one notice per process, ${quoted}`);
+    expect(linux).toContain("Under WSL a repository whose toplevel or executor home is on a Windows drive");
+    expect(linux).not.toMatch(/On Linux and macOS it is inert/);
+    expect(linux).toContain("Slots default to `<real home>/.omr-slots/<planId>`");
+    expect(linux).toMatch(/OpenCode v1 is unchanged\.$/);
+    expect(longProseLines(sectionOf(read("CHANGELOG.md"), "## [Unreleased]"))).toEqual([]);
     const unreleased = currentReleaseNotes(read("CHANGELOG.md"), "2.9.0");
     expect(flat(unreleased)).toContain("**OpenCode v2: the plan executor is Windows only in this release.**");
     expect(flat(unreleased)).toContain(`logs one notice per process, ${quoted}`);
@@ -809,6 +836,19 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     const prefixes = [...source.matchAll(/(?:absent\(|reason: )`((?:assembly|repository discovery) failed: )\$\{/g)].map((m) => m[1]!);
     expect(prefixes).toEqual(["assembly failed: ", "repository discovery failed: "]);
     for (const prefix of prefixes) expect(assembly).toContain(`\`${prefix}<error>\``);
+    // #192: the WSL guard's reasons (prepareExecutor's windowsDriveProblem) are rows too, their values as placeholders.
+    const guard = source.replace(/"\s*\+\s*"|`\s*\+\s*"/g, "");
+    for (const [code, row] of [
+      ["the repository is on a Windows drive (${path} is below the WSL automount root ${root}); run the plan executor from Windows",
+        "the repository is on a Windows drive (<path> is below the WSL automount root <root>); run the plan executor from Windows"],
+      ["the executor slots root is on a Windows drive (${slots} is below the WSL automount root ${root}); set routing.executor.slotsDir to a Linux path, or run the plan executor from Windows",
+        "the executor slots root is on a Windows drive (<path> is below the WSL automount root <root>); set routing.executor.slotsDir to a Linux path, or run the plan executor from Windows"],
+      ["the repository may be on a Windows drive (the [automount] root of /etc/wsl.conf is not usable); run the plan executor from Windows",
+        "the repository may be on a Windows drive (the [automount] root of /etc/wsl.conf is not usable); run the plan executor from Windows"],
+    ] as const) {
+      expect(guard, code).toContain(code);
+      expect(assembly, row).toContain(`| \`${row}\` |`);
+    }
     expect(source).toContain("reason = `the plan executor is not available: ${why}`");
     expect(assembly).toContain("`the plan executor is not available: <reason>`");
     expect(source).toContain('let reason = "the plan executor is not available: not initialized"');

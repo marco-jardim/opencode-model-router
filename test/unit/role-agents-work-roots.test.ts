@@ -186,8 +186,8 @@ describe("QA-DF1-19/G-12 role agent registration and routing.workRoots", () => {
     expect(opts.warn).toHaveBeenCalledWith("roles:executor-home", expect.stringContaining("(fail closed)"));
   });
 
-  // #192: with the executor enabled (production keeps it off outside Windows: executorPlatform false), POSIX grants the same
-  // default root as the pool, <real home>/.omr-slots.
+  // #192: with the executor enabled (production enables it on Windows and Linux; elsewhere executorPlatform is false),
+  // POSIX grants the same default root as the pool, <real home>/.omr-slots.
   it.skipIf(process.platform === "win32")("grants the default slots root under the canonical home on POSIX", async () => {
     const cfg = rolesConfig(undefined);
     cfg.routing = { ...cfg.routing, leases: { mode: "enforce" } };

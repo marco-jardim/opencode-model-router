@@ -19,10 +19,10 @@
  * pointer cannot be read.
  *
  * Results: `none` (no repository up to the filesystem root); `resolved` with every common directory found (not
- * canonicalized, nearest first) and, under WSL, the automount root (`drvfsRoot`: Windows drives below it compare names
- * case-insensitively; `/` when it cannot be read); or `unresolved` with the reason: a repository was found, but a common
- * directory cannot be read (the caller fails closed). Every OS access is a seam ({@link CommonDirDeps}). Errors never quote
- * a pointer's text. Never throws.
+ * canonicalized, nearest first) and, under WSL, the automount root (`drvfsRoot`: names on the Windows drives mounted below
+ * it compare case-insensitively, {@link onDrvfs}; {@link UNKNOWN_DRVFS_ROOT} when it cannot be read); or `unresolved`
+ * with the reason: a repository was found, but a common directory cannot be read (the caller fails closed). Every OS
+ * access is a seam ({@link CommonDirDeps}). Errors never quote a pointer's text. Never throws.
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { release } from "node:os";
@@ -73,6 +73,17 @@ const VALID_HEAD = /^(?:ref:\s*refs\/|[0-9a-fA-F]{40})/;
 const NONE: CommonDirOnDisk = Object.freeze({ kind: "none" });
 
 type Seams = Required<CommonDirDeps>;
+/** The seams that tell WSL and its automount root. */
+type WslSeams = Pick<Seams, "platform" | "isWsl" | "readWslConf">;
+
+/** The WSL seams of `deps`, each defaulting to the real thing. */
+function wslSeams(deps: Pick<CommonDirDeps, "platform" | "isWsl" | "readWslConf">): WslSeams {
+  return {
+    platform: deps.platform ?? process.platform,
+    isWsl: deps.isWsl ?? (() => /microsoft/i.test(release())),
+    readWslConf: deps.readWslConf ?? (() => readBoundedRegularFile(WSL_CONF, WSL_CONF_BYTES, WSL_CONF)),
+  };
+}
 
 /** The code of a filesystem error, never its message (which would quote the path). */
 function codeOf(error: unknown): string {
@@ -110,7 +121,7 @@ export function wslConfRoot(text: string): string | undefined {
 }
 
 /** The WSL automount root: `/etc/wsl.conf`'s, else {@link DEFAULT_AUTOMOUNT_ROOT}. Throws when it is not usable. */
-function automountRoot(seams: Seams): string {
+function automountRoot(seams: WslSeams): string {
   const text = seams.readWslConf();
   const root = text === undefined ? undefined : wslConfRoot(text);
   if (root === undefined) return DEFAULT_AUTOMOUNT_ROOT;
@@ -171,14 +182,29 @@ function bareRepository(dir: string, seams: Seams): boolean {
   return seams.bareShaped(dir) && VALID_HEAD.test(seams.readFile(join(dir, "HEAD"), GIT_POINTER_BYTES, "HEAD") ?? "");
 }
 
-/** Under WSL the automount root, `/` when it cannot be read (any path may then be on a Windows drive); else undefined. */
-function drvfsRootOf(seams: Seams): string | undefined {
+/**
+ * {@link wslDrvfsRoot}'s answer when `/etc/wsl.conf` names an unusable `[automount] root`: the drives' place is unknown,
+ * so every path may be on a Windows drive ({@link onDrvfs} holds for all; fail closed).
+ */
+export const UNKNOWN_DRVFS_ROOT = "";
+
+/** Under WSL the automount root, {@link UNKNOWN_DRVFS_ROOT} when it cannot be read; else undefined. */
+function drvfsRootOf(seams: WslSeams): string | undefined {
   if (seams.platform === "win32" || !seams.isWsl()) return undefined;
   try {
     return automountRoot(seams);
   } catch {
-    return "/"; // an unusable wsl.conf root: treat every path as possibly on a Windows drive (fail closed)
+    return UNKNOWN_DRVFS_ROOT; // an unusable wsl.conf root: treat every path as possibly on a Windows drive (fail closed)
   }
+}
+
+/**
+ * #192: under WSL (off win32) the automount root below which Windows drives are mounted (`/etc/wsl.conf`'s `[automount]
+ * root`, default {@link DEFAULT_AUTOMOUNT_ROOT}), {@link UNKNOWN_DRVFS_ROOT} when that file sets an unusable one;
+ * undefined on win32 and outside WSL. Seams as {@link resolveCommonDirOnDisk}'s; never throws.
+ */
+export function wslDrvfsRoot(deps: Pick<CommonDirDeps, "platform" | "isWsl" | "readWslConf"> = {}): string | undefined {
+  return drvfsRootOf(wslSeams(deps));
 }
 
 /** A path compared as a Windows drive compares names: `/` separators, case-folded. */
@@ -186,11 +212,17 @@ function foldedKey(path: string): string {
   return path.replace(/\\/g, "/").toLowerCase();
 }
 
-/** #192: `path` is the WSL automount root `root` or below it (a Windows drive, where letter case is not significant). */
+/**
+ * #192: `path` is on a Windows drive under WSL: the drive mount `<root>/<letter>` below automount root `root`, or inside it.
+ * The root is compared as written (it lives on the Linux filesystem, where case is significant), so neither the root
+ * itself nor another directory there (`/mnt/wslg`, `/mnt/data`, `/MNT/d`) is a Windows drive; with a root of `/` the drives
+ * are `/<letter>`. {@link UNKNOWN_DRVFS_ROOT} holds every path. `\` counts as a separator (the Windows test host).
+ */
 export function onDrvfs(path: string, root: string): boolean {
-  const base = foldedKey(root).replace(/\/+$/, "");
-  const key = foldedKey(path);
-  return base === "" || key === base || key.startsWith(`${base}/`);
+  if (root === UNKNOWN_DRVFS_ROOT) return true;
+  const base = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  const key = path.replace(/\\/g, "/");
+  return key.startsWith(`${base}/`) && /^[A-Za-z](?:\/|$)/.test(key.slice(base.length + 1));
 }
 
 /**
@@ -211,9 +243,7 @@ export function reachesFolded(pattern: string, home: string): boolean {
  */
 export function resolveCommonDirOnDisk(start: string, deps: CommonDirDeps = {}): CommonDirOnDisk {
   const seams: Seams = {
-    platform: deps.platform ?? process.platform,
-    isWsl: deps.isWsl ?? (() => /microsoft/i.test(release())),
-    readWslConf: deps.readWslConf ?? (() => readBoundedRegularFile(WSL_CONF, WSL_CONF_BYTES, WSL_CONF)),
+    ...wslSeams(deps),
     lstat: deps.lstat ?? lstatOrUndefined,
     readFile: deps.readFile ?? readBoundedRegularFile,
     realpath: deps.realpath ?? ((path) => realpathSync.native(path)),

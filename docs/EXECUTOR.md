@@ -7,15 +7,19 @@
 > `routing.executor.*` keys are ignored with one notice per process (see
 > [OpenCode v1 fallback](ROLES.md#opencode-v1-fallback) for how v2-only features behave there).
 >
-> **Windows only in this release.** Execution slots need a drive-letter path (`routing.executor.slotsDir`, default
-> `<drive>:\.omr-slots\<planId>`), so on platforms other than Windows the executor is inert on OpenCode v2:
+> **Windows and Linux only in this release.** Execution slots default to `<drive>:\.omr-slots\<planId>` on Windows
+> and to `<real home>/.omr-slots/<planId>` on Linux (`routing.executor.slotsDir`); macOS is not supported yet, so on
+> platforms other than Windows and Linux the executor is inert on OpenCode v2:
 > `router_plan` and `/plan` are not registered, `/router` does not list `/plan`, role agents get no slots rule and no
-> executor-home lookup runs, and no executor discovery runs at start. The executor home (a Windows host runs the
-> executor on a repository shared with, for example, WSL), whether or not it exists yet, is still denied to role agents
+> executor-home lookup runs, and no executor discovery runs at start. The executor home (a Windows or Linux host may run
+> the executor on a repository shared with it), whether or not it exists yet, is still denied to role agents
 > whenever the git common directory resolves: the router finds `<git common dir>/omr-executor` on disk, without running
 > git. When roles mode at start with enforced leases and
 > verification not `never` would assemble it, the router logs one notice per process:
-> `plan executor requires Windows; router_plan and /plan are not registered`.
+> `plan executor requires Windows or Linux; router_plan and /plan are not registered`.
+>
+> Under WSL a repository on a Windows drive (its toplevel or its executor home below the automount root, `/mnt/<drive>`
+> by default) is refused: run the plan executor from Windows for it. See [Linux notes](#linux-notes).
 
 The plan executor runs a written plan (a Markdown file of phases and tasks) with several subagents at once, without
 letting a half-finished task touch your checkout. This page describes what it does, the `/plan` command, the
@@ -141,6 +145,9 @@ In roles mode, when assembly is unavailable, the registered `/plan` and `router_
 | `the lease registry is not available` | The host's lease adapter is missing. |
 | `the child runner is not available` | The host's child runner is missing. |
 | `another plan executor already owns this repository in this process` | One executor already holds this repository's claim in the process, including across linked worktrees. |
+| `the repository is on a Windows drive (<path> is below the WSL automount root <root>); run the plan executor from Windows` | Under WSL the repository's toplevel or executor home is on a Windows drive (DrvFs); its executor runs from Windows. Work in a Linux-side clone to use it from WSL. |
+| `the executor slots root is on a Windows drive (<path> is below the WSL automount root <root>); set routing.executor.slotsDir to a Linux path, or run the plan executor from Windows` | Under WSL the slots root (the configured `routing.executor.slotsDir`, or the default under your home directory), as written or through a link, is on a Windows drive. Set a Linux-side `slotsDir` in the global override. |
+| `the repository may be on a Windows drive (the [automount] root of /etc/wsl.conf is not usable); run the plan executor from Windows` | Under WSL, `/etc/wsl.conf` names an `[automount] root` that is not a local absolute path, so no repository can be told apart from a Windows drive (fail closed). Fix the file and restart WSL. |
 | `repository discovery failed: <error>` | Git common-directory/path discovery failed; the error follows the prefix. |
 | `assembly failed: <error>` | Assembly failed; the error follows the prefix. |
 
@@ -166,10 +173,12 @@ main checkout and linked worktrees. It holds ledgers, slot markers and locks; it
 discovery creates nothing; state is created when a plan is opened. The slots root is separate: a configured
 `routing.executor.slotsDir` is a **root**, and each plan uses **`<root>\<planId>`**, fixed in its draft at compile.
 The default is **`<drive>:\.omr-slots\<planId>`** on the location's repository-toplevel drive, not the first listed
-worktree's drive. Existing slot and integration worktrees do not block the slots-root allowance after a restart or
-`/router-reload`; a root inside or above a non-slot worktree is still refused. A repository without a drive-letter
-path has no computed default and must configure `slotsDir`. Slot pools open lazily per plan and do not reopen after
-collection.
+worktree's drive. On Linux it is **`<real home>/.omr-slots/<planId>`**: under the canonical path of the home
+directory, made private (mode 0700), and refused when another user owns it. Existing slot and integration worktrees do
+not block the slots-root allowance after a restart or `/router-reload`; a root inside or above a non-slot worktree is
+still refused. On Windows a repository without a drive-letter path, and on Linux a repository that is or contains the
+home directory, has no computed default and must configure `slotsDir`. Slot pools open lazily per plan and do not
+reopen after collection.
 
 The v2 adapter starts the runtime; **recovery runs once at start**, not during assembly. Existing plans reconcile
 their durable state before the first scheduling tick (see [Recovery](#recovery)). Automatic slot garbage collection
@@ -341,7 +350,7 @@ or not in the listed values logs one warning, and the default applies.
 | Key | Default | Meaning |
 |---|---|---|
 | `routing.executor.maxParallel` | `4` | Tasks that run at once. |
-| `routing.executor.slotsDir` | `null` | Root for slot worktrees; each plan uses `<root>\<planId>`. `null` is computed as `<repo drive>:\.omr-slots\<planId>`. Global override only. |
+| `routing.executor.slotsDir` | `null` | Root for slot worktrees; each plan uses `<root>\<planId>`. `null` is computed as `<repo drive>:\.omr-slots\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux. Global override only. |
 | `routing.executor.approve` | `"ask"` | `ask`: a compiled plan starts only after you approve it, by `/plan approve <planId>` or by approving that plan after seeing its summary; the model never approves on its own. `auto` starts the plan on its own; only the bundled `tiers.json` or the global override can choose it, a project-local override can only set `ask` (see [Trust](#trust)). |
 | `routing.executor.crossPhase` | `"gate"` | `gate`: a phase starts after the previous phase's gate passed; `inferred`: later tasks may start once their own dependencies are met. |
 | `routing.executor.land` | `"ff-when-clean"` | Fast-forward when the checkout is clean, or `manual`. |
@@ -360,10 +369,11 @@ or not in the listed values logs one warning, and the default applies.
 | `routing.executor.circuitBreaker.minAttempts` | `5` | Attempts needed before the failure ratio counts. |
 | `routing.executor.circuitBreaker.consecutiveFailures` | `3` | Consecutive failures that open the circuit breaker on their own. |
 
-The resolved plan slots directory is checked when the plan is compiled and approved: an absolute drive path, on the
-repository's drive, neither inside nor an ancestor of the repository. A configured `slotsDir` is a root: the executor
-appends `<planId>`, so plans never share the same plan directory. Leave `slotsDir` at `null` to use
-`<repo drive>:\.omr-slots\<planId>`.
+The resolved plan slots directory is checked when the plan is compiled and approved: on Windows an absolute drive path
+on the repository's drive, on Linux an absolute path other than `/` without `//`, `*`, a `.` or `..` segment or a
+control character; on both, neither inside nor an ancestor of the repository. A configured `slotsDir` is a root: the
+executor appends `<planId>`, so plans never share the same plan directory. Leave `slotsDir` at `null` to use
+`<repo drive>:\.omr-slots\<planId>` (Windows) or `<real home>/.omr-slots/<planId>` (Linux).
 
 ## Trust
 
@@ -605,6 +615,32 @@ warn-only in the coverage gate. With that input, all gates block.
   repository/slot paths and enable long-path support in the tools you use; git's flag does not fix every package tool.
   For `EBUSY`/access-denied cleanup failures, close terminals, watchers and processes holding slot files (and check
   antivirus interference). Never delete a slot that a live or probationary child may still write.
+
+## Linux notes
+
+The executor runs on Linux on OpenCode v2 (#192); macOS is not supported yet (the executor is inert there, as on every
+other platform). The Linux test jobs run the assembled-executor suites with the real pool, launcher and runtime, and a
+Linux executor end-to-end run (`test/integration/e2e/executor-linux.e2e-check.test.ts`).
+
+- **Slots root under the home directory.** The default root is `<real home>/.omr-slots` (the canonical home path, so a
+  linked `$HOME` works), made private (mode 0700) and refused when another user owns it. A repository that is or
+  contains the home directory has no default: set `routing.executor.slotsDir` in the global override. The package
+  manager locks live in `$HOME/.cache/omr-executor/locks` (mode 0700), not under `XDG_CACHE_HOME`.
+- **Per-slot installs.** As on Windows, each slot runs its own install: `node_modules` and `.venv` are never linked or
+  copied from your checkout. pnpm and yarn launchers that link into a global install (`bin/yarn` to
+  `lib/node_modules/yarn/bin/yarn.js`) and corepack under `<prefix>/lib/node_modules/corepack` are followed, and a
+  JavaScript entry is run with node.
+- **Python.** `python3` is tried first. On Debian and Ubuntu creating a slot's `.venv` needs the `python3-venv`
+  package.
+- **WSL.** A repository on a Windows drive (its toplevel or its executor home below the WSL automount root, `/mnt/<drive>`
+  or the `[automount] root` of `/etc/wsl.conf`) is refused at start: `the repository is on a Windows drive (<path> is
+  below the WSL automount root <root>); run the plan executor from Windows`. The Windows host may run its own executor on
+  that repository and executor home, and its locks cannot tell the two hosts apart (WSL shares the Windows host name);
+  DrvFs also ignores letter case and keeps no POSIX modes. Run the executor from Windows for such a repository, or work
+  in a Linux-side clone. A slots root on a Windows drive (a configured `routing.executor.slotsDir`, or the default, as
+  written or through a link) is refused the same way: `the executor slots root is on a Windows drive (…)`. An
+  `/etc/wsl.conf` whose `[automount] root` is not a local absolute path refuses every repository (fail closed). Role
+  agents still get the executor home denied, as on Windows.
 
 ## Troubleshooting
 

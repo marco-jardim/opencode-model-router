@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restore failed), the first 10 paths with the command that fixes it (`git lfs pull` or `git lfs checkout`). A full
   restore raises nothing; slots and other git calls raise no item; the warnings are logged as before. OpenCode v1 is
   unchanged.
+- **OpenCode v2: the plan executor runs on Linux (#192).** `router_plan` and `/plan` are registered on Linux as on
+  Windows (roles mode at start, enforced leases, verification not `never`). macOS is not supported yet: it stays inert
+  and, for such a config, logs one notice per process, `plan executor requires Windows or Linux; router_plan and /plan
+  are not registered`. Slots default to `<real home>/.omr-slots/<planId>` (mode 0700, refused when another user owns
+  it); a repository that is or contains the home directory must set `routing.executor.slotsDir`. Each slot runs its
+  own install, as on Windows. Under WSL a repository whose toplevel or executor home is on a Windows drive (below
+  the automount root, `/mnt/<drive>` by default) is refused at start with `the repository is on a Windows drive (…);
+  run the plan executor from Windows`, a slots root there with `the executor slots root is on a Windows drive (…)`,
+  and every repository when `/etc/wsl.conf` names an unusable `[automount] root`. Role agents on Linux resolve the
+  executor home through git and get the slots-root allowance. Under WSL the `external_directory` rules that could
+  reach a home on a Windows drive in another letter case are withheld also when git resolved it, with a warning of its
+  own. Only a one-letter drive mount below the automount root counts as a Windows drive, not the root itself or
+  `/mnt/wslg`. OpenCode v1 is unchanged.
 
 ## [2.11.0] - 2026-11-28
 

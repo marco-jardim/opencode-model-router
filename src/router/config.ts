@@ -2013,7 +2013,7 @@ function posixSlotsDirProblem(value: string): string | undefined {
  * Resolve links of the longest existing prefix of `p`; the missing tail is appended unchanged.
  * `realpathSync.native` (QA-4.1-4): on win32 it also resolves junctions and 8.3 short names.
  */
-function realpathOfExistingPrefix(p: string): string {
+export function realpathOfExistingPrefix(p: string): string {
   const tail: string[] = [];
   let current = p;
   for (;;) {
@@ -3157,7 +3157,7 @@ function collectTaggedRoutingNotices(rawRouting: unknown, cfg: RouterConfig): Ar
       ...sanitizeBackground(rawRouting.background).issues,
       ...sanitizeLeases(rawRouting.leases).issues,
       ...sanitizeOrphans(rawRouting.orphans).issues,
-      // QA-62C-2: the plan executor is inert off Windows (G-16), so its values are not validated there.
+      // QA-62C-2: the plan executor is inert off Windows and Linux (G-16), so its values are not validated there.
       ...(executorPlatformSupported() ? sanitizeExecutor(rawRouting.executor).issues : []),
     ]) {
       tagged.push({ message, v2Only: true });
@@ -3995,7 +3995,7 @@ function resolveExecutor(
 ): Readonly<ExecutorConfig> {
   const d = ROUTING_DEFAULTS.executor;
   const sanitized = sanitizeExecutor(raw);
-  // QA-62C-2: off Windows the executor is inert (G-16): invalid values still fall back to their defaults, silently.
+  // QA-62C-2: off Windows and Linux the executor is inert (G-16): invalid values still fall back to their defaults, silently.
   for (const issue of executorPlatformSupported() ? sanitized.issues : []) {
     if (warnedRoutingIssues.has(issue)) continue;
     warnedRoutingIssues.add(issue);

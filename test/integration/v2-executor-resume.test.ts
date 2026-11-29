@@ -293,8 +293,8 @@ async function waitForState(executor: ReturnType<typeof built>, state: TaskNode[
   }, { timeout: WAIT_MS });
 }
 
-// executor is Windows-only (G-16): the real pool needs drive-letter slots; v2-executor-assembly.test.ts covers the inert POSIX path.
-describe.runIf(process.platform === "win32")("v2 assembled executor resume and restored work (real launcher, pool and runtime)", () => {
+// G-16, #192: the executor runs on Windows and Linux; v2-executor-assembly.test.ts covers the inert path elsewhere (macOS).
+describe.runIf(process.platform === "win32" || process.platform === "linux")("v2 assembled executor resume and restored work (real launcher, pool and runtime)", () => {
   it("A13: budget resumes the same session, slot, attempt and nonce, then commits/verifies/integrates once", async () => {
     const fixture = await repository();
     const tracked = await configure(fixture.root, fixture.slotsRoot);
