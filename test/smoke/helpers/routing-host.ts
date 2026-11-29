@@ -694,6 +694,16 @@ export interface HostOptions {
   readonly withoutRouter?: boolean;
   /** CPX 0.1.0: ABSOLUTE paths of extra plugin directories/files, appended to opencode.json `plugins` AFTER the router and BEFORE the probe (the probe stays last). A relative path throws. */
   readonly extraPlugins?: readonly string[];
+  /** #189: ABSOLUTE paths of extra plugin directories/files loaded BEFORE the router (after `preProbe`). A relative path throws. Unset: no change. */
+  readonly prePlugins?: readonly string[];
+  /**
+   * #189 keyed lane ONLY (cpx-cache-prefix, OMR_CPX_REAL_PROVIDER=1): the host's XDG_DATA_HOME is this REAL, absolute directory, so the
+   * host reads its own credential store `<it>/opencode/auth.json` (and writes there what any `opencode serve` run writes: its database
+   * rows for the sessions it creates, logs, a refreshed OAuth token). opencode.json's anthropic provider gets no apiKey. Every other
+   * HOME/USERPROFILE/XDG/APPDATA/LOCALAPPDATA/TEMP directory and the config stay private; no credential env var reaches the host. Requires
+   * `provider.upstream` (the front forwards to the real provider). `stop()` then does not list every session (that would be the owner's).
+   */
+  readonly keyedDataHome?: string;
   /** CPX 0.1.0: puts a {@link CpxFront} between the host and the scripted provider (per-request delay, cache usage fields, queued 429/529/usage-limit faults, request capture, all on `host.front`). Unset: the host talks to the scripted provider directly, as before. */
   readonly provider?: CpxProviderOptions;
   /** Merged over the generated opencode.json (the host's own config: agents, providers…). */
@@ -770,6 +780,10 @@ export class RoutingHost {
 
   static async start(name: string, options: HostOptions = {}): Promise<RoutingHost> {
     for (const extra of options.extraPlugins ?? []) if (!path.isAbsolute(extra)) throw new Error(`HostOptions.extraPlugins entries must be absolute paths: ${extra}`);
+    for (const pre of options.prePlugins ?? []) if (!path.isAbsolute(pre)) throw new Error(`HostOptions.prePlugins entries must be absolute paths: ${pre}`);
+    if (options.keyedDataHome !== undefined && (!path.isAbsolute(options.keyedDataHome) || options.provider?.upstream === undefined)) {
+      throw new Error("HostOptions.keyedDataHome must be an absolute path and requires provider.upstream (the keyed lane talks to the real provider only)");
+    }
     const made = await mkdtemp(path.join(tmpdir(), `omr-p32-${name}-`));
     const root = options.longPaths ? realpathSync.native(made) : made;
     const host = new RoutingHost(root, options);
@@ -811,6 +825,8 @@ export class RoutingHost {
     const env: Record<string, string | undefined> = {};
     for (const [name, value] of Object.entries(process.env)) if (ENV_ALLOWLIST.has(name.toUpperCase())) env[name] = value;
     for (const [name, dir] of Object.entries({ HOME: "home", USERPROFILE: "home", XDG_CONFIG_HOME: "config", XDG_DATA_HOME: "data", XDG_CACHE_HOME: "cache", XDG_STATE_HOME: "state", APPDATA: "appdata", LOCALAPPDATA: "localappdata", TEMP: "tmp", TMP: "tmp", TMPDIR: "tmp" })) {
+      // #189 keyed lane: the REAL data home (the host's own credential store); the harness never creates or writes anything there.
+      if (name === "XDG_DATA_HOME" && this.options.keyedDataHome !== undefined) { env[name] = this.options.keyedDataHome; continue; }
       env[name] = path.join(this.root, dir);
       await mkdir(env[name]!, { recursive: true });
     }
@@ -855,8 +871,9 @@ export class RoutingHost {
     await writeFile(path.join(configDir, "opencode.json"), JSON.stringify({
       $schema: "https://opencode.ai/config.json",
       model: ref(root),
-      plugins: [...(preProbe ? [preProbe] : []), ...(this.options.withoutRouter ? [] : [ROOT]), ...(this.options.extraPlugins ?? []), probe],
-      providers: { anthropic: { settings: { baseURL, apiKey: "keyless-smoke-fake" } }, ...this.resolveProviders(baseURL) },
+      plugins: [...(preProbe ? [preProbe] : []), ...(this.options.prePlugins ?? []), ...(this.options.withoutRouter ? [] : [ROOT]), ...(this.options.extraPlugins ?? []), probe],
+      // #189 keyed lane: no apiKey, so the host authenticates from its own credential store (keyedDataHome).
+      providers: { anthropic: { settings: this.options.keyedDataHome !== undefined ? { baseURL } : { baseURL, apiKey: "keyless-smoke-fake" } }, ...this.resolveProviders(baseURL) },
       ...obj(typeof this.options.hostConfig === "function" ? this.options.hostConfig(this.root) : this.options.hostConfig),
     }));
     this.plan = { executable, env, probeConfig, preProbe, preProbeConfig };
@@ -1025,7 +1042,8 @@ export class RoutingHost {
     } catch { /* no event log */ }
     seenProjectDirs.add(this.project);
     seenProjectDirs.add(path.join(this.root, "config", "opencode"));
-    if (child && child.exitCode === null && !this.observationsSealed) { try { for (const s of await this.everySession()) seenSessionIDs.add(s.id); } catch { /* the host is already gone */ } }
+    // #189 keyed lane: the session list would be the owner's own store, so it is not walked.
+    if (child && child.exitCode === null && !this.observationsSealed && this.options.keyedDataHome === undefined) { try { for (const s of await this.everySession()) seenSessionIDs.add(s.id); } catch { /* the host is already gone */ } }
     const { method, taskkill } = await this.killChild();
     const frontStopped = this.front ? await this.front.stop().then(() => true, () => false) : true;
     const providerStopped = (await this.provider.stop().then(() => true, () => false)) && frontStopped;

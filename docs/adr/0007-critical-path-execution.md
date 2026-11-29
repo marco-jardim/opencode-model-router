@@ -257,6 +257,12 @@ placeholder, `held — verdict pending (vrf_…)`, for the life of the session.
   target). Observed on v2.0.26 (`cpx-cache-prefix` smoke): the `tool_result` block carries the
   marker. "Never on the tail" holds only while the host's four-marker budget is used: with a single system part or no
   tools, or when the router sets no hint, the host may mark the tail itself.
+  - *No hint (observed on 2.4.2 with the scripted front, #191, run `4664e887`).* When no part of the last real
+    message qualifies, the router sets no hint and the host puts its own message breakpoint on the `<router-state>`
+    tail. Evidence and limits: "Turn-state tail on 2.4.2" in [Open observations](#open-observations).
+  - *Provider-executed result as last real message (same run).* When the last real message ends in a server tool
+    result (`server_tool_use` + `web_search_tool_result`), the request carries no message breakpoint at all. Neither
+    the router nor the host marks a message, so that request caches no message prefix.
 - With empty state, neither a tail nor a hint is added; the host's own breakpoint then sits on the last real message.
 - The system prompt stays byte-stable. v1 keeps today's system-prompt path.
 
@@ -1009,10 +1015,32 @@ O11(b), recorded against the real provider).
   CHANGELOG, #191): the hint skips `<subagent>`, `<background-result>` and `<router-verdict>` entries. The cache-prefix
   smoke now also asserts the hint in the tails of the root requests that carry the child's held placeholder and verdict
   (checks `tail-hint-report-seen`, `tail-hint-report`, hosts ≥ 2.3). The DF-1-6 background-tail scenario passed on
-  2.4.2 in both runs (`c91f728a`, `a5acd45d`). The two other tail cases from
-  Phase 1.2 stay unobserved: the host marking the tail when no router breakpoint qualifies (every 2.4.2 request had a
-  qualifying text or tool-result part), and the tail with provider-executed tool results (the keyless scripted provider
-  produces none).
+  2.4.2 in both runs (`c91f728a`, `a5acd45d`). Those runs left the two other tail cases from Phase 1.2 unobserved:
+  every request had a qualifying text or tool-result part, and the keyless scripted provider produced no
+  provider-executed tool results.
+  - *Both cases observed on 2.4.2 with the scripted front (#191, 2026-11-28, run `4664e887`).* Scenarios
+    `scripted 1.2-r3-a` and `scripted 1.2-r3-b` of `cpx-cache-prefix` (gate `OMR_CPX_SCRIPTED_TAILS=1`). The evidence is
+    the wire request the host sent (`cache-prefix-scripted-r3a.json`, `cache-prefix-scripted-r3b.json`).
+  - *No router hint qualifies (1.2-r3-a).* A test plugin before the router adds a blank assistant message after the ask.
+    The host drops that message on the wire, and the router sets no hint (`routerSetHint=false`). The host then puts
+    its own message breakpoint on the tail: `tailAt=[3]`, `messageBreakpoints=[3]`, `hostMarkedTail=true`. The four
+    markers are on `system[0]`, `system[4]`, `messages[3].content[0]` (the tail) and `tools[18]`. On the two control
+    requests the router's hint sat on the last real message, and the host never marked the tail.
+  - *Provider-executed result as last real message (1.2-r3-b).* The front answers turn 1 with a scripted
+    `server_tool_use` + `web_search_tool_result` + text stream. Request 2 comes without any induction, and its
+    history holds no later prompt, so the host made it within turn 1. Its last real message is the server-tool
+    assistant message (kinds `server_tool_use`, `server_tool_result`), and that request carries no message breakpoint:
+    `messageBreakpoints=[]`, `partMarks=[]`, `hostMarkedTail=false`. Its only three markers are on system and tools,
+    and the server blocks are unmarked. Neither the router nor the host marks a message, so that request caches no
+    message prefix.
+  - *Likely cause (from the `@opencode/ai` 2.3.2 source, not observed).* The router's hint target takes a
+    provider-executed `tool-result` part like any tool result (`src/compat/turn-state.ts:186-189`). The Anthropic
+    lowering emits no `cache_control` for a server tool result (`lowerServerToolResult`,
+    `dist/protocols/anthropic-messages.js:484-496`). The automatic policy still counts the hint against the four
+    markers (`dist/cache-policy.js:165-174`), so it marks only tools and the two system parts. The router follow-up is
+    tracked in #233.
+  - *Not observed (scripted front, no provider).* Whether Anthropic accepts these requests, and the cache read and
+    write numbers.
 - **O13 — A held completion in the latest turn at compaction.** The host keeps the latest turn out of the compaction
   request and carries it as `recent` text. Whether that text reaches later requests through the context hook is
   unobserved (`realCompletion.contextHookCallsAfterCompact=0`). D3's substring matcher is the conservative branch;
@@ -1123,3 +1151,7 @@ O11(b), recorded against the real provider).
   2.4.2 (the host-shell leaf no longer survives, the npm-tree leaf does); O12 not observable in the original cache-prefix
   scenario on 2.4.2, observed once the scenario holds the child on 2.3+ hosts (run `a5acd45d`); the missing route hint
   recorded and fixed in the router. No decision changes.
+- **2026-11-28** — #191: the two remaining Phase 1.2 tail cases observed on 2.4.2 with the scripted front (run
+  `4664e887`). With no qualifying router hint the host marks the tail. A provider-executed result as last real message
+  leaves the request without a message breakpoint (router follow-up #233). Provider acceptance and usage were not
+  observed. No decision changes.
