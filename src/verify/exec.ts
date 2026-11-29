@@ -788,7 +788,10 @@ export interface RecordedRoot {
   readonly deadlineMs: number | null;
   /** When the root was seen exiting (`onExit`); null when its server died first. */
   readonly exitedAtMs: number | null;
-  /** POSIX: the root's /proc start time in clock ticks, read at spawn; null when not read (Windows, or already gone). */
+  /**
+   * POSIX: the root's start, read at spawn ({@link processStart}): on Linux its /proc start time in clock ticks, on macOS
+   * its `ps` start in seconds since the epoch; null when not read (Windows, or already gone).
+   */
   readonly startTicks: number | null;
 }
 
@@ -800,7 +803,7 @@ export interface RecordedTreeGroup {
    * by it (#229): a wall-clock step or a slow startup moves it away from the kernel's creation time.
    */
   readonly serverStartedAtMs: number;
-  /** POSIX: the server's /proc start ticks; null when not recorded. */
+  /** POSIX: the server's start as {@link RecordedRoot.startTicks} records a root's; null when not recorded. */
   readonly serverStartTicks: number | null;
   /**
    * The server pid answered a liveness probe. The sweep then checks the process holding it (L8). POSIX: by its start
@@ -875,8 +878,10 @@ export interface RecordedTreeKillDeps {
   platform?: NodeJS.Platform;
   /** POSIX: `process.kill`. */
   signal?: (pid: number, signal: NodeJS.Signals | 0) => void;
-  /** POSIX: reads a /proc file; throws when it does not exist. */
+  /** Linux: reads a /proc file; throws when it does not exist. */
   readProc?: (path: string) => string;
+  /** macOS (#192): one `ps` run ({@link PsSweepRunner}); default {@link runPsAsync}. */
+  ps?: PsSweepRunner;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -923,6 +928,96 @@ export function readProcStart(readProc: (path: string) => string, pid: number): 
   }
 }
 
+/**
+ * macOS (#192), which has no /proc: one `ps -o pgid= -o lstart= -p <pid>` run. Its stdout, or null when ps reports no
+ * such process (status 1, nothing printed); throws when ps cannot run or fails otherwise.
+ */
+export type PsRunner = (pid: number) => string | null;
+
+/** The sweep's `ps` run (L4: asynchronous by default, {@link runPsAsync}); a {@link PsRunner} is accepted too. */
+export type PsSweepRunner = (pid: number) => string | null | Promise<string | null>;
+
+/** The `spawnSync` call {@link runPs} makes (a test seam). */
+export type PsSpawn = (file: string, args: readonly string[], options: {
+  encoding: "utf8"; env: NodeJS.ProcessEnv; stdio: ["ignore", "pipe", "ignore"]; timeout: number; windowsHide: true;
+}) => { status: number | null; stdout: string; error?: Error | undefined };
+
+/** The `execFile` call {@link runPsAsync} makes (a test seam). */
+export type PsExecFile = (file: string, args: readonly string[], options: {
+  encoding: "utf8"; env: NodeJS.ProcessEnv; timeout: number; windowsHide: true;
+}, callback: (error: (Error & { code?: unknown }) | null, stdout: string) => void) => unknown;
+
+/** The system's `ps`, never one found on PATH. */
+const PS = "/bin/ps";
+/** `ps` in the C locale and UTC, so `lstart` reads alike in every process, whatever its time zone. */
+const PS_ARGS = (pid: number): string[] => ["-o", "pgid=", "-o", "lstart=", "-p", String(pid)];
+const PS_ENV: NodeJS.ProcessEnv = { LC_ALL: "C", TZ: "UTC0" };
+/** The bound of one `ps` run. */
+const PS_TIMEOUT_MS = 2000;
+const PS_MONTHS: readonly string[] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * The real synchronous {@link PsRunner}, bounded by PS_TIMEOUT_MS: a verification root's start is recorded with it in
+ * the spawn hook, which is synchronous (the journal is written before the hook returns).
+ */
+export function runPs(pid: number, spawnPs: PsSpawn = spawnSync): string | null {
+  const r = spawnPs(PS, PS_ARGS(pid), { encoding: "utf8", env: PS_ENV, stdio: ["ignore", "pipe", "ignore"], timeout: PS_TIMEOUT_MS, windowsHide: true });
+  if (r.error !== undefined) throw r.error;
+  if (r.status === 0) return r.stdout;
+  if (r.status === 1 && r.stdout.trim() === "") return null;
+  throw new Error(`${PS} exited with status ${String(r.status)}`);
+}
+
+/**
+ * L4: the real asynchronous {@link PsSweepRunner} of the sweep (it never blocks the event loop), bounded by
+ * PS_TIMEOUT_MS: stdout; null when ps exits with status 1 and prints nothing (no such process); rejects otherwise.
+ */
+export function runPsAsync(pid: number, execPs: PsExecFile = execFile): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    execPs(PS, PS_ARGS(pid), { encoding: "utf8", env: PS_ENV, timeout: PS_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
+      if (error === null) resolve(stdout);
+      else if (error.code === 1 && stdout.trim() === "") resolve(null);
+      else reject(error);
+    });
+  });
+}
+
+/**
+ * macOS (#192): the process group and the start of a `ps -o pgid= -o lstart=` line, `lstart` in the C locale and UTC
+ * (`Sat Nov 28 22:57:03 2026`), as whole seconds since the epoch. The kernel fixes a process's start at its creation, so
+ * it tells a pid's processes apart as Linux's /proc start ticks do, to the second; null when malformed.
+ */
+export function parsePsStart(text: string): { pgrp: number; ticks: number } | null {
+  const m = /^(\d+) +[A-Z][a-z]{2} +([A-Z][a-z]{2}) +(\d{1,2}) +(\d{1,2}):(\d{2}):(\d{2}) +(\d{4})$/.exec(text.trim());
+  if (m === null) return null;
+  const month = PS_MONTHS.indexOf(m[2]!);
+  const pgrp = Number(m[1]);
+  if (month < 0 || !Number.isSafeInteger(pgrp) || pgrp <= 0) return null;
+  const ms = Date.UTC(Number(m[7]), month, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  return ms >= 0 ? { pgrp, ticks: ms / 1000 } : null;
+}
+
+/** macOS: `parsePsStart` of `pid`, or null when it cannot be read. Never throws. */
+export function readPsStart(ps: PsRunner, pid: number): { pgrp: number; ticks: number } | null {
+  try {
+    const out = ps(pid);
+    return out === null ? null : parsePsStart(out);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #192: the start of process `pid` as a verification journal records it (L5): on Linux its /proc start ticks, on macOS
+ * its `ps` start seconds, with its process group; null on win32 and when it cannot be read. Never throws.
+ */
+export function processStart(pid: number, deps: {
+  readonly platform: NodeJS.Platform; readonly readProc: (path: string) => string; readonly ps?: PsRunner | undefined;
+}): { pgrp: number; ticks: number } | null {
+  if (deps.platform === "win32") return null;
+  return deps.platform === "darwin" ? readPsStart(deps.ps ?? runPs, pid) : readProcStart(deps.readProc, pid);
+}
+
 /** A group that was not checked to its end: whatever of its roots was not seen ended may still run. */
 function unconfirmedGroup(g: RecordedTreeGroup, killed: readonly number[], others: readonly number[], why: string): RecordedGroupKill {
   const alive = [...new Set([...g.roots.map((r) => r.pid), ...others])].filter((pid) => !killed.includes(pid));
@@ -945,10 +1040,13 @@ function unconfirmedGroup(g: RecordedTreeGroup, killed: readonly number[], other
  *   taskkill, and seen exited after it. Processes whose parent died before the sweep (a grandchild of an exited child)
  *   cannot be attributed and are not reached. A server pid that still answers is judged by its holder's creation time
  *   against the roots' starts (`RecordedTreeGroup.serverPidLive`).
- * - POSIX (`killDeadGroups`): `kill(-pgid)` only when /proc shows the group's leader with the recorded start ticks (L5).
- *   A group id is not reused while its group has a member, so a leader with other ticks means the recorded group is
- *   gone. A group whose leader exited, a root without recorded ticks or a system without /proc cannot be confirmed:
- *   reported in `alive`.
+ * - POSIX (`killDeadGroups`): `kill(-pgid)` only when the group's leader shows the start recorded at spawn (L5): its
+ *   /proc start ticks on Linux, its `ps` start seconds on macOS (#192, {@link processStart}). A group id is not reused
+ *   while its group has a member, so a leader with another start means the recorded group is gone. A group whose leader
+ *   exited, a root without a recorded start, a Linux without /proc or a macOS whose `ps` cannot run or prints no start
+ *   cannot be confirmed: reported in `alive`. On macOS also a leader that started before the recorded start (M1: a later
+ *   owner of the id only starts later), and a group whose live server pid `ps` cannot tell, or shows started before the
+ *   recorded server (L3): their roots are reported in `alive`, nothing of them is killed.
  */
 export function killRecordedTrees(input: RecordedTreeKillInput, deps: RecordedTreeKillDeps = {}): Promise<RecordedTreeKill> {
   const groups = input.groups.map((g) => ({ ...g, roots: g.roots.filter(validRoot) }));
@@ -960,6 +1058,11 @@ export function killRecordedTrees(input: RecordedTreeKillInput, deps: RecordedTr
 async function killDeadGroups(input: RecordedTreeKillInput, groups: readonly RecordedTreeGroup[], deps: RecordedTreeKillDeps): Promise<RecordedTreeKill> {
   const signal = deps.signal ?? ((pid: number, sig: NodeJS.Signals | 0) => { process.kill(pid, sig); });
   const readProc = deps.readProc ?? ((path: string) => readFileSync(path, "utf8"));
+  // #192: macOS has no /proc; a process's group and start come from ps there (L4: run asynchronously).
+  const darwin = (deps.platform ?? process.platform) === "darwin";
+  const ps = deps.ps ?? runPsAsync;
+  const leaderOfGroup = (pgid: number): Promise<{ pgrp: number; ticks: number } | string> | { pgrp: number; ticks: number } | string =>
+    (darwin ? psLeaderOf(ps, pgid) : leaderOf(readProc, pgid));
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
   const timeoutMs = input.timeoutMs ?? SWEEP_TIMEOUT_MS;
   const endAt = Date.now() + timeoutMs;
@@ -980,7 +1083,26 @@ async function killDeadGroups(input: RecordedTreeKillInput, groups: readonly Rec
       out.push({ serverAlive: false, killed: [], alive: [] });
       continue;
     }
-    if (g.serverPidLive) {
+    if (g.serverPidLive && darwin) {
+      // L8 on macOS (#192 L3, M1): the live pid is the server with its recorded start (or none was recorded); with
+      // another, later start it is a later owner of the pid, and the server is dead, as when ps knows no such process.
+      // A start ps cannot tell, or one before the recorded start (a pid's later owner can only start later), is no
+      // proof either way: the group is parked, nothing of it is looked at.
+      const server = await psServerStart(ps, g.serverPid);
+      const ticks = typeof server === "object" ? server.ticks : undefined;
+      const unknown = server === "unknown" ? "ps could not tell its start"
+        : ticks !== undefined && g.serverStartTicks !== null && ticks < g.serverStartTicks ? "it started before the recorded server"
+        : undefined;
+      if (unknown !== undefined) {
+        out.push({ serverAlive: false, killed: [], alive: [...new Set(g.roots.map((r) => r.pgid ?? r.pid))],
+          reason: `the process holding the server's pid ${g.serverPid} cannot be confirmed: ${unknown}` });
+        continue;
+      }
+      if (ticks !== undefined && (g.serverStartTicks === null || ticks === g.serverStartTicks)) {
+        out.push({ serverAlive: true, killed: [], alive: [] });
+        continue;
+      }
+    } else if (g.serverPidLive) {
       // L8: the live pid is the server only with its recorded start ticks; unknown ticks keep it a live server.
       const ticks = readProcStart(readProc, g.serverPid)?.ticks;
       if (g.serverStartTicks === null || ticks === undefined || ticks === g.serverStartTicks) {
@@ -1000,7 +1122,7 @@ async function killDeadGroups(input: RecordedTreeKillInput, groups: readonly Rec
         continue;
       }
       if (!groupAlive(pgid)) continue;
-      const leader = leaderOf(readProc, pgid);
+      const leader = await leaderOfGroup(pgid);
       if (typeof leader === "string") {
         alive.push(pgid);
         reasons.add(leader);
@@ -1014,6 +1136,13 @@ async function killDeadGroups(input: RecordedTreeKillInput, groups: readonly Rec
       if (leader.pgrp !== pgid) {
         alive.push(pgid);
         reasons.add(`process ${pgid} does not lead its process group as recorded`);
+        continue;
+      }
+      // #192 M1 (macOS): a leader that started before the recorded start is no later owner of the group id (that one
+      // could only start later): the start cannot be trusted, so the group is parked, never taken for reused or killed.
+      if (darwin && leader.ticks < root.startTicks) {
+        alive.push(pgid);
+        reasons.add(`process group ${pgid} cannot be confirmed: its leader started before the recorded start`);
         continue;
       }
       // L5: other start ticks: the group id was reused, which it never is while the recorded group has a member.
@@ -1053,6 +1182,30 @@ function leaderOf(readProc: (path: string) => string, pgid: number): { pgrp: num
     return `the leader of process group ${pgid} exited; its remaining members cannot be attributed`;
   }
   return parseProcStat(stat) ?? `process ${pgid} does not lead its process group as recorded`;
+}
+
+/** macOS (#192): the leader of process group `pgid` as `ps` shows it, or why it cannot be read (then nothing is killed). */
+async function psLeaderOf(ps: PsSweepRunner, pgid: number): Promise<{ pgrp: number; ticks: number } | string> {
+  let out: string | null;
+  try {
+    out = await ps(pgid);
+  } catch {
+    return `process group ${pgid} cannot be confirmed: ps could not be run`;
+  }
+  if (out === null) return `the leader of process group ${pgid} exited; its remaining members cannot be attributed`;
+  return parsePsStart(out) ?? `process group ${pgid} cannot be confirmed: ps printed no start for its leader`;
+}
+
+/** macOS (#192 L3): the start of the process holding `pid`; `gone` when ps knows no such process, `unknown` when it cannot tell. */
+async function psServerStart(ps: PsSweepRunner, pid: number): Promise<{ ticks: number } | "gone" | "unknown"> {
+  let out: string | null;
+  try {
+    out = await ps(pid);
+  } catch {
+    return "unknown";
+  }
+  if (out === null) return "gone";
+  return parsePsStart(out) ?? "unknown";
 }
 
 /**

@@ -1,14 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { spawn as spawnChild, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   KILL_GRACE_MS,
   RECORDED_ROOT_SPAWN_MS,
   killRecordedTrees,
+  parsePsStart,
+  processStart,
+  readPsStart,
   runArgv,
+  runPs,
+  runPsAsync,
   runShell,
   setSweeperExecutableForTests,
+  type PsExecFile,
+  type PsSpawn,
   type RecordedRoot,
   type RecordedTreeGroup,
   type RecordedTreeKillInput,
@@ -436,7 +444,7 @@ describe("killRecordedTrees: POSIX groups (seams)", () => {
     }]);
   });
 
-  it("without /proc (macOS) a live group cannot be confirmed; EPERM counts as alive", async () => {
+  it("without /proc (a Linux without procfs) a live group cannot be confirmed; EPERM counts as alive", async () => {
     const p = posix({ groups: [], noProc: true, eperm: [800] });
     expect((await killRecordedTrees(pinput([proot(800)]), p.deps)).groups).toEqual([{
       serverAlive: false, killed: [], alive: [800], reason: "process group 800 cannot be confirmed: /proc is unavailable",
@@ -475,4 +483,272 @@ describe("killRecordedTrees: POSIX groups (seams)", () => {
     }]);
     expect(p.sent).toEqual([]);
   });
+});
+
+// ---- macOS (#192 PR4): the same L5 rule; the start comes from ps, as there is no /proc -------------------------------
+
+/** `ps -o pgid= -o lstart=` output in the C locale and UTC (the day of the month is space-padded). */
+const psLine = (pgrp: number, lstart: string): string => `${String(pgrp).padStart(6)} ${lstart}\n`;
+const LSTART = "Sat Nov 28 22:57:03 2026";
+/** LSTART in whole seconds since the epoch. */
+const LSTART_S = Date.UTC(2026, 10, 28, 22, 57, 3) / 1000;
+
+/** The POSIX seams on darwin: ps answers from `out` (null: no such process; an Error: ps could not run); /proc is absent. */
+function mac(o: { groups: Iterable<number>; out?: Record<number, string | Error>; survivors?: Iterable<number> }) {
+  const base = posix({ groups: o.groups, noProc: true, ...(o.survivors === undefined ? {} : { survivors: o.survivors }) });
+  const asked: number[] = [];
+  const procReads: string[] = [];
+  const ps = (pid: number): string | null => {
+    asked.push(pid);
+    const out = o.out?.[pid];
+    if (out instanceof Error) throw out;
+    return out ?? null;
+  };
+  const readProc = (path: string): string => {
+    procReads.push(path);
+    return base.deps.readProc(path);
+  };
+  return { sent: base.sent, asked, procReads, deps: { ...base.deps, platform: "darwin" as const, readProc, ps } };
+}
+
+describe("#192 PR4: the macOS start reader (ps)", () => {
+  it("parses a C-locale, UTC lstart into whole seconds since the epoch, with the process group", () => {
+    expect(parsePsStart(psLine(4242, LSTART))).toEqual({ pgrp: 4242, ticks: LSTART_S });
+    expect(parsePsStart("1 Mon Nov  2 01:02:03 2026")).toEqual({ pgrp: 1, ticks: Date.UTC(2026, 10, 2, 1, 2, 3) / 1000 });
+    expect(Number.isInteger(parsePsStart(psLine(7, "Thu Jan  1 00:00:59 1970"))?.ticks)).toBe(true);
+    for (const bad of ["", "4242", `x ${LSTART}`, "4242 Sat Foo 28 22:57:03 2026", `0 ${LSTART}`, `4242 ${LSTART} extra`,
+      "4242 Sat Nov 28 22:57 2026", "4242 Sat Nov 28 22:57:03 26", `99999999999999999999 ${LSTART}`]) {
+      expect(parsePsStart(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it("runs /bin/ps for one pid in the C locale and UTC; status 1 with no output is no such process, anything else throws", () => {
+    const calls: Array<{ file: string; args: readonly string[]; env: NodeJS.ProcessEnv; timeout: number }> = [];
+    const spawnPs = (reply: { status: number | null; stdout: string; error?: Error }): PsSpawn => (file, args, options) => {
+      calls.push({ file, args, env: options.env, timeout: options.timeout });
+      return reply;
+    };
+    expect(runPs(123, spawnPs({ status: 0, stdout: psLine(123, LSTART) }))).toBe(psLine(123, LSTART));
+    expect(calls[0]).toEqual({ file: "/bin/ps", args: ["-o", "pgid=", "-o", "lstart=", "-p", "123"], env: { LC_ALL: "C", TZ: "UTC0" }, timeout: 2000 });
+    expect(runPs(123, spawnPs({ status: 1, stdout: " \n" }))).toBeNull();
+    expect(() => runPs(123, spawnPs({ status: 1, stdout: "garbage" }))).toThrow("/bin/ps exited with status 1");
+    expect(() => runPs(123, spawnPs({ status: 2, stdout: "" }))).toThrow("/bin/ps exited with status 2");
+    expect(() => runPs(123, spawnPs({ status: null, stdout: "" }))).toThrow("/bin/ps exited with status null");
+    const enoent = Object.assign(new Error("spawnSync /bin/ps ENOENT"), { code: "ENOENT" });
+    expect(() => runPs(123, spawnPs({ status: null, stdout: "", error: enoent }))).toThrow(enoent);
+  });
+
+  it("readPsStart never throws; processStart reads ps on darwin, /proc on Linux and nothing on win32", () => {
+    const boom = (): string => { throw new Error("ps down"); };
+    expect(readPsStart(boom, 5)).toBeNull();
+    expect(readPsStart(() => null, 5)).toBeNull();
+    expect(readPsStart(() => "garbage", 5)).toBeNull();
+    const ps = vi.fn((pid: number) => psLine(pid, LSTART));
+    const readProc = vi.fn((path: string) => (path === "/proc/9/stat" ? statOf(9, 9, 4242) : boom()));
+    expect(processStart(9, { platform: "darwin", readProc, ps })).toEqual({ pgrp: 9, ticks: LSTART_S });
+    expect(readProc).not.toHaveBeenCalled();
+    expect(processStart(9, { platform: "linux", readProc, ps })).toEqual({ pgrp: 9, ticks: 4242 });
+    expect(ps).toHaveBeenCalledTimes(1);
+    expect(processStart(9, { platform: "win32", readProc, ps })).toBeNull();
+    expect(ps).toHaveBeenCalledTimes(1);
+    expect(readProc).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("#192 PR4: killRecordedTrees on macOS (ps seams)", () => {
+  it("L5: a live group whose leader shows the recorded start is SIGKILLed; /proc is never read", async () => {
+    const m = mac({ groups: [500], out: { 500: psLine(500, LSTART) } });
+    expect((await killRecordedTrees(pinput([proot(500, LSTART_S)]), m.deps)).groups).toEqual([{ serverAlive: false, killed: [500], alive: [] }]);
+    expect(m.sent).toEqual(["SIGKILL -500"]);
+    expect(m.asked).toEqual([500]);
+    expect(m.procReads).toEqual([]);
+  });
+
+  it("L5: another start (one second apart) is a reused group id, never signalled", async () => {
+    const m = mac({ groups: [600], out: { 600: psLine(600, "Sat Nov 28 22:57:04 2026") } });
+    expect((await killRecordedTrees(pinput([proot(600, LSTART_S)]), m.deps)).groups).toEqual([{ serverAlive: false, killed: [], alive: [] }]);
+    expect(m.sent).toEqual([]);
+  });
+
+  it("fails closed: a leader that exited, ps that cannot run, ps that prints no start, an unrecorded start or a foreign leader", async () => {
+    const m = mac({
+      groups: [700, 710, 720, 730, 740],
+      out: { 710: new Error("ENOENT"), 720: "garbage\n", 730: psLine(730, LSTART), 740: psLine(42, LSTART) },
+    });
+    const roots = [proot(700, LSTART_S), proot(710, LSTART_S), proot(720, LSTART_S), proot(730, null), proot(740, LSTART_S)];
+    expect((await killRecordedTrees(pinput(roots), m.deps)).groups).toEqual([{
+      serverAlive: false, killed: [], alive: [700, 710, 720, 730, 740],
+      reason: [
+        "the leader of process group 700 exited; its remaining members cannot be attributed",
+        "process group 710 cannot be confirmed: ps could not be run",
+        "process group 720 cannot be confirmed: ps printed no start for its leader",
+        "process group 730 cannot be confirmed: its start was not recorded",
+        "process 740 does not lead its process group as recorded",
+      ].join("; "),
+    }]);
+    expect(m.sent).toEqual([]);
+  });
+
+  it("L8: a live server pid with its recorded ps start is a live server; another start is a reused pid (dead)", async () => {
+    const live = mac({ groups: [500], out: { 77: psLine(77, LSTART), 500: psLine(500, LSTART) } });
+    expect((await killRecordedTrees(pinput([proot(500, LSTART_S)], { serverPidLive: true, serverStartTicks: LSTART_S }), live.deps)).groups)
+      .toEqual([{ serverAlive: true, killed: [], alive: [] }]);
+    expect(live.sent).toEqual([]);
+    const reused = mac({ groups: [500], out: { 77: psLine(77, "Sat Nov 28 23:00:00 2026"), 500: psLine(500, LSTART) } });
+    expect((await killRecordedTrees(pinput([proot(500, LSTART_S)], { serverPidLive: true, serverStartTicks: LSTART_S }), reused.deps)).groups)
+      .toEqual([{ serverAlive: false, killed: [500], alive: [] }]);
+  });
+
+  it("L3: a live server pid ps cannot tell parks the group; one ps knows no process of is a dead server", async () => {
+    const live = { serverPidLive: true, serverStartTicks: LSTART_S };
+    for (const out of [new Error("ps timed out"), "garbage\n"]) {
+      const m = mac({ groups: [500], out: { 77: out, 500: psLine(500, LSTART) } });
+      expect((await killRecordedTrees(pinput([proot(500, LSTART_S), proot(501, LSTART_S)], live), m.deps)).groups).toEqual([{
+        serverAlive: false, killed: [], alive: [500, 501],
+        reason: "the process holding the server's pid 77 cannot be confirmed: ps could not tell its start",
+      }]);
+      expect(m.asked).toEqual([77]);
+      expect(m.sent).toEqual([]);
+    }
+    // ps knows no process 77 (it exited after the liveness probe): the server is dead, its group is swept.
+    const gone = mac({ groups: [500], out: { 500: psLine(500, LSTART) } });
+    expect((await killRecordedTrees(pinput([proot(500, LSTART_S)], live), gone.deps)).groups).toEqual([{ serverAlive: false, killed: [500], alive: [] }]);
+    // Without a recorded server start, a pid ps shows is still taken for the live server (never killed on a guess).
+    const unrecorded = mac({ groups: [500], out: { 77: psLine(77, LSTART), 500: psLine(500, LSTART) } });
+    expect((await killRecordedTrees(pinput([proot(500, LSTART_S)], { serverPidLive: true, serverStartTicks: null }), unrecorded.deps)).groups)
+      .toEqual([{ serverAlive: true, killed: [], alive: [] }]);
+  });
+
+  it("M1: a start before the recorded one is no reused id: a leader parks, a server pid parks its group", async () => {
+    const earlier = "Sat Nov 28 22:57:02 2026"; // one second before LSTART
+    const leader = mac({ groups: [600], out: { 600: psLine(600, earlier) } });
+    expect((await killRecordedTrees(pinput([proot(600, LSTART_S)]), leader.deps)).groups).toEqual([{
+      serverAlive: false, killed: [], alive: [600], reason: "process group 600 cannot be confirmed: its leader started before the recorded start",
+    }]);
+    expect(leader.sent).toEqual([]);
+    const server = mac({ groups: [600], out: { 77: psLine(77, earlier), 600: psLine(600, LSTART) } });
+    expect((await killRecordedTrees(pinput([proot(600, LSTART_S)], { serverPidLive: true, serverStartTicks: LSTART_S }), server.deps)).groups).toEqual([{
+      serverAlive: false, killed: [], alive: [600], reason: "the process holding the server's pid 77 cannot be confirmed: it started before the recorded server",
+    }]);
+    expect(server.sent).toEqual([]);
+    // Linux keeps its rule (start ticks restart at a reboot): other ticks, earlier or later, are a reused id.
+    const linux = posix({ groups: [600], stats: { 600: statOf(600, 600, 4241) } });
+    expect((await killRecordedTrees(pinput([proot(600, 4242)]), linux.deps)).groups).toEqual([{ serverAlive: false, killed: [], alive: [] }]);
+  });
+
+  it("L4: the sweep's default ps runs asynchronously (execFile): status 1 with no output is no such process", async () => {
+    const calls: Array<{ file: string; args: readonly string[]; env: NodeJS.ProcessEnv; timeout: number }> = [];
+    const execPs = (error: (Error & { code?: unknown }) | null, stdout: string): PsExecFile => (file, args, options, callback) => {
+      calls.push({ file, args, env: options.env, timeout: options.timeout });
+      setImmediate(() => callback(error, stdout));
+      return undefined;
+    };
+    await expect(runPsAsync(321, execPs(null, psLine(321, LSTART)))).resolves.toBe(psLine(321, LSTART));
+    expect(calls[0]).toEqual({ file: "/bin/ps", args: ["-o", "pgid=", "-o", "lstart=", "-p", "321"], env: { LC_ALL: "C", TZ: "UTC0" }, timeout: 2000 });
+    await expect(runPsAsync(321, execPs(Object.assign(new Error("exit 1"), { code: 1 }), "\n"))).resolves.toBeNull();
+    const failures = [
+      Object.assign(new Error("exit 1"), { code: 1 }), // status 1 with output: not "no such process"
+      Object.assign(new Error("spawn /bin/ps ENOENT"), { code: "ENOENT" }),
+      Object.assign(new Error("timed out"), { code: null, killed: true, signal: "SIGTERM" }),
+    ];
+    for (const [i, error] of failures.entries()) {
+      await expect(runPsAsync(321, execPs(error, i === 0 ? "garbage" : ""))).rejects.toBe(error);
+    }
+  });
+});
+
+// ---- POSIX, real processes: the start a journal records identifies the group for the sweep (L5) ----------------------
+// Linux reads /proc, macOS runs ps (no /proc there); the ps reader is also run on Linux, where procps prints the same
+// lstart shape. Starts compare in whole seconds (ps) or clock ticks (/proc), never as wall-clock milliseconds.
+
+describe.runIf(!isWin)("#192 PR4: the recorded start against a real process group (POSIX)", () => {
+  async function leader(): Promise<ChildProcess & { pid: number }> {
+    const child = spawnChild(node, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+    return child as ChildProcess & { pid: number };
+  }
+  async function ended(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exit = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+    child.kill("SIGKILL");
+    await exit;
+  }
+  const realProc = (path: string): string => readFileSync(path, "utf8");
+
+  it("ps reads a live leader's group and start alike twice, in whole seconds near now; a reaped pid reads null", async () => {
+    const child = await leader();
+    try {
+      const first = readPsStart(runPs, child.pid);
+      expect(first?.pgrp).toBe(child.pid);
+      expect(Number.isInteger(first?.ticks)).toBe(true);
+      expect(Math.abs((first?.ticks ?? 0) - Math.floor(Date.now() / 1000))).toBeLessThanOrEqual(120);
+      expect(readPsStart(runPs, child.pid)).toEqual(first);
+    } finally {
+      await ended(child);
+    }
+    expect(readPsStart(runPs, child.pid)).toBeNull();
+  });
+
+  it("killRecordedTrees ends a dead server's group whose leader has the start processStart recorded, and leaves another start alone", async () => {
+    const start = (pid: number) => processStart(pid, { platform: process.platform, readProc: realProc });
+    const kept = await leader();
+    const killed = await leader();
+    try {
+      const keptStart = start(kept.pid);
+      const killedStart = start(killed.pid);
+      expect(keptStart?.pgrp).toBe(kept.pid);
+      expect(killedStart?.pgrp).toBe(killed.pid);
+      const recorded = (child: { pid: number }, ticks: number): RecordedRoot =>
+        root(child.pid, Date.now(), { pgid: child.pid, command: node, startTicks: ticks });
+      const r = await killRecordedTrees({
+        groups: [group({ serverPid: 2_147_483_646, roots: [recorded(killed, killedStart!.ticks), recorded(kept, keptStart!.ticks + 1)] })],
+        until: Date.now(),
+      });
+      expect(r.groups).toEqual([{ serverAlive: false, killed: [killed.pid], alive: [] }]);
+      expect(alive(killed.pid)).toBe(false);
+      expect(alive(kept.pid)).toBe(true);
+    } finally {
+      await ended(kept);
+      await ended(killed);
+    }
+  }, 30_000);
+});
+
+describe.runIf(process.platform === "darwin")("#192 PR4: macOS has no /proc; the journal's start comes from ps", () => {
+  it("processStart of this process is its ps start, in whole seconds", () => {
+    expect(() => readFileSync(`/proc/${process.pid}/stat`, "utf8")).toThrow();
+    const self = processStart(process.pid, { platform: "darwin", readProc: (path) => readFileSync(path, "utf8") });
+    expect(self).toEqual(readPsStart(runPs, process.pid));
+    expect(Number.isInteger(self?.ticks)).toBe(true);
+    // The process started before now and at most the uptime of this test process ago (plus a second of rounding).
+    const now = Math.floor(Date.now() / 1000);
+    expect(self!.ticks).toBeLessThanOrEqual(now);
+    expect(self!.ticks).toBeGreaterThanOrEqual(now - Math.ceil(process.uptime()) - 1);
+  });
+
+  // M1: the sweep takes another start for a reused group id, so the start a journal records must stay the leader's own:
+  // across an exec (the shell becomes sleep in place) and across the seconds the clock moves on.
+  it("a leader's ps start survives its exec and two seconds, and the sweep kills its group by it", async () => {
+    const child = spawnChild("/bin/sh", ["-c", "sleep 1.5; exec /bin/sleep 30"], { detached: true, stdio: "ignore" });
+    await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+    const pid = child.pid!;
+    const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+    try {
+      const recorded = processStart(pid, { platform: "darwin", readProc: (path) => readFileSync(path, "utf8") });
+      expect(recorded?.pgrp).toBe(pid);
+      expect(Number.isInteger(recorded?.ticks)).toBe(true);
+      await new Promise<void>((resolve) => { setTimeout(resolve, 2000); });
+      // The shell has exec'd /bin/sleep by now: the same process, the same start (whole seconds).
+      expect(readPsStart(runPs, pid)).toEqual(recorded);
+      const r = await killRecordedTrees({
+        groups: [group({ serverPid: 2_147_483_646, roots: [root(pid, Date.now(), { pgid: pid, command: "/bin/sh", startTicks: recorded!.ticks })] })],
+        until: Date.now(),
+      });
+      expect(r.groups).toEqual([{ serverAlive: false, killed: [pid], alive: [] }]);
+      await exited;
+      expect(alive(pid)).toBe(false);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+  }, 30_000);
 });

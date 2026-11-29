@@ -7,19 +7,20 @@
 > `routing.executor.*` keys are ignored with one notice per process (see
 > [OpenCode v1 fallback](ROLES.md#opencode-v1-fallback) for how v2-only features behave there).
 >
-> **Windows and Linux only in this release.** Execution slots default to `<drive>:\.omr-slots\<planId>` on Windows
-> and to `<real home>/.omr-slots/<planId>` on Linux (`routing.executor.slotsDir`); macOS is not supported yet, so on
-> platforms other than Windows and Linux the executor is inert on OpenCode v2:
+> **Windows, Linux and macOS only in this release.** Execution slots default to `<drive>:\.omr-slots\<planId>` on
+> Windows and to `<real home>/.omr-slots/<planId>` on Linux and macOS (`routing.executor.slotsDir`); on platforms other
+> than Windows, Linux and macOS the executor is inert on OpenCode v2:
 > `router_plan` and `/plan` are not registered, `/router` does not list `/plan`, role agents get no slots rule and no
-> executor-home lookup runs, and no executor discovery runs at start. The executor home (a Windows or Linux host may run
-> the executor on a repository shared with it), whether or not it exists yet, is still denied to role agents
+> executor-home lookup runs, and no executor discovery runs at start. The executor home (a host that runs the executor
+> may share the repository), whether or not it exists yet, is still denied to role agents
 > whenever the git common directory resolves: the router finds `<git common dir>/omr-executor` on disk, without running
 > git. When roles mode at start with enforced leases and
 > verification not `never` would assemble it, the router logs one notice per process:
-> `plan executor requires Windows or Linux; router_plan and /plan are not registered`.
+> `plan executor requires Windows, Linux or macOS; router_plan and /plan are not registered`.
 >
 > Under WSL a repository on a Windows drive (its toplevel or its executor home below the automount root, `/mnt/<drive>`
-> by default) is refused: run the plan executor from Windows for it. See [Linux notes](#linux-notes).
+> by default) is refused: run the plan executor from Windows for it. See [Linux notes](#linux-notes) and
+> [macOS notes](#macos-notes).
 
 The plan executor runs a written plan (a Markdown file of phases and tasks) with several subagents at once, without
 letting a half-finished task touch your checkout. This page describes what it does, the `/plan` command, the
@@ -177,11 +178,11 @@ main checkout and linked worktrees. It holds ledgers, slot markers and locks; it
 discovery creates nothing; state is created when a plan is opened. The slots root is separate: a configured
 `routing.executor.slotsDir` is a **root**, and each plan uses **`<root>\<planId>`**, fixed in its draft at compile.
 The default is **`<drive>:\.omr-slots\<planId>`** on the location's repository-toplevel drive, not the first listed
-worktree's drive. On Linux it is **`<real home>/.omr-slots/<planId>`**: under the canonical path of the home
+worktree's drive. On Linux and macOS it is **`<real home>/.omr-slots/<planId>`**: under the canonical path of the home
 directory, made private (mode 0700), and refused when another user owns it. Existing slot and integration worktrees do
 not block the slots-root allowance after a restart or `/router-reload`; a root inside or above a non-slot worktree is
-still refused. On Windows a repository without a drive-letter path, and on Linux a repository that is or contains the
-home directory, has no computed default and must configure `slotsDir`. Slot pools open lazily per plan and do not
+still refused. On Windows a repository without a drive-letter path, and on Linux and macOS a repository that is or
+contains the home directory, has no computed default and must configure `slotsDir`. Slot pools open lazily per plan and do not
 reopen after collection.
 
 The v2 adapter starts the runtime; **recovery runs once at start**, not during assembly. Existing plans reconcile
@@ -354,7 +355,7 @@ or not in the listed values logs one warning, and the default applies.
 | Key | Default | Meaning |
 |---|---|---|
 | `routing.executor.maxParallel` | `4` | Tasks that run at once. |
-| `routing.executor.slotsDir` | `null` | Root for slot worktrees; each plan uses `<root>\<planId>`. `null` is computed as `<repo drive>:\.omr-slots\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux. Global override only. |
+| `routing.executor.slotsDir` | `null` | Root for slot worktrees; each plan uses `<root>\<planId>`. `null` is computed as `<repo drive>:\.omr-slots\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux and macOS. Global override only. |
 | `routing.executor.approve` | `"ask"` | `ask`: a compiled plan starts only after you approve it, by `/plan approve <planId>` or by approving that plan after seeing its summary; the model never approves on its own. `auto` starts the plan on its own; only the bundled `tiers.json` or the global override can choose it, a project-local override can only set `ask` (see [Trust](#trust)). |
 | `routing.executor.crossPhase` | `"gate"` | `gate`: a phase starts after the previous phase's gate passed; `inferred`: later tasks may start once their own dependencies are met. |
 | `routing.executor.land` | `"ff-when-clean"` | Fast-forward when the checkout is clean, or `manual`. |
@@ -374,10 +375,10 @@ or not in the listed values logs one warning, and the default applies.
 | `routing.executor.circuitBreaker.consecutiveFailures` | `3` | Consecutive failures that open the circuit breaker on their own. |
 
 The resolved plan slots directory is checked when the plan is compiled and approved: on Windows an absolute drive path
-on the repository's drive, on Linux an absolute path other than `/` without `//`, `*`, a `.` or `..` segment or a
-control character; on both, neither inside nor an ancestor of the repository. A configured `slotsDir` is a root: the
-executor appends `<planId>`, so plans never share the same plan directory. Leave `slotsDir` at `null` to use
-`<repo drive>:\.omr-slots\<planId>` (Windows) or `<real home>/.omr-slots/<planId>` (Linux).
+on the repository's drive, on Linux and macOS an absolute path other than `/` without `//`, `*`, a `.` or `..` segment
+or a control character; everywhere, neither inside nor an ancestor of the repository. A configured `slotsDir` is a root:
+the executor appends `<planId>`, so plans never share the same plan directory. Leave `slotsDir` at `null` to use
+`<repo drive>:\.omr-slots\<planId>` (Windows) or `<real home>/.omr-slots/<planId>` (Linux and macOS).
 
 ## Trust
 
@@ -591,8 +592,9 @@ another case) the journal recorded. A server PID that still answers is judged by
 holding it, against the journal's roots: created before the earliest root it is the live server, and its trees are
 left alone; created after every root it is a later owner of the PID, so the server is dead; created in between (a
 wall-clock step) it cannot be told apart, so nothing is killed and the work parks. On POSIX: a recorded process group
-whose leader has the start ticks recorded at spawn. Any other process found where a recorded tree would be (a later
-owner of a root's PID, a process not naming the slot, a child created after this server started while the dead
+whose leader has the start recorded at spawn (its `/proc` start ticks on Linux, its `ps` start on macOS, in whole
+seconds); a leader whose start cannot be read parks the work. Any other process found where a recorded tree would be
+(a later owner of a root's PID, a process not naming the slot, a child created after this server started while the dead
 server's run could still start processes) is reported, never killed. A kill that cannot be confirmed parks the
 slot's recovered work as `verify-tree-alive` (counted as `recovered-work-parked`) with one blocking `F-` item naming
 the PIDs; a journal that cannot be read, or that fails
@@ -628,9 +630,9 @@ warn-only in the coverage gate. With that input, all gates block.
 
 ## Linux notes
 
-The executor runs on Linux on OpenCode v2 (#192); macOS is not supported yet (the executor is inert there, as on every
-other platform). The Linux test jobs run the assembled-executor suites with the real pool, launcher and runtime, and a
-Linux executor end-to-end run (`test/integration/e2e/executor-linux.e2e-check.test.ts`).
+The executor runs on Linux on OpenCode v2 (#192), and on macOS ([macOS notes](#macos-notes)). The Linux test jobs run
+the assembled-executor suites with the real pool, launcher and runtime, and a Linux executor end-to-end run
+(`test/integration/e2e/executor-linux.e2e-check.test.ts`).
 
 - **Slots root under the home directory.** The default root is `<real home>/.omr-slots` (the canonical home path, so a
   linked `$HOME` works), made private (mode 0700) and refused when another user owns it. A repository that is or
@@ -651,6 +653,43 @@ Linux executor end-to-end run (`test/integration/e2e/executor-linux.e2e-check.te
   written or through a link) is refused the same way: `the executor slots root is on a Windows drive (…)`. An
   `/etc/wsl.conf` whose `[automount] root` is not a local absolute path refuses every repository (fail closed). Role
   agents still get the executor home denied, as on Windows.
+
+## macOS notes
+
+The executor runs on macOS on OpenCode v2 (#192). macOS support is not exercised in CI: no CI job runs on macOS, so
+the darwin paths are covered only by seam tests that run on Windows and Linux. The darwin-only tests (the
+assembled-executor suites, the executor end-to-end run `test/integration/e2e/executor-linux.e2e-check.test.ts`, and
+the real `ps` and process-group checks) run only when `npm test` runs on a Mac. Reports from real Macs are welcome:
+please open an issue with the macOS version, the filesystem (APFS, case-sensitive or not) and the output.
+
+- **Slots root and `/private`.** As on Linux, the default root is `<real home>/.omr-slots` (the canonical home path),
+  made private (mode 0700) and refused when another user owns it, and the package manager locks live in
+  `$HOME/.cache/omr-executor/locks` (mode 0700). `/tmp` and `/var` are links to `/private/tmp` and `/private/var`: a
+  configured `routing.executor.slotsDir` must be its own real path, so write `/private/tmp/…` (or use a path under your
+  home), never `/tmp/…`.
+- **Letter case.** APFS and HFS+ ignore letter case by default, but the host matches `external_directory` rules
+  case-sensitively, so a spelling such as `…/.GIT/omr-executor` would miss the executor home's deny. When an entry of
+  the home's path below the highest rule that reaches it can be spelled in another case, the home is also denied in
+  every letter case: a second deny with each ASCII letter written as `?`. Every allow is kept: the worktrees,
+  `routing.workRoots`, `routing.repoParents` and approved repositories. The router asks each entry (or its nearest
+  existing parent) again with its letter case swapped; a name the directory does not list as its own folds, and a lookup
+  that cannot tell counts as folding. Only when the home's path is not ASCII (another Unicode spelling is not covered),
+  or a rule lies inside the home, are the rules that reach it not granted, and one warning
+  (`roles:executor-home-case`) names them. On a case-sensitive volume nothing is added.
+- **Verification process trees.** macOS has no `/proc`: each verification root's start is read from `/bin/ps` at spawn
+  (`lstart`, in the C locale and UTC, whole seconds). After a restart the sweep (which runs `ps` asynchronously) kills a
+  dead server's process group only when its leader shows that start. A leader that started earlier than that is no
+  later owner of the group id: the work parks. When `ps` cannot run or prints no start, for a group's leader or for the
+  process holding a live server pid, the slot's recovered work parks as `verify-tree-alive` (fail closed); a server pid
+  `ps` knows no process of is a dead server.
+- **Per-slot installs and Homebrew.** Each slot runs its own install, as on Linux. Homebrew's prefixes (`/opt/homebrew`
+  on Apple silicon, `/usr/local` on Intel) are read like any other: a `bin/node` that links into the Cellar, corepack
+  under `<prefix>/lib/node_modules/corepack` or beside node's real path, and launchers that link to a `.js` or `.cjs`
+  entry. A launcher that is a shell script is not run as a node script: enable corepack or set
+  `routing.executor.provision`.
+- **Python.** `python3` is tried first, as found on `PATH`. `/usr/bin/python3` is a stub until the Xcode Command Line
+  Tools are installed (`xcode-select --install`), and a failed venv step says so. Put a Homebrew or python.org Python
+  first on `PATH`, or set `routing.executor.python`.
 
 ## Troubleshooting
 

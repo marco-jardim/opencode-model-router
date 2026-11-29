@@ -19,7 +19,10 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import { EXECUTOR_HOME_DIRNAME, resolveExecutorHome } from "../executor/paths";
 import { defaultSlotsRoot } from "../executor/slots/root";
-import { onDrvfs, reachesFolded, resolveCommonDirOnDisk, wslDrvfsRoot, type CommonDirDeps } from "./common-dir";
+import {
+  asciiPath, foldedDenyPattern, homeFoldsBelow, insideFolded, namesFoldCase, onDrvfs, reachesFolded, resolveCommonDirOnDisk, wslDrvfsRoot,
+  type CommonDirDeps,
+} from "./common-dir";
 import { resolveActiveTiers, resolveRolesRouting, resolveRouting, slotsDirProblem, type RouterConfig, type TierConfig } from "./config";
 import {
   GIT_TOOL_NAMES, gitEnvironment, gitExecutable, hardeningArgs, inheritedSafeDirectoryArgs, spawnBounded, workRootGuards,
@@ -245,13 +248,14 @@ export function approvedRootPattern(path: string, realpath: Realpath = nativeRea
 }
 
 /**
- * What {@link executorHomeOnDisk} found: no repository; the `external_directory` deny pattern of every executor home and the
- * homes (as found and canonical) on a Windows drive under WSL, where letter case is not significant; or why a home of a
- * repository found cannot be denied.
+ * What {@link executorHomeOnDisk} found: no repository; the `external_directory` deny pattern of every executor home, the
+ * homes (as found and canonical) on a Windows drive under WSL, where letter case is not significant (`folded`), and on
+ * macOS every home, whose volume is asked later against the allows ({@link homeFoldsBelow}: `caseHomes`); or why a home
+ * of a repository found cannot be denied.
  */
 type HomeOnDisk =
   | { readonly kind: "none" }
-  | { readonly kind: "deny"; readonly deny: string[]; readonly folded: readonly string[] }
+  | { readonly kind: "deny"; readonly deny: string[]; readonly folded: readonly string[]; readonly caseHomes: readonly string[] }
   | { readonly kind: "problem"; readonly problem: string };
 
 /**
@@ -267,6 +271,7 @@ function executorHomeOnDisk(directory: string, realpath: Realpath, deps: CommonD
   if (found.kind === "unresolved") return { kind: "problem", problem: `the git common directory could not be read (${found.reason})` };
   const deny: string[] = [];
   const folded: string[] = [];
+  const caseHomes: string[] = [];
   for (const common of found.commons) {
     const home = join(common, EXECUTOR_HOME_DIRNAME);
     const canonical = executorDirectoryRoot(home, realpath, false);
@@ -276,8 +281,9 @@ function executorHomeOnDisk(directory: string, realpath: Realpath, deps: CommonD
     deny.push(join(canonical.root, "*"));
     const root = found.drvfsRoot;
     if (root !== undefined) folded.push(...[home, canonical.root].filter((path) => onDrvfs(path, root)));
+    else if (deps.platform === "darwin") caseHomes.push(home, canonical.root);
   }
-  return { kind: "deny", deny: [...new Set(deny)], folded: [...new Set(folded)] };
+  return { kind: "deny", deny: [...new Set(deny)], folded: [...new Set(folded)], caseHomes: [...new Set(caseHomes)] };
 }
 
 /** Executor directories may not exist yet; only ENOENT permits using a canonical parent and the literal basename. */
@@ -607,8 +613,10 @@ export async function registerRoleAgents(
     const commonDirDeps: CommonDirDeps = { ...opts.commonDir, platform };
     // QA-62C-15 (#192): off win32, why a repository's executor home cannot be denied; set, every allow is withheld below.
     let withheld: string | undefined;
-    // #192: homes found on disk on a Windows drive under WSL; the allows that reach them in another letter case are withheld.
+    // #192: homes on a Windows drive under WSL, where letter case is not significant: denied in every case below.
     let folded: readonly string[] = [];
+    // #192 PR4: on macOS every home (as found and canonical); those whose volume ignores case are folded the same way.
+    let caseHomes: readonly string[] = [];
     // QA-62F-1, QA-62F-9: outside every work root, listed worktrees or configured roots can still cover the executor
     // home in the git common directory, even when listing failed. Resolve the home (one read-only, guarded rev-parse)
     // and deny it there; the slots-root grant below stays inside the work roots only.
@@ -622,10 +630,12 @@ export async function registerRoleAgents(
         if (canonical.root === undefined) throw new Error(canonical.problem ?? "has no canonical long form");
         home = canonical.root;
         externalDirectoryDenied = [join(home, "*")];
-        // #192: the home git returns is folded like one found on disk: under WSL, on a Windows drive (as git reports it
-        // or canonical), the allows that reach it in another letter case are withheld below. win32 matches case-blind.
+        // #192: the home git returns is folded like one found on disk: under WSL on a Windows drive (as git reports it
+        // or canonical), and on macOS on a volume that ignores case, it is denied in every letter case below. win32
+        // matches case-blind.
         const drvfs = platform === "win32" ? undefined : wslDrvfsRoot(commonDirDeps);
         if (drvfs !== undefined) folded = [...new Set([resolved, home])].filter((path) => onDrvfs(path, drvfs));
+        else if (platform === "darwin") caseHomes = [...new Set([resolved, home])];
       } catch (error) {
         const problem = errorText(error);
         // D7: Git's non-repository diagnostic means there is no executor to grant or protect. Other failures
@@ -650,6 +660,7 @@ export async function registerRoleAgents(
         if (found.kind === "deny") {
           externalDirectoryDenied = found.deny;
           folded = found.folded;
+          caseHomes = found.caseHomes;
           if (!notRepository) {
             executorProblems.push(["roles:executor-home", `${PREFIX}the executor home could not be resolved (${problem}); it is denied as found on disk and role agents get no slots external_directory rule`]);
           }
@@ -705,6 +716,7 @@ export async function registerRoleAgents(
       if (found.kind === "deny") {
         externalDirectoryDenied = found.deny;
         folded = found.folded;
+        caseHomes = found.caseHomes;
       } else if (found.kind === "problem") {
         if (platform === "win32") executorProblems.push(["roles:executor-home", `${PREFIX}${found.problem}; the executor home is not denied`]);
         else withheld = found.problem;
@@ -716,14 +728,33 @@ export async function registerRoleAgents(
     if (withheld !== undefined) {
       externalDirectory = [];
       executorProblems.push(["roles:executor-home", `${PREFIX}${withheld}; the executor home is not denied, so role agents get no external_directory rule (fail closed)`]);
-    } else if (folded.length > 0) {
-      // #192: on a Windows drive under WSL names match in any letter case, but the host's deny matches case-sensitively off
-      // win32: `/mnt/d/x/.GIT/omr-executor/…` passes an allow on `/mnt/d/x/*` and misses the deny. Withhold every allow
-      // that reaches a home once case is ignored, with one warning under its own key (a home warning may come with it).
-      const reaching = externalDirectory.filter((pattern) => folded.some((home) => reachesFolded(pattern, home)));
+    } else {
+      // #192: on a Windows drive under WSL, and on a macOS volume that ignores case, names match in any letter case, but
+      // the host's deny matches case-sensitively off win32: `/mnt/d/x/.GIT/omr-executor/…` passes an allow on `/mnt/d/x/*`
+      // and misses the literal deny. L1 (macOS): a home folds when a spelling in another case can reach it below the
+      // highest allow that reaches it; a home no allow reaches needs nothing.
+      const foldsCase = commonDirDeps.foldsCase ?? namesFoldCase;
+      const darwinFolded = caseHomes.filter((home) => {
+        const reaching = externalDirectory.filter((pattern) => reachesFolded(pattern, home));
+        return reaching.length > 0 && homeFoldsBelow(home, reaching, foldsCase);
+      });
+      const homes = [...new Set([...folded, ...darwinFolded])];
+      // H1: deny each such home in every ASCII letter case, after the literal deny, and keep the allows.
+      for (const home of homes) {
+        const pattern = foldedDenyPattern(home);
+        if (!externalDirectoryDenied.includes(pattern)) externalDirectoryDenied.push(pattern);
+      }
+      // Only what that deny cannot answer for is withheld, with one warning under its own key (a home warning may come
+      // with it): the allows that reach a home whose path is not ASCII (another normalization or a full case fold can
+      // respell it), and the allows that lie inside a home.
+      const withholds = (pattern: string, home: string): boolean => (!asciiPath(home) && reachesFolded(pattern, home)) || insideFolded(pattern, home);
+      const reaching = externalDirectory.filter((pattern) => homes.some((home) => withholds(pattern, home)));
       if (reaching.length > 0) {
         externalDirectory = externalDirectory.filter((pattern) => !reaching.includes(pattern));
-        executorProblems.push(["roles:executor-home-case", `${PREFIX}the executor home ${folded.join(", ")} is on a Windows drive, where letter case is not significant, but the deny matches case-sensitively; role agents do not get the external_directory rules that reach it (${reaching.join(", ")})`]);
+        const named = homes.filter((home) => reaching.some((pattern) => withholds(pattern, home)));
+        const where = platform === "darwin" ? "on a volume that ignores letter case," : "on a Windows drive, where letter case is not significant,";
+        const why = named.some((home) => !asciiPath(home)) ? "a path that is not ASCII" : "a rule inside it";
+        executorProblems.push(["roles:executor-home-case", `${PREFIX}the executor home ${named.join(", ")} is ${where} but the deny matches case-sensitively, and its deny in every letter case does not cover ${why}; role agents do not get the external_directory rules that reach it (${reaching.join(", ")})`]);
       }
     }
     built = new Map();

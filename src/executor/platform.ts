@@ -1,6 +1,6 @@
 /**
- * G-16, #192: the plan executor runs on Windows and Linux in this release (macOS is not supported yet). On Windows its slots
- * default to `<drive>:\.omr-slots\<planId>`, on Linux to `<real home>/.omr-slots/<planId>`. On any other platform the
+ * G-16, #192: the plan executor runs on Windows, Linux and macOS in this release. On Windows its slots default to
+ * `<drive>:\.omr-slots\<planId>`, on Linux and macOS to `<real home>/.omr-slots/<planId>`. On any other platform the
  * executor is not assembled on OpenCode v2: `router_plan` and `/plan` are not registered, `/router` does not list `/plan`,
  * role registration does no executor-home lookup and grants no slots root, and start-up executor discovery does nothing.
  *
@@ -9,14 +9,14 @@
  */
 
 /** The one notice per process on a platform without the executor, logged only when the config asks for it. */
-export const EXECUTOR_PLATFORM_NOTICE = "plan executor requires Windows or Linux; router_plan and /plan are not registered";
+export const EXECUTOR_PLATFORM_NOTICE = "plan executor requires Windows, Linux or macOS; router_plan and /plan are not registered";
 
 /** The executor access's unavailable reason on such a platform (start-up discovery is skipped with it). */
-export const EXECUTOR_PLATFORM_REASON = "the plan executor requires Windows or Linux";
+export const EXECUTOR_PLATFORM_REASON = "the plan executor requires Windows, Linux or macOS";
 
 /** Whether the plan executor can be assembled on `platform` (default: this process's). */
 export function executorPlatformSupported(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === "win32" || platform === "linux";
+  return platform === "win32" || platform === "linux" || platform === "darwin";
 }
 
 /**

@@ -321,9 +321,9 @@ it("launch fixtures have renderable routes, unlike the persistence builder's pro
     .toBe("[route class=implement needs=edit root=C:/fixture/slot-1 tier=fast]");
 }, 5_000);
 
-// G-16, #192: the executor runs on Windows and Linux (the real assembly, pool and slots); the suite below drives the seam
-// on the platforms without it (macOS and the rest).
-describe.runIf(process.platform === "win32" || process.platform === "linux")("assembled executor through v2 registration", () => {
+// G-16, #192: the executor runs on Windows, Linux and macOS (the real assembly, pool and slots); the suite below drives the
+// seam on the platforms without it. Fixture paths are native real paths (macOS: /private/var/folders/…, not /var/…).
+describe.runIf(process.platform === "win32" || process.platform === "linux" || process.platform === "darwin")("assembled executor through v2 registration", () => {
   it("different repositories in one process have working executors and active plans concurrently", async () => {
     const x = await repository(), y = await repository();
     await configure(x.root, x.slotsRoot);
@@ -1062,7 +1062,7 @@ async function bootSetup(repo: string) {
   } };
 }
 
-// G-16: runs on every platform, driving the one platform seam where the executor is inert (off Windows and Linux).
+// G-16: runs on every platform, driving the one platform seam where the executor is inert (off Windows, Linux and macOS).
 describe("G-16: the plan executor on an unsupported platform (platform seam)", () => {
   afterEach(() => { platformModule.resetExecutorPlatformNotice(); });
 
@@ -1141,13 +1141,14 @@ describe("G-16: the plan executor on an unsupported platform (platform seam)", (
     expect(Object.hasOwn(registry, key)).toBe(false);
   });
 
-  it("the seam's default is this process's platform, and win32 and linux support the executor (#192; macOS not yet)", () => {
-    expect(platformModule.executorPlatformSupported()).toBe(process.platform === "win32" || process.platform === "linux");
-    for (const platform of ["win32", "linux"] as const) expect(platformModule.executorPlatformSupported(platform)).toBe(true);
-    for (const platform of ["darwin", "freebsd", "openbsd", "aix", "sunos"] as const) {
+  it("the seam's default is this process's platform, and win32, linux and darwin support the executor (#192)", () => {
+    expect(platformModule.executorPlatformSupported())
+      .toBe(process.platform === "win32" || process.platform === "linux" || process.platform === "darwin");
+    for (const platform of ["win32", "linux", "darwin"] as const) expect(platformModule.executorPlatformSupported(platform)).toBe(true);
+    for (const platform of ["freebsd", "openbsd", "aix", "sunos", "android", "cygwin", "haiku", "netbsd"] as const) {
       expect(platformModule.executorPlatformSupported(platform)).toBe(false);
     }
-    expect(platformModule.EXECUTOR_PLATFORM_NOTICE).toBe("plan executor requires Windows or Linux; router_plan and /plan are not registered");
-    expect(platformModule.EXECUTOR_PLATFORM_REASON).toBe("the plan executor requires Windows or Linux");
+    expect(platformModule.EXECUTOR_PLATFORM_NOTICE).toBe("plan executor requires Windows, Linux or macOS; router_plan and /plan are not registered");
+    expect(platformModule.EXECUTOR_PLATFORM_REASON).toBe("the plan executor requires Windows, Linux or macOS");
   });
 });

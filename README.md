@@ -1248,10 +1248,10 @@ answers one. Use `/plan pause <planId>` to stop new launches, `/plan resume <pla
 to request fast-forward landing into a clean checkout. The ledger survives a restart; it is not conversation state.
 
 The executor requires roles mode selected at start, enforced leases, a git repository and an available plan-task
-verifier (`enforcement.verify.require` must not be `"never"`). It runs on Windows and Linux; macOS is not supported yet.
+verifier (`enforcement.verify.require` must not be `"never"`). It runs on Windows, Linux and macOS.
 OpenCode v1 registers no executor tool or command.
 `router_plan` and `/plan` are registered only in roles mode at start, like `router_run`; tiers mode registers neither.
-See [the executor guide](docs/EXECUTOR.md) for setup, every command/action/config key, the safety model, Windows and Linux notes,
+See [the executor guide](docs/EXECUTOR.md) for setup, every command/action/config key, the safety model, Windows, Linux and macOS notes,
 recovery, troubleshooting, metrics and the owner checklist; [ADR 0007](docs/adr/0007-critical-path-execution.md) records
 the decisions. `/annotate-plan` below only annotates a plan; it does not execute it.
 
