@@ -834,7 +834,7 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(linux).toMatch(/OpenCode v1 is unchanged\.$/);
     // #192 PR4: the [Unreleased] entry of the macOS executor, with the notice, the ps start, the case withhold and the CI job.
     const macMarker = "**OpenCode v2: the plan executor runs on macOS (#192).**";
-    const macAdded = flat(changelogAdded(read("CHANGELOG.md"), macMarker));
+    const macAdded = flat(changelogAdded(read("CHANGELOG.md"), macMarker, "2.13.0"));
     const mac = macAdded.slice(macAdded.indexOf(macMarker)).split(" - **")[0]!.trim();
     expect(mac.startsWith(macMarker)).toBe(true);
     expect(mac).toContain(`Other platforms stay inert: for such a config the router logs one notice per process, ${quoted}`);
