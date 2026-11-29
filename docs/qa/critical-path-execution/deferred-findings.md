@@ -17,7 +17,7 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 118 findings. 39 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
 QA-4.2-31 and R2-pre-2 by #189, Recovery-R1-m1, Recovery-R1-m2, the phase-6.1 N1 and N2 rows and QA-5.1-29, -32, -33
-and -34 by #190), 16 are obsolete or superseded, 63 are open (9 of them re-checked in the code or docs today, 2
+and -34 by #190), 17 are obsolete or superseded, 62 are open (9 of them re-checked in the code or docs today, 1
 re-probed on OpenCode 2.4.2 on 2026-11-28, 52 not re-verified).
 
 Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
@@ -25,23 +25,33 @@ Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is su
 record what 2.4.2 showed (still open, in #191). No other row was re-checked for this update. Updated again the same
 day for #190: QA-5.1-29, -32, -33 and -34 are fixed (#210, `e22fbfd5`; triage `none`), which empties N4.
 
+Updated again **2026-11-28** for the scripted re-probe of the turn-state tail on OpenCode v2.4.2 (#191, run
+`4664e887`, scenarios `scripted 1.2-r3-a` and `scripted 1.2-r3-b` of `cpx-cache-prefix`). Both rows were observed on the
+wire request the host sent:
+- 1.2-r3-a is superseded. With no qualifying router hint, the host marks the tail. Triage `won't fix`.
+- 1.2-r3-b stays open. A provider-executed result as last real message leaves the request without a message
+  breakpoint. Triage `file issue` → #233.
+
+Provider acceptance and usage were not observed. No other row was re-checked for this update.
+
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
 | Executor fail-closed | 34 | 10 | 22 | 2 |
-| Observation accuracy | 15 | 12 | 2 | 1 |
+| Observation accuracy | 15 | 11 | 2 | 2 |
 | POSIX | 2 | 2 | 0 | 0 |
 | Test hygiene | 18 | 13 | 5 | 0 |
 | Docs | 24 | 9 | 6 | 9 |
 | Other | 25 | 17 | 4 | 4 |
-| **Total** | **118** | **63** | **39** | **16** |
+| **Total** | **118** | **62** | **39** | **17** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in six open proposed issues, below) | 27 |
+| `file issue` (in five open proposed issues, below) | 25 |
+| `file issue` (router follow-up #233, for 1.2-r3-b) | 1 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
-| `won't fix` (reason in the row) | 45 |
+| `won't fix` (reason in the row) | 46 |
 | none: already fixed | 39 |
 | **Total** | **118** |
 
@@ -53,7 +63,7 @@ Proposed issues (the `file issue (Nx)` tag in the table):
 | N2 | Executor: integration lineage, regression runs, breaker window and failing-file reporting | 0 (filed as #188; its 5 findings are fixed) |
 | N3 | Executor: restart and recovery edge cases | 6 (QA-4.2-31 and R2-pre-2 are fixed by #189, the phase-6.1 N1 and N2 rows by #190) |
 | N4 | Executor: start, adopt, hot reload and dispose lifecycle | 0 (filed as #190; its 6 findings are fixed: Recovery-R1-m1, Recovery-R1-m2 and QA-5.1-29, -32, -33 and -34) |
-| N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 2 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a and 1.2-r3-b stay open, not observable keyless) |
+| N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 0 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a superseded and 1.2-r3-b observed by the scripted re-probe, run `4664e887`; 1.2-r3-b's router follow-up is #233) |
 | N6 | Plan executor on POSIX | 2 |
 | N7 | Test hygiene: flaky and vacuous tests, coverage leftovers, missing smoke points | 11 |
 | N8 | Observation and visibility gaps outside the soak | 5 |
@@ -111,8 +121,8 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | QA-1.1-31 | phase-1.1.md:43 | A hook-chain rejection needs no start call. | other | minor | obsolete: consumed by 2.1.5.c (phase-1.1.md:49); not re-verified | won't fix (wiring done in 2.1) |
 | QA-1.2-12 | phase-1.2.md:107 | ADR 0007 D4/O12 text out of step with the implementation. | docs | not recorded | fixed since A-1.2-1, applied at the merge into `cpx/main` (per the report); not re-verified | none |
 | QA-1.2-16 | phase-1.2.md:107 | Plan 1.2 text (≈1329/1409/1416) out of step with the implementation. | docs | not recorded | fixed since A-1.2-1, applied at the merge (per the report); not re-verified | none |
-| 1.2-r3-a | phase-1.2.md:108 | Turn-state tail when no router hint qualifies (the host marks it); observable only on real hosts. | observation accuracy | minor (round 3) | open: not observable in the 2.4.2 re-probe (#191, cache-prefix run `c91f728a`): every root request's last real message had a text or tool-result part, so the router's breakpoint always qualified and sat on it, never on the tail. The run did show a tail whose route hint was missing (request #4: the hint classified the host's child report, ADR 0007 "Turn-state tail on 2.4.2"); that is a different case, fixed in the router (see CHANGELOG, #191). Earlier: carried to the DF-1 pre-flight; no record found in dogfood.md | file issue (N5) → #191 |
-| 1.2-r3-b | phase-1.2.md:108 | Turn-state placement with provider-executed tool results; observable only on real hosts. | observation accuracy | minor (round 3) | open: not observable in the 2.4.2 re-probe (#191): the keyless scripted provider produces no provider-executed tool results; needs a real provider. Earlier: carried to the DF-1 pre-flight; no record found in dogfood.md | file issue (N5) → #191 |
+| 1.2-r3-a | phase-1.2.md:108 | Turn-state tail when no router hint qualifies (the host marks it); observable only on real hosts. | observation accuracy | minor (round 3) | superseded by the scripted 2.4.2 re-probe (#191, 2026-11-28, run `4664e887`, scenario `scripted 1.2-r3-a`, evidence: the wire request the host sent). A test plugin before the router left the last real message with no qualifying part, and the router set no hint (`routerSetHint=false`). The host then put its own message breakpoint on the `<router-state>` tail: `tailAt=[3]`, `messageBreakpoints=[3]`, markers on `system[0]`, `system[4]`, the tail and `tools[18]`. On the two control requests the router's hint sat on the last real message and the host never marked the tail. Provider acceptance and usage were not observed (scripted front). Recorded in ADR 0007 (D4 "Hint target"; "Turn-state tail on 2.4.2"). Earlier: not observable in the keyless re-probe (run `c91f728a`); the missing route hint seen there is a different case, fixed in the router (#191) | won't fix (superseded by the #191 re-probe) |
+| 1.2-r3-b | phase-1.2.md:108 | Turn-state placement with provider-executed tool results; observable only on real hosts. | observation accuracy | minor (round 3) | open: observed on 2.4.2 with the scripted front (#191, 2026-11-28, run `4664e887`, scenario `scripted 1.2-r3-b`, evidence: the wire request the host sent). The front answered turn 1 with `server_tool_use` + `web_search_tool_result` + text. The host's second request in that turn (request 2, no induction) ends its real messages in the server-tool assistant message, and it carries no message breakpoint: `messageBreakpoints=[]`, `partMarks=[]`, `hostMarkedTail=false`, three markers, all on system and tools, server blocks unmarked. So that request caches no message prefix. Likely cause, read in the `@opencode/ai` 2.3.2 source, not observed: the router's hint lands on the provider-executed `tool-result` (`src/compat/turn-state.ts:186-189`), the Anthropic lowering emits no `cache_control` for it, and the host still counts it against the four markers. Provider acceptance and usage were not observed (scripted front). Recorded in ADR 0007. Earlier: not observable keyless (no provider-executed results) | file issue → #233 (router: a provider-executed result as last real message leaves the request without a message breakpoint) |
 | 1.4-engines | phase-1.4.md:1150 (Handoffs) | `engines` allows Node 22.0–22.17, but the coverage-merge `.ts` imports need type stripping (≥ 22.18). | other | pre-existing, not assigned | open: checked `package.json:27` (`"node": ">=22"`) | file issue (N9) |
 | 2.1-r3-a | phase-2.1.md:795 | `ref` records are not rewritten by a pending-journal recreate. | other | minor (round 3) | open, not verified | won't fix (fails safe: those references cannot be restored, nothing wrong is restored) |
 | 2.1-r3-b | phase-2.1.md:795 | `restoredTaskArgs` ignores the journaled `workRoot`. | other | minor (round 3) | open, not verified | won't fix (same behaviour as the live background gate) |

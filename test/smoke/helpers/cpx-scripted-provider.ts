@@ -12,8 +12,15 @@
  *  6. records per-call duration through response completion, including the delay, forwarding and connection close on cancellation.
  * With no options and no queued fault the front is a transparent pass-through. `start()` returns the FRONT base URL, same shape as
  * `ScriptedProvider` (`http://127.0.0.1:<port>/v1`), so `RoutingHost` can use either.
+ *
+ * #189 keyed lane (opt-in, `options.upstream`): instead of the inner fixture the front forwards to a REAL provider origin (https), with
+ * the host's own headers (its credential included: it goes upstream only), optionally a rewritten body, and records a summary of the
+ * answer (`CpxRequest.upstream`). Captured headers then keep credential-shaped names with the value `<redacted>` (cpx-keyed.ts).
+ * Unset: every byte of the behaviour above is unchanged.
  */
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { redactHeaders, summarizeAnthropicAnswer, upstreamHeaders, upstreamUrl, type AnswerSummary } from "./cpx-keyed";
 import { listenOnFetchSafePort } from "./fetch-safe-port";
 import { ScriptedProvider, type HostVersion } from "./scripted-provider";
 import { canonicalFindingsJson, isFindingsReport, type FindingsReport } from "../../../src/executor/types";
@@ -44,6 +51,19 @@ export interface CpxRequest {
   durationMs?: number;
   /** Host-facing connection closed BEFORE the response finished (not a normal completed response). Wall clock for restart evidence. */
   connectionClosed?: { kind: "connection-closed"; at: number };
+  /** Keyed lane only (`options.upstream`): what the real provider answered, summarized once the answer ended. */
+  upstream?: AnswerSummary;
+  /** Keyed lane only: the front forwarded `upstream.rewriteBody`'s body instead of the host's (`body` stays the host's own). */
+  rewritten?: boolean;
+}
+/** #189 keyed lane: where and how the front forwards instead of to the inner fixture. */
+export interface CpxUpstream {
+  /** A bare https origin (`https://api.anthropic.com`); http only on a loopback host (unit tests). See `upstreamUrl` (cpx-keyed.ts). */
+  origin: string;
+  /** A replacement JSON body to forward for this request (e.g. a server tool added); `undefined` forwards the host's bytes. */
+  rewriteBody?: (request: CpxRequest) => unknown;
+  /** Bytes of each answer kept for the summary (default 4 MiB); the host always receives every byte. */
+  captureLimit?: number;
 }
 /** Options of a queued fault. */
 export interface FaultOptions {
@@ -68,6 +88,8 @@ export interface CpxProviderOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Monotonic millisecond clock for request durations (default: `performance.now`). */
   now?: () => number;
+  /** #189 keyed lane: forward to this real origin instead of the inner fixture (`cacheUsage` is then not applied). Unset: unchanged. */
+  upstream?: CpxUpstream;
 }
 interface QueuedFault { kind: FaultKind; remaining: number; options: FaultOptions }
 export interface FaultAnswer { status: number; headers: OutgoingHttpHeaders; body: string }
@@ -79,7 +101,10 @@ export interface ReplyOptions {
   /** Non-matching requests pass through without consuming the reply. */
   when?: (request: CpxRequest) => boolean;
 }
-interface QueuedReply { reply: CpxReply; remaining: number; options: ReplyOptions }
+/** #189: a scripted answer in any wire shape (e.g. Anthropic server-tool blocks, which {@link CpxReply} cannot express), built per
+ * request and sent as is (no cache-usage rewrite). Queued with {@link CpxFront.answerNext}. */
+export interface CpxRawReply { raw: (request: CpxRequest) => FaultAnswer }
+interface QueuedReply { reply: CpxReply | CpxRawReply; remaining: number; options: ReplyOptions }
 
 /** Same Anthropic JSON/SSE shape as the frozen fixture, with a front-local request ID. */
 function replyAnswer(request: CpxRequest, reply: CpxReply, cache: CacheUsage | undefined): FaultAnswer {
@@ -230,6 +255,13 @@ export class CpxFront {
     this.scriptedReplies.push({ reply, remaining: times, options });
     return this;
   }
+  /** #189: queues a raw scripted answer (same queue, `times` and `when` as {@link replyNext}). */
+  answerNext(raw: (request: CpxRequest) => FaultAnswer, options: ReplyOptions = {}): this {
+    const times = options.times ?? 1;
+    if (times !== Infinity && (!Number.isInteger(times) || times < 1)) throw new Error("Reply times must be a positive integer or Infinity");
+    this.scriptedReplies.push({ reply: { raw }, remaining: times, options });
+    return this;
+  }
   /** Requests a real v2 host `write` call (`path`, not v1's `filePath`). Host guards apply; the provider never writes behind its back. */
   writeNext(path: string, content: string, options: ReplyOptions = {}): this {
     if (!path.trim()) throw new Error("Write path must not be empty");
@@ -248,7 +280,7 @@ export class CpxFront {
   clearReplies(): void { this.scriptedReplies = []; }
   get pendingReplies(): number { return this.scriptedReplies.reduce((n, r) => n + (Number.isFinite(r.remaining) ? r.remaining : 1), 0); }
 
-  private takeReply(request: CpxRequest): CpxReply | undefined {
+  private takeReply(request: CpxRequest): CpxReply | CpxRawReply | undefined {
     const queued = this.scriptedReplies.find(r => r.remaining > 0 && (r.options.when?.(request) ?? true));
     if (queued) queued.remaining -= 1;
     this.scriptedReplies = this.scriptedReplies.filter(r => r.remaining > 0);
@@ -272,7 +304,8 @@ export class CpxFront {
       const text = raw.toString();
       let body: unknown;
       try { body = text ? JSON.parse(text) : undefined; } catch { body = text; } // a non-JSON body is captured verbatim
-      const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !CREDENTIAL_HEADERS.has(name)));
+      const upstream = this.options.upstream;
+      const headers = upstream ? redactHeaders(req.headers) : Object.fromEntries(Object.entries(req.headers).filter(([name]) => !CREDENTIAL_HEADERS.has(name)));
       const request: CpxRequest = { index: this.requests.length, method: req.method ?? "GET", url: req.url ?? "/", headers, body };
       this.requests.push(request);
       const completed = () => { request.durationMs ??= Math.max(0, now() - started); };
@@ -295,14 +328,15 @@ export class CpxFront {
       const cache = typeof this.options.cacheUsage === "function" ? this.options.cacheUsage(request) : this.options.cacheUsage;
       const reply = this.takeReply(request);
       if (reply) {
-        const answer = replyAnswer(request, reply, cache);
+        const answer = "raw" in reply ? reply.raw(request) : replyAnswer(request, reply, cache);
         request.served = "scripted";
         res.writeHead(answer.status, answer.headers);
         res.end(answer.body);
         return;
       }
       request.served = "forwarded";
-      await this.forward(req, res, raw, cache);
+      if (upstream) await this.forwardUpstream(req, res, raw, request, upstream);
+      else await this.forward(req, res, raw, cache);
     } catch (error) {
       this.frontErrors.push(String(error));
       if (res.headersSent) { res.destroy(); return; }
@@ -344,6 +378,40 @@ export class CpxFront {
       });
       upstream.once("error", reject);
       upstream.end(body);
+    });
+  }
+
+  /** #189 keyed lane: forwards to `upstream.origin` with the host's headers (hop-by-hop, `x-proof-*` and `accept-encoding` dropped,
+   * `identity` asked so the answer can be summarized), streams the answer back unchanged and tees up to `captureLimit` bytes into
+   * `request.upstream`. A host disconnect aborts the upstream request. */
+  private forwardUpstream(req: IncomingMessage, res: ServerResponse, raw: Buffer, request: CpxRequest, upstream: CpxUpstream): Promise<void> {
+    const target = upstreamUrl(upstream.origin, req.url ?? "/");
+    const replaced = upstream.rewriteBody?.(request);
+    const body = replaced === undefined ? raw : Buffer.from(JSON.stringify(replaced));
+    if (replaced !== undefined) request.rewritten = true;
+    const headers: OutgoingHttpHeaders = { ...upstreamHeaders(req.headers), "accept-encoding": "identity", "content-length": String(body.length) };
+    const limit = upstream.captureLimit ?? 4 * 1024 * 1024;
+    return new Promise<void>((resolve, reject) => {
+      const send = target.protocol === "https:" ? httpsRequest : httpRequest;
+      const outgoing = send(target, { method: req.method, headers }, answer => {
+        const out: OutgoingHttpHeaders = { ...answer.headers };
+        delete out.connection; // hop-by-hop: the front manages its own connection
+        delete out["keep-alive"];
+        res.writeHead(answer.statusCode ?? 502, out);
+        const parts: Buffer[] = [];
+        let kept = 0;
+        let truncated = false;
+        answer.on("data", (part: Buffer) => { if (kept + part.length <= limit) { parts.push(part); kept += part.length; } else truncated = true; });
+        answer.pipe(res);
+        answer.once("end", () => {
+          request.upstream = summarizeAnthropicAnswer(answer.statusCode ?? 0, answer.headers, Buffer.concat(parts).toString("utf8"), truncated);
+          resolve();
+        });
+        answer.once("error", reject);
+      });
+      res.once("close", () => { if (!res.writableFinished) outgoing.destroy(new Error("host closed the connection before the upstream answer ended")); });
+      outgoing.once("error", reject);
+      outgoing.end(body);
     });
   }
 }

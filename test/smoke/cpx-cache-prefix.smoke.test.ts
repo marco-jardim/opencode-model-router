@@ -43,16 +43,46 @@
  * tail. Per consecutive pair N, N+1: (a) `system` and `tools` byte-identical; (b) N+1 byte-identical to N through N's last real message
  * with `cache_control` stripped. A failure prints the first differing byte offset and ±200 chars of both sides; the observation
  * `<OBS_DIR>/<runId>/cache-prefix-df16.json` also records every request's phase, tail, markers and synthetic-message renderings.
+ *
+ * #189 keyed lane (opt-in, REAL provider, spends the owner's tokens): OMR_CPX_REAL_PROVIDER=1 on top of RUN_OC_SMOKE_CPX=1 and
+ * OPENCODE_V2_BIN adds the scenarios `keyed 1.2-r3-a` and `keyed 1.2-r3-b`. Unset: they are skipped and nothing above changes. The keyed
+ * host keeps every directory private except XDG_DATA_HOME, which is the REAL one (`realDataHome()`: its `opencode/auth.json` is the only
+ * credential source; no credential env var reaches the host); the CPX front forwards the root's primary requests to
+ * OMR_CPX_REAL_UPSTREAM (default https://api.anthropic.com) with the host's own headers and answers every other request itself (at most
+ * OMR_CPX_REAL_MAX_REQUESTS real requests per scenario, default 6). A test-only plugin before the router induces the request shapes real
+ * flows never produced keyless (cpx-keyed-plugin.ts), one after it records the router's hint. Findings: 1.2-r3-a, a tail when no router
+ * hint qualifies (`blank-assistant`: where does the host's own marker land?); 1.2-r3-b, a provider-executed tool result (the front adds
+ * Anthropic's web_search server tool to the root's requests; `server-last` makes that result the last real message). Observations
+ * `<OBS_DIR>/<runId>/cache-prefix-keyed-r3{a,b}.json` (+ `-wire.json`: every captured request, credential headers `<redacted>`); the
+ * finding answers are recorded (`observed.r3a`, `observed.r3b`), only the reproduction of the shapes is asserted. The sessions the run
+ * created are removed from the real store at the end (OMR_CPX_REAL_KEEP_SESSIONS=1 keeps them).
+ *
+ * #189 scripted tails (keyless, no tokens): OMR_CPX_SCRIPTED_TAILS=1 on top of RUN_OC_SMOKE_CPX=1 and OPENCODE_V2_BIN runs the same two
+ * scenarios (`scripted 1.2-r3-a`, `scripted 1.2-r3-b`) on an ordinary keyless host: same turns, same inductions, same records. The front
+ * passes requests to the scripted provider, except r3-b's first root turn, which it answers itself with a scripted Anthropic stream
+ * carrying `server_tool_use` + `web_search_tool_result` + text (`scriptedServerToolAnswer`, cpx-keyed.ts). Both shapes are built by the
+ * host, so the wire request answers where the router's hint and the host's markers land; provider usage and whether Anthropic accepts the
+ * shape are not observable there and are recorded as such. Observations `cache-prefix-scripted-r3{a,b}.json` (+ `-wire.json`).
+ * r3-b in both lanes: when a request of the natural flow already ends in the provider-executed result (2.4.2 makes a second request in
+ * turn 1 after the server tool call, scripted run `4664e887`), that request is the observation (`observed.r3b.observation`) and the
+ * induced turn is not run (`induced: "not needed"`); OMR_CPX_TAILS_FORCE_INDUCTION=1 runs it anyway. The induced request is the
+ * marked turn's first request (turn boundaries; the marker cannot find it, `server-last` drops the marked message).
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { makeKey } from "../../src/routing/outcomes";
+import {
+  blockKind, diffSnapshots, hasCacheControl, hasServerToolResult, messageKinds, realDataHome, redactHeaders, scriptedServerToolAnswer, scrubDeep, secretHeaderNames, serverBlocks,
+  snapshotTree, summarizeAnthropicAnswer, withServerTool, writeKeyedPlugin, type ScriptedAnswer,
+} from "./helpers/cpx-keyed";
+import type { KeyedRule, MessageShape } from "./helpers/cpx-keyed-plugin";
 import type { CpxFront, CpxRequest } from "./helpers/cpx-scripted-provider";
-import { RoutingHost, arr, clip, obj, redact, stopAllHosts, waitFor, type Obj, type Seed } from "./helpers/routing-host";
+import { RoutingHost, arr, clip, jsonl, obj, redact, ref, stopAllHosts, waitFor, type ModelRef, type Obj, type Seed } from "./helpers/routing-host";
 
 const RUN = process.env.RUN_OC_SMOKE_CPX === "1";
 const BIN = process.env.OPENCODE_V2_BIN;
@@ -563,4 +593,428 @@ d("cpx cache prefix: the turn-state tail never touches the cached prefix", () =>
     if (broken.length > 0) throw new Error(`cpx-cache-prefix DF-1-6: ${broken.length} check(s) failed (observation: ${file})\n${broken.map(c => `  - ${c.id}: ${c.message}`).join("\n")}`);
     expect(broken).toHaveLength(0);
   }, 900_000);
+});
+
+// ======================================== #189 tail lanes: keyed (real provider) and scripted (keyless, the front answers) ====
+type TailMode = "keyed" | "scripted";
+const REAL = process.env.OMR_CPX_REAL_PROVIDER === "1";
+const dk = RUN && BIN && REAL ? describe : describe.skip;
+const SCRIPTED = process.env.OMR_CPX_SCRIPTED_TAILS === "1";
+const ds = RUN && BIN && SCRIPTED ? describe : describe.skip;
+/** Scripted lane root model (default: the keyless scenarios' root, so MOVE_SEED's explore key applies unchanged). */
+const SCRIPTED_MODEL: ModelRef = { providerID: "anthropic", id: process.env.OMR_CPX_SCRIPTED_MODEL || ROOT_PARENT.id };
+const NOT_OBSERVABLE_SCRIPTED = "not observable: scripted front, no real provider";
+const REAL_MODEL: ModelRef = { providerID: "anthropic", id: process.env.OMR_CPX_REAL_MODEL || "claude-haiku-4-5" };
+const REAL_SERVER_TOOL_MODEL: ModelRef = { providerID: "anthropic", id: process.env.OMR_CPX_REAL_SERVER_TOOL_MODEL || REAL_MODEL.id };
+const REAL_UPSTREAM = process.env.OMR_CPX_REAL_UPSTREAM || "https://api.anthropic.com";
+const REAL_MAX_REQUESTS = ((n: number) => (Number.isInteger(n) && n >= 1 && n <= 20 ? n : 6))(Number(process.env.OMR_CPX_REAL_MAX_REQUESTS || "6"));
+const REAL_KEEP_SESSIONS = process.env.OMR_CPX_REAL_KEEP_SESSIONS === "1";
+/** Anthropic's web search server tool, added by the front to the r3-b root's requests (the host has no config route to declare it). */
+const WEB_SEARCH_TOOL: Obj = { type: process.env.OMR_CPX_REAL_WEB_SEARCH_TYPE || "web_search_20250305", name: "web_search", max_uses: 1 };
+/** The route line makes the class `search` whatever the text says (D13), so the seeded advise state puts a route hint in every tail. */
+const TAILS_ROUTE = "[route class=search risk=low scope=single]";
+const TAILS_ASK = (word: string): string => `${TAILS_ROUTE}\nCache-prefix smoke probe turn. Do not call any tool. Reply with exactly the word ${word} and nothing else.`;
+const TAILS_SERVER_ASK = `${TAILS_ROUTE}\nCache-prefix smoke probe turn. Call the web_search tool exactly once with the query "OpenCode AI coding agent", call no other tool, then reply with at most five words.`;
+const R3A_MARKER = "OMR_TAILS_INDUCE=blank-assistant";
+const R3B_MARKER = "OMR_TAILS_INDUCE=server-last";
+/** MOVE_SEED for another root model: fast keeps failing `search`, `explore` (on the root's model) keeps passing it. */
+const moveSeed = (root: ModelRef): Seed[] => [
+  { key: makeKey("search", { origin: "router", id: "fast" }, SONNET.providerID, SONNET.id, "low"), pass: 0, fail: 20 },
+  { key: makeKey("search", { origin: "host", id: "explore" }, root.providerID, root.id, "default"), pass: 20, fail: 0 },
+];
+type CheckFn = (id: string, ok: boolean, message: string) => void;
+const writeKeyedObservation = (record: Obj, name: string): Promise<string> => writeObservation(scrubDeep(record) as Obj, name);
+
+interface TailLane {
+  mode: TailMode; host: RoutingHost; scratch: string; pre: string; post: string; roots: Set<string>;
+  /** keyed: requests forwarded to the real provider so far. */
+  forwarded(): number;
+  /** scripted: the server-tool answers the front sent (r3-b turn 1). */
+  scripted: ScriptedAnswer[];
+}
+interface TailHostOptions {
+  /** keyed only: the body the front forwards instead of the host's. */
+  readonly rewriteBody?: (request: CpxRequest, roots: ReadonlySet<string>) => unknown;
+  /** scripted only: the first primary request of a registered root gets {@link scriptedServerToolAnswer} from the front. */
+  readonly serverToolTurn?: boolean;
+}
+/** A tail-lane host with the induction plugin before the router and the recorder after it.
+ *  - keyed: real data home; the front forwards the registered roots' primary requests (at most REAL_MAX_REQUESTS) to the real provider
+ *    and answers every other request itself.
+ *  - scripted: an ordinary keyless host (private store, fake key); the front passes everything to the scripted provider, except the
+ *    server-tool turn it answers itself when `serverToolTurn` is set. */
+async function startTailHost(mode: TailMode, name: string, rootModel: ModelRef, rules: readonly KeyedRule[], options: TailHostOptions = {}): Promise<TailLane> {
+  const dataHome = realDataHome();
+  if (mode === "keyed") {
+    const store = path.join(dataHome, "opencode", "auth.json");
+    if (!existsSync(store)) throw new Error(`keyed lane: no OpenCode credential store at ${store} (log in with the OpenCode v2 binary first, or set XDG_DATA_HOME)`);
+  }
+  const scratch = await mkdtemp(path.join(tmpdir(), `omr-cpx-${mode}-`));
+  const pre = path.join(scratch, "pre.jsonl");
+  const post = path.join(scratch, "post.jsonl");
+  const roots = new Set<string>();
+  const scripted: ScriptedAnswer[] = [];
+  let forwarded = 0;
+  const decided = new Map<number, boolean>();
+  const answerLocally = (r: CpxRequest): boolean => {
+    const known = decided.get(r.index);
+    if (known !== undefined) return known;
+    const forward = hdr(r, "x-proof-kind") === "primary" && roots.has(hdr(r, "x-proof-session") ?? "") && forwarded < REAL_MAX_REQUESTS;
+    if (forward) forwarded += 1;
+    decided.set(r.index, !forward);
+    return !forward;
+  };
+  try {
+    const prePlugin = await writeKeyedPlugin(scratch, { id: "cpx-keyed-pre", role: "pre", out: pre, rules });
+    const postPlugin = await writeKeyedPlugin(scratch, { id: "cpx-keyed-post", role: "post", out: post });
+    const common = { routing: { engine: "advise" }, seed: moveSeed(rootModel), rootModel, prePlugins: [prePlugin], extraPlugins: [postPlugin] } as const;
+    const rewriteBody = options.rewriteBody;
+    const host = mode === "keyed"
+      ? await RoutingHost.start(name, { ...common, keyedDataHome: dataHome, provider: { upstream: { origin: REAL_UPSTREAM, ...(rewriteBody ? { rewriteBody: (r: CpxRequest) => rewriteBody(r, roots) } : {}) } } })
+      : await RoutingHost.start(name, { ...common, provider: {} });
+    if (mode === "keyed") front(host).replyNext({ text: "CPX_KEYED_LOCAL" }, { times: Infinity, when: answerLocally });
+    else if (options.serverToolTurn) {
+      front(host).answerNext(r => {
+        const answer = scriptedServerToolAnswer({ index: r.index, model: obj(r.body).model, stream: obj(r.body).stream === true });
+        scripted.push(answer);
+        return answer;
+      }, { times: 1, when: r => hdr(r, "x-proof-kind") === "primary" && roots.has(hdr(r, "x-proof-session") ?? "") });
+    }
+    return { mode, host, scratch, pre, post, roots, forwarded: () => forwarded, scripted };
+  } catch (error) {
+    await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => undefined);
+    throw error;
+  }
+}
+async function keyedPluginStates(host: RoutingHost): Promise<Obj[]> {
+  return waitFor("the keyed plugins to settle", async () => {
+    const found = (await host.client.plugin.list()).data.filter(p => p.id === "cpx-keyed-pre" || p.id === "cpx-keyed-post");
+    return found.length === 2 && found.every(p => p.state.status === "active" || p.state.status === "failed") ? found.map(p => ({ id: p.id, status: p.state.status, error: p.state.error })) : undefined;
+  }, 40_000, 250).catch(async () => (await host.client.plugin.list()).data.filter(p => p.id.startsWith("cpx-keyed")).map(p => ({ id: p.id, status: p.state.status, error: p.state.error })));
+}
+/** The sessions this run created (the roots and their children) removed from the REAL store; nothing else is touched. */
+async function removeKeyedSessions(host: RoutingHost, roots: ReadonlySet<string>): Promise<Obj[]> {
+  const out: Obj[] = [];
+  for (const root of roots) {
+    try {
+      for (const child of (await host.client.session.list({ parentID: root, limit: 500 })).data) {
+        await host.client.session.remove({ sessionID: child.id }).then(() => out.push({ id: child.id, parentID: root, removed: true }), error => out.push({ id: child.id, parentID: root, error: String(error) }));
+      }
+      await host.client.session.remove({ sessionID: root });
+      out.push({ id: root, removed: true });
+    } catch (error) { out.push({ id: root, error: String(error) }); }
+  }
+  return out;
+}
+
+/** {@link RequestView} plus what the keyed findings need: block kinds per message (server-tool blocks apart), the answer summary. */
+interface KeyedView extends RequestView {
+  served?: string;
+  rewritten: boolean;
+  upstream?: CpxRequest["upstream"];
+  messageKinds: Array<{ at: number; role: unknown; kinds: string[]; marked: number[] }>;
+  /** A `cache_control` inside the `<router-state>` tail message. */
+  tailMarked: boolean;
+  lastRealRole?: unknown;
+  lastRealKinds: string[];
+  lastRealHasServerToolResult: boolean;
+  /** A provider-executed result block (`*_tool_result`, not `tool_result`) of the last real message carries its own `cache_control`. */
+  lastRealServerToolResultMarked: boolean;
+  serverBlocks: ReturnType<typeof serverBlocks>;
+  markerPaths: string[];
+}
+function keyedView(r: CpxRequest): KeyedView {
+  const v = view(r);
+  const messages = bodyMessages(r);
+  const lastReal = v.lastReal >= 0 ? messages[v.lastReal] : undefined;
+  return {
+    ...v,
+    served: r.served,
+    rewritten: r.rewritten === true,
+    upstream: r.upstream,
+    messageKinds: messages.map((m, at) => ({ at, role: m.role, kinds: messageKinds(m), marked: arr(m.content).flatMap((b, p) => (hasCacheControl(b) ? [p] : [])) })),
+    tailMarked: v.tailAt.some(t => v.messageBreakpoints.includes(t)),
+    lastRealRole: lastReal?.role,
+    lastRealKinds: messageKinds(lastReal),
+    lastRealHasServerToolResult: hasServerToolResult(lastReal),
+    lastRealServerToolResultMarked: arr(lastReal?.content).some(b => blockKind(b) === "server_tool_result" && hasCacheControl(b)),
+    serverBlocks: serverBlocks(r.body),
+    markerPaths: findKeys(obj(r.body), /^cache_?control$/i).map(k => String(k.path)),
+  };
+}
+const shapeOfRecord = (record: Obj | undefined): MessageShape[] => (Array.isArray(record?.shape) ? (record.shape as MessageShape[]) : []);
+/** The router set a cache hint on a non-tail message part (read from the recorder plugin, before the host's own placement). */
+const routerHintSet = (record: Obj | undefined): boolean => shapeOfRecord(record).some(m => !m.tail && m.parts.some(p => p.cache));
+const routerHintOnProviderExecuted = (record: Obj | undefined): boolean => shapeOfRecord(record).some(m => !m.tail && m.parts.some(p => p.cache && p.providerExecuted === true && p.type === "tool-result"));
+/** Where one request's markers sit, for the finding answers (the provider's status only in the keyed lane). */
+const placement = (v: KeyedView, mode: TailMode): Obj => ({
+  request: v.index, served: v.served, messageCount: v.messageCount, tailAt: v.tailAt, lastReal: v.lastReal, lastRealRole: v.lastRealRole, lastRealKinds: v.lastRealKinds,
+  messageBreakpoints: v.messageBreakpoints, partMarks: v.partMarks, hostMarkedTail: v.tailMarked, markerPaths: v.markerPaths, totalMarkers: v.totalMarkers,
+  systemBreakpoints: v.systemBreakpoints,
+  ...(mode === "keyed" ? { upstreamStatus: v.upstream?.status, upstreamError: v.upstream?.error } : {}),
+});
+
+interface KeyedFacts {
+  mode: TailMode; requests: CpxRequest[]; views: KeyedView[];
+  /** Index (into `requests`) of the marked turn's first request, -1 when that turn did not run or made no request. */
+  inducedAt: number;
+  /** Index of the natural-flow request that already shows the shape (`KeyedSpec.natural`), -1 when none. */
+  natural: number;
+  /** The marked turn was not run because `natural` already shows the shape. */
+  inducedSkipped: boolean;
+  induction?: Obj; routerAtInduction?: Obj;
+  /** The recorder plugin's records of the root in hook order: the k-th one belongs to the k-th primary request (correlated by order). */
+  routerByOrder: Obj[];
+  scripted: readonly ScriptedAnswer[];
+}
+interface KeyedSpec {
+  readonly id: "r3a" | "r3b";
+  readonly finding: string;
+  readonly question: string;
+  readonly models: Readonly<Record<TailMode, ModelRef>>;
+  readonly rules: readonly KeyedRule[];
+  /** The marker of the turn whose first request is induced. */
+  readonly marker: string;
+  /** The prompts, in order; the preflight runs after the first. */
+  readonly turns: readonly string[];
+  readonly host?: Readonly<Partial<Record<TailMode, TailHostOptions>>>;
+  readonly extra?: Readonly<Partial<Record<TailMode, Obj>>>;
+  /** Checked just before the marked turn: the index of a request of the natural flow that already shows the induced shape, else -1.
+   * When one is found the marked turn is not run (OMR_CPX_TAILS_FORCE_INDUCTION=1 runs it anyway); the induction stays for hosts
+   * whose natural flow does not produce the shape. */
+  readonly natural?: (views: readonly KeyedView[]) => number;
+  readonly analyze: (facts: KeyedFacts, observed: Obj, check: CheckFn) => void;
+}
+/** Run the marked (induced) turn even when the natural flow already showed the shape. */
+const FORCE_INDUCTION = process.env.OMR_CPX_TAILS_FORCE_INDUCTION === "1";
+
+/** One tail scenario in `mode`: preflight after the first turn (front reached, tail present; keyed: real 200), then the other turns, the
+ * common reproduction checks, the scenario's finding answer, (keyed) the session cleanup, and the observations, written before any
+ * assertion as `cache-prefix-<mode>-<id>.json` (+ `-wire.json`). Check ids start with the mode. */
+async function runTails(spec: KeyedSpec, mode: TailMode): Promise<void> {
+  const model = spec.models[mode];
+  const keyed = mode === "keyed";
+  const observed: Obj = {
+    mode, finding: spec.finding, question: spec.question, model: ref(model), rules: spec.rules,
+    ...(keyed
+      ? { upstream: REAL_UPSTREAM, maxRealRequests: REAL_MAX_REQUESTS, keepSessions: REAL_KEEP_SESSIONS }
+      : { provider: "keyless: the CPX front passes requests to the scripted provider (RoutingProvider) or answers them itself", usage: NOT_OBSERVABLE_SCRIPTED, providerAcceptance: NOT_OBSERVABLE_SCRIPTED }),
+    ...spec.extra?.[mode],
+  };
+  const checks: Check[] = [];
+  const check: CheckFn = (id, ok, message) => { checks.push({ id: `${mode}-${id}`, ok, message }); };
+  let failure: unknown;
+  const opencodeData = path.join(realDataHome(), "opencode");
+  if (keyed) observed.dataHome = opencodeData;
+  const before = keyed ? await snapshotTree(opencodeData) : undefined;
+  const lane = await startTailHost(mode, `cpx-cache-prefix-${mode}-${spec.id}`, model, spec.rules, spec.host?.[mode]);
+  const { host } = lane;
+  const logs = async (): Promise<{ inductions: Obj[]; routerOutput: Obj[] }> => ({ inductions: await jsonl<Obj>(lane.pre).catch(() => []), routerOutput: await jsonl<Obj>(lane.post).catch(() => []) });
+  let wire: Obj[] = [];
+  try {
+    observed.hostVersion = hostVersion();
+    const plugins = await keyedPluginStates(host);
+    observed.keyedPlugins = plugins;
+    check("plugins", plugins.length === 2 && plugins.every(p => p.status === "active"), `both lane plugins (cpx-keyed-pre, cpx-keyed-post) must be active (${json(plugins)})`);
+    const root = await host.newRoot(`cpx cache prefix ${mode} ${spec.id}`, model);
+    lane.roots.add(root);
+    observed.rootID = root;
+    // Turn boundaries (request counts before and after each turn): the marked turn's first request is the induced one. The marker
+    // itself cannot identify it: `server-last` drops the marked user message from that request.
+    const markedTurn = spec.turns.findIndex(t => t.includes(spec.marker));
+    const turnStarts: number[] = [];
+    const turnEnds: number[] = [];
+    const runTurn = async (i: number): Promise<void> => {
+      turnStarts[i] = primaryRequests(host, root).length;
+      await host.prompt(root, spec.turns[i]!);
+      turnEnds[i] = primaryRequests(host, root).length;
+    };
+    await runTurn(0);
+    // Preflight: stop after ONE request when nothing can be observed (front bypassed, credential refused, no tail).
+    const opening = primaryRequests(host, root)[0];
+    observed.preflight = opening === undefined ? { requests: 0 } : {
+      request: opening.index, url: opening.url, served: opening.served, tail: view(opening).tailAt.length === 1, hintInTail: view(opening).hintInTail,
+      ...(keyed ? { credentialHeaders: secretHeaderNames(opening.headers), upstream: opening.upstream } : { fixtureErrors: [...host.provider.errors] }),
+    };
+    if (opening === undefined) throw new Error(`${mode} preflight: the CPX front saw no primary request of the root: the host either bypassed providers.anthropic.settings.baseURL${keyed ? " (its credential path)" : ""} or failed the turn before any request (see observed.hostErrors)`);
+    if (keyed && opening.served !== "forwarded") throw new Error(`keyed preflight: request #${opening.index} was answered by the front (${String(opening.served)}), not forwarded`);
+    if (keyed && opening.upstream?.status !== 200) throw new Error(`keyed preflight: the real provider answered ${String(opening.upstream?.status)} ${json(opening.upstream?.error)} (credential headers the host sent: ${secretHeaderNames(opening.headers).join(",") || "none"})`);
+    if (!keyed && host.provider.errors.length > 0) throw new Error(`scripted preflight: the scripted provider failed: ${host.provider.errors.join(" | ")}`);
+    if (view(opening).tailAt.length !== 1) throw new Error(`${mode} preflight: request 1 carries no <router-state> tail (the route hint did not appear), so no tail placement can be observed`);
+    let natural = -1;
+    let inducedSkipped = false;
+    for (let i = 1; i < spec.turns.length; i++) {
+      if (i === markedTurn && spec.natural !== undefined) {
+        natural = spec.natural(primaryRequests(host, root).map(keyedView));
+        if (natural >= 0 && !FORCE_INDUCTION) { inducedSkipped = true; continue; }
+      }
+      await runTurn(i);
+    }
+
+    const requests = primaryRequests(host, root);
+    const plain = requests.map(view);
+    const views = requests.map(keyedView);
+    const { inductions, routerOutput } = await logs();
+    const mine = (x: Obj): boolean => x.sessionID === root;
+    const routerByOrder = routerOutput.filter(x => mine(x) && x.kind === "router-output").sort((a, b) => Number(a.n) - Number(b.n));
+    const induction = inductions.find(x => mine(x) && x.kind === "induction" && x.applied === true);
+    const routerAtInduction = induction === undefined ? undefined : routerOutput.find(x => mine(x) && x.n === induction.n);
+    const ranMarked = markedTurn >= 0 && turnStarts[markedTurn] !== undefined;
+    const inducedAt = ranMarked && turnEnds[markedTurn]! > turnStarts[markedTurn]! ? turnStarts[markedTurn]! : -1;
+    observed.turns = spec.turns.map((_, i) => ({
+      turn: i + 1, marked: i === markedTurn,
+      ...(turnStarts[i] === undefined ? { run: false, reason: "not needed: the natural flow already showed the shape" } : { run: true, firstRequest: requests[turnStarts[i]!]?.index, requests: turnEnds[i]! - turnStarts[i]! }),
+    }));
+    observed.naturalRequest = natural >= 0 ? requests[natural]?.index : undefined;
+    observed.forceInduction = FORCE_INDUCTION;
+    observed.routerOutputCorrelation = { method: "by order (the k-th context hook call of the root = its k-th primary request)", records: routerByOrder.length, requests: requests.length };
+    observed.requestCount = requests.length;
+    if (keyed) observed.forwarded = lane.forwarded();
+    observed.inducedRequest = inducedAt >= 0 ? requests[inducedAt]!.index : undefined;
+    observed.views = views;
+    observed.pairs = requests.slice(1).map((r, i) => compareTailPair(requests[i]!, r, plain[i]!, plain[i + 1]!));
+    observed.inductions = inductions;
+    observed.routerOutput = routerOutput.filter(mine);
+    observed.lastMessages = requests.map(r => clip(bodyMessages(r).at(-1), 700));
+
+    const turnsRun = turnStarts.filter(start => start !== undefined).length;
+    check("requests", requests.length >= turnsRun && spec.turns.every((_, i) => turnStarts[i] === undefined || turnEnds[i]! > turnStarts[i]!), `expected at least one primary request of the root per turn run (${turnsRun} run), got ${requests.length} (${json(observed.turns)})`);
+    if (keyed) check("real", requests.slice(0, turnsRun).every(r => r.served === "forwarded" && r.upstream?.status === 200), `the first ${turnsRun} root requests must reach the real provider and get 200 (got ${json(requests.map(r => ({ request: r.index, served: r.served, status: r.upstream?.status, error: r.upstream?.error })))})`);
+    else check("served", requests.every(r => r.served === "forwarded" || r.served === "scripted") && host.provider.errors.length === 0 && front(host).frontErrors.length === 0, `every root request must be answered by the scripted provider or the front, without fixture or front errors (served ${json(requests.map(r => r.served))}; fixture errors ${json(host.provider.errors)}; front errors ${json(front(host).frontErrors)})`);
+    plain.forEach((v, n) => check("tail", v.tailAt.length === 1 && v.tailAt[0] === v.messageCount - 1, `request ${n + 1} (#${v.index}): exactly one <router-state> message, the LAST one (tail at [${v.tailAt.join(",")}] of ${v.messageCount})`));
+    if (inducedSkipped) {
+      check("induced-not-needed", natural >= 0, `the marked turn was not run: request #${String(requests[natural]?.index)} of the natural flow already shows the shape (OMR_CPX_TAILS_FORCE_INDUCTION=1 runs it anyway)`);
+    } else {
+      check("induced", induction !== undefined, `the induction plugin must have applied ${json(spec.rules)} on the marked turn (records: ${json(inductions.filter(mine).map(x => ({ n: x.n, applied: x.applied, reason: x.reason })))})`);
+      check("induced-wire", inducedAt >= 0, `the marked turn (${markedTurn + 1}) must make at least one wire request (requests before it ${String(turnStarts[markedTurn])}, after it ${String(turnEnds[markedTurn])})`);
+    }
+    spec.analyze({ mode, requests, views, inducedAt, natural, inducedSkipped, induction, routerAtInduction, routerByOrder, scripted: lane.scripted }, observed, check);
+  } catch (error) {
+    failure = error;
+    observed.scenarioError = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  } finally {
+    observed.hostErrors = clip(host.errorLines(), 400);
+    observed.routerLog = clip(host.routerLogLines(), 400);
+    observed.frontErrors = front(host).frontErrors;
+    if (!keyed) observed.fixtureErrors = clip(host.provider.errors, 400);
+    if (observed.inductions === undefined) Object.assign(observed, await logs());
+    wire = front(host).requests.map(r => ({ index: r.index, method: r.method, url: r.url, served: r.served, rewritten: r.rewritten === true, durationMs: r.durationMs, headers: redactHeaders(r.headers), upstream: r.upstream, body: r.body }));
+    if (keyed) observed.sessions = REAL_KEEP_SESSIONS ? { kept: [...lane.roots] } : await removeKeyedSessions(host, lane.roots).catch(error => [{ error: String(error) }]);
+    else observed.sessions = "private store of the keyless host (removed with its scratch root)";
+    let teardown: Obj;
+    try { teardown = { ...(await host.stop()) }; } catch (error) { teardown = { stopError: error instanceof Error ? (error.stack ?? error.message) : String(error) }; }
+    observed.teardown = teardown;
+    check("teardown", teardown.stopError === undefined && teardown.rootRemoved === true && teardown.hostPortClosed === true, "host.stop() must remove the scratch root and close the host port");
+    await rm(lane.scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => undefined);
+    if (before !== undefined) {
+      const after = await snapshotTree(opencodeData);
+      observed.dataHomeWrites = {
+        ...diffSnapshots(before.entries, after.entries), truncated: before.truncated || after.truncated,
+        note: "metadata only (readdir + stat, never a file's content) of the real data home before the host started and after it stopped; includes writes by any other OpenCode process running meanwhile",
+      };
+    }
+  }
+  const name = `cache-prefix-${mode}-${spec.id}`;
+  const head = { scenario: `cpx-${name}`, mode, runId: RUN_ID, recordedAt: new Date().toISOString(), obsDir: obsBaseDir(), vitestTmpdir: tmpdir() };
+  const file = await writeKeyedObservation({ ...head, checks, observed: clip(observed, 12000) }, name);
+  await writeKeyedObservation({ ...head, note: "every request the CPX front captured, the host's own body (before any rewrite); credential headers <redacted>", requests: wire }, `${name}-wire`);
+  if (failure !== undefined) throw failure;
+  const broken = checks.filter(c => !c.ok);
+  if (broken.length > 0) throw new Error(`cpx-cache-prefix ${mode} ${spec.finding}: ${broken.length} check(s) failed (observation: ${file})\n${broken.map(c => `  - ${c.id}: ${c.message}`).join("\n")}`);
+  expect(broken).toHaveLength(0);
+}
+
+const R3A: KeyedSpec = {
+  id: "r3a", finding: "1.2-r3-a", models: { keyed: REAL_MODEL, scripted: SCRIPTED_MODEL }, marker: R3A_MARKER, rules: [{ marker: R3A_MARKER, mode: "blank-assistant" }],
+  question: "A request with a <router-state> tail on which NO router cache hint qualifies (the last real message has no non-blank text, tool-result or media part): where does the host's own message cache_control land?",
+  // 1: normal (router hint on the ask); 2: induced (a blank assistant message after the ask: the router sets no hint); 3: normal again.
+  turns: [TAILS_ASK("ALPHA"), `${TAILS_ASK("BRAVO")}\n${R3A_MARKER}`, TAILS_ASK("CHARLIE")],
+  analyze: ({ mode, views, inducedAt, induction, routerAtInduction }, observed) => {
+    const v = inducedAt >= 0 ? views[inducedAt] : undefined;
+    observed.r3a = v === undefined ? { observable: false, reason: "no wire request carried the induced turn" } : {
+      observable: induction !== undefined && !routerHintSet(routerAtInduction),
+      routerSetHint: routerHintSet(routerAtInduction),
+      routerOutputShape: shapeOfRecord(routerAtInduction),
+      ...placement(v, mode),
+      // A marker on the tail writes the volatile tail into the cache entry: the next request's cache read shows what it costs (keyed only).
+      usage: mode === "keyed" ? { previous: views[inducedAt - 1]?.upstream?.usage, induced: v.upstream?.usage, next: views[inducedAt + 1]?.upstream?.usage } : NOT_OBSERVABLE_SCRIPTED,
+      control: views.filter((_, i) => i !== inducedAt).map(x => placement(x, mode)),
+    };
+  },
+};
+
+const R3B: KeyedSpec = {
+  id: "r3b", finding: "1.2-r3-b", models: { keyed: REAL_SERVER_TOOL_MODEL, scripted: SCRIPTED_MODEL }, marker: R3B_MARKER, rules: [{ marker: R3B_MARKER, mode: "server-last" }],
+  question: "Turn-state placement when the last real message holds a provider-executed tool result (Anthropic server tool: server_tool_use + *_tool_result): where do the router's hint and the host's markers land, and does the provider accept it?",
+  extra: {
+    keyed: { injectedServerTool: WEB_SEARCH_TOOL },
+    scripted: { serverToolTurn: "the front answers turn 1 itself with scriptedServerToolAnswer (cpx-keyed.ts): server_tool_use + web_search_tool_result + text, end_turn; no tool is added to the request" },
+  },
+  // 1: a web_search server-tool turn (keyed: the model, with the tool added by the front; scripted: the front's scripted answer);
+  // 2: a normal turn (server blocks mid-history); 3: induced (the history cut after turn 1's assistant message, its text removed:
+  // the server tool result is the last real message's last part).
+  turns: [TAILS_SERVER_ASK, TAILS_ASK("DELTA"), `${TAILS_ASK("ECHO")}\n${R3B_MARKER}`],
+  host: {
+    keyed: { rewriteBody: (r, roots) => (hdr(r, "x-proof-kind") === "primary" && roots.has(hdr(r, "x-proof-session") ?? "") ? withServerTool(r.body, WEB_SEARCH_TOOL) : undefined) },
+    scripted: { serverToolTurn: true },
+  },
+  // On 2.4.2 the host makes a second request in turn 1 after the provider-executed call (scripted run `4664e887`, request 2): its last
+  // real message is the server-tool assistant message, which is the observation itself.
+  natural: views => views.findIndex(v => v.lastRealHasServerToolResult),
+  analyze: ({ mode, views, inducedAt, natural, inducedSkipped, induction, routerAtInduction, routerByOrder, scripted }, observed, check) => {
+    const first = views[0];
+    const sent = scripted[0];
+    // keyed: what the real provider answered; scripted: the answer the front sent (summarized the same way).
+    const answer = mode === "keyed" ? first?.upstream : sent === undefined ? undefined : summarizeAnthropicAnswer(sent.status, sent.headers, sent.body);
+    const answered = answer?.blocks ?? [];
+    if (mode === "scripted") check("server-tool-scripted", first?.served === "scripted" && sent !== undefined, `the root's first request must be answered by the front's scripted server-tool answer (served ${String(first?.served)}, answers sent ${scripted.length})`);
+    check("server-tool-answer", answered.some(b => b.kind === "server_tool_use") && answered.some(b => b.kind === "server_tool_result"), `the first answer must carry a server_tool_use and a *_tool_result block (${mode === "keyed" ? `the model must have used ${String(WEB_SEARCH_TOOL.name)}` : "the scripted answer"}); got [${answered.map(b => b.type).join(",")}]`);
+    check("server-tool-history", views.slice(1).some(v => v.serverBlocks.length > 0), "a later root request must carry the server-tool blocks in its history (the host parsed them as provider-executed and round-trips them)");
+    // The finding's request: the natural flow's when it shows the shape, else the induced one. Both must hold a server tool result last.
+    const detail = (x: KeyedView, router: Obj | undefined, routerSource: string): Obj => ({
+      routerSetHint: routerHintSet(router),
+      routerHintOnProviderExecutedResult: routerHintOnProviderExecuted(router),
+      routerOutputShape: shapeOfRecord(router),
+      routerOutputSource: routerSource,
+      ...placement(x, mode),
+      messageBreakpointOnLastReal: x.messageBreakpoints.includes(x.lastReal),
+      serverToolResultMarked: x.lastRealServerToolResultMarked,
+      serverBlocks: x.serverBlocks,
+      providerAccepted: mode === "keyed" ? x.upstream?.status === 200 : NOT_OBSERVABLE_SCRIPTED,
+      usage: mode === "keyed" ? x.upstream?.usage : NOT_OBSERVABLE_SCRIPTED,
+    });
+    const at = natural >= 0 ? natural : inducedAt;
+    const v = at >= 0 ? views[at] : undefined;
+    check("r3b-shape", v !== undefined && v.lastRealHasServerToolResult, v === undefined
+      ? "no request ends in a provider-executed result: neither the natural flow nor the induced turn produced the shape"
+      : `the ${natural >= 0 ? "natural" : "induced"} request #${v.index} must end (before its tail) in a message holding a server tool result (last real kinds [${v.lastRealKinds.join(",")}])`);
+    const iv = inducedAt >= 0 ? views[inducedAt] : undefined;
+    observed.r3b = {
+      serverToolAnswer: { request: first?.index, source: mode === "keyed" ? "real provider" : "scripted front", stopReason: answer?.stopReason, blocks: answered, usage: mode === "keyed" ? answer?.usage : NOT_OBSERVABLE_SCRIPTED },
+      // Does any request (not induced) end in a server tool result? Where do the server blocks sit and are they marked?
+      realFlow: views.filter((_, i) => i !== inducedAt).map(x => ({ ...placement(x, mode), lastRealHasServerToolResult: x.lastRealHasServerToolResult, serverBlocks: x.serverBlocks })),
+      realFlowServerResultLast: views.some((x, i) => i !== inducedAt && x.lastRealHasServerToolResult),
+      observation: v === undefined ? { observable: false, reason: "no request ends in a provider-executed result" } : {
+        observable: v.lastRealHasServerToolResult, source: natural >= 0 ? "natural flow" : "induced turn",
+        ...detail(v, natural >= 0 ? routerByOrder[natural] : routerAtInduction, natural >= 0 ? "recorder record correlated by order" : "recorder record of the induction step"),
+      },
+      induced: inducedSkipped
+        ? `not needed: request #${String(views[natural]?.index)} of the natural flow already ends in a provider-executed result (OMR_CPX_TAILS_FORCE_INDUCTION=1 runs the induced turn anyway)`
+        : iv === undefined ? { observable: false, reason: "the marked turn made no wire request" } : {
+          observable: induction !== undefined && iv.lastRealHasServerToolResult,
+          ...detail(iv, routerAtInduction, "recorder record of the induction step"),
+          note: "the induced request's history is cut after turn 1, so the pair into it is no prefix comparison",
+        },
+    };
+  },
+};
+
+dk("cpx cache prefix keyed (#189, real provider): tails the keyless runs could not produce", () => {
+  it("keyed 1.2-r3-a: a tail with no qualifying router hint: where the host's own cache_control lands", () => runTails(R3A, "keyed"), 600_000);
+  it("keyed 1.2-r3-b: a provider-executed (server tool) result as the last real message", () => runTails(R3B, "keyed"), 600_000);
+});
+
+ds("cpx cache prefix scripted tails (#189, no key: the front answers)", () => {
+  it("scripted 1.2-r3-a: a tail with no qualifying router hint: where the host's own cache_control lands", () => runTails(R3A, "scripted"), 600_000);
+  it("scripted 1.2-r3-b: a scripted provider-executed (server tool) result as the last real message", () => runTails(R3B, "scripted"), 600_000);
 });
