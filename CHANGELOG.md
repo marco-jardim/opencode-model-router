@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.13.2] - 2026-11-29
+
 ### Fixed
 
 - **Windows: a tree kill's PowerShell no longer keeps a temp dir busy (#256).** OpenCode v1: the same fix applies.
