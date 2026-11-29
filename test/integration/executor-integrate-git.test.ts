@@ -33,6 +33,7 @@ import {
 } from "../../src/executor/integrate/queue";
 import { createLedgerStore } from "../../src/executor/ledger";
 import { createSlotPool } from "../../src/executor/slots/pool";
+import { leaseHolderID } from "../../src/executor/types";
 import { detectManagers, type Provisioner } from "../../src/executor/slots/provision";
 import type {
   Clock, ExecutorEventInput, FileSystem, FsStat, GitRunner, IntegrationEntry, IntegrationListener, IntegrationStep, LeaseService,
@@ -995,7 +996,8 @@ async function queueSetup(spec: QueueSpec) {
   draft.edges = [];
   draft.tasks = {};
   for (const t of spec.tasks) {
-    const lease = await env.pool.acquire(PLAN, t.id, c0);
+    // #221: leased as the runtime leases a task's slot; the queue integrates only through a slot leased to its task.
+    const lease = await env.pool.acquire(PLAN, leaseHolderID(PLAN, t.id), c0);
     const attempt = { ...openAttempt(1), endedAt: T0, outcome: "succeeded" as const };
     draft.tasks[t.id] = taskNode(t.id, { state: "verified", slot: lease.slot, branch: branches.get(t.id) ?? null, attempts: [attempt] });
   }

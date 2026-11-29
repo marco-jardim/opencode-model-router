@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reach a home on a Windows drive in another letter case are withheld also when git resolved it, with a warning of its
   own. Only a one-letter drive mount below the automount root counts as a Windows drive, not the root itself or
   `/mnt/wslg`. OpenCode v1 is unchanged.
+
 ### Fixed
 
 - **OpenCode v2: the provider of a capacity signal from the retry hook (#190).** A retry hook that ran before its
@@ -42,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   children's host events. A state-changing action now waits for the start, at most 10 s, then is refused with
   `the plan executor is still starting; call again`; after a dispose it is refused, and reads never wait.
   OpenCode v1 is unchanged.
+- **OpenCode v2: the integration queue never uses a verified task's slot that another task holds (#221).** Recovery,
+  unpause and resume enqueue every verified task, and the queue trusted the slot its ledger names: another task that
+  had taken that slot meanwhile could have its worktree reset and later released. A task whose ledger slot the pool no
+  longer leases to it (gone, back in the pool or another task's) is now refused at dequeue with one blocking item
+  naming the task and the slot; that slot is never rebased, checked, rolled back or released, and `pool.release`
+  refuses a release for another owner. OpenCode v1 is unchanged.
 
 ### Fixed
 

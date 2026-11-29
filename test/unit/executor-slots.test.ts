@@ -478,6 +478,30 @@ describe("SlotPool lifecycle", () => {
     expect(await h.pool.get("slot-9")).toBeNull();
   });
 
+  it("#221: a release for an expected owner refuses a slot another owner holds (no throw, no write, no notice)", async () => {
+    const h = harness();
+    await h.pool.open();
+    await h.pool.acquire(PLAN, "task-1", C1);
+    await h.pool.release("slot-1");
+    // task-2 takes the slot task-1 gave back; a stale release for task-1 must not free task-2's lease.
+    expect(await h.pool.acquire(PLAN, "task-2", C2)).toMatchObject({ slot: "slot-1", owner: "task-2" });
+    const notifications: string[] = [];
+    h.pool.onTaskSlotReleased?.(() => { notifications.push("released"); });
+    const writes = h.fs.markerWrites.length;
+    await expect(h.pool.release("slot-1", "task-1")).resolves.toBeUndefined();
+    expect(h.marker("slot-1")).toMatchObject({ state: "leased", owner: "task-2" });
+    expect(await h.pool.get("slot-1")).toMatchObject({ state: "leased", owner: "task-2" });
+    expect(h.fs.markerWrites.length).toBe(writes);
+    expect(notifications).toEqual([]);
+    // The owner it names releases it; no expected owner keeps the old behaviour.
+    await h.pool.release("slot-1", "task-2");
+    expect(h.marker("slot-1")).toMatchObject({ state: "ready", owner: null });
+    expect(notifications).toEqual(["released"]);
+    await h.pool.acquire(PLAN, "task-3", C1);
+    await h.pool.release("slot-1");
+    expect(h.marker("slot-1")).toMatchObject({ state: "ready", owner: null });
+  });
+
   it("notifies task-slot release only after durability, never on failure, no-op, special slots or unsubscribe", async () => {
     const h = harness();
     await h.pool.open();

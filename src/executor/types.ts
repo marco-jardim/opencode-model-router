@@ -1477,8 +1477,8 @@ export interface SlotPool {
   noteCommit(slot: string, commit: string): Promise<void>;
   /** Clean the checkout and report whether provisioning drift was detected. */
   cleanForChecks(slot: string): Promise<{ drifted: boolean }>;
-  /** Idempotent. */
-  release(slot: string): Promise<void>;
+  /** Idempotent. #221: with `expectedOwner`, a slot leased to another owner is refused and left as is (never thrown). */
+  release(slot: string, expectedOwner?: string): Promise<void>;
   /** Subscribe without opening the pool. Called only after a task slot's leased -> ready marker is durable.
    *  Failed/unchanged releases and special slots do not notify. Returns an unsubscribe function. */
   onTaskSlotReleased?(listener: () => void): () => void;

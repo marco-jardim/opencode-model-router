@@ -1421,13 +1421,19 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     });
   }
 
-  async function release(slot: string): Promise<void> {
+  async function release(slot: string, expectedOwner?: string): Promise<void> {
     assertOpen();
     assertSlot(slot);
     const released = await slotLock(slot).run(async () => {
       const rec = records.get(slot);
       observe("slot-release-start", () => ({ slot }));
       if (rec === undefined || rec.state !== "leased") {
+        observe("slot-release-complete", () => ({ slot, result: "unchanged" }));
+        return false;
+      }
+      // #221: a release for a named owner never frees another owner's lease: refused (left as is), never thrown.
+      if (expectedOwner !== undefined && rec.owner !== expectedOwner) {
+        logger?.warn(`slot ${slot} is leased to ${rec.owner ?? "no owner"}, not ${expectedOwner}; it is not released`);
         observe("slot-release-complete", () => ({ slot, result: "unchanged" }));
         return false;
       }

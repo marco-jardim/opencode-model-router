@@ -31,6 +31,7 @@ import { createSlotPool, defaultSlotsDir, UNKNOWN_PLAN_GC_AGE_MS } from "../../s
 import { detectManagers, type Provisioner } from "../../src/executor/slots/provision.js";
 import {
   ExecutorError,
+  leaseHolderID,
   QA_UNPARSABLE_CONTEXT_PREFIX,
   countsTowardMaxAttempts,
   formatInboxId,
@@ -87,6 +88,7 @@ import {
 import { PLAN_ID, T0, buildDraft, holderOf, taskNode } from "../fixtures/cpx/ledger/builders.js";
 import { FakeProc } from "../fixtures/cpx/ledger/fakes.js";
 import { removeDirWhenReleased } from "../helpers/remove-dir.js";
+import { ownerCheckQueue, type OwnerCheckQueue } from "../helpers/owner-check-queue.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -1023,6 +1025,42 @@ async function qConflict(h: Harness, id: TaskId, context: string): Promise<void>
  * still awaits `countAttempt` before `queue.enqueue` (runtime.ts commitAndVerify). Polling the queue double's log is the
  * observable end of that step.
  */
+/** #221: a plan's real integration queue, behind its QueueDouble until `arm` (which runs the real queue's resume). */
+type ArmedQueue = OwnerCheckQueue & { arm(): Promise<void> };
+
+/** #221: each attachment forwards its queue calls to the QueueDouble, then (once armed) to the real queue. */
+function armableQueues(h: Harness): ArmedQueue[] {
+  const made: ArmedQueue[] = [];
+  const collaborators = h.deps.collaborators;
+  h.deps.collaborators = (i) => {
+    const c = collaborators(i);
+    const real = ownerCheckQueue(i, h.slots, h.clock);
+    let armed = false;
+    const pick = (): IntegrationQueue => (armed ? real.queue : c.queue);
+    const queue: IntegrationQueue = {
+      enqueue: (ids) => pick().enqueue(ids),
+      resume: () => pick().resume(),
+      checkPhase: (id) => pick().checkPhase(id),
+      land: () => pick().land(),
+      abort: () => pick().abort(),
+      queued: () => pick().queued(),
+      dispose: async () => {
+        await real.queue.dispose();
+        await c.queue.dispose();
+      },
+    };
+    made.push({
+      ...real,
+      arm: async () => {
+        await real.queue.resume();
+        armed = true;
+      },
+    });
+    return { ...c, queue };
+  };
+  return made;
+}
+
 async function untilEnqueued(h: Harness, id: TaskId): Promise<void> {
   await until(() => h.state(id) === "verified", `${id} verified`);
   await until(() => h.parts().queue.enqueued.some((ids) => ids.includes(id)), `${id} enqueued`);
@@ -3699,6 +3737,61 @@ describe("plan lifecycle methods (status, ready, done, land, answer, gc, exportP
     await expect(h.runtime.answer(PLAN_ID, "Q-1", "yes", "ses-intruder")).rejects.toMatchObject({ code: "E_NOT_OWNER" });
     await h.runtime.answer(PLAN_ID, "Q-1", "yes", ORCH);
     expect(answers).toEqual(["Q-1=yes"]);
+  });
+
+  describe("#221: a verified task whose slot another task holds is refused by the real integration queue", () => {
+    const OTHER = leaseHolderID(PLAN_ID, "T9");
+
+    /** T1 verified on its slot (the QueueDouble took that enqueue), then another task holds that slot. */
+    async function verifiedThenTaken(): Promise<{ h: Harness; slot: string; q: ArmedQueue }> {
+      const h = await mk(planOf([task("T1")]));
+      const queues = armableQueues(h);
+      await h.begin();
+      const run = await h.running("T1", 1, "ses-c1");
+      run.complete("Done.");
+      await until(() => h.state("T1") === "verified" && h.parts().queue.enqueued.flat().includes("T1"), "T1 verified and enqueued");
+      const slot = need(h.task("T1").slot, "slot of T1");
+      const rec = need(h.slots.records.get(slot), `record of ${slot}`);
+      h.slots.records.set(slot, { ...rec, owner: OTHER });
+      return { h, slot, q: need(queues.at(-1), "the plan's queue") };
+    }
+
+    /** One blocking item names T1 and its slot; nothing went through the slot or reached git, checks or a release. */
+    async function refusedOnce(h: Harness, q: ArmedQueue, slot: string, mark: number): Promise<void> {
+      const refused = (): InboxItem[] =>
+        h.ledger().inbox.filter((i) => i.taskId === "T1" && i.severity === "blocking" && i.text.startsWith("Integration refused task T1:"));
+      await until(() => refused().length === 1, "the queue's refusal of T1");
+      expect(refused()).toHaveLength(1);
+      expect(refused()[0]?.text).toContain(`its slot ${slot} is leased to ${OTHER}, not leased to T1`);
+      expect(h.task("T1")).toMatchObject({ state: "verified", slot });
+      expect(h.slots.records.get(slot)).toMatchObject({ state: "leased", owner: OTHER });
+      expect(h.slots.released).not.toContain(slot);
+      expect(h.log.slice(mark).filter((l) => /^slots\.(reset|cleanForChecks|release):/.test(l) && l.endsWith(`:${slot}`))).toEqual([]);
+      expect(q.calls).toEqual([]);
+      expect(q.queue.queued()).toEqual([]);
+    }
+
+    it("unpause: the answer that unpauses T1's phase enqueues it; the queue refuses it without touching the slot", async () => {
+      const { h, slot, q } = await verifiedThenTaken();
+      await h.parts().writer.append([{ type: "phase-paused", phaseId: "p1", paused: true, reason: "test" }]);
+      await q.arm();
+      h.parts().policy.answer = async () => {
+        await h.parts().writer.append([{ type: "phase-paused", phaseId: "p1", paused: false, reason: "test" }]);
+        return { resumed: null };
+      };
+      const mark = h.log.length;
+      await h.runtime.answer(PLAN_ID, "Q-1", "unpause", ORCH);
+      await refusedOnce(h, q, slot, mark);
+    });
+
+    it("resume: the user's resume enqueues T1; the queue refuses it without touching the slot", async () => {
+      const { h, slot, q } = await verifiedThenTaken();
+      await h.runtime.pause(PLAN_ID, ORCH);
+      await q.arm();
+      const mark = h.log.length;
+      await h.runtime.resume(PLAN_ID, ORCH);
+      await refusedOnce(h, q, slot, mark);
+    });
   });
 
   it("gc's predicate refuses detached plans without save preflight, even when their stored status is terminal", async () => {
