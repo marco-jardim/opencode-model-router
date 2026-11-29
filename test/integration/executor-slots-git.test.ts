@@ -28,6 +28,7 @@ import { createProvisioner, detectManagers, type Detection, type Provisioner } f
 import type { Clock, FileSystem, FsStat, GitRunner, ProcessResult, Spawner } from "../../src/executor/types";
 import { runArgv } from "../../src/verify/exec";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
+import { spawnSyncFailure } from "../helpers/spawn-failure";
 
 const WIN = process.platform === "win32";
 const PLAN = "p-20261010-abc123";
@@ -195,7 +196,7 @@ function isolatedEnv(): NodeJS.ProcessEnv {
 
 function git(cwd: string, ...args: string[]): string {
   const r = spawnSync("git", args, { cwd, encoding: "utf8", env: isolatedEnv(), windowsHide: true });
-  if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${r.stderr}`);
+  if (r.error !== undefined || r.status !== 0) throw new Error(spawnSyncFailure(`git ${args.join(" ")} failed in ${cwd}`, r));
   return r.stdout.trim();
 }
 

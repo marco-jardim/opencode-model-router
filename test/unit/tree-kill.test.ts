@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { ownedPidFile, type OwnedPid } from "../helpers/owned-process";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 import { execGit, type SnapshotGitOptions } from "../../src/verify/tree";
 
@@ -11,7 +12,11 @@ import { execGit, type SnapshotGitOptions } from "../../src/verify/tree";
 // fsmonitor hook or filter (git-lfs). Ending the snapshot's git must end it too.
 
 const dirs: string[] = [];
-const hooks: number[] = [];
+/**
+ * The hooks, known only by pid: the cleanup kills one only once its creation time and command line (the scratch dir's
+ * name, which git's fsmonitor command spells with forward slashes) prove it still the hook (helpers/owned-process).
+ */
+const hooks: OwnedPid[] = [];
 
 // The hook (and git, and the shell between them) runs with the scratch repo as its current directory, and on Windows
 // a directory cannot be removed while a process has it as cwd. So the scratch dirs are removed only once every PID of
@@ -25,7 +30,7 @@ afterEach(async () => {
   const failures: string[] = [];
   for (const d of dirs.splice(0)) {
     try {
-      await removeDirWhenReleased(d, { pids });
+      await removeDirWhenReleased(d, { owned: pids });
     } catch (error) {
       failures.push(error instanceof Error ? error.message : String(error));
     }
@@ -33,10 +38,15 @@ afterEach(async () => {
   if (failures.length > 0) throw new Error(failures.join("\n"));
 }, 30_000);
 
-/** Drops a hook PID the test has confirmed dead, so the cleanup can never kill a PID the OS has recycled since. */
+/** Drops a hook PID the test has confirmed dead: nothing is left for the cleanup to verify. */
 function forget(pid: number): void {
-  const at = hooks.indexOf(pid);
+  const at = hooks.findIndex(h => h.pid === pid);
   if (at >= 0) hooks.splice(at, 1);
+}
+
+/** Registers the hook for the cleanup, seen at its pid file's mtime (it writes its own pid). */
+function track(hook: OwnedPid | undefined): void {
+  if (hook !== undefined) hooks.push(hook);
 }
 
 function alive(pid: number): boolean {
@@ -74,7 +84,8 @@ function repoWithHungHook() {
   const slash = (p: string) => p.replace(/\\/g, "/");
   git("config", "core.fsmonitor", `"${slash(process.execPath)}" "${slash(hook)}"`);
   const hookPid = () => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "" ? Number(readFileSync(pidFile, "utf8")) : 0;
-  return { repo, hookPid };
+  const hookRecord = (): OwnedPid | undefined => ownedPidFile(pidFile, basename(dir));
+  return { repo, hookPid, hookRecord };
 }
 
 const options = (cwd: string, signal: AbortSignal, timeoutMs = 30_000): SnapshotGitOptions =>
@@ -82,13 +93,13 @@ const options = (cwd: string, signal: AbortSignal, timeoutMs = 30_000): Snapshot
 
 describe("QA-G-6: the snapshot's git is ended with its whole tree", () => {
   it("an abort rejects at once and ends what git spawned within 3 s", async () => {
-    const { repo, hookPid } = repoWithHungHook();
+    const { repo, hookPid, hookRecord } = repoWithHungHook();
     const controller = new AbortController();
     const pending = execGit(["--no-pager", "status", "--porcelain=v1"], options(repo, controller.signal));
     pending.catch(() => undefined);
     expect(await waitFor(() => hookPid() > 0, 20_000)).toBe(true);
     const pid = hookPid();
-    hooks.push(pid);
+    track(hookRecord());
     expect(alive(pid)).toBe(true);
     const abortedAt = Date.now();
     controller.abort();
@@ -99,13 +110,13 @@ describe("QA-G-6: the snapshot's git is ended with its whole tree", () => {
   }, 40_000);
 
   it("#161: `exits` holds the process after an abort rejected, until it closed", async () => {
-    const { repo, hookPid } = repoWithHungHook();
+    const { repo, hookPid, hookRecord } = repoWithHungHook();
     const controller = new AbortController();
     const exits = new Set<Promise<void>>();
     const pending = execGit(["--no-pager", "status", "--porcelain=v1"], { ...options(repo, controller.signal), exits });
     pending.catch(() => undefined);
     expect(await waitFor(() => hookPid() > 0, 20_000)).toBe(true);
-    hooks.push(hookPid());
+    track(hookRecord());
     expect(exits.size).toBe(1);
     const [exited] = [...exits];
     let closed = false;
@@ -120,12 +131,12 @@ describe("QA-G-6: the snapshot's git is ended with its whole tree", () => {
   }, 40_000);
 
   it("the timeout ends what git spawned too", async () => {
-    const { repo, hookPid } = repoWithHungHook();
+    const { repo, hookPid, hookRecord } = repoWithHungHook();
     const pending = execGit(["--no-pager", "status", "--porcelain=v1"], options(repo, new AbortController().signal, 3000));
     pending.catch(() => undefined);
     expect(await waitFor(() => hookPid() > 0, 20_000)).toBe(true);
     const pid = hookPid();
-    hooks.push(pid);
+    track(hookRecord());
     await expect(pending).rejects.toThrow(/timed out after 3000 ms/);
     expect(await waitFor(() => !alive(pid), 3000)).toBe(true);
     forget(pid);

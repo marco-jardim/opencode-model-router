@@ -1,4 +1,6 @@
+import type { ChildProcess } from "node:child_process";
 import { rmSync } from "node:fs";
+import { killOwned, type KillReport, type OwnedPid } from "./owned-process";
 
 /**
  * Windows refuses to remove a directory while any process has it as its current directory or holds a handle inside it
@@ -35,9 +37,19 @@ const RETRYABLE = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
  */
 export const REMOVE_DIR_BUDGET_MS = 8_000;
 
+/**
+ * The processes that may hold the directory (cwd or open handle). None is ever killed by a bare pid on liveness alone:
+ * the tests that pass them have usually ended them already, and Windows gives a freed pid to the next process at once,
+ * possibly another worker's (a `git` of a parallel file).
+ */
 export interface RemoveDirOptions {
-  /** Processes that may hold the directory (cwd or open handle): killed if still alive, then awaited until gone. */
-  pids?: readonly number[];
+  /** Processes the test spawned: killed through their handles while node has not seen them exit, then awaited. */
+  children?: readonly ChildProcess[];
+  /**
+   * Processes the test knows only by pid: killed only once their creation time and command line prove them still the
+   * recorded ones (`killOwned`, which also waits for their exit); a pid held by another process is left alone.
+   */
+  owned?: ReadonlyArray<OwnedPid | undefined>;
   /** ONE overall budget: waiting for those processes to exit and retrying the removal share it (default 8 s). */
   deadlineMs?: number;
 }
@@ -46,6 +58,8 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const running = (c: ChildProcess): boolean => c.exitCode === null && c.signalCode === null;
+
 /**
  * Removes `dir` after the processes that may hold it are gone. A process still alive after the deadline, or a removal
  * still failing with a lock error after the deadline, throws an Error naming the path: nothing is swallowed.
@@ -53,21 +67,22 @@ function describe(error: unknown): string {
 export async function removeDirWhenReleased(dir: string, options: RemoveDirOptions = {}): Promise<void> {
   const deadlineMs = options.deadlineMs ?? REMOVE_DIR_BUDGET_MS;
   const end = Date.now() + deadlineMs;
-  // `process.kill(0)` would signal the whole process group on POSIX: only real PIDs are touched.
-  const pids = (options.pids ?? []).filter(pid => Number.isInteger(pid) && pid > 0);
-  for (const pid of pids) {
-    if (!pidAlive(pid)) continue;
+  const children = (options.children ?? []).filter(running);
+  for (const c of children) {
     try {
-      process.kill(pid);
+      // Through the handle: libuv kills by the process handle on Windows; on POSIX the pid is the unreaped child's.
+      c.kill();
     } catch (error) {
-      // Gone between the check and the kill is fine; anything else (EPERM...) is surfaced with the path.
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw new Error(`cannot remove ${dir}: cannot kill process ${pid}: ${describe(error)}`);
+      throw new Error(`cannot remove ${dir}: cannot kill process ${c.pid}: ${describe(error)}`);
     }
   }
-  const stuck = pids.filter(pid => pidAlive(pid));
-  if (stuck.length > 0 && !(await waitUntil(() => stuck.every(pid => !pidAlive(pid)), Math.max(0, end - Date.now())))) {
-    throw new Error(`cannot remove ${dir}: process(es) ${stuck.filter(pid => pidAlive(pid)).join(", ")} still alive after ${deadlineMs} ms`);
+  if (children.length > 0 && !(await waitUntil(() => !children.some(running), Math.max(0, end - Date.now())))) {
+    throw new Error(`cannot remove ${dir}: process(es) ${children.filter(running).map(c => c.pid).join(", ")} still alive after ${deadlineMs} ms`);
   }
+  // A verifying PowerShell starts only when a recorded pid is still held by some process; it never takes under 10 s.
+  const reports: KillReport[] = options.owned === undefined ? [] : await killOwned(options.owned, Math.max(10_000, end - Date.now()));
+  const unverified = reports.filter(r => r.outcome === "unverified");
+  const why = unverified.length === 0 ? "" : ` (not killed, identity unverified: ${unverified.map(r => `${r.pid} ${r.detail}`).join("; ")})`;
   let lastError: unknown;
   for (;;) {
     try {
@@ -75,11 +90,11 @@ export async function removeDirWhenReleased(dir: string, options: RemoveDirOptio
       return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === undefined || !RETRYABLE.has(code)) throw new Error(`cannot remove ${dir}: ${describe(error)}`);
+      if (code === undefined || !RETRYABLE.has(code)) throw new Error(`cannot remove ${dir}: ${describe(error)}${why}`);
       lastError = error;
     }
     if (Date.now() >= end) break;
     await sleep(100);
   }
-  throw new Error(`cannot remove ${dir} within ${deadlineMs} ms: ${describe(lastError)}`);
+  throw new Error(`cannot remove ${dir} within ${deadlineMs} ms: ${describe(lastError)}${why}`);
 }

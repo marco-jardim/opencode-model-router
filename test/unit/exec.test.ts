@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { killOwned, ownedPid, ownedPidFile, type OwnedPid } from "../helpers/owned-process";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 import { DEFAULT_TIMEOUT_MS, KILL_GRACE_MS, SWEEP_TIMEOUT_MS, deadlineOf, runArgv, runShell, setSweeperExecutableForTests, trackingForTests } from "../../src/verify/exec";
 
@@ -36,7 +37,8 @@ function forkingFixture() {
   const pidFile = join(dir, "grandchild.pid");
   writeFileSync(script, [
     "const { spawn } = require('node:child_process');",
-    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+    // The pid file's path (in `dir`) is on the grandchild's command line only for the cleanup's identity check.
+    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.argv[2]], { stdio: 'ignore' });",
     "require('node:fs').writeFileSync(process.argv[2] + '.middle', String(process.pid));",
     "require('node:fs').writeFileSync(process.argv[2], String(g.pid));",
     "setInterval(() => {}, 1000);",
@@ -46,6 +48,8 @@ function forkingFixture() {
     grandchild: () => Number(readFileSync(pidFile, "utf8")),
     /** The node process between the shell (or runArgv) and the grandchild. */
     middle: () => Number(readFileSync(`${pidFile}.middle`, "utf8")),
+    /** The grandchild and the middle, for {@link killOwned}: both name `dir` on their command lines. */
+    owned: (): Array<OwnedPid | undefined> => [ownedPidFile(pidFile, dir), ownedPidFile(`${pidFile}.middle`, dir)],
   };
 }
 
@@ -84,19 +88,6 @@ async function waitForExit(pid: number, limitMs = 5000): Promise<boolean> {
     if (!alive(pid)) return true;
     if (Date.now() >= end) return false;
     await new Promise(r => setTimeout(r, 100));
-  }
-}
-
-/** Test cleanup: end whatever a failed assertion left running. */
-function killIfAlive(...pids: number[]): void {
-  for (const pid of pids) {
-    if (!(pid > 0) || !alive(pid)) continue;
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch (err) {
-      // It ended between the probe and the kill.
-      if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
-    }
   }
 }
 
@@ -437,13 +428,18 @@ function tree(mode: "early-exit" | "unreachable" | "broken-tree") {
       await new Promise(r => setTimeout(r, 300));
       return gone;
     },
-    /** Let the holder end on its own (it polls for the file), then make sure it did. */
+    /**
+     * Let the holder end on its own (it polls for the file), then make sure it did. Most tests had it killed already, so
+     * its pid may be another process's by now: it is ended only once its creation time and command line (naming `dir`)
+     * prove it is the holder.
+     */
     async release(): Promise<void> {
       writeFileSync(join(dir, "release"), "");
-      if (!existsSync(file("holder"))) return;
-      const holder = Number(readFileSync(file("holder"), "utf8"));
+      const record = ownedPidFile(file("holder"), dir);
+      if (record === undefined) return;
+      const holder = record.pid;
       if (!(await waitForExit(holder))) {
-        process.kill(holder);
+        await killOwned([record]);
         // Not done until it is really gone: in the host.mjs tests (runArgv with cwd: dir) it has the scratch dir as its
         // cwd, and Windows will not remove a dir that is a process's cwd.
         await waitForExit(holder, 10_000);
@@ -587,9 +583,15 @@ describe("process lifecycle around the direct child's exit", () => {
       expect(r.stderr).not.toMatch(/orphan sweep (?:incomplete|unavailable)/);
       expect(await waitForExit(middle, Math.max(0, abortedAt + SWEEP_TIMEOUT_MS + 2000 - Date.now()))).toBe(true);
       expect(await waitForExit(grandchild, 10_000)).toBe(true);
+      // The sentinel is this test's own child: its handle pins its pid, so this is the sentinel itself.
+      expect(outside.exitCode).toBeNull();
+      expect(outside.signalCode).toBeNull();
       expect(alive(outside.pid ?? 0)).toBe(true);
     } finally {
-      killIfAlive(middle, grandchild, outside.pid ?? 0);
+      // The sentinel through its handle; the middle and the grandchild, known only by pid and ended by the sweep under
+      // test (their pids may be another process's by now), only once proven ours (creation time, `dir` on the command line).
+      if (outside.exitCode === null && outside.signalCode === null) outside.kill("SIGKILL");
+      await killOwned([ownedPidFile(pidFile("middle"), dir), ownedPidFile(pidFile("grandchild"), dir)]);
       await pending;
     }
   }, SWEEP_TIMEOUT_MS + 60_000);
@@ -684,7 +686,8 @@ describe("process lifecycle around the direct child's exit", () => {
       expect(await waitForExit(f.middle())).toBe(true);
       expect(process.listeners("exit").filter(l => l.name === "killTrackedProcesses")).toHaveLength(1);
     } finally {
-      if (existsSync(f.pidFile)) killIfAlive(f.grandchild(), f.middle());
+      // Ended by the hook under test, so their pids may be another process's by now: only once proven ours.
+      await killOwned(f.owned());
       await pending;
     }
   }, 30000);
@@ -700,7 +703,8 @@ describe("process lifecycle around the direct child's exit", () => {
       expect(await waitForExit(f.grandchild(), Math.max(0, exitedAt + 3000 - Date.now()))).toBe(true);
     } finally {
       h.kill();
-      if (existsSync(f.pidFile)) killIfAlive(f.grandchild(), f.middle());
+      // Ended with the host under test, so their pids may be another process's by now: only once proven ours.
+      await killOwned(f.owned());
     }
   }, 30000);
 
@@ -708,12 +712,16 @@ describe("process lifecycle around the direct child's exit", () => {
     const t = tree("early-exit");
     const h = startHost(["hung-sweeper", t.dir]);
     let standIn = 0;
+    /** The stand-in, as the host reported it: started by the host, so this test knows it only by pid. */
+    let standInRecord: OwnedPid | undefined;
     let passed = false;
     try {
       const first = await h.firstLine;
       expect(first.line, h.stderr()).not.toBe("");
       const out = JSON.parse(first.line) as { result: { timedOut: boolean; stderr: string }; sweeper: number | null };
       standIn = out.sweeper ?? 0;
+      // host.mjs gives every stand-in `t.dir` as an argument: the sentinel the cleanup checks before it kills this pid.
+      if (standIn > 0) standInRecord = ownedPid(standIn, t.dir);
       expect(standIn).toBeGreaterThan(0);
       // The hung sweep killed nothing, so the kill grace settled the run.
       expect(out.result.timedOut).toBe(true);
@@ -727,7 +735,8 @@ describe("process lifecycle around the direct child's exit", () => {
       passed = true;
     } finally {
       h.kill();
-      killIfAlive(standIn);
+      // It normally died with the host (libuv's job), so its pid may be another process's by now: only once proven ours.
+      await killOwned([standInRecord]);
       // The stand-in sweeper's cwd is the guarded tmpdir (src/verify/exec.ts:646), not a dir this file removes: a
       // survivor is reported by the home-guard's afterAll, which cannot remove that tmpdir. So it fails here, with its
       // PID, but only after the test's own assertions passed (a throw in this finally would mask them).
@@ -741,12 +750,16 @@ describe("process lifecycle around the direct child's exit", () => {
     const t = tree("early-exit");
     const h = startHost(["late-sweeper", t.dir]);
     let standIn = 0;
+    /** The stand-in, as the host reported it: started by the host, so this test knows it only by pid. */
+    let standInRecord: OwnedPid | undefined;
     let passed = false;
     try {
       const first = await h.firstLine;
       expect(first.line, h.stderr()).not.toBe("");
       const out = JSON.parse(first.line) as { result: { code: number; timedOut: boolean; stderr: string }; sweeper: number | null };
       standIn = out.sweeper ?? 0;
+      // host.mjs gives every stand-in `t.dir` as an argument: the sentinel the cleanup checks before it kills this pid.
+      if (standIn > 0) standInRecord = ownedPid(standIn, t.dir);
       expect(standIn).toBeGreaterThan(0);
       // The stand-in's kill closed the pipes, so nothing was force-closed; its
       // report came after the grace settled the run.
@@ -758,7 +771,8 @@ describe("process lifecycle around the direct child's exit", () => {
       passed = true;
     } finally {
       h.kill();
-      killIfAlive(standIn);
+      // It normally died with the host (libuv's job), so its pid may be another process's by now: only once proven ours.
+      await killOwned([standInRecord]);
       // The stand-in's cwd is the guarded tmpdir (src/verify/exec.ts:646): a survivor is reported by the home-guard's
       // afterAll, so it fails here too, but only after the test's own assertions passed (see the first sweeper test).
       const standInGone = standIn <= 0 || (await waitForExit(standIn, 10_000));
@@ -771,12 +785,16 @@ describe("process lifecycle around the direct child's exit", () => {
     const t = tree("early-exit");
     const h = startHost(["unpinned-sweeper", t.dir]);
     let standIn = 0;
+    /** The stand-in, as the host reported it: started by the host, so this test knows it only by pid. */
+    let standInRecord: OwnedPid | undefined;
     let passed = false;
     try {
       const first = await h.firstLine;
       expect(first.line, h.stderr()).not.toBe("");
       const out = JSON.parse(first.line) as { result: { code: number; timedOut: boolean; stderr: string }; sweeper: number | null; settledIn: number };
       standIn = out.sweeper ?? 0;
+      // host.mjs gives every stand-in `t.dir` as an argument: the sentinel the cleanup checks before it kills this pid.
+      if (standIn > 0) standInRecord = ownedPid(standIn, t.dir);
       expect(standIn).toBeGreaterThan(0);
       // The holder ended on its own right after the abort; the stand-in never
       // printed `pinned`, so it cannot have killed anything (QA-1.2-10).
@@ -788,7 +806,8 @@ describe("process lifecycle around the direct child's exit", () => {
       passed = true;
     } finally {
       h.kill();
-      killIfAlive(standIn);
+      // It normally died with the host (libuv's job), so its pid may be another process's by now: only once proven ours.
+      await killOwned([standInRecord]);
       // The stand-in's cwd is the guarded tmpdir (src/verify/exec.ts:646): a survivor is reported by the home-guard's
       // afterAll, so it fails here too, but only after the test's own assertions passed (see the first sweeper test).
       const standInGone = standIn <= 0 || (await waitForExit(standIn, 10_000));

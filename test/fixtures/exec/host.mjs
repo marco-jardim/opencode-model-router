@@ -71,10 +71,11 @@ const LATE_SCRIPT = [
 let standIn;
 if ((mode === "hung-sweeper" && !rest[1]) || mode === "late-sweeper" || mode === "unpinned-sweeper") {
   const realSpawn = childProcess.spawn;
+  // Every stand-in gets <dir> as an argument: the test's cleanup kills its pid only when that command line names <dir>.
   childProcess.spawn = (file, args, options) => {
-    if (file === HUNG) standIn = realSpawn(node, ["-e", "setTimeout(() => {}, 60000)"], options);
+    if (file === HUNG) standIn = realSpawn(node, ["-e", "setTimeout(() => {}, 60000)", rest[0]], options);
     else if (file === LATE) standIn = realSpawn(node, ["-e", LATE_SCRIPT, rest[0]], options);
-    else if (file === UNPINNED) standIn = realSpawn(node, ["-e", UNPINNED_SCRIPT], options);
+    else if (file === UNPINNED) standIn = realSpawn(node, ["-e", UNPINNED_SCRIPT, rest[0]], options);
     else return realSpawn(file, args, options);
     return standIn;
   };
