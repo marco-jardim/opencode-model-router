@@ -322,7 +322,7 @@ describe("hasActivity", () => {
   });
 });
 
-interface Part { type: string; text?: string; cache?: unknown; id?: string }
+interface Part { type: string; text?: string; cache?: unknown; id?: string; name?: string; providerExecuted?: boolean; result?: unknown }
 interface Msg { role: string; content: Part[]; id?: string }
 
 function deepFreeze<T>(value: T): T {
@@ -494,5 +494,132 @@ describe("placeTurnState", () => {
     expect(Array.isArray(placed)).toBe(true);
     expect(placed).not.toBe(messages);
     expect(messages).toHaveLength(1);
+  });
+
+  describe("a last message ending in a provider-executed (server) tool result (#233)", () => {
+    const serverCall = (id: string, name = "web_search"): Part => ({ type: "tool-call", id, name, providerExecuted: true });
+    const serverResult = (id: string, name = "web_search"): Part =>
+      ({ type: "tool-result", id, name, providerExecuted: true, result: { type: "json", value: [{ url: "https://example.test" }] } });
+    const serverTurn = (id: string, name?: string): Msg => ({ role: "assistant", content: [serverCall(id, name), serverResult(id, name)] });
+
+    it("hands the hint to the nearest earlier tool-result, never to the server blocks", () => {
+      const messages = deepFreeze<Msg[]>([
+        user("ask"),
+        { role: "assistant", content: [{ type: "text", text: "calling" }, { type: "tool-call", id: "t1" }] },
+        { role: "tool", content: [{ type: "tool-result", id: "t1" }] },
+        serverTurn("ws1"),
+      ]);
+      const placed = placeTurnState(messages, "T", makeTail)!;
+      expect(placed).toHaveLength(5);
+      expect(hints(placed)).toEqual([{ message: 2, part: 0 }]);
+      expect(placed[2]!.content[0]).toEqual({ type: "tool-result", id: "t1", cache: { type: "ephemeral" } });
+      expect(Object.getPrototypeOf(placed[2])).toBe(Object.getPrototypeOf(messages[2]));
+      expect(placed[3]).toBe(messages[3]);
+      expect(placed[0]).toBe(messages[0]);
+      expect(placed[1]).toBe(messages[1]);
+      expect(placed[4]).toEqual(makeTail("T"));
+      expect(placed[4]!.content[0]!.cache).toBeUndefined();
+      expect(hints(messages)).toEqual([]);
+    });
+
+    it("never hints a provider-executed tool-result that is the last real part, even when it is the message's only result", () => {
+      // Before #233 this exact shape got the hint on the server result, which the host then dropped.
+      const messages = deepFreeze<Msg[]>([
+        user("ask"),
+        { role: "assistant", content: [{ type: "text", text: "Here is what I know" }] },
+        { role: "assistant", content: [{ type: "text", text: " " }, serverResult("ws1")] },
+      ]);
+      const placed = placeTurnState(messages, "T", makeTail)!;
+      expect(hints(placed)).toEqual([{ message: 1, part: 0 }]);
+      expect(placed[2]).toBe(messages[2]);
+      expect(placed[2]!.content[1]).not.toHaveProperty("cache");
+      expect(placed[1]!.content[0]).toEqual({ type: "text", text: "Here is what I know", cache: { type: "ephemeral" } });
+    });
+
+    it("hands it to the nearest earlier text part when that comes first, also for other server tools", () => {
+      const messages = deepFreeze<Msg[]>([
+        user("first"),
+        { role: "tool", content: [{ type: "tool-result", id: "t0" }] },
+        { role: "assistant", content: [{ type: "text", text: "Let me look that up" }] },
+        serverTurn("cx1", "code_execution"),
+      ]);
+      const placed = placeTurnState(messages, "T", makeTail)!;
+      expect(hints(placed)).toEqual([{ message: 2, part: 0 }]);
+      expect(placed[2]!.content[0]).toEqual({ type: "text", text: "Let me look that up", cache: { type: "ephemeral" } });
+      expect(placed[3]).toBe(messages[3]);
+    });
+
+    it("keeps the hint in the same message when it has visible text before the server blocks (unchanged)", () => {
+      const messages = deepFreeze<Msg[]>([
+        user("ask"),
+        { role: "assistant", content: [{ type: "text", text: "Searching" }, serverCall("ws1"), serverResult("ws1")] },
+      ]);
+      const placed = placeTurnState(messages, "T", makeTail)!;
+      expect(hints(placed)).toEqual([{ message: 1, part: 0 }]);
+      expect(placed[1]!.content[1]).toBe(messages[1]!.content[1]);
+      expect(placed[1]!.content[2]).toBe(messages[1]!.content[2]);
+      expect(placed[0]).toBe(messages[0]);
+    });
+
+    it("skips reasoning, empty and whitespace-only text, and server blocks in every message it walks", () => {
+      const messages = deepFreeze<Msg[]>([
+        user("the real ask"),
+        { role: "assistant", content: [{ type: "reasoning", text: "thinking", id: "r1" }, { type: "text", text: "" }] },
+        serverTurn("ws1"),
+        { role: "user", content: [{ type: "text", text: " \n\t " }, { type: "text" }] },
+        { role: "assistant", content: [{ type: "reasoning", text: "more thinking", id: "r2" }, { type: "text", text: "  " }, serverCall("ws2"), serverResult("ws2")] },
+      ]);
+      const placed = placeTurnState(messages, "T", makeTail)!;
+      expect(hints(placed)).toEqual([{ message: 0, part: 0 }]);
+      for (const index of [1, 2, 3, 4]) expect(placed[index]).toBe(messages[index]);
+    });
+
+    it("places no hint and does not throw when no earlier block qualifies", () => {
+      const alone = deepFreeze<Msg[]>([serverTurn("ws1")]);
+      expect(() => placeTurnState(alone, "T", makeTail)).not.toThrow();
+      const placedAlone = placeTurnState(alone, "T", makeTail)!;
+      expect(placedAlone).toHaveLength(2);
+      expect(hints(placedAlone)).toEqual([]);
+      expect(placedAlone[0]).toBe(alone[0]);
+      expect(placedAlone[1]).toEqual(makeTail("T"));
+
+      const odd = { role: "user", content: "plain" } as unknown as Msg;
+      const nothing = deepFreeze<Msg[]>([
+        null as unknown as Msg,
+        odd,
+        { role: "user", content: [{ type: "text", text: "  " }] },
+        { role: "assistant", content: [{ type: "reasoning", text: "r", id: "r1" }, { type: "tool-call", id: "t1" }] },
+        serverTurn("ws1"),
+        serverTurn("ws2"),
+      ]);
+      const placed = placeTurnState(nothing, "T", makeTail)!;
+      expect(placed).toHaveLength(7);
+      expect(hints(placed.filter((message) => message !== null))).toEqual([]);
+      expect(placed.slice(0, 6)).toEqual(nothing);
+      placed.slice(0, 6).forEach((message, index) => expect(message).toBe(nothing[index]));
+    });
+
+    it("walks back across several server turns and puts exactly one hint", () => {
+      const messages = deepFreeze<Msg[]>([
+        user("research this"),
+        serverTurn("ws1"),
+        serverTurn("wf1", "web_fetch"),
+        serverTurn("ws2"),
+      ]);
+      const placed = placeTurnState(messages, "T", makeTail)!;
+      expect(hints(placed)).toEqual([{ message: 0, part: 0 }]);
+    });
+
+    it("treats a paused server turn (a server tool call without its result) the same way", () => {
+      const messages = deepFreeze<Msg[]>([user("ask"), { role: "assistant", content: [serverCall("ws1")] }]);
+      expect(hints(placeTurnState(messages, "T", makeTail)!)).toEqual([{ message: 0, part: 0 }]);
+    });
+
+    it("leaves a last message without server parts on today's rule: no walk-back, a local tool-result is still a target", () => {
+      const localOnly = deepFreeze<Msg[]>([user("real"), { role: "assistant", content: [{ type: "reasoning", id: "r1" }, { type: "tool-call", id: "t1" }] }]);
+      expect(hints(placeTurnState(localOnly, "T", makeTail)!)).toEqual([]);
+      const explicitLocal = deepFreeze<Msg[]>([user("real"), { role: "tool", content: [{ type: "tool-result", id: "t1", providerExecuted: false }] }]);
+      expect(hints(placeTurnState(explicitLocal, "T", makeTail)!)).toEqual([{ message: 1, part: 0 }]);
+    });
   });
 });
