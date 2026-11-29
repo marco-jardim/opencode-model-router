@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-11-29
+
 ### Added
 
 - **OpenCode v2: a landing that leaves Git LFS pointer files in your checkout raises an info `L-` inbox item (#227).**
@@ -49,9 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer leases to it (gone, back in the pool or another task's) is now refused at dequeue with one blocking item
   naming the task and the slot; that slot is never rebased, checked, rolled back or released, and `pool.release`
   refuses a release for another owner. OpenCode v1 is unchanged.
-
-### Fixed
-
 - **OpenCode v2: a root request whose last message ends in a server tool result keeps a cache breakpoint (#233).**
   When the orchestrator's last message held only a provider-executed tool call and result (such as a web search), the
   router put its cache hint on the result, the host dropped it there, and the request went out with no message
@@ -59,9 +58,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   last tool result or media part, of that message or the nearest earlier message that has one. It never goes on a
   server tool, reasoning or blank text part, and there is still at most one router hint per request; with no such part
   there is none. Requests without server tool parts are unchanged. OpenCode v1 is unchanged.
-
-### Fixed
-
 - **OpenCode v2: the restart sweep of a dead server's verification trees no longer takes a live server for dead
   (#229).** On Windows a server PID that still answers is judged by the creation time of the process holding it,
   against the journal's roots instead of a start derived from uptime, so a wall-clock step at boot or a startup over
