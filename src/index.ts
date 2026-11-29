@@ -1214,7 +1214,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   const {
     graderSessions, dispatchGrader, buildGateDeps, disposeChildSession,
     prepareVerification, startReferenceGc, beginVerificationBounded,
-    sweepVerification, disposeVerification,
+    sweepVerification, disposeVerification, stopDispatchCaptures,
     startDispatch, takeDispatch, isDeferred: wiringIsDeferred, directivesFor, finishDeferred, applyLineage, pending,
     verifyHandles,
     // 2.4.5: undefined unless `background: true` at plugin start (pending.ts R14).
@@ -1978,6 +1978,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       pending.dispose();
       // QA-2.1-13 (v2 only): stop re-stamping and give back every session claim this process took at adoption.
       releaseAllPendingClaims();
+      // #161 (v2 only): end the dispatch captures still running in the background, and wait (bounded) until their git is gone.
+      if (isV2Host) await stopDispatchCaptures();
       // 2.2.3: settle batched testsPass requests and kill running batches (never rejects).
       await disposeVerification();
       // 2.1.3: flush and release the outcome bundle held by this instance (never rejects).

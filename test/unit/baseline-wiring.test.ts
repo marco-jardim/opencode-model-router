@@ -718,6 +718,34 @@ const fakeDeadline = (remaining: number, ctl = new AbortController()): Deadline 
   budgetMs: 60_000, remaining: () => remaining, bound: ms => Math.min(ms, remaining), signal: ctl.signal,
 });
 
+describe("#161: stopDispatchCaptures (OpenCode v2 plugin dispose)", () => {
+  it("aborts the captures running in the background, waits until each settled, and a later capture starts aborted", async () => {
+    const { wiring, store } = harness(); state.held = true;
+    let seen: AbortSignal | undefined;
+    let endSnapshot: (() => void) | undefined;
+    // Like execGit's kill: the snapshot ends a moment after its abort, not with it.
+    state.snapshotImpl = (_c, signal) => new Promise(resolveSnapshot => {
+      seen = signal;
+      signal.addEventListener("abort", () => { endSnapshot = () => resolveSnapshot(undefined); }, { once: true });
+    });
+    void wiring.beginVerification(store, "d1", undefined, dod);
+    await vi.waitFor(() => expect(seen !== undefined && state.finish !== undefined).toBe(true));
+    let stopped = false;
+    const stop = wiring.stopDispatchCaptures().then(() => { stopped = true; });
+    expect(seen?.aborted).toBe(true);
+    endSnapshot?.();
+    await new Promise(r => setTimeout(r, 20));
+    expect(stopped, "the reference capture is still running").toBe(false);
+    state.finish?.();
+    await stop;
+    expect(stopped).toBe(true);
+    let later: boolean | undefined;
+    state.snapshotImpl = async (_c, signal) => { later = signal.aborted; return undefined; };
+    await wiring.beginVerification(store, "d2", undefined, dod);
+    expect(later).toBe(true);
+  });
+});
+
 describe("prepareVerification edges", () => {
   it("a snapshot that throws leaves the change baseline unavailable", async () => {
     const { wiring, store } = harness();

@@ -1222,7 +1222,17 @@ export interface VerificationWiring {
    * their scope closes (batch.ts B11). Idempotent; never rejects.
    */
   disposeVerification(): Promise<void>;
+  /**
+   * #161 (OpenCode v2 plugin dispose): aborts what dispatches still capture in the background (the change snapshot, head
+   * read and reference of each, the snapshots of its perimeter and link pins, which outlive the capture wait) and waits,
+   * at most DISPATCH_CAPTURE_STOP_MS, until their processes are gone: a process's cwd holds its directory on Windows (EBUSY
+   * for whoever removes it). A capture started later is aborted before it spawns. Idempotent; never rejects.
+   */
+  stopDispatchCaptures(): Promise<void>;
 }
+
+/** #161: how long `stopDispatchCaptures` waits for the processes it ended (taskkill's own bound, TASKKILL_TIMEOUT_MS). */
+export const DISPATCH_CAPTURE_STOP_MS = 5_000;
 
 /** How a bounded wait ended (awaitBounded). */
 export type BoundedOutcome = { kind: "settled" } | { kind: "timeout" } | { kind: "error"; error: unknown };
@@ -1381,6 +1391,19 @@ export function createVerificationWiring(deps: {
   const sharedCaptures = createSharedFlight<DispatchReference>();
   /** The gate-time snapshot of observeChange, shared the same way (keyed by priority, cwd and digest paths). */
   const sharedGateSnapshots = createSharedFlight<TreeSnapshot>();
+  /**
+   * #161: the dispatch captures' stop (`stopDispatchCaptures`) and their work in flight: each capture run until it settled,
+   * and each git process execGit spawned for one until it closed (`exits`: execGit rejects an abort before git exits).
+   */
+  const captureStop = new AbortController();
+  const captureWork = new Set<Promise<void>>();
+  const stoppable = (signal: AbortSignal): AbortSignal => AbortSignal.any([signal, captureStop.signal]);
+  const tracked = <T>(work: Promise<T>): Promise<T> => {
+    const settled = Promise.resolve(work).then(() => undefined, () => undefined);
+    captureWork.add(settled);
+    void settled.then(() => captureWork.delete(settled));
+    return work;
+  };
 
   const abs = (p: string): string => (isAbsolute(p) ? p : join(directory, p));
 
@@ -1684,12 +1707,14 @@ export function createVerificationWiring(deps: {
     const flightKey = (at: string): string => `${budget.lowPriority ? "low" : "normal"}\0${budget.baselineTimeoutMs}\0${at}`;
     const base = {
       // QA-3.1-8: the snapshot's git processes run at the configured priority, as the capture's do.
-      snapshot: (at: string, signal: AbortSignal) =>
-        sharedSnapshots(flightKey(at), shared => snapshotTree(at, shared, { lowPriority: budget.lowPriority }), signal),
+      // #161: every capture below is stoppable and tracked (stopDispatchCaptures).
+      snapshot: (at: string, signal: AbortSignal) => sharedSnapshots(flightKey(at),
+        shared => tracked(snapshotTree(at, stoppable(shared), { lowPriority: budget.lowPriority, exits: captureWork })), signal),
       // The branch-switch baseline: independent of the snapshot, so it survives a discarded or failed one.
       // QA2 F3b: each git process gets the whole baseline budget (a loaded runner outlasts readHead's 5 s default).
-      headState: (at: string, signal: AbortSignal) =>
-        readHead(at, { signal, timeoutMs: budget.baselineTimeoutMs, lowPriority: budget.lowPriority }),
+      headState: (at: string, signal: AbortSignal) => tracked(readHead(at, {
+        signal: stoppable(signal), timeoutMs: budget.baselineTimeoutMs, lowPriority: budget.lowPriority, exits: captureWork,
+      })),
       timeoutMs: budget.baselineTimeoutMs,
     };
     if (!judgedByTests) return { ...base, uncaptured: { kind: "none", reason: REFERENCE_NONE.notRequested } };
@@ -1698,8 +1723,8 @@ export function createVerificationWiring(deps: {
     const argv: ArgvSeam = (file, args, opts) => argvSeam(file, args, { ...opts, lowPriority: budget.lowPriority });
     return {
       ...base,
-      capture: (at, signal) =>
-        sharedCaptures(flightKey(at), shared => captureReference(at, shared, { argv, fs: nodeReferenceFs, timeoutMs: budget.baselineTimeoutMs }), signal),
+      capture: (at, signal) => sharedCaptures(flightKey(at),
+        shared => tracked(captureReference(at, stoppable(shared), { argv, fs: nodeReferenceFs, timeoutMs: budget.baselineTimeoutMs })), signal),
     };
   };
 
@@ -1933,8 +1958,8 @@ export function createVerificationWiring(deps: {
       // Never blocks or fails the dispatch: snapshot only (at the section 1.4 default low priority,
       // QA-3.1-8), and no reference.
       deps = {
-        snapshot: (at, signal) => snapshotTree(at, signal, { lowPriority: true }),
-        headState: (at, signal) => readHead(at, { signal, lowPriority: true }),
+        snapshot: (at, signal) => tracked(snapshotTree(at, stoppable(signal), { lowPriority: true, exits: captureWork })),
+        headState: (at, signal) => tracked(readHead(at, { signal: stoppable(signal), lowPriority: true, exits: captureWork })),
         timeoutMs: DEFAULT_CAPTURE_TIMEOUT_MS,
         uncaptured: { kind: "none", reason: `${REFERENCE_NONE.failed} (${errorText(err)})` },
       };
@@ -1971,7 +1996,7 @@ export function createVerificationWiring(deps: {
     // pin takes its own snapshots (ignored files digested), started once that snapshot settled, and neither dispatch start nor
     // the perimeter entry waits for it.
     const perimeterRootSnapshot = (root: string, signal: AbortSignal): Promise<TreeSnapshot | undefined> => {
-      const plain = snapshotTree(root, signal, { lowPriority, hardened: true });
+      const plain = tracked(snapshotTree(root, stoppable(signal), { lowPriority, hardened: true, exits: captureWork }));
       const seed = perimeter?.roots.find(candidate => candidate.at === root);
       // QA-1 #9a: a working-set root that is also a link target of W (`linked`) is pinned too. Cross-repo P3c.3 (F3): a declared
       // dependency edge's root (origin "edge", or a working-set root marked `edged`) is observed but never pinned.
@@ -1988,7 +2013,7 @@ export function createVerificationWiring(deps: {
         const controller = new AbortController();
         try {
           return await withTimeout(
-            snapshotTree(dir, controller.signal, { lowPriority, hardened: true, ignoredDigest: true }),
+            tracked(snapshotTree(dir, stoppable(controller.signal), { lowPriority, hardened: true, ignoredDigest: true, exits: captureWork })),
             deps.timeoutMs,
             "link pin fingerprint",
           );
@@ -3906,6 +3931,11 @@ export function createVerificationWiring(deps: {
       background?.dispose();
       liveWirings.delete(liveWiring);
       return coordinator.dispose();
+    },
+    async stopDispatchCaptures() {
+      // Synchronous: every capture's git sees the abort (killGitTree) before the set is read, and none spawns after it.
+      captureStop.abort();
+      await awaitBounded(Promise.all([...captureWork]), DISPATCH_CAPTURE_STOP_MS);
     },
   };
 }
