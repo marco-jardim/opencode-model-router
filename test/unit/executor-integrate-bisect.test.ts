@@ -614,6 +614,17 @@ describe("createLander", () => {
     expect(await world({ guardError: "plain" }).lander.fastForward(req)).toEqual({ kind: "error", message: "plain" });
   });
 
+  it("#227 fastForward: the LFS pointer files the merge's restore left reach the outcome; none leaves no field", async () => {
+    const lfsLeft = [{ reason: "missing" as const, count: 2, paths: ["a.bin", "b/c.bin"] }];
+    expect(await world({ merge: { ok: true, head: "cand", lfsLeft } }).lander.fastForward(req))
+      .toEqual({ kind: "landed", from: "base", to: "cand", lfsLeft });
+    expect(await world({ merge: { ok: true, head: "cand", lfsLeft: [] } }).lander.fastForward(req))
+      .toStrictEqual({ kind: "landed", from: "base", to: "cand" });
+    // A no-op land runs no merge, so no restore either.
+    expect(await world({ baseTip: "cand", merge: { ok: true, head: "cand", lfsLeft } }).lander.fastForward(req))
+      .toStrictEqual({ kind: "landed", from: "cand", to: "cand" });
+  });
+
   it("tag creates refs/tags/<name> and reports a thrown error as an outcome", async () => {
     const refs: string[] = [];
     const ok = world({ createRef: async (_cwd, ref, commit) => { refs.push(`${ref}@${commit}`); return "exists-same"; } });

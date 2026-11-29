@@ -263,33 +263,48 @@ describe.skipIf(!HAS_GIT_LFS)("executor git-lfs neutralization (#184, real git-l
     expect(git("rev-parse", "--abbrev-ref", "HEAD").trim(), "the call did not run").toBe("main");
   }, 180_000);
 
-  // OPEN (follow-up issue): the executor neutralizes the .lfsconfig present when the call starts, not one its own checkout,
-  // cherry-pick or rebase writes before the first smudge. This reproduction failed before #208 (the agent ran); kept skipped for
-  // the follow-up. `-c lfs.basictransfersonly=true` was tried and does not help: git-lfs 3.7.0 still honours the server's `t`.
-  // Since #208 the executor's git asks no server at all (GIT_LFS_SKIP_SMUDGE=1), so the server cannot select `t`; this body
-  // still expects the executor's download to reach the server, which #208 removed, so it stays skipped until rewritten as
-  // finding 3 was (#208's integration test covers a .lfsconfig the same checkout writes).
-  it.skip("re-review 2 (open): a .lfsconfig the call's own checkout writes before the smudge cannot select an agent", async () => {
+  // #184 blanks the keys of the .lfsconfig present when the call starts, not one its own checkout, cherry-pick or rebase writes
+  // before the first smudge (`-c lfs.basictransfersonly=true` does not help: git-lfs 3.7.0 still honours the server's `t`).
+  // #208 closes it: the executor's git skips the smudge (GIT_LFS_SKIP_SMUDGE=1) and asks no server, so none can select `t`.
+  // Rewritten for #227 (it expected the executor's download to reach the server); test/integration/executor-git-lfs.test.ts
+  // covers the same case through GitOps, with a custom adapter.
+  it("re-review 2: a .lfsconfig the call's own checkout writes before the smudge cannot select an agent (#208 asks no server)", async () => {
     lfsRepository();
     const content = "an object only the server has\n";
+    const pointerText = pointer(content);
     const marker = join(outside, "AGENT_RAN");
     const agent = agentScript(marker);
     const server = await lfsServer(content, "t");
     try {
       git("checkout", "-q", "-b", "side");
       writeFileSync(join(root, ".lfsconfig"), `[lfs]\n\turl = ${server.url}\n[lfs "customtransfer.t.path"]\n\taccess = ${agent}\n`);
-      writeFileSync(join(root, "data.bin"), pointer(content));
+      writeFileSync(join(root, "data.bin"), pointerText);
       git("add", ".lfsconfig", "data.bin"); git("commit", "-qm", "side");
       git("checkout", "-q", "main"); // no .lfsconfig in the work tree, the index or HEAD when the call starts
-      // Control: the checkout writes .lfsconfig (it sorts first); git-lfs starts for data.bin's smudge and reads it.
+      expect(existsSync(join(root, ".lfsconfig"))).toBe(false);
+      // Control, always run and never only recorded: the checkout writes .lfsconfig (it sorts first), git-lfs starts for
+      // data.bin's smudge, reads it and asks the trap server, whose answer selects agent t. A trap no request reaches would make
+      // the executor's assertions below vacuous, so this one fails.
       await control().run([...hardeningArgs(), ...FORWARDED, ...RETRIES, "checkout", "-q", "side"], LOCAL());
-      expect(existsSync(marker), "control: git-lfs runs the agent of the .lfsconfig its checkout wrote").toBe(true);
-      rmSync(marker);
+      expect(server.offered.length, "control: plain git asks the trap server the checkout's own .lfsconfig names").toBeGreaterThan(0);
+      controlled(existsSync(marker) && server.offered.some(body => body.includes("\"t\"")), "git-lfs runs the agent of the .lfsconfig its checkout wrote");
+      rmSync(marker, { force: true });
       git("checkout", "-q", "-f", "main"); git("clean", "-fdq");
+      rmSync(join(root, ".git", "lfs", "objects"), { recursive: true, force: true }); // nothing the control fetched is local
+      expect(existsSync(join(root, ".lfsconfig"))).toBe(false);
       server.offered.length = 0;
-      await executor().run([...hardeningArgs(), ...RETRIES, "checkout", "-q", "side"], LOCAL());
+      const seen: string[][] = [];
+      const checkoutArgs = [...hardeningArgs(), ...RETRIES, "checkout", "-q", "side"];
+      const checkout = await recordingExecutor(seen).run(checkoutArgs, LOCAL());
+      expect(checkout.code, checkout.stderr).toBe(0);
       expect(existsSync(marker), "executor: the agent never runs").toBe(false);
-      expect(server.offered.length, "executor: the download reached the server").toBeGreaterThan(0);
+      // #208: no request reaches the server, and the file is the pointer, byte for byte.
+      expect(server.offered, "executor: no request reaches the server").toEqual([]);
+      expect(readFileSync(join(root, "data.bin"))).toEqual(Buffer.from(pointerText, "utf8"));
+      // Not #184's doing: the call's argv cannot blank a key of a .lfsconfig that did not exist when it started.
+      expect(blankedBy(seen, checkoutArgs)).not.toContain("lfs.customtransfer.t.path.access");
+      // #227: the call's result names the pointer file its restore left, and why.
+      expect(checkout.lfsLeft).toEqual([{ reason: "missing", count: 1, paths: ["data.bin"] }]);
     } finally {
       await server.close();
     }

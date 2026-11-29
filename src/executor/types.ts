@@ -1976,6 +1976,11 @@ export interface ProcessResult {
   stderr: string;
   truncated: boolean;
   durationMs: number;
+  /**
+   * #227: the LFS files the local restore after this call left as pointer files (the production runner, executor/git.ts
+   * `withRepositoryDrivers`); absent when it left none or did not run.
+   */
+  lfsLeft?: readonly import("./lfs-restore").LfsPointersLeft[];
 }
 export interface ProcOpts {
   /** Optional v2 diagnostics, forwarded to the lowest process boundary. */

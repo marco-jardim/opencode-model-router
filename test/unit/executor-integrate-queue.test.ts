@@ -16,6 +16,7 @@ import { removeDirWhenReleased } from "../helpers/remove-dir.js";
 // would starve the timer too, so the idle-lane guard below bounds ledger reads directly).
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 import { ExecutorError } from "../../src/executor/types";
+import { LFS_LEFT_PATHS_MAX, lfsPointersLeftText, type LfsPointersLeft } from "../../src/executor/lfs-restore";
 import { createRepoLockFactory, LOCK_HEARTBEAT_MS, LOCK_HEARTBEAT_RETRY_MS, LOCK_HEARTBEAT_WARN_FAILURES } from "../../src/executor/integrate/queue";
 import { createPhaseSuiteRunner, fileOfSuiteId } from "../../src/executor/integrate/phase-suite";
 import {
@@ -3047,6 +3048,44 @@ describe("land (4.7)", () => {
     const [a, b] = await Promise.all([env.queue.land(), env.queue.land()]);
     expect(a).toEqual(b);
     expect(env.lander.landCalls).toHaveLength(1);
+    await env.queue.dispose();
+  });
+
+  it("#227: a land that leaves LFS pointer files raises exactly one info landing item with the count, reasons and capped paths", async () => {
+    const env = await setup({ tasks: 0, mutate: completed });
+    const paths = Array.from({ length: LFS_LEFT_PATHS_MAX }, (_, n) => `assets/${n}.bin`);
+    const lfsLeft: LfsPointersLeft[] = [
+      { reason: "error", count: 1, paths: ["big.bin"], detail: "git update-index failed (exit 128)" },
+      { reason: "missing", count: LFS_LEFT_PATHS_MAX + 2, paths },
+    ];
+    env.lander.landOutcome = { kind: "landed", from: hex(1), to: env.w.base, lfsLeft };
+    const before = env.ledger.inbox.length;
+    const r = await env.queue.land();
+    expect(r.landed).toBe(true);
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "info", taskId: null, answer: null });
+    expect(r.inbox?.id).toMatch(/^L-\d+$/);
+    expect(r.inbox?.text).toBe(`Landed ${env.w.base} on main; ${lfsPointersLeftText(TOPLEVEL, lfsLeft)}`);
+    expect(r.inbox?.text).toContain(`13 LFS file(s) in ${TOPLEVEL} are still pointer files:`);
+    expect(r.inbox?.text).toContain(`: ${paths.join(", ")} and 2 more;`);
+    expect(r.inbox?.text).toContain("the local restore failed (git update-index failed (exit 128)): big.bin;");
+    expect(env.ledger.inbox.slice(before)).toEqual([r.inbox]);
+    expect(env.listener.inbox).toHaveLength(1);
+    expect(await env.steps("land")).toEqual(["land:land:start", "land:land:end/ok"]);
+    expect(env.ledger.status).toBe("completed");
+    // The head is landed: a second land() journals nothing and raises no second item.
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.ledger.inbox.slice(before)).toHaveLength(1);
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("#227: a land whose restore leaves no pointer file raises no item", async () => {
+    const env = await setup({ tasks: 0, mutate: completed });
+    env.lander.landOutcome = { kind: "landed", from: hex(1), to: env.w.base, lfsLeft: [] };
+    const before = env.ledger.inbox.length;
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.ledger.inbox).toHaveLength(before);
+    expect(env.listener.inbox).toHaveLength(0);
     await env.queue.dispose();
   });
 });

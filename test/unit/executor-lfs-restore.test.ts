@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  LFS_LISTING_MAX_BYTES, lfsRestoreTarget, matchesLfsFetchPattern, parseLfsPointer, restoreLocalLfsObjects,
+  LFS_LEFT_PATHS_MAX, LFS_LISTING_MAX_BYTES, lfsPointersLeftText, lfsRestoreTarget, matchesLfsFetchPattern, parseLfsPointer,
+  restoreLocalLfsObjects,
 } from "../../src/executor/lfs-restore";
 import type { ProcessResult } from "../../src/executor/types";
 
@@ -124,6 +125,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const result = await restore();
     expect(result.warning).toBeUndefined();
     expect(result.restored.sort()).toEqual(["a.bin", "d/b.bin"]);
+    // #227: only the pointer whose object is not local is reported as left; extension, changed and CRLF pointers are not.
+    expect(result.left).toEqual([{ reason: "missing", count: 1, paths: ["missing.bin"] }]);
     expect(read("a.bin")).toBe("alpha content\n");
     expect(read("d/b.bin")).toBe("#!/bin/sh\necho beta\n");
     if (!WIN) expect(statSync(join(top, "d", "b.bin")).mode & 0o777).toBe(0o755);
@@ -159,6 +162,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const result = await restore();
     expect(result.restored).toEqual([]);
     expect(result.warning).toMatch(/names Git LFS extensions \(sentinel\).*stay pointer files \(`git lfs checkout` there restores them\)/);
+    // #227: refused before the listing, so how many stay pointer files is unknown.
+    expect(result.left).toEqual([{ reason: "error", count: null, paths: [], detail: expect.stringMatching(/names Git LFS extensions \(sentinel\)/) }]);
     expect(subs()).toEqual(["config"]);
     expect(read("a.bin")).toBe(text);
   });
@@ -225,10 +230,16 @@ describe("restoreLocalLfsObjects (#208)", () => {
   it("M2: over its bounds the pointers stay, with a warning; the call is never failed", async () => {
     const a = lfsFile("a.bin", "alpha content\n", { store: true });
     const b = lfsFile("b.bin", "beta content\n", { store: true });
+    lfsFile("missing.bin", "not in the store\n");
     for (const limits of [{ maxFiles: 1 }, { maxBytes: 20 }]) {
       const result = await restore(limits);
       expect(result.restored).toEqual([]);
       expect(result.warning).toMatch(/2 file\(s\) \(27 bytes\) exceed its bound of .*stay pointer files/);
+      // #227: the bound's files first, then the one whose object is not local.
+      expect(result.left).toEqual([
+        { reason: "bound", count: 2, paths: ["a.bin", "b.bin"], detail: expect.stringMatching(/^2 file\(s\) \(27 bytes\) exceed its bound of /) },
+        { reason: "missing", count: 1, paths: ["missing.bin"] },
+      ]);
     }
     expect([read("a.bin"), read("b.bin")]).toEqual([a, b]);
     expect(subs().includes("update-index")).toBe(false);
@@ -238,7 +249,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const text = lfsFile("a.bin", "alpha content\n", { store: true });
     listingError = Object.assign(new Error("git output exceeds 67108864 bytes"), { code: "EOUTPUT" });
     const result = await restore();
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/LFS file listing exceeds 67108864 bytes/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/LFS file listing exceeds 67108864 bytes/),
+      left: [{ reason: "bound", count: null, paths: [], detail: "its LFS file listing exceeds 67108864 bytes" }] });
     expect(read("a.bin")).toBe(text);
   });
 
@@ -246,7 +258,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const a = lfsFile("a.bin", "alpha content\n", { store: true });
     lfsFile("c.bin", "gamma content\n", { store: "GAMMA CONTENT\n" }); // same size, other bytes
     const result = await restore();
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/the local object of c\.bin does not match its oid/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/the local object of c\.bin does not match its oid/),
+      left: [{ reason: "error", count: 2, paths: ["a.bin", "c.bin"], detail: "the local object of c.bin does not match its oid" }] });
     expect(read("a.bin")).toBe(a);
     expect(leftovers()).toEqual([]);
     expect(subs().includes("update-index")).toBe(false);
@@ -304,7 +317,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     if (real === undefined) throw new Error("the rename seam lost its pass-through");
     vi.mocked(fsp.rename).mockImplementationOnce(real).mockImplementationOnce(async () => { throw failure("EIO"); });
     const result = await restore();
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/EIO: scripted rename failure; its LFS files stay pointer files/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/EIO: scripted rename failure; its LFS files stay pointer files/),
+      left: [{ reason: "error", count: 2, paths: ["a.bin", "b.bin"], detail: "EIO: scripted rename failure" }] });
     expect([read("a.bin"), read("b.bin")]).toEqual([a, b]);
     expect(leftovers()).toEqual([]);
     // The rollback was a rename of the kept pointer over a.bin; nothing was ever written in place.
@@ -333,7 +347,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
       }
     });
     const result = await restore();
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/a link appeared above d2\/b\.bin/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/a link appeared above d2\/b\.bin/),
+      left: [{ reason: "error", count: 2, paths: ["d1/a.bin", "d2/b.bin"], detail: "a link appeared above d2/b.bin" }] });
     expect(readFileSync(join(outside, "b.bin"), "utf8")).toBe(b);
     expect(leftovers(outside)).toEqual([]);
     expect(read("d1/a.bin")).toBe(a);
@@ -352,7 +367,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const a = lfsFile("a.bin", "alpha content\n", { store: true });
     updateIndexCode = 128;
     const result = await restore();
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/git update-index failed \(exit 128\).*stay pointer files/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/git update-index failed \(exit 128\).*stay pointer files/),
+      left: [{ reason: "error", count: 1, paths: ["a.bin"], detail: expect.stringMatching(/^git update-index failed \(exit 128\)/) }] });
     expect(read("a.bin")).toBe(a);
     expect(leftovers()).toEqual([]);
   });
@@ -363,7 +379,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const oldOid = blobOid(Buffer.from(a));
     listingOverride = (n, listed) => (n === 2 ? listed.replace(oldOid, "f".repeat(40)) : listed);
     const result = await restore();
-    expect(result).toEqual({ restored: ["b.bin"], warning: expect.stringMatching(/re-hashing changed the index entry of a\.bin/) });
+    expect(result).toEqual({ restored: ["b.bin"], warning: expect.stringMatching(/re-hashing changed the index entry of a\.bin/),
+      left: [{ reason: "error", count: 1, paths: ["a.bin"], detail: "re-hashing changed the index entry of a.bin" }] });
     expect(calls.find(c => c.sub.includes("--cacheinfo"))?.sub).toEqual(["update-index", "--cacheinfo", `100644,${oldOid},a.bin`]);
     expect([read("a.bin"), read("b.bin")]).toEqual([a, "beta content\n"]);
     expect(leftovers()).toEqual([]);
@@ -375,7 +392,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const oldOid = blobOid(Buffer.from(a));
     listingOverride = (n, listed) => (n === 2 ? listed.replace(oldOid, "f".repeat(40)) : listed);
     const result = await restoreLocalLfsObjects(git, { prefix, cwd: join(top, "sub") });
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/re-hashing changed the index entry of d\/a\.bin/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/re-hashing changed the index entry of d\/a\.bin/),
+      left: [{ reason: "error", count: 1, paths: ["d/a.bin"], detail: "re-hashing changed the index entry of d/a.bin" }] });
     expect(calls.find(c => c.sub[0] === "update-index" && c.sub[1] === "--")?.sub).toEqual(["update-index", "--", "../d/a.bin"]);
     expect(calls.find(c => c.sub.includes("--cacheinfo"))?.sub).toEqual(["update-index", "--cacheinfo", `100644,${oldOid},d/a.bin`]);
     expect(read("d/a.bin")).toBe(a);
@@ -393,7 +411,8 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const a = lfsFile("a.bin", "alpha content\n", { store: true });
     const controller = new AbortController();
     controller.abort();
-    expect(await restore({ signal: controller.signal })).toEqual({ restored: [], warning: expect.stringMatching(/aborted/) });
+    expect(await restore({ signal: controller.signal })).toEqual({ restored: [], warning: expect.stringMatching(/aborted/),
+      left: [{ reason: "error", count: 1, paths: ["a.bin"], detail: "aborted" }] });
     expect(read("a.bin")).toBe(a);
   });
 
@@ -401,9 +420,58 @@ describe("restoreLocalLfsObjects (#208)", () => {
     const a = lfsFile("a.bin", "alpha content\n", { store: true });
     onConfig = () => { rmSync(hooksFile); mkdirSync(hooksFile); }; // replaced by a directory after the first call
     const result = await restore();
-    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/hooks path .* is not an empty regular file/) });
+    expect(result).toEqual({ restored: [], warning: expect.stringMatching(/hooks path .* is not an empty regular file/),
+      left: [{ reason: "error", count: null, paths: [], detail: expect.stringMatching(/hooks path .* is not an empty regular file/) }] });
     expect(subs()).toEqual(["config"]);
     expect(read("a.bin")).toBe(a);
+  });
+
+  it("#227: pointers whose object is not local are counted and the first LFS_LEFT_PATHS_MAX named, also beside a full restore", async () => {
+    expect(LFS_LEFT_PATHS_MAX).toBe(10);
+    lfsFile("a.bin", "alpha content\n", { store: true });
+    const names = Array.from({ length: LFS_LEFT_PATHS_MAX + 3 }, (_, n) => `m/${String(n).padStart(2, "0")}.bin`);
+    for (const name of names) lfsFile(name, `only on the server ${name}\n`);
+    const result = await restore();
+    expect(result.restored).toEqual(["a.bin"]);
+    expect(result.warning).toBeUndefined();
+    expect(result.left).toEqual([{ reason: "missing", count: LFS_LEFT_PATHS_MAX + 3, paths: names.slice(0, LFS_LEFT_PATHS_MAX) }]);
+    // Nothing is planned when no object is local: the pointers are reported all the same.
+    rmSync(join(common, "lfs"), { recursive: true, force: true });
+    lfsFile("a.bin", "alpha content\n");
+    calls = [];
+    expect((await restore()).left).toEqual([{ reason: "missing", count: LFS_LEFT_PATHS_MAX + 4, paths: ["a.bin", ...names.slice(0, LFS_LEFT_PATHS_MAX - 1)] }]);
+    expect(subs()).not.toContain("update-index");
+  });
+
+  it("#227: a restore that restores every LFS file leaves nothing to report", async () => {
+    lfsFile("a.bin", "alpha content\n", { store: true });
+    lfsFile("d/b.bin", "beta content\n", { store: true });
+    const result = await restore();
+    expect(result).toEqual({ restored: ["a.bin", "d/b.bin"] });
+    expect("left" in result).toBe(false);
+  });
+});
+
+describe("lfsPointersLeftText (#227)", () => {
+  it("counts the pointer files, names each reason with its first paths, the rest as a count, and the command that fixes it", () => {
+    const paths = Array.from({ length: LFS_LEFT_PATHS_MAX }, (_, n) => `m/${n}.bin`);
+    expect(lfsPointersLeftText("/repo", [
+      { reason: "error", count: 2, paths: ["a.bin", "b.bin"], detail: "git update-index failed (exit 128)" },
+      { reason: "missing", count: 12, paths },
+    ])).toBe([
+      "14 LFS file(s) in /repo are still pointer files:",
+      "- 2 not restored, the local restore failed (git update-index failed (exit 128)): a.bin, b.bin; "
+        + "`git -C \"/repo\" lfs checkout` restores them from the local LFS store.",
+      `- 12 whose object is not in the local LFS store (the executor never downloads one): ${paths.join(", ")} and 2 more; `
+        + "`git -C \"/repo\" lfs pull` fetches them.",
+    ].join("\n"));
+  });
+
+  it("says when the number is unknown, names the bound, and clips a long detail", () => {
+    const text = lfsPointersLeftText("/repo", [{ reason: "bound", count: null, paths: [], detail: `x${"y".repeat(400)}` }]);
+    expect(text.split("\n")[0]).toBe("LFS files in /repo may still be pointer files:");
+    expect(text).toMatch(/^- an unknown number not restored, over the local restore's bound \(xy+\u2026\); `git -C "\/repo" lfs checkout`/m);
+    expect(text.length).toBeLessThan(500);
   });
 });
 

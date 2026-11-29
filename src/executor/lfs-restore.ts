@@ -49,8 +49,48 @@ export type LfsRestoreGit = (args: readonly string[], o?: { maxOutputBytes?: num
 
 export interface LfsRestoreOptions { maxFiles?: number; maxBytes?: number; signal?: AbortSignal }
 
-/** What was restored; `warning` when LFS files were left (or put back) as pointer files for a reason the user should know. */
-export interface LfsRestoreResult { restored: string[]; warning?: string }
+/** #227: paths one {@link LfsPointersLeft} names, at most (its `count` covers them all). */
+export const LFS_LEFT_PATHS_MAX = 10;
+/** #227: characters of a {@link LfsPointersLeft} `detail` that {@link lfsPointersLeftText} keeps. */
+const LEFT_DETAIL_MAX_CHARS = 300;
+
+/**
+ * #227: LFS files a restore left as pointer files, for one reason: `missing`, their object is not in the local LFS store;
+ * `bound`, the restore was over one of its bounds; `error`, it failed or refused (`detail` says why). `paths` ("/"-separated,
+ * from the work tree's top) are the first {@link LFS_LEFT_PATHS_MAX}; `count` is null when the restore stopped before it
+ * could list them (then `paths` is empty).
+ */
+export interface LfsPointersLeft { reason: "missing" | "bound" | "error"; count: number | null; paths: string[]; detail?: string }
+
+/**
+ * What was restored; `warning` when LFS files were left (or put back) as pointer files for a reason the user should know;
+ * `left` (#227, never empty when set) the LFS files that stay pointer files, a `bound` or `error` group before `missing`.
+ */
+export interface LfsRestoreResult { restored: string[]; warning?: string; left?: LfsPointersLeft[] }
+
+/**
+ * #227: what a restore in the work tree `top` left as pointer files, for an inbox item: the number, then one line per reason
+ * with its first paths and the command that fixes it (`git lfs pull` fetches a missing object, `git lfs checkout` restores
+ * from the local store).
+ */
+export function lfsPointersLeftText(top: string, left: readonly LfsPointersLeft[]): string {
+  const total = left.reduce((n, g) => n + (g.count ?? 0), 0);
+  const lines = [left.every(g => g.count !== null)
+    ? `${total} LFS file(s) in ${top} are still pointer files:` : `LFS files in ${top} may still be pointer files:`];
+  for (const g of left) {
+    const more = g.count !== null && g.count > g.paths.length ? ` and ${g.count - g.paths.length} more` : "";
+    const named = g.paths.length === 0 ? "" : `: ${g.paths.join(", ")}${more}`;
+    const detail = (g.detail ?? "").replace(/\s+/g, " ").trim();
+    const why = detail.length <= LEFT_DETAIL_MAX_CHARS ? detail : `${detail.slice(0, LEFT_DETAIL_MAX_CHARS - 1)}\u2026`;
+    const count = g.count === null ? "an unknown number" : String(g.count);
+    lines.push(g.reason === "missing"
+      ? `- ${count} whose object is not in the local LFS store (the executor never downloads one)${named}; `
+        + `\`git -C "${top}" lfs pull\` fetches them.`
+      : `- ${count} not restored, ${g.reason === "bound" ? "over the local restore's bound" : "the local restore failed"} (${why})`
+        + `${named}; \`git -C "${top}" lfs checkout\` restores them from the local LFS store.`);
+  }
+  return lines.join("\n");
+}
 
 /** The restore a git call needs, or undefined when it cannot write a work tree. */
 export function lfsRestoreTarget(args: readonly string[], cwd: string): LfsRestoreTarget | undefined {
@@ -300,15 +340,30 @@ function hooksPathOf(prefix: readonly string[]): string | undefined {
  * are. Every object is copied and verified next to its file first; each file is then replaced by a rename (a copy of its
  * pointer kept beside it), and `git update-index -- <paths>` re-hashes them so git sees them unchanged. It never throws: over
  * its bounds, on an oversized listing or on any error it leaves pointer files and returns a warning; after a failed
- * replacement or re-hash it renames the pointers it replaced back and restores their index entries.
+ * replacement or re-hash it renames the pointers it replaced back and restores their index entries. `left` (#227) counts
+ * and names what stays a pointer file because its object is missing, a bound was reached, or the restore failed.
  */
 export async function restoreLocalLfsObjects(
   git: LfsRestoreGit, target: LfsRestoreTarget, options: LfsRestoreOptions = {},
 ): Promise<LfsRestoreResult> {
   const { prefix, cwd } = target;
   const { signal } = options;
-  const left = (reason: string): LfsRestoreResult =>
-    ({ restored: [], warning: `local LFS restore in ${cwd}: ${reason}; its LFS files stay pointer files (\`git lfs checkout\` there restores them)` });
+  const warningOf = (reason: string): string =>
+    `local LFS restore in ${cwd}: ${reason}; its LFS files stay pointer files (\`git lfs checkout\` there restores them)`;
+  // #227: the pointer files left, by reason. Those whose object is not local are named only once every entry was looked at.
+  const missing: string[] = [];
+  let missingCount = 0;
+  let looked = false;
+  const leftAs = (reason: "bound" | "error" | undefined, detail: string, paths: readonly string[] | null): Pick<LfsRestoreResult, "left"> => {
+    const all: LfsPointersLeft[] = [];
+    if (reason !== undefined && (paths === null || paths.length > 0)) {
+      all.push({ reason, count: paths === null ? null : paths.length, paths: (paths ?? []).slice(0, LFS_LEFT_PATHS_MAX), detail });
+    }
+    if (looked && missingCount > 0) all.push({ reason: "missing", count: missingCount, paths: [...missing] });
+    return all.length === 0 ? {} : { left: all };
+  };
+  const left = (reason: string, kind: "bound" | "error", paths: readonly string[] | null = null): LfsRestoreResult =>
+    ({ restored: [], warning: warningOf(reason), ...leftAs(kind, reason, paths) });
   // Every git call the restore makes is preceded by the executor's hooks check (as GitOps' assertHooksOff).
   const hooks = hooksPathOf(prefix);
   const call: LfsRestoreGit = async (args, o) => {
@@ -329,19 +384,19 @@ export async function restoreLocalLfsObjects(
     config = await lfsConfig(call, prefix);
     if (config === undefined || !config.filter || config.skip) return { restored: [] };
     if (config.extensions.length > 0) {
-      return left(`the configuration names Git LFS extensions (${config.extensions.join(", ")}), whose programs git's clean filter would run`);
+      return left(`the configuration names Git LFS extensions (${config.extensions.join(", ")}), whose programs git's clean filter would run`, "error");
     }
     try {
       entries = await lfsEntries(call, prefix);
     } catch (error) {
-      if (codeOf(error) === "EOUTPUT") return left(`its LFS file listing exceeds ${LFS_LISTING_MAX_BYTES} bytes`);
+      if (codeOf(error) === "EOUTPUT") return left(`its LFS file listing exceeds ${LFS_LISTING_MAX_BYTES} bytes`, "bound");
       throw error;
     }
     if (entries.length === 0) return { restored: [] };
     const located = (await must(call, [...prefix, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], "rev-parse"))
       .split(/\r?\n/).filter(line => line !== "");
     [top = "", common = ""] = located;
-    if (!isAbsolute(top) || !isAbsolute(common)) return left("git rev-parse did not name the work tree and the common directory");
+    if (!isAbsolute(top) || !isAbsolute(common)) return left("git rev-parse did not name the work tree and the common directory", "error");
     realTop = await fsp.realpath(top);
     const { include, exclude } = config;
     let bytes = 0;
@@ -352,23 +407,30 @@ export async function restoreLocalLfsObjects(
       if (found === undefined) continue;
       const object = join(common, "lfs", "objects", found.oid.slice(0, 2), found.oid.slice(2, 4), found.oid);
       const st = await fsp.lstat(object).catch(() => null);
-      if (st === null || !st.isFile() || st.size !== found.size) continue; // not local: stays a pointer
+      if (st === null || !st.isFile() || st.size !== found.size) { // not local: stays a pointer
+        if (++missingCount <= LFS_LEFT_PATHS_MAX) missing.push(found.path);
+        continue;
+      }
       planned.push({ ...found, object });
       bytes += found.size;
     }
-    if (planned.length === 0) return { restored: [] };
+    looked = true;
+    if (planned.length === 0) return { restored: [], ...leftAs(undefined, "", []) };
     const maxFiles = options.maxFiles ?? LFS_RESTORE_MAX_FILES;
     const maxBytes = options.maxBytes ?? LFS_RESTORE_MAX_BYTES;
     if (planned.length > maxFiles || bytes > maxBytes) {
-      return left(`${planned.length} file(s) (${bytes} bytes) exceed its bound of ${maxFiles} files and ${maxBytes} bytes`);
+      return left(`${planned.length} file(s) (${bytes} bytes) exceed its bound of ${maxFiles} files and ${maxBytes} bytes`, "bound",
+        planned.map(p => p.path));
     }
   } catch (error) {
-    return left(errorText(error));
+    return left(errorText(error), "error");
   }
 
   // From here files change: every failure renames back the pointers this restore replaced.
   const staged: Array<{ p: Planned; temp: string }> = [];
   const replaced: Array<{ p: Planned; backup: string }> = [];
+  // #227: planned files that are no pointer file after a failure (changed meanwhile, or not put back).
+  const notPointer = new Set<string>();
   const putBack = async (which: ReadonlyArray<{ p: Planned; backup: string }>): Promise<string[]> => {
     const failed: string[] = [];
     for (const r of [...which].reverse()) {
@@ -376,14 +438,17 @@ export async function restoreLocalLfsObjects(
         if (!(await parentIntact(r.p.target, top, realTop))) throw new Error("a link appeared above it");
         await renameRetrying(r.backup, r.p.target);
       } catch (error) {
+        notPointer.add(r.p.path);
         failed.push(`${r.p.path} (${errorText(error)})`);
       }
     }
     return failed;
   };
-  const describe = (reason: string, failed: readonly string[]): LfsRestoreResult => ({
+  /** A failure after files changed: `of` are the planned files it concerns, those still pointer files are left. */
+  const describe = (reason: string, failed: readonly string[], of: readonly Planned[]): LfsRestoreResult => ({
     restored: [],
-    warning: `${left(reason).warning ?? ""}${failed.length === 0 ? "" : `; ${failed.length} file(s) could not be put back and keep their content: ${failed.join(", ")}`}`,
+    warning: `${warningOf(reason)}${failed.length === 0 ? "" : `; ${failed.length} file(s) could not be put back and keep their content: ${failed.join(", ")}`}`,
+    ...leftAs("error", reason, of.filter(p => !notPointer.has(p.path)).map(p => p.path)),
   });
   // L2: a temporary or backup file still there after the retries is named in the warning (and `.omr-lfs-*` is in the slots'
   // excludes, so `add -A` never stages it).
@@ -408,7 +473,7 @@ export async function restoreLocalLfsObjects(
       if (!(await parentIntact(p.target, top, realTop))) throw new Error(`a link appeared above ${p.path}`);
       // Replace only what is still the pointer git wrote; its pointer is kept beside it for a rollback.
       const now = await fsp.readFile(p.target).catch(() => null);
-      if (now === null || !now.equals(p.pointer)) continue;
+      if (now === null || !now.equals(p.pointer)) { notPointer.add(p.path); continue; }
       const backup = tempNextTo(p.target);
       await fsp.writeFile(backup, p.pointer, { flag: "wx" });
       try {
@@ -422,10 +487,10 @@ export async function restoreLocalLfsObjects(
   } catch (error) {
     const failed = await putBack(replaced);
     await removeAll(staged.map(s => s.temp));
-    return noting(describe(errorText(error), failed));
+    return noting(describe(errorText(error), failed, planned));
   }
   await removeAll(staged.map(s => s.temp));
-  if (replaced.length === 0) return noting({ restored: [] });
+  if (replaced.length === 0) return noting({ restored: [], ...leftAs(undefined, "", []) });
 
   // Re-hash the restored files so git records their new size: a refresh alone keeps reading them as changed.
   let gitCwd = cwd;
@@ -457,8 +522,8 @@ export async function restoreLocalLfsObjects(
       index = `; git's index still records the restored size of ${rehashed.flat().join(", ")} (${errorText(again)}): git status may show them modified`;
     }
     await removeAll(replaced.map(r => r.backup));
-    const result = describe(errorText(error), failed);
-    return noting({ restored: [], warning: `${result.warning ?? ""}${index}` });
+    const result = describe(errorText(error), failed, planned);
+    return noting({ ...result, warning: `${result.warning ?? ""}${index}` });
   }
   // The index must still name the same pointers: a different clean result would have staged a change.
   const before = new Map(entries.map(e => [e.path, e.oid]));
@@ -468,10 +533,12 @@ export async function restoreLocalLfsObjects(
   } catch (error) {
     await removeAll(replaced.map(r => r.backup));
     return noting({ restored: replaced.map(r => r.p.path),
-      warning: `local LFS restore in ${cwd}: restored ${replaced.length} file(s), but git's index could not be read back to check them: ${errorText(error)}` });
+      warning: `local LFS restore in ${cwd}: restored ${replaced.length} file(s), but git's index could not be read back to check them: ${errorText(error)}`,
+      ...leftAs(undefined, "", []) });
   }
   const changed = replaced.filter(r => after.get(r.p.path) !== before.get(r.p.path));
   let warning: string | undefined;
+  let pointers = leftAs(undefined, "", []);
   if (changed.length > 0) {
     const notes: string[] = [];
     for (const r of changed) {
@@ -483,10 +550,11 @@ export async function restoreLocalLfsObjects(
       }
     }
     const failed = await putBack(changed);
-    warning = `${describe(`re-hashing changed the index entry of ${changed.map(r => r.p.path).join(", ")}`, failed).warning ?? ""}`
-      + (notes.length === 0 ? "" : `; ${notes.join("; ")}`);
+    const described = describe(`re-hashing changed the index entry of ${changed.map(r => r.p.path).join(", ")}`, failed, changed.map(r => r.p));
+    warning = `${described.warning ?? ""}` + (notes.length === 0 ? "" : `; ${notes.join("; ")}`);
+    pointers = described.left === undefined ? {} : { left: described.left };
   }
   await removeAll(replaced.filter(r => !changed.includes(r)).map(r => r.backup));
   const restored = replaced.filter(r => !changed.includes(r)).map(r => r.p.path);
-  return noting(warning === undefined ? { restored } : { restored, warning });
+  return noting(warning === undefined ? { restored, ...pointers } : { restored, warning, ...pointers });
 }
