@@ -634,6 +634,11 @@ export function realCollaborators(r: RealCollaboratorDeps): RuntimeDeps["collabo
 export interface ExecutorRuntimeHandle extends ExecutorRuntime {
   /** No tick, pipeline or metric append pending. */
   settled(): Promise<void>;
+  /**
+   * #193 test seam: like `settled`, but it never waits for the host: the wait for a live child's end and for a launch's
+   * confirmation are skipped; the processing of an end or a confirmation that came is waited for. Unused in production.
+   */
+  drained?(): Promise<void>;
   manualReady(sessionID: string): Array<{ taskId: TaskId; kind: string }>;
   isPlanChild(sessionID: string): boolean;
   /** Journals a metric the launcher emitted through `TaskLauncherDeps.onMetric` (the launcher never journals). */
@@ -1175,6 +1180,12 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     pr.then(done, done);
     return track(pr);
   }
+
+  /**
+   * #193: a launch's wait for its confirmation (settles only when the launcher answers). `dispose` waits for it, unlike a
+   * child wait; `drained` skips both. The processing of a confirmation that came is tracked on its own (`wireLaunch`).
+   */
+  const confirmWaits = new Set<Promise<unknown>>();
 
   function bg(label: string, fn: () => Promise<void>): Promise<void> {
     return track(
@@ -2868,14 +2879,19 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         }));
       }),
     );
-    void track(
+    const confirmWait = track(
       handle.confirmation.then(
-        (c) => live(p).then((q) => confirm(q, c)),
+        (c) => track(live(p).then((q) => confirm(q, c))),
         (e: unknown) => {
           d.log("warn", "confirmation rejected", errorText(e));
         },
       ),
     );
+    confirmWaits.add(confirmWait);
+    const dropWait = (): void => {
+      confirmWaits.delete(confirmWait);
+    };
+    confirmWait.then(dropWait, dropWait);
   }
 
   /**
@@ -7033,6 +7049,14 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
 
     async settled() {
       while (pending.size > 0) await Promise.allSettled([...pending]);
+    },
+
+    async drained() {
+      for (;;) {
+        const work = [...pending].filter((pr) => !childWaits.has(pr) && !confirmWaits.has(pr));
+        if (work.length === 0) return;
+        await Promise.allSettled(work);
+      }
     },
 
     manualReady(sessionID) {

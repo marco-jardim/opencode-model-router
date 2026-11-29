@@ -4135,8 +4135,10 @@ describe("Recovery-R1-m1 (#190): an adopt never waits on what its cut pipelines 
       await h.restart();
       await until(() => got.calls === 1, "the re-provisioning claim runs");
       let adopted = false;
+      const armed = h.clock.armed.length;
       adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
-      await pause(20);
+      // #193: the close arms its slow-close warning when it starts waiting for the cut attachment's work (this claim).
+      await until(() => h.clock.armed.slice(armed).includes(CLOSE_WAIT_WARN_MS), "the close waits for the cut attachment's work");
       expect(adopted).toBe(false); // the close waits for the claim in progress
       provisioning.resolve();
       await adopting;
@@ -4178,8 +4180,10 @@ describe("Recovery-R1-m1 (#190): an adopt never waits on what its cut pipelines 
       await h.restart();
       await until(() => searches === 1, "the trailer search runs");
       let adopted = false;
+      const armed = h.clock.armed.length;
       adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
-      await pause(20);
+      // #193: the close arms its slow-close warning when it starts waiting for the cut attachment's work (this search).
+      await until(() => h.clock.armed.slice(armed).includes(CLOSE_WAIT_WARN_MS), "the close waits for the cut attachment's work");
       expect(adopted).toBe(false);
       // The commit is on the task branch now: the cut pipeline's search beyond the branch would read it as elsewhere.
       h.git.trailerCommit = HEAD_SHA;
@@ -4298,11 +4302,12 @@ describe("Recovery-R1-m1 (#190): an adopt never waits on what its cut pipelines 
       await h.restart();
       await until(() => commits === 1, "the recovered commit runs");
       let adopted = false;
+      const armed = h.clock.armed.length;
       adopting = h.runtime.adopt(PLAN_ID, "ses-new").then(() => { adopted = true; });
-      await pause(20);
+      // #193: the close arms its slow-close warning when it starts waiting for the cut attachment's work (this commit).
+      await until(() => h.clock.armed.slice(armed).includes(CLOSE_WAIT_WARN_MS), "the close waits for the cut attachment's work");
       expect(adopted).toBe(false);
-      h.clock.advance(CLOSE_WAIT_WARN_MS - 1);
-      await pause(5);
+      h.clock.advance(CLOSE_WAIT_WARN_MS - 1); // due timers run inside `advance`: nothing is left to wait for
       expect(slowCloses(h)).toEqual([]);
       h.clock.advance(1);
       const pending = `recovered reverify of T1#1`;
@@ -4452,7 +4457,9 @@ describe("QA-4.2-4: a child that ends inside a same-process adopt's window", () 
     const adopting = h.runtime.adopt(PLAN_ID, "ses-new");
     await inWindow.promise;
     run.complete("Done. Implemented it.");
-    await pause(30);
+    // #193: the runtime chained its end handler on this completion at launch, so it runs before this await resumes: the end
+    // has reached the runtime (and waits for the new attachment) before the adopt's window closes.
+    await run.completion.promise;
     gate.resolve();
     await adopting;
     await untilEnqueued(h, "T1");

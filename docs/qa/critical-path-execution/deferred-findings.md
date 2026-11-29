@@ -15,10 +15,11 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 39 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
+118 findings. 46 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
 QA-4.2-31 and R2-pre-2 by #189, Recovery-R1-m1, Recovery-R1-m2, the phase-6.1 N1 and N2 rows and QA-5.1-29, -32, -33
-and -34 by #190), 17 are obsolete or superseded, 62 are open (9 of them re-checked in the code or docs today, 1
-re-probed on OpenCode 2.4.2 on 2026-11-28, 52 not re-verified).
+and -34 by #190, QA-4.2-39, QA-4.2-41, QA-4.2-43, 3.1-r3-d, 0.1-r3-c, PF-4 and m-B by #193), 18 are obsolete or
+superseded, 54 are open (8 of them re-checked in the code or docs, 1 re-probed on OpenCode 2.4.2 on 2026-11-28, 45 not
+re-verified).
 
 Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
 `won't fix`), G-14 is fixed (S11 passed on 2.4.2 with the updated test; triage `none`), and rows 1.2-r3-a and 1.2-r3-b
@@ -34,25 +35,36 @@ wire request the host sent:
 
 Provider acceptance and usage were not observed. No other row was re-checked for this update.
 
+Updated **2026-11-28** for #193 (test hygiene):
+- Recovery-R1-n3 is obsolete: it was not found at HEAD (triage `won't fix`).
+- QA-4.2-39, QA-4.2-43, 3.1-r3-d and 0.1-r3-c were fixed in `7aa9c5f`; re-checked against the code.
+- QA-4.2-41 is fixed by `7aa9c5f` together with this change: no test under `test/` waits on `pause(20)`, `pause(30)` or
+  `pause(50)` any more.
+- PF-4 is fixed. The test's expectations were frozen to the 2.0.22 catalog, and the router was right. The 11 split checks
+  all passed on OpenCode 2.4.2.
+- 2.2-cov is only partly fixed and stays open.
+- m-B is fixed: the env-gated restart-while-verifying smoke point passed on OpenCode 2.4.2 (one re-grade after the
+  restart, the same attempt, then integration).
+
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
 | Executor fail-closed | 34 | 10 | 22 | 2 |
 | Observation accuracy | 15 | 11 | 2 | 2 |
 | POSIX | 2 | 2 | 0 | 0 |
-| Test hygiene | 18 | 13 | 5 | 0 |
+| Test hygiene | 18 | 5 | 12 | 1 |
 | Docs | 24 | 9 | 6 | 9 |
 | Other | 25 | 17 | 4 | 4 |
-| **Total** | **118** | **62** | **39** | **17** |
+| **Total** | **118** | **54** | **46** | **18** |
 
 | Triage outcome | Findings |
 |---|---|
-| `file issue` (in five open proposed issues, below) | 25 |
+| `file issue` (in five open proposed issues, below) | 17 |
 | `file issue` (router follow-up #233, for 1.2-r3-b) | 1 |
 | `fold into #140` (A-6.1-3 soak) | 5 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
-| `won't fix` (reason in the row) | 46 |
-| none: already fixed | 39 |
+| `won't fix` (reason in the row) | 47 |
+| none: already fixed | 46 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
@@ -65,7 +77,7 @@ Proposed issues (the `file issue (Nx)` tag in the table):
 | N4 | Executor: start, adopt, hot reload and dispose lifecycle | 0 (filed as #190; its 6 findings are fixed: Recovery-R1-m1, Recovery-R1-m2 and QA-5.1-29, -32, -33 and -34) |
 | N5 | Re-probe the host contract on OpenCode 2.3+ (C16, turn-state tail, role spikes) | 0 (filed as #191 and re-probed on 2.4.2 on 2026-11-28: R2-5 superseded, G-14 fixed; 1.2-r3-a superseded and 1.2-r3-b observed by the scripted re-probe, run `4664e887`; 1.2-r3-b's router follow-up is #233) |
 | N6 | Plan executor on POSIX | 2 |
-| N7 | Test hygiene: flaky and vacuous tests, coverage leftovers, missing smoke points | 11 |
+| N7 | Test hygiene: flaky and vacuous tests, coverage leftovers, missing smoke points | 3 (Recovery-R1-n3 was not found at HEAD; QA-4.2-39, QA-4.2-41, QA-4.2-43, 3.1-r3-d, 0.1-r3-c, PF-4 and m-B are fixed by #193) |
 | N8 | Observation and visibility gaps outside the soak | 5 |
 | N9 | Node engine floor vs `.ts` type stripping | 1 |
 
@@ -88,8 +100,8 @@ Most worth an issue:
    toplevel marks the repository's own plans as foreign. This is a one-line fix.
 7. **G-16 and QA-62C-15 (N6):** the plan executor's slots, provisioning and environments are Windows-first, and the
    executor-home deny fails open off Windows for a repository shared with a Windows host.
-8. **m-B (N7):** the `2b2cb58` restart-while-verifying path still has no smoke restart point (none found in
-   `test/smoke`).
+8. **m-B (N7):** the `2b2cb58` restart-while-verifying path had no smoke restart point. Fixed since #193: an opt-in point
+   (`RUN_OC_SMOKE_CPX_RESTART_VERIFYING=1`, `test/smoke/cpx-e2e.smoke.test.ts`) passed on OpenCode 2.4.2 on 2026-11-28.
 9. **Oracle-R3-P2-1..3, R2-2, R2-10 (fold into #140):** `scripts/soak-analyze.mjs:94, :671` loads the G8 and idle
    smoke oracles that the Oracle findings and R2-10 describe, and R2-2 can cut the observation stream the analyzer
    reads, so all five can skew the soak's evidence. Settle them before the soak is analysed.
@@ -110,7 +122,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 |---|---|---|---|---|---|---|
 | 0.1-r3-a | phase-0.1.md:138 (deferred :143) | Withdrawal premise (tools breakpoint stays 5-minute) recorded, not asserted; two C6 check texts said "D5 decision". | docs | minor/nit (round 3) | obsolete: D5 TTL withdrawn; "D5 decision" no longer in ADR 0007 (grep) | won't fix (ADR 0007 Accepted; nothing left to assert) |
 | 0.1-r3-b | phase-0.1.md:138 | ADR evidence header names `7b11504`; the D5 withdrawal and the C14 binding cite no run. | docs | minor/nit (round 3) | open: header still names `7b11504` (`docs/adr/0007-critical-path-execution.md:8`); citations not verified | won't fix (historical evidence header of an Accepted ADR) |
-| 0.1-r3-c | phase-0.1.md:138 | Host-contract smoke does not assert `progressTookMs ≥ 2000` or `directoryAfter`. | test hygiene | minor/nit (round 3) | open, not verified | file issue (N7) |
+| 0.1-r3-c | phase-0.1.md:138 | Host-contract smoke does not assert `progressTookMs ≥ 2000` or `directoryAfter`. | test hygiene | minor/nit (round 3) | fixed since #193 (`7aa9c5f`): the C14/D14 check asserts every retained child's `progressTookMs` is at least the probe's recorded delay, and its session directory after the move (`test/smoke/cpx-host-contract.smoke.test.ts:2369-2378`). Typechecked; the smoke has not been run since | none |
 | 0.1-r3-d | phase-0.1.md:138 | ADR D13 does not mention `interrupted` as uncounted. | docs | minor/nit (round 3) | open, not verified | won't fix (ADR wording; behaviour unaffected) |
 | 0.1-r3-e | phase-0.1.md:138 (to 3.1) | ADR and plan show the launch header without ` nonce=<32 hex>`. | docs | minor/nit (round 3) | open, not verified | won't fix (ADR and plan are historical; the launcher code is the reference) |
 | 0.1-r3-f | phase-0.1.md:138 (to 3.1) | Plan 3.1.4 acceptance does not pin the prompt order. | test hygiene | minor/nit (round 3) | not verified (3.1 owned the launcher tests; see QA-3.1-9/-16) | won't fix (plan acceptance text is historical) |
@@ -127,7 +139,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | 2.1-r3-a | phase-2.1.md:795 | `ref` records are not rewritten by a pending-journal recreate. | other | minor (round 3) | open, not verified | won't fix (fails safe: those references cannot be restored, nothing wrong is restored) |
 | 2.1-r3-b | phase-2.1.md:795 | `restoredTaskArgs` ignores the journaled `workRoot`. | other | minor (round 3) | open, not verified | won't fix (same behaviour as the live background gate) |
 | 2.1-r3-c | phase-2.1.md:795 | Test-only settled seam can hang on a held gate whose settle throws before `claim.settle`. | test hygiene | minor (round 3) | open, not verified | file issue (N7) |
-| 2.2-cov | phase-2.2.md:47 | Eight unreachable `src/executor/ledger.ts` branches (e.g. the never-called `sameStrings`). | test hygiene | minor | open: `sameStrings` still defined (`src/executor/ledger.ts:304`); other branches not re-checked | file issue (N7) |
+| 2.2-cov | phase-2.2.md:47 | Eight unreachable `src/executor/ledger.ts` branches (e.g. the never-called `sameStrings`). | test hygiene | minor | open, partly fixed in #193 (`7aa9c5f`). `sameStrings` is deleted (no match in `src/executor`). The other seven branches listed at phase-2.2.md:43 were not addressed; their line numbers predate later ledger changes and were not re-mapped | file issue (N7) |
 | 2.4-a | phase-2.4.md:603 | Provisioning M1/M2 measured on fixtures and stand-ins, not on a large pnpm project. | other | not recorded | open, not verified | won't fix (disclosed measurement limit; revisit if provisioning time shows in real use) |
 | 2.4-b | phase-2.4.md:604 | git-lfs and submodules are not set up in slots. | executor fail-closed | known limitation | open, partly addressed: landing into a checkout with populated submodules is refused, and a global-only filter is not applied by the executor's git (CHANGELOG [Unreleased]) | fold into #162 |
 | 2.4-c | phase-2.4.md:604 | Provisioning runs repository-controlled code (credentials stripped). | other | known limitation | open by design (memo §10.6) | won't fix (trust model by design) |
@@ -136,7 +148,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | 3.1-r3-a | phase-3.1.md:610 | Tiers mode: a launcher prompt hand-dispatched through `task` gets the tier header first, so M41 treats it as ordinary. | other | minor (round 3) | open by design | won't fix (by design; roles mode is covered) |
 | 3.1-r3-b | phase-3.1.md:612 | Interleaved captures C1, C2, C1 recount the loss streak (only the last capture is remembered). | observation accuracy | minor (round 3) | open, not verified | file issue (N8) |
 | 3.1-r3-c | phase-3.1.md:613 | The capture key is `callID` only, not boot id or epoch. | observation accuracy | minor (round 3) | open, not verified | file issue (N8) |
-| 3.1-r3-d | phase-3.1.md:614 | Test gaps: the streak's ignore branch, the parallel test's second-round count, an M41 fallback test with `{type:"user", text}`. | test hygiene | minor (round 3) | open, not verified | file issue (N7) |
+| 3.1-r3-d | phase-3.1.md:614 | Test gaps: the streak's ignore branch, the parallel test's second-round count, an M41 fallback test with `{type:"user", text}`. | test hygiene | minor (round 3) | fixed since #193 (`7aa9c5f`); all three are covered. Ignore branch: `test/unit/executor-runtime-coverage-a.test.ts:1126` (superseded losses under a newer capture never count). Second-round count: `test/unit/executor-runtime.test.ts:4408`. M41 fallback with `{ type: "user", text }`: `test/unit/v2-hooks.test.ts:2096` | none |
 | 3.1-wake | phase-3.1.md:616 | `WakeReason` has no `plan-refused`; the refusal wake goes out as `inbox`. | other | not recorded | open: checked `src/executor/runtime.ts:818-819` | won't fix (works through the inbox wake; type cleanup only) |
 | 3.2-m2 | phase-3.2.md:892 | `firstUpstream` takes the oldest journaled upstream; a reused retry branch could replay another task's reverted change. | executor fail-closed | minor (round 3) | fixed since #188: the newest journaled upstream the tip contains, also when it is the merge base (`reintegrationUpstream` in `src/executor/integrate/queue.ts`) | none |
 | 3.2-m3 | phase-3.2.md:894 | `release()` swallows a failed compare-and-delete and leaves its lock file; same-host waiters wait for the process to exit. | executor fail-closed | minor (round 3) | fixed since #187: the failure is reported and retried in the background with the lock's token (`LOCK_RELEASE_RETRIES`), then reported again if it gives up | none |
@@ -153,11 +165,11 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | QA-4.2-36 | phase-4.2.md:443 | `RecoveryDeps.toplevel` and `RuntimeDeps.toplevel` are two sources of truth. | other | minor (round 3) | superseded: handed to the 5.1 assembly to derive one from the other (phase-4.2.md:460); not verified | won't fix (handled in 5.1 assembly per handoff) |
 | QA-4.2-37 | phase-4.2.md:445 | Compile and approve never check foreignness; a plan file of another repo runs here. | executor fail-closed | minor (round 3), pre-existing | superseded: A-5.1-14 makes compile decide foreignness and refuses every mutation of a foreign plan (phase-5.1.md:243); not verified in code | won't fix (superseded by A-5.1-14) |
 | QA-4.2-38 | phase-4.2.md:446 | A cancelled commit failure drops out of the circuit-breaker window. | executor fail-closed | minor (round 3) | fixed since #188: a cancelled task's verdict-less success with a commit-failure context stays a sample, and that context is never empty (`isCommitFailure` in `src/executor/unattended.ts`) | none |
-| QA-4.2-39 | phase-4.2.md:447 | `executor-runtime-coverage.test.ts` keeps a stale skip list and an unused `mk` harness. | test hygiene | minor (re-check) | open, not verified | file issue (N7) |
+| QA-4.2-39 | phase-4.2.md:447 | `executor-runtime-coverage.test.ts` keeps a stale skip list and an unused `mk` harness. | test hygiene | minor (re-check) | fixed since #193 (`7aa9c5f`): the file keeps only `ScriptedGit` and its `commitTaskInSlot` tests. The `mk` harness and the skip list are gone; the uncovered-arm lists live in `-a` and `-b` (`test/unit/executor-runtime-coverage.test.ts:1-4`) | none |
 | QA-4.2-40 | phase-4.2.md:449 | `adoptChild` re-binds a child the attempt does not record before probation drops the watch. | executor fail-closed | minor (re-check) | open, not verified | file issue (N3) |
-| QA-4.2-41 | phase-4.2.md:451 | Negative assertions after a fixed `pause(20)` or `pause(50)` can pass vacuously on a slow runner. | test hygiene | minor (re-check) | open, not verified | file issue (N7) |
+| QA-4.2-41 | phase-4.2.md:451 | Negative assertions after a fixed `pause(20)` or `pause(50)` can pass vacuously on a slow runner. | test hygiene | minor (re-check) | fixed since #193. `7aa9c5f` replaced the `pause(20\|50)` waits in the executor-runtime tests. This change replaced the 16 live-child `pause(30)` sites of `test/unit/executor-runtime.test.ts`, using the harness's `quiet()` over the runtime's `drained` test seam, or scheduler observations. It also replaced the waits in `test/unit/executor-runtime-recovery.test.ts`: the three adopt tests wait until the close arms its `CLOSE_WAIT_WARN_MS` timer (`:4059`, `:4104`, `:4226`), and the QA-4.2-4 test awaits the child's completion (`:4380`). Checked: no `pause(20)`, `pause(30)` or `pause(50)` is left under `test/` | none |
 | QA-4.2-42 | phase-4.2.md:453 | `sameToplevel` uses plain `realpathSync`; an 8.3 short-name toplevel marks this repository's plans foreign (fail-closed). | other | minor (re-check) | open: checked `src/executor/recovery.ts:120-123` | file issue (N3) |
-| QA-4.2-43 | phase-4.2.md:455 | Coverage skip lists cite raw line numbers instead of function names. | test hygiene | minor (re-check) | open, not verified | file issue (N7) |
+| QA-4.2-43 | phase-4.2.md:455 | Coverage skip lists cite raw line numbers instead of function names. | test hygiene | minor (re-check) | fixed since #193 (`7aa9c5f`): the uncovered-arm lists name functions (`test/unit/executor-runtime-coverage-a.test.ts:1473`, `test/unit/executor-runtime-coverage-b.test.ts:1433`). Some test titles in both files still cite runtime.ts line numbers; those are titles, not skip lists | none |
 | QA-5.1-28 | phase-5.1.md:221 | `purge` ignores `reported` slots (EBUSY, lock mismatch) and still removes the refs and the ledger. | executor fail-closed | minor (deferred) | fixed since #187: purge refuses, refs and ledger kept, while the gc leaves a slot of the plan behind, and names the way out; a slot whose deletion began (`removing` marker) is finished by the next gc without the unsaved-work check | none |
 | QA-5.1-29 | phase-5.1.md:222 | A hot-reload copy that starts while the old copy still has `/plan` registered reads it as a user command. | other | minor (deferred) | fixed since #190: each router copy records the `/plan` it registers in a process-wide registry, removed only after its registrations are disposed, and the user-command check ignores a `/plan` a live router copy registered (#210, `e22fbfd5`) | none |
 | QA-5.1-30 | phase-5.1.md:223 | A verdict in the dispose micro-window, or a check failure before a cut, is re-verified, not journaled. | executor fail-closed | minor (deferred) | open, not verified | won't fix (fails safe: re-verified, never lost) |
@@ -202,7 +214,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | Recovery-R1-m7 | phase-6.1.md:662 | Parked recovered work has no inbox item, counter or observation. | observation accuracy | minor | open, not verified | file issue (N8) |
 | Recovery-R1-n1 | phase-6.1.md:663 | `applyFeed` has an unreachable `requeue-lost` guard. | other | nit | open, not verified | won't fix (harmless guard; m-A, its reason to keep, was fixed by G-1) |
 | Recovery-R1-n2 | phase-6.1.md:664 | Lease-held recovered work can request a spurious wake. | other | nit | open, not verified | file issue (N3) |
-| Recovery-R1-n3 | phase-6.1.md:665 | The recovery test has a stranded attempt-2 expectation. | test hygiene | nit | open, not verified | file issue (N7) |
+| Recovery-R1-n3 | phase-6.1.md:665 | The recovery test has a stranded attempt-2 expectation. | test hygiene | nit | obsolete: not found at HEAD (`96d803f`; the #193 search, not re-checked against the QA reference `:1310`) | won't fix (not found at HEAD) |
 | Recovery-R1-n4 | phase-6.1.md:666 | Aborted attachments leave stale `recoveredWork` entries. | executor fail-closed | nit | fixed since `013a529` (pdf2-1 merge; round 4 minor-1) | none |
 | N1 | phase-6.1.md:667 | A cached running observation's `git status` can hold `index.lock` against a new attachment's commit or checks. | executor fail-closed | minor | fixed since #190: every `observe` waits for the shared observation, also one an earlier attachment started, so the router's commit and `cleanForChecks` never run while its tree snapshot still reads the slot; the wait is bounded by the observation's gate budget and the caller's attachment signal | none |
 | N2 | phase-6.1.md:668 | Cut verification drops record/change-store ids; the restart fallback can cost a counted `unverifiable`. | executor fail-closed | minor, pre-existing | fixed since #190: an attachment cut that decided nothing keeps the begin record, the child's final text and the store ids, so the next same-process attachment grades the observed attempt instead of taking the restart fallback; a decided verdict, any other result, a slot re-provisioned since, `forget` or the plugin's dispose clears them | none |
@@ -211,7 +223,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | N5 | phase-6.1.md:671 | Unwrapped recovery paragraph in EXECUTOR.md. | docs | nit | fixed in the 6.1 docs round | none |
 | N6 | phase-6.1.md:672 | `registerRecoveredWork` keys by the latest attempt rather than the end's `n`. | executor fail-closed | nit | open: checked `src/executor/runtime.ts:1261-1265` | won't fix (safe under the ledger rule that the open attempt is the latest) |
 | m-A | phase-6.1.md:673 | Lease-loss recovery can discard a finished end (uncounted lost attempt and relaunch). | executor fail-closed | minor | fixed since G-1 (global.md:70, :126) | none |
-| m-B | phase-6.1.md:674 | The `2b2cb58` restart-while-verifying path has unit coverage only; no smoke restart point. | test hygiene | minor | open: no such smoke point found in `test/smoke` (search) | file issue (N7) |
+| m-B | phase-6.1.md:674 | The `2b2cb58` restart-while-verifying path has unit coverage only; no smoke restart point. | test hygiene | minor | fixed since #193: an env-gated smoke restart point (`RUN_OC_SMOKE_CPX_RESTART_VERIFYING=1`, `test/smoke/cpx-e2e.smoke.test.ts`) passed on OpenCode 2.4.2 (2026-11-28; 19 passed, 16 skipped). 2.1.4's grader request 77 was held while 2.1.4 was the only task verifying, and the host was killed 138 ms later with no other plan child running. After the restart there was one re-grade (request 80, `afterCrash`, matched, 2.1.4 the only task verifying), the verdict came on the same attempt, and 2.1.4 integrated (head `8f1c2fde` → `d8220419`). No product finding. History: `test/smoke/cpx-e2e.smoke.test.ts` runs `drive(…, "verifying")` behind `RUN_OC_SMOKE_CPX_RESTART_VERIFYING=1`. The first run on OpenCode 2.4.2 (2026-11-28) never reached the restart: 2.1.4 went from `verifying` to `verified` with no check run in its slot. Phase 2.1 has no local check, so its slot verification is the grader alone, and the hold sat in the check wrapper. The point now holds the task's grader request instead, the one whose artefact names `py-pip/artifacts/d.json`, while the ledger shows the task `verifying`. It kills the host once no other plan child runs (at most 15 s) and asserts one grader request after the restart, one journaled `pass` verdict and no new attempt. A run on 2.4.2 (2026-11-28) passed these assertions: grader request 78 was held and the host killed with no other child running; one re-grade came after the restart (request 81); 2.1.4 got one `pass` verdict on attempt 1 (event seq 639) and integrated (seq 702). That run then timed out waiting for plan completion, a smoke budget problem, not a router stall. Recovery rolled back and redid the queue's in-flight phase-1.2 revert, and the smoke defers 2.1.3's human answer until after the restart, so phase 2.1's suite started 4 s before the run's contract deadline, with phase 2.2 still ahead. The point now ends once the re-verified task integrates. The next run held grader request 77 at +219 s and the restart took 24 s. Recovery parked the re-verify (`awaiting-first-router-call`), woke the root and got its status call; the re-grade came at +268 s (request 80). But the wait for it had already hit the run's contract deadline at +265 s. That was the smoke's budget again, not a router stall. Since then, the waits after the restart fail only on 60 s without ledger or provider progress, under a recovery budget of 180 s from the crash | none |
 | m-C | phase-6.1.md:675 | `smoke:v1` declared gap (no OpenCode 1.x executable). | test hygiene | minor | fixed since the 6.2 final gate: 27 passed, 11 skipped (global.md:389) | none |
 | m-E | phase-6.1.md:676 | Out-of-plan `routing.roleFloor: "gated"` and `trace.riskSources` need disclosure. | docs | minor | fixed since 2.9.0: both in its CHANGELOG (`CHANGELOG.md:200`, `:204`); the PR #116 body was not checked | none |
 | m-G | phase-6.1.md:677 | The soak analyzer imports test helpers at runtime and needs Node ≥ 22.13. | docs | minor | fixed since 6.2.FIX: Node requirement documented (global.md:71, :187); the runtime import remains (`scripts/soak-analyze.mjs:94`, see 1.4-engines) | none |
@@ -220,7 +232,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | G-10 | global.md:491 | Load-sensitive tests (QA-DF1-17, QA-2.3-2, the 50-concurrent depth-guard walk, the node-npm G8 case) fail under load. | test hygiene | minor, test | open, not verified | file issue (N7) |
 | G minor-5 | global.md:494 | N-B residual window: low-confidence edge, no reproduction. | executor fail-closed | not stated (low confidence) | open | won't fix (no reproduction; a fix would be speculative) |
 | G-14 | global.md:496 | role-spikes S11 fails identically at `origin/master` (host drift; cause not proven). | test hygiene | minor, pre-existing | fixed since #191 (2026-11-28): host drift. On 2.4.2 the first failing check was S11 step (1), the default agent's read of the sibling worktree completed with no `external_directory` ask (expected the probe's ask-as-deny); why the host stopped asking is not proven. The test pins the 2.4.2 outcome for hosts ≥ 2.3 (docs/qa/role-tier/spikes.md), and both S11 tests passed on 2.4.2 in the re-run | none |
-| PF-4 | global.md:498 | routing-engine smoke `5-advisor` fails (pre-existing, also at `7181165`). | test hygiene | not stated | open, not verified | file issue (N7) |
+| PF-4 | global.md:498 | routing-engine smoke `5-advisor` fails (pre-existing, also at `7181165`). | test hygiene | not stated | fixed since #193. Cause: the test's expectations were frozen to the 2.0.22 catalog; the router was right. The host runs with `OPENCODE_DISABLE_MODELS_FETCH` (`test/smoke/helpers/routing-host.ts:877`), so its catalog is the snapshot built into each binary. The old verdict pinned 2.0.22 facts (the cheapest title model `anthropic/claude-haiku-4-5`, that record's family and `tools`) and recorded no failing part. The verdict is now 11 named checks (`s.observed.checks`, each with expected and actual values), with the catalog facts read from the host's own dump. All 11 passed on OpenCode 2.4.2 (2026-11-28). The evidence `host` field now records the binary's `--version` | none |
 | QA-62C-15 | global.md:499 | Off Windows, a bare repository or a `gitdir: D:/…` pointer under WSL resolves no common directory, so no executor-home deny. | POSIX | low | open, not verified | file issue (N6) |
 | QA-62C-18 | global.md:502 | A heartbeat side file is left on a write error; a long failure streak leaks tmp files. | other | low | open, not verified | won't fix (cleaned at the next acquire) |
 | QA-62C-19 | global.md:504 | Wording cleanups: double log prefix, one 5 s in-flight wait, Windows leases-off asymmetry. | docs | info | open, not verified | won't fix (info-level wording) |

@@ -40,6 +40,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { listenOnFetchSafePort, pickFetchSafePort } from "./helpers/fetch-safe-port";
+import { evidenceHostVersion } from "./helpers/routing-host";
 import type { Block, RequestBody } from "./helpers/scripted-provider";
 
 const ROOT = path.resolve(__dirname, "../..");
@@ -512,7 +513,7 @@ function harnessGitIds(): Obj {
 
 async function writeEvidence(id: string, hypothesis: string, assertionResult: string, spike: Spike): Promise<void> {
   await mkdir(EVIDENCE_DIR, { recursive: true });
-  const record = { spike: id, host: "opencode v2.0.22 (native v2 plugin API)", runId: RUN_ID, recordedAt: new Date().toISOString(), harness: harnessGitIds(), hypothesis, observed: clip(spike.observed), assertionResult, notes: spike.notes };
+  const record = { spike: id, host: `${evidenceHostVersion()} (native v2 plugin API)`, runId: RUN_ID, recordedAt: new Date().toISOString(), harness: harnessGitIds(), hypothesis, observed: clip(spike.observed), assertionResult, notes: spike.notes };
   await writeFile(path.join(EVIDENCE_DIR, `${id}.json`), `${JSON.stringify(redact(record), null, 2)}\n`);
 }
 

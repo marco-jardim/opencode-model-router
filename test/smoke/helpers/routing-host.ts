@@ -820,6 +820,7 @@ export class RoutingHost {
     const executable = v2Executable();
     const version = spawnSync(executable, ["--version"], { encoding: "utf8", timeout: 15_000, windowsHide: true });
     if (!/^(?:opencode v)?2\./.test(version.stdout.trim())) throw new Error(`not an OpenCode 2 executable: ${version.stdout} ${version.stderr}`);
+    bootedHostVersion = version.stdout.trim();
     timing?.mark("host.executable.end");
     timing?.mark("host.environment.start");
     const env: Record<string, string | undefined> = {};
@@ -1242,6 +1243,19 @@ function harnessGitIds(): Obj {
   } catch (error) { harnessIds = { error: String(error) }; }
   return harnessIds;
 }
+/** #193: the `--version` answer of the last host `boot` checked (e.g. `opencode v2.4.2`); evidence names the real host. */
+let bootedHostVersion: string | undefined;
+/** The host version for an evidence record: the booted host's, else `OPENCODE_V2_BIN --version`. Never throws. */
+export function evidenceHostVersion(): string {
+  if (bootedHostVersion !== undefined) return bootedHostVersion;
+  try {
+    const result = spawnSync(v2Executable(), ["--version"], { encoding: "utf8", timeout: 15_000, windowsHide: true });
+    const text = String(result.stdout ?? "").trim();
+    return text === "" ? `opencode (version unknown: ${String(result.stderr ?? result.error ?? "").trim() || "no output"})` : text;
+  } catch (error) {
+    return `opencode (version unknown: ${error instanceof Error ? error.message : String(error)})`;
+  }
+}
 export interface Scenario { observed: Obj; notes: string[]; verdict(pass: boolean, detail: string): void }
 /** Runs one scenario body: the evidence is written BEFORE the assertion so a disproven expectation still leaves its observations. */
 export async function runScenario(id: string, expectation: string, body: (s: Scenario) => Promise<void>): Promise<{ pass: boolean; detail: string }> {
@@ -1252,7 +1266,7 @@ export async function runScenario(id: string, expectation: string, body: (s: Sce
   const result = failure !== undefined ? `ERROR: ${failure instanceof Error ? failure.message : String(failure)}` : verdict ? `${verdict.pass ? "PASS" : "FAIL"}: ${verdict.detail}` : "NO VERDICT";
   const dir = evidenceDir();
   await mkdir(dir, { recursive: true });
-  const record = { scenario: id, host: "opencode v2.0.22 (native v2 plugin API), this checkout loaded as the router plugin", runId: RUN_ID, recordedAt: new Date().toISOString(), harness: harnessGitIds(), expectation, observed: clip(state.observed), assertionResult: result, notes: state.notes };
+  const record = { scenario: id, host: `${evidenceHostVersion()} (native v2 plugin API), this checkout loaded as the router plugin`, runId: RUN_ID, recordedAt: new Date().toISOString(), harness: harnessGitIds(), expectation, observed: clip(state.observed), assertionResult: result, notes: state.notes };
   await writeFile(path.join(dir, `${id}.json`), `${JSON.stringify(redact(record), null, 2)}\n`);
   if (failure !== undefined) throw failure;
   if (!verdict) throw new Error(`${id} produced no verdict`);
