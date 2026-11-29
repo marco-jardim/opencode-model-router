@@ -7,26 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **OpenCode v2: plugin dispose ends the dispatch captures still running in the background (#161).** A dispatch's
-  change snapshot, head read and reference capture (and the snapshots of its perimeter and link pins) outlive the
-  capture wait; dispose left their git processes running in the work root, and on Windows a process's current
-  directory cannot be removed (EBUSY). Dispose now aborts them and waits, at most 5 s, until those processes have
-  exited; a capture started after that is aborted before it spawns anything. OpenCode v1 is unchanged.
-
-## [2.12.0] - 2026-11-29
+## [2.13.0] - 2026-11-29
 
 ### Added
 
-- **OpenCode v2: a landing that leaves Git LFS pointer files in your checkout raises an info `L-` inbox item (#227).**
-  The executor never downloads an LFS object (#208); its offline restore after the fast-forward only logged a warning
-  to the server's stderr, which the TUI does not show, and an object missing from the local store was not reported at
-  all. Now the landing raises one item (it still lands): the number of LFS files that stay pointer files and, per
-  reason (the object is not in the local LFS store, the restore's bound of 10,000 files or 4 GiB was reached, or the
-  restore failed), the first 10 paths with the command that fixes it (`git lfs pull` or `git lfs checkout`). A full
-  restore raises nothing; slots and other git calls raise no item; the warnings are logged as before. OpenCode v1 is
-  unchanged.
 - **OpenCode v2: the plan executor runs on macOS (#192).** `router_plan` and `/plan` are registered on macOS as on
   Windows and Linux. Other platforms stay inert: for such a config the router logs one notice per process, `plan
   executor requires Windows, Linux or macOS; router_plan and /plan are not registered`. Slots default to
@@ -40,27 +24,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `roles:executor-home-case` warning. A failed venv step names the Xcode Command Line Tools behind `/usr/bin/python3`.
   macOS support is not exercised in CI: the darwin paths are covered only by seam tests on Windows and Linux, and the
   darwin-only tests run only under `npm test` on a Mac. Reports from real Macs are welcome. OpenCode v1 is unchanged.
-- **OpenCode v2: the plan executor runs on Linux (#192).** `router_plan` and `/plan` are registered on Linux as on
-  Windows (roles mode at start, enforced leases, verification not `never`); macOS follows in the entry above. Slots
-  default to `<real home>/.omr-slots/<planId>` (mode 0700, refused when another user owns
-  it); a repository that is or contains the home directory must set `routing.executor.slotsDir`. Each slot runs its
-  own install, as on Windows. Under WSL a repository whose toplevel or executor home is on a Windows drive (below
-  the automount root, `/mnt/<drive>` by default) is refused at start with `the repository is on a Windows drive (…);
-  run the plan executor from Windows`, a slots root there with `the executor slots root is on a Windows drive (…)`,
-  and every repository when `/etc/wsl.conf` names an unusable `[automount] root`. Role agents on Linux resolve the
-  executor home through git and get the slots-root allowance. Under WSL a home on a Windows drive is denied in every
-  letter case, also when git resolved it, and the `external_directory` allows that reach it are kept (withheld, with a
-  warning of its own, only as on macOS above). Only a one-letter drive mount below the automount root counts as a
-  Windows drive, not the root itself or `/mnt/wslg`. OpenCode v1 is unchanged.
+
+### Changed
+
+- **OpenCode v2: under WSL a home on a Windows drive is denied in every letter case, and the allows are kept (#192).**
+  The `external_directory` allows that reach a home on a Windows drive (the main worktree, `routing.workRoots`,
+  `routing.repoParents`, approved roots) were withheld; the home is now also denied with each ASCII letter of its path
+  written as `?`, as on macOS, and the allows are kept. They are withheld, with a warning, only for a home whose path
+  is not ASCII or a rule inside the home. OpenCode v1 is unchanged.
 
 ### Fixed
 
+- **OpenCode v2: plugin dispose ends the dispatch captures still running in the background (#161).** A dispatch's
+  change snapshot, head read and reference capture (and the snapshots of its perimeter and link pins) outlive the
+  capture wait; dispose left their git processes running in the work root, and on Windows a process's current
+  directory cannot be removed (EBUSY). Dispose now aborts them and waits, at most 5 s, until those processes have
+  exited; a capture started after that is aborted before it spawns anything. OpenCode v1 is unchanged.
 - **OpenCode v2: a reload during a plan launch no longer keeps the next executor waiting (#235).** A plugin dispose
   (a hot reload, `/router-reload`) while a launch had no confirmed child waited for the host call to give up; a host
   call that ignores the abort held the repository claim until the 30 s confirmation timeout. The new copy could not
   take over until then. A launch with a running child kept its flight and a 5 s timer after the dispose. Now the
   dispose ends every launch at once: the unconfirmed attempt is closed as lost and the claim is handed over.
   OpenCode v1 is unchanged.
+- **OpenCode v2: the restart sweep of a dead server's verification trees no longer kills by parent PID (#239).** On
+  Windows it ended each tree with `taskkill /T`, which follows parent PIDs when it runs, so a process whose parent PID
+  was reused by a recorded process could be ended with that tree. A tree is now the process snapshot's descendants,
+  each created after its parent, plus what they started since the snapshot; each process is pinned by a handle, its
+  start re-checked against the snapshot, and ended through that handle, deepest first. A process that does not exit
+  leaves the slot's work parked, and so does, never killed, a child not created after its parent (unless it predates
+  the recorded run and does not name the slot) or a process whose start disagrees with the snapshot. A child naming the
+  slot that a dead root started after its server died and after this server started is now reported, never killed,
+  and listed apart in the item, while no process, one created at an unknown time, or a newer one holds the root's PID.
+  Creation times are read with the UTC offset WMI gives for each, so the hour a DST change repeats no longer shifts
+  them. A commit's removal of a stale `index.lock` is now refused while a dead server's verification may still run in
+  the slot, as a reset's already was. OpenCode v1 is unchanged.
+
+## [2.12.0] - 2026-11-29
+
+### Added
+
+- **OpenCode v2: a landing that leaves Git LFS pointer files in your checkout raises an info `L-` inbox item (#227).**
+  The executor never downloads an LFS object (#208); its offline restore after the fast-forward only logged a warning
+  to the server's stderr, which the TUI does not show, and an object missing from the local store was not reported at
+  all. Now the landing raises one item (it still lands): the number of LFS files that stay pointer files and, per
+  reason (the object is not in the local LFS store, the restore's bound of 10,000 files or 4 GiB was reached, or the
+  restore failed), the first 10 paths with the command that fixes it (`git lfs pull` or `git lfs checkout`). A full
+  restore raises nothing; slots and other git calls raise no item; the warnings are logged as before. OpenCode v1 is
+  unchanged.
+- **OpenCode v2: the plan executor runs on Linux (#192).** `router_plan` and `/plan` are registered on Linux as on
+  Windows (roles mode at start, enforced leases, verification not `never`). macOS is not supported yet: it stays inert
+  and, for such a config, logs one notice per process, `plan executor requires Windows or Linux; router_plan and /plan
+  are not registered`. Slots default to `<real home>/.omr-slots/<planId>` (mode 0700, refused when another user owns
+  it); a repository that is or contains the home directory must set `routing.executor.slotsDir`. Each slot runs its
+  own install, as on Windows. Under WSL a repository whose toplevel or executor home is on a Windows drive (below
+  the automount root, `/mnt/<drive>` by default) is refused at start with `the repository is on a Windows drive (…);
+  run the plan executor from Windows`, a slots root there with `the executor slots root is on a Windows drive (…)`,
+  and every repository when `/etc/wsl.conf` names an unusable `[automount] root`. Role agents on Linux resolve the
+  executor home through git and get the slots-root allowance. Under WSL the `external_directory` rules that could
+  reach a home on a Windows drive in another letter case are withheld also when git resolved it, with a warning of its
+  own. Only a one-letter drive mount below the automount root counts as a Windows drive, not the root itself or
+  `/mnt/wslg`. OpenCode v1 is unchanged.
+
+### Fixed
+
 - **OpenCode v2: the provider of a capacity signal from the retry hook (#190).** A retry hook that ran before its
   step's `session.step.started` was processed labelled its rate-limit or usage-limit signal `unknown`: it reduced or
   paused an `unknown` provider, raised `provider unknown paused …`, and kept the real provider from being reduced for
@@ -95,18 +121,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apostrophe is now recognised and removed, and only the lock git named is removed: a ref lock such as
   `…/t/index.lock` (a task id `index`) or `…/t/search-index.lock` no longer removes the slot's `index.lock`.
   OpenCode v1 is unchanged.
-- **OpenCode v2: the restart sweep of a dead server's verification trees no longer kills by parent PID (#239).** On
-  Windows it ended each tree with `taskkill /T`, which follows parent PIDs when it runs, so a process whose parent PID
-  was reused by a recorded process could be ended with that tree. A tree is now the process snapshot's descendants,
-  each created after its parent, plus what they started since the snapshot; each process is pinned by a handle, its
-  start re-checked against the snapshot, and ended through that handle, deepest first. A process that does not exit
-  leaves the slot's work parked, and so does, never killed, a child not created after its parent (unless it predates
-  the recorded run and does not name the slot) or a process whose start disagrees with the snapshot. A child naming the
-  slot that a dead root started after its server died and after this server started is now reported, never killed,
-  and listed apart in the item, while no process, one created at an unknown time, or a newer one holds the root's PID.
-  Creation times are read with the UTC offset WMI gives for each, so the hour a DST change repeats no longer shifts
-  them. A commit's removal of a stale `index.lock` is now refused while a dead server's verification may still run in
-  the slot, as a reset's already was. OpenCode v1 is unchanged.
 
 ## [2.11.0] - 2026-11-28
 
