@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.13.1] - 2026-11-29
+
 ### Fixed
 
 - **OpenCode v2: the item of a dead server's verification in a slot closes once the slot is clear, also without a
@@ -37,9 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   singletons): that rule is withheld with a `roles:executor-home-case` warning. On macOS `;` and `` ` `` withhold the
   same way. Asking the volume costs a few lookups per registration; a home on a case-sensitive volume gets nothing new.
   OpenCode v1 is unchanged.
-
-### Fixed
-
 - **OpenCode v2: on macOS starting a verification no longer waits for `ps` (#246).** Each root's start was read with
   a synchronous `/bin/ps` in the spawn hook (up to 2 s per run, blocking the event loop). The root is now journaled
   without a start, and `ps` fills it in asynchronously, only while the root has not exited and when `ps` shows it
