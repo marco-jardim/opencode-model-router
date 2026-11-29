@@ -816,13 +816,12 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
       "`null` is computed as `<repo drive>:\\.omr-slots\\<planId>` on Windows and `<real home>/.omr-slots/<planId>` on Linux and macOS",
     );
     expect(read("README.md")).toContain("It runs on Windows, Linux and macOS.");
-    // #192: the [Unreleased] entry of the Linux executor.
+    // #192: the 2.12.0 entry of the Linux executor, as released (a released entry is never rewritten).
     const marker = "**OpenCode v2: the plan executor runs on Linux (#192).**";
-    const added = flat(changelogAdded(read("CHANGELOG.md"), marker));
+    const added = flat(changelogAdded(read("CHANGELOG.md"), marker, "2.12.0"));
     const linux = added.slice(added.indexOf(marker)).split(" - **")[0]!.trim();
     expect(linux.startsWith(marker)).toBe(true);
-    expect(linux).toContain("macOS follows in the entry above.");
-    expect(linux).not.toContain("macOS is not supported yet");
+    expect(linux).toContain("macOS is not supported yet");
     expect(linux).toContain("Under WSL a repository whose toplevel or executor home is on a Windows drive");
     expect(linux).not.toMatch(/On Linux and macOS it is inert/);
     expect(linux).toContain("Slots default to `<real home>/.omr-slots/<planId>`");
@@ -837,7 +836,11 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
     expect(mac).toContain("a verification records each process tree's start from `/bin/ps` (whole seconds, UTC)");
     expect(mac).toContain("and the slot's recovered work parks when `ps` cannot tell or shows a start before the recorded one");
     expect(mac).toContain("the home is also denied in every letter case (each ASCII letter of its path written as `?`) and every `external_directory` allow is kept; only for a home whose path is not ASCII, or a rule inside the home, are the rules that reach it withheld, with a `roles:executor-home-case` warning");
-    expect(linux).toContain("Under WSL a home on a Windows drive is denied in every letter case, also when git resolved it, and the `external_directory` allows that reach it are kept");
+    // The WSL change of PR4 is its own 2.13.0 entry under Changed, not a rewrite of the released Linux entry.
+    const wslMarker = "**OpenCode v2: under WSL a home on a Windows drive is denied in every letter case, and the allows are kept (#192).**";
+    const changed = flat(sectionOf(sectionOf(read("CHANGELOG.md").replace(/\r\n/g, "\n"), "## [2.13.0] - 2026-11-29"), "### Changed"));
+    expect(changed).toContain(wslMarker);
+    expect(changed).toContain("the home is now also denied with each ASCII letter of its path written as `?`, as on macOS, and the allows are kept");
     expect(mac).toContain("macOS support is not exercised in CI: the darwin paths are covered only by seam tests on Windows and Linux, and the darwin-only tests run only under `npm test` on a Mac. Reports from real Macs are welcome. OpenCode v1 is unchanged.");
     expect(mac).not.toMatch(/macos-latest|master pushes|shows first on master/);
     expect(mac).toMatch(/OpenCode v1 is unchanged\.$/);
