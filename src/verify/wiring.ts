@@ -1231,7 +1231,7 @@ export interface VerificationWiring {
   stopDispatchCaptures(): Promise<void>;
 }
 
-/** #161: how long `stopDispatchCaptures` waits for the processes it ended (taskkill's own bound, TASKKILL_TIMEOUT_MS). */
+/** #161: how long `stopDispatchCaptures` waits for the processes it ended (the tree kill's own bound, TREE_KILL_TIMEOUT_MS). */
 export const DISPATCH_CAPTURE_STOP_MS = 5_000;
 
 /** How a bounded wait ended (awaitBounded). */

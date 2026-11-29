@@ -14,6 +14,7 @@ import {
   type HandleVia, type WorktreeStat,
 } from "./diff-handles";
 import { filterSensitiveDiff, isSensitivePath, sensitiveGitPathspecs } from "./sensitive-paths";
+import { endLiveTrees, liveRoot, TREE_KILL_TIMEOUT_MS, treeKillShortfall } from "../verify/exec";
 
 export const GIT_OPERATIONS = ["status", "log", "diff", "show", "blame", "ls_files"] as const;
 export type GitOperation = typeof GIT_OPERATIONS[number];
@@ -52,14 +53,18 @@ export interface GitInspectOptions {
 
 const MAX_BYTES = 64 * 1024;
 const DEADLINE_MS = 15_000;
-/** After a kill is requested: fall back to child.kill() if the process has not exited yet. */
+/**
+ * POSIX: after a kill is requested, fall back to child.kill() if the process has not exited yet. Windows (#256): the
+ * tree kill does that once it reported: a child killed first could free its pid before the kill pins it, and its tree
+ * would be out of reach.
+ */
 const KILL_FALLBACK_MS = 500;
 /** After a kill is requested: settle even if neither `exit` nor `close` arrives. */
 const SETTLE_GRACE_MS = 1_000;
 /** After `exit`: how long helpers that inherited the pipes may keep `close` from firing. */
 const DRAIN_AFTER_KILL_MS = 200;
 const DRAIN_AFTER_EXIT_MS = 1_000;
-/** How long a settled call waits for taskkill to finish removing the tree. */
+/** How long a settled call waits for the tree kill to finish removing the tree. */
 const KILL_WAIT_MS = 300;
 const MAX_INDEX_BYTES = 32 * 1024 * 1024;
 // Linear grouping below makes 100k directories cheap; the shared deadline still bounds I/O.
@@ -1088,7 +1093,14 @@ export function dropPartialCredential(text: string): string {
 export interface BoundedLabel { message: string; tag: string; program: string }
 const GIT_LABEL: BoundedLabel = { message: "Git inspection", tag: "router_git", program: "git" };
 
-async function killTree(child: ChildProcess, label: BoundedLabel): Promise<void> {
+/**
+ * `spawnedFrom`/`spawnedTo`: Date.now() around the child's spawn. Windows (#256): never `taskkill /T`, which follows
+ * parent PIDs at kill time, reused ones too: the child's tree through pinned handles (exec.ts `endLiveTrees`, the
+ * verification kill), and the child alone through its own handle when that kill did not end it. `exited`: the child's
+ * `exit` was seen (L1: then nothing is killed, its pid may be another process's; a stop after the exit is a no-op).
+ * Rejects when that kill cannot be spawned.
+ */
+async function killTree(child: ChildProcess, label: BoundedLabel, spawnedFrom: number, spawnedTo: number, exited: () => boolean): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) return;
   if (process.platform !== "win32") {
@@ -1098,14 +1110,18 @@ async function killTree(child: ChildProcess, label: BoundedLabel): Promise<void>
     return;
   }
   await new Promise<void>((done) => {
-    const killer = spawn(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/pid", String(pid), "/T", "/F"],
-      { shell: false, windowsHide: true, stdio: "ignore" });
-    killer.once("error", error => {
-      console.warn(`[model-router] ${label.tag}: taskkill failed to start (${error.message}); terminating ${label.program} directly`);
-      killDirect(child, label);
+    endLiveTrees([liveRoot(pid, spawnedFrom, spawnedTo)], TREE_KILL_TIMEOUT_MS, kill => {
+      // N3: a kill that failed after the child was ended (its `ended` line, or its `exit`) did not fail to end it.
+      const shortfall = treeKillShortfall(kill, pid, exited());
+      if (shortfall.unavailable !== undefined) {
+        console.warn(`[model-router] ${label.tag}: the tree kill failed (${shortfall.unavailable}); terminating ${label.program} directly`);
+      }
+      if (shortfall.incomplete.length > 0) {
+        console.warn(`[model-router] ${label.tag}: the tree kill did not finish (${shortfall.incomplete.join("; ")}); part of the ${label.program} process tree may still run`);
+      }
+      if (kill.skipped !== true && !kill.ended.includes(pid)) killDirect(child, label);
       done();
-    });
-    killer.once("close", () => done());
+    }, { live: () => !exited(), child });
   });
 }
 
@@ -1185,7 +1201,7 @@ function observeBoundedProcess(options: BoundedOptions, event: "prepare" | "star
 /**
  * Spawn with byte, time and abort bounds. Settles on `close`, or shortly after
  * `exit` when helpers that inherited the pipes (MSYS sh/sleep re-parented away
- * from taskkill's tree) keep `close` from firing (G7). Never a shell.
+ * from the killed tree) keep `close` from firing (G7). Never a shell.
  */
 export function spawnBounded(executable: string, args: readonly string[], cwd: string, options: BoundedOptions = {}): Promise<BoundedResult> {
   observeBoundedProcess(options, "prepare");
@@ -1206,7 +1222,10 @@ export function spawnBounded(executable: string, args: readonly string[], cwd: s
         detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
     };
     let child: ReturnType<typeof launch>;
-    try { child = launch(); }
+    // #256: the window of the child's creation time, which its tree kill pins it against.
+    const spawnedFrom = Date.now();
+    let spawnedTo = spawnedFrom;
+    try { child = launch(); spawnedTo = Date.now(); }
     catch (error) {
       observeBoundedProcess(options, "end");
       reject(error);
@@ -1268,11 +1287,11 @@ export function spawnBounded(executable: string, args: readonly string[], cwd: s
     };
     const stop = () => {
       if (killing || settled) return;
-      killing = killTree(child, label).catch((error: unknown) => {
+      killing = killTree(child, label, spawnedFrom, spawnedTo, () => exited).catch((error: unknown) => {
         console.warn(`[model-router] ${label.tag}: could not kill the ${label.program} process tree (${errorMessage(error)})`);
         killDirect(child, label);
       });
-      later(KILL_FALLBACK_MS, () => { if (!exited) killDirect(child, label); });
+      if (process.platform !== "win32") later(KILL_FALLBACK_MS, () => { if (!exited) killDirect(child, label); });
       later(SETTLE_GRACE_MS, () => finish(null));
     };
     const abort = () => { failure ??= `${label.message} aborted`; stop(); };
@@ -1303,7 +1322,8 @@ export function spawnBounded(executable: string, args: readonly string[], cwd: s
     child.stdout.on("data", collect);
     child.stderr.on("data", !options.mergeStderr ? collectError
       : errorTail === undefined ? collect : (chunk: Buffer) => { collect(chunk); errorTail.push(chunk); });
-    child.once("error", error => settle(() => reject(error)));
+    // `on`: a second `error` (a failing kill of the child) must find a listener, or it would throw.
+    child.on("error", error => settle(() => reject(error)));
     child.once("exit", code => {
       exited = true;
       clearTimeout(deadline); timers.delete(deadline);

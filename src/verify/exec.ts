@@ -7,8 +7,9 @@
  * spawned. Test commands are process trees — `cmd /c npm test` -> npm -> vitest
  * -> one worker per core — so killing the shell orphans everything below it,
  * and the "aborted" baseline keeps every core busy until the suite finishes on
- * its own. On a timeout or abort this kills the whole tree instead: `taskkill
- * /T` on Windows, the process group on POSIX.
+ * its own. On a timeout or abort this kills the whole tree instead: on Windows
+ * through pinned handles (`killLiveTree`, #256: never `taskkill /T`, which
+ * follows parent PIDs at kill time, reused ones too), on POSIX the process group.
  *
  * Lifecycle guarantees (G4, docs/qa/verification-resource-budget/phase-1.2.md):
  * - The promise always resolves, never rejects, and settles at most
@@ -114,17 +115,22 @@ const SWEEP_ARM_MS = 200;
  * Exported for tests.
  */
 export const SWEEP_TIMEOUT_MS = 60_000;
-/** Windows: the most `taskkill /T` on a live direct child may take. */
-const TASKKILL_TIMEOUT_MS = 5000;
 /**
- * Windows: the most the exit hook's single `taskkill /T` may delay opencode's
- * exit, and only when a verification is in flight: with none, the hook spawns
- * nothing, and an idle taskkill takes well under a second. Under normal-priority
- * CPU saturation taskkill took up to 3.4 s, and a 2 s limit left part of a tree
- * running (QA-1.2-21); this is the last chance to reach those trees. A load that
- * slows taskkill past this limit can still leave part of a tree (a G4 known limit).
+ * Windows: the most the tree kill of a live direct child (`endLiveTrees`) may
+ * take before it is abandoned and the child alone is killed through its handle;
+ * the bound `taskkill /T` had before #256. Exported for tree.ts and git-tools.ts.
  */
-const EXIT_TASKKILL_TIMEOUT_MS = 10_000;
+export const TREE_KILL_TIMEOUT_MS = 5000;
+/**
+ * Windows: the most the exit hook's single tree kill (one PowerShell for every
+ * tree, #256; `taskkill /T` before) may delay opencode's exit, and only when a
+ * verification is in flight: with none, the hook spawns nothing. Under
+ * normal-priority CPU saturation taskkill took up to 3.4 s, and a 2 s limit left
+ * part of a tree running (QA-1.2-21); this is the last chance to reach those
+ * trees. A load that slows the kill past this limit can still leave part of a
+ * tree (a G4 known limit); each root it did not end is then killed alone.
+ */
+const EXIT_TREE_KILL_TIMEOUT_MS = 10_000;
 /** Printed by the sweeper once pinning is done; its absence means the sweep did not run. */
 const SWEEP_MARKER = "pinned";
 /** Windows: clock tolerance between Date.now() and the kernel's creation times. */
@@ -136,7 +142,6 @@ const isWin = process.platform === "win32";
  * directory before PATH (libuv), and that directory is the user's project.
  */
 const SYSTEM32 = process.env.SystemRoot ? join(process.env.SystemRoot, "System32") : undefined;
-const TASKKILL = SYSTEM32 ? join(SYSTEM32, "taskkill.exe") : "taskkill.exe";
 const DEFAULT_POWERSHELL = SYSTEM32 ? join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
 
 /** Run `command` through the platform shell (`cmd.exe` / `/bin/sh`). */
@@ -218,7 +223,15 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
     let timer: ReturnType<typeof setTimeout> | undefined;
     let grace: ReturnType<typeof setTimeout> | undefined;
     let armTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Windows (#256): the tree kill of the live direct child has not reported yet. */
+    let treeKilling = false;
+    /** Windows (#256 L1): that kill pinned the child, so killing the child directly no longer puts its tree out of reach. */
+    let treePinned = false;
+    /** Windows (#256 L2): the run settled while its tree kill ran; `onSettle` waits for that kill's report. */
+    let settleDeferred = false;
     const spawnedAt = Date.now();
+    /** When `spawn` returned: the direct child was created no later (#256: the window its pin checks). */
+    let launchedAt = spawnedAt;
     let child: ChildProcess;
     try {
       const spawnOptions: SpawnOptions = {
@@ -232,6 +245,7 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
       };
       observeProcess(opts, "start");
       child = spawn(file, args, spawnOptions);
+      launchedAt = Date.now();
     } catch (e) {
       observeProcess(opts, "end");
       resolve({ code: 1, stdout: "", stderr: `exec failed: ${String(e)}`, timedOut: false });
@@ -256,7 +270,9 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
     }
     // After the priority call, which must follow the spawn as closely as possible.
     const trackToken = Symbol("run");
-    if (pid) track(pid, trackToken);
+    /** #256: the live direct child as the tree kill pins it (its pid and the window of its creation time). */
+    const root = pid ? liveRoot(pid, spawnedAt, launchedAt) : undefined;
+    if (pid) track(pid, trackToken, isWin && root ? { child, root } : undefined);
     // #189 R2-pre-2: the root is reported before any output is read, so a journal holds it before the run can settle.
     const spawned: SpawnedProcess | undefined = pid
       ? { pid, startedAtMs: spawnedAt, pgid: isWin ? null : pid, deadlineMs: deadline ?? null }
@@ -295,7 +311,9 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
       // (QA-1.2-19); one that is only armed is released.
       if (sweeper && sweepPending) sweeper.unref();
       else sweeper?.dispose();
-      if (spawned !== undefined) reportProcess(opts, "onSettle", spawned);
+      // #256 L2: while the tree kill runs, the root may still be alive: a journal keeps it until that kill reported.
+      if (spawned !== undefined && treeKilling) settleDeferred = true;
+      else if (spawned !== undefined) reportProcess(opts, "onSettle", spawned);
       let finalCode = killed ? code || 1 : code ?? 1;
       let stderr = err.text;
       if (niceTarget && !killed && (code === 126 || code === 127) && stderr.startsWith("nice:")) {
@@ -339,7 +357,10 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
         // for it so neither the run nor its slot outlives the deadline.
         child.stdout?.destroy();
         child.stderr?.destroy();
-        if (!exited) child.kill("SIGKILL");
+        // #256: until the tree kill pinned the child, the child is left to it: killed first, its pid could be free
+        // before the kill pins it, and its tree would be out of reach. That kill ends the child alone when it cannot
+        // (its bound). Once pinned (L1), the pin keeps the pid bound to the child and its tree is still ended.
+        if (!exited && (!treeKilling || treePinned)) child.kill("SIGKILL");
         killed = true;
         const holder = exited ? "a descendant still held them" : "the process did not exit";
         notes.push(`[output streams force-closed ${KILL_GRACE_MS} ms after the kill: ${holder}]`);
@@ -363,11 +384,29 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
         // Also taken when the OS already ended the child but libuv has not
         // delivered `exit` yet: indistinguishable here, so it counts as a kill.
         killed = true;
-        killTree(child);
+        treeKilling = isWin && root !== undefined;
+        killTree(child, root, {
+          // #256 L1: until libuv delivered `exit`, it holds the child's handle, so the pid the kill pinned is the child's.
+          live: () => !exited,
+          pinned: () => { treePinned = true; },
+          reported: (report) => {
+            treeKilling = false;
+            // #256 M1: a kill that could not end the tree (Constrained Language Mode, no PowerShell) is reported.
+            if (report !== undefined && root !== undefined && !settled) {
+              const shortfall = treeKillShortfall(report, root.pid, exited);
+              if (shortfall.unavailable !== undefined) notes.push(`[tree kill unavailable: ${shortfall.unavailable}; only the command was killed]`);
+              if (shortfall.incomplete.length > 0) notes.push(`[tree kill incomplete: ${shortfall.incomplete.join("; ")}]`);
+            }
+            if (settleDeferred && spawned !== undefined) {
+              settleDeferred = false;
+              reportProcess(opts, "onSettle", spawned);
+            }
+          },
+        });
         return;
       }
       // The direct child already exited, so its PID may be recycled: never
-      // `taskkill` it. Only what it left running can remain.
+      // signal it. Only what it left running can remain.
       if (isWin) {
         sweep();
       } else if (pid && !groupGone && ownsTracked(pid, trackToken) && signalGroup(pid, "SIGKILL")) {
@@ -403,7 +442,7 @@ function run(file: string, args: string[], shell: boolean, opts: RunOptions, nic
         // Pipes still open shortly after exit mean a descendant holds them.
         // Arm the sweeper now (pinning its candidates) so a later deadline or
         // abort does not pay PowerShell's startup inside the G4 window; a kill
-        // that raced the exit (taskkill found no process) is completed here too.
+        // that raced the exit (the tree kill could not pin the child) is completed here too.
         armTimer = setTimeout(() => {
           if (closed || settled) return;
           if (killRequested) sweep();
@@ -501,9 +540,20 @@ function capture(limit: number): Capture {
   return c;
 }
 
-function killTree(child: ChildProcess): void {
+/** What a run hands its kill (#256): whether the child is still its own, and the Windows tree kill's callbacks. */
+interface TreeKillHooks {
+  /** The child's `exit` has not been seen (L1: the kill goes ahead only then). */
+  live(): boolean;
+  /** The tree kill pinned the child. */
+  pinned(): void;
+  /** Runs once: with the Windows tree kill's report once it has one, at once (without one) elsewhere. */
+  reported(report?: LiveTreeKill): void;
+}
+
+function killTree(child: ChildProcess, root: LiveRoot | undefined, hooks: TreeKillHooks): void {
   const pid = child.pid;
   if (!pid) {
+    hooks.reported();
     // The spawn failed and its `error` (which settles the run) is still to be
     // emitted on a later tick. Node throws EINVAL for a kill of a process that
     // never started; it must not escape the abort listener or the timer.
@@ -514,12 +564,15 @@ function killTree(child: ChildProcess): void {
     }
     return;
   }
+  if (isWin && root !== undefined) {
+    // #256: the child's tree through pinned handles. A child that exited before its pin was confirmed is not killed
+    // (L1), and the exit handler sweeps what it left running.
+    killLiveTree(child, root, (report) => hooks.reported(report), { live: hooks.live, onPinned: hooks.pinned });
+    return;
+  }
+  hooks.reported();
   if (isWin) {
-    execFile(TASKKILL, ["/pid", String(pid), "/T", "/F"], { windowsHide: true, timeout: TASKKILL_TIMEOUT_MS }, (err) => {
-      // taskkill fails when the child exited meanwhile; the direct kill is then
-      // a no-op and the exit handler sweeps what it left running.
-      if (err) child.kill();
-    });
+    child.kill();
     return;
   }
   // No group (already reaped or never detached): fall back to the direct child.
@@ -542,14 +595,32 @@ function killTree(child: ChildProcess): void {
 // empties after `exit` and its id is recycled by an unrelated group (not one
 // of our runs), the late kill or this hook can signal that group (it needs a
 // `setsid` escapee holding the pipes plus PID wrap-around).
-const tracked = new Map<number, symbol>();
+/** Windows (#256): what the exit hook needs to end a run's tree: its direct child (the fallback) and its pin. */
+interface TrackedChild {
+  readonly child: ChildProcess;
+  readonly root: LiveRoot;
+}
+interface TrackedRun {
+  readonly token: symbol;
+  readonly live?: TrackedChild;
+}
+const tracked = new Map<number, TrackedRun>();
+/**
+ * Windows (#256 N4): the children whose tree kill (`endLiveTrees` with a child: the snapshot's git, a bounded process,
+ * a run's live child) is still in flight, so the exit hook ends their trees too if opencode exits first.
+ */
+const inFlight = new Set<TrackedChild>();
 let exitHookInstalled = false;
 
-function track(pid: number, token: symbol): void {
-  tracked.set(pid, token);
+function installExitHook(): void {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once("exit", killTrackedProcesses);
+}
+
+function track(pid: number, token: symbol, live?: TrackedChild): void {
+  tracked.set(pid, live === undefined ? { token } : { token, live });
+  installExitHook();
 }
 
 function untrack(pid: number, token: symbol): void {
@@ -558,7 +629,7 @@ function untrack(pid: number, token: symbol): void {
 
 /** The entry for `pid` is still the one `token`'s run tracked. */
 function ownsTracked(pid: number, token: symbol): boolean {
-  return tracked.get(pid) === token;
+  return tracked.get(pid)?.token === token;
 }
 
 /** The tracking helpers, for unit tests only (QA-1.2-23, QA-1.2-27). */
@@ -571,21 +642,34 @@ export const trackingForTests = {
 
 /** The `exit` hook: synchronous, as `exit` listeners must be. */
 function killTrackedProcesses(): void {
-  const pids = [...tracked.keys()];
+  const runs = [...tracked.entries()];
   tracked.clear();
+  const pending = [...inFlight];
+  inFlight.clear();
   if (!isWin) {
-    for (const pgid of pids) signalGroup(pgid, "SIGKILL");
+    for (const [pgid] of runs) signalGroup(pgid, "SIGKILL");
     return;
   }
-  if (pids.length === 0) return;
-  // One taskkill for every tree, so the hook delays opencode's exit by at most
-  // EXIT_TASKKILL_TIMEOUT_MS however many runs are in flight. A tree that is
-  // already gone only makes taskkill report it as not found.
-  spawnSync(TASKKILL, [...pids.flatMap((pid) => ["/pid", String(pid)]), "/T", "/F"], {
-    windowsHide: true,
-    stdio: "ignore",
-    timeout: EXIT_TASKKILL_TIMEOUT_MS,
-  });
+  const byPid = new Map<number, TrackedChild>();
+  for (const [, run] of runs) if (run.live !== undefined) byPid.set(run.live.root.pid, run.live);
+  // N4: a child whose tree kill is still in flight, while its `exit` has not been seen (its handle is still open).
+  for (const p of pending) if (p.child.exitCode === null && p.child.signalCode === null && !byPid.has(p.root.pid)) byPid.set(p.root.pid, p);
+  const live = [...byPid.values()];
+  if (live.length === 0) return;
+  // #256: one tree kill (one PowerShell, one snapshot) for every tree, so the hook delays opencode's exit by at most
+  // EXIT_TREE_KILL_TIMEOUT_MS however many runs are in flight; never `taskkill /T`. Each child is still held by its
+  // libuv handle, so its pid is its own. A child the kill did not end is killed alone, through that handle. L3: the
+  // roots are ended one after the other (`Stop-Trees`), each with its follow-up rounds, inside that one bound.
+  let ended: readonly number[] = [];
+  try {
+    ended = endLiveTreesSync(live.map((l) => l.root), EXIT_TREE_KILL_TIMEOUT_MS).ended;
+  } catch { /* Each child is killed alone below. */ }
+  for (const { child, root } of live) {
+    if (ended.includes(root.pid)) continue;
+    try {
+      child.kill();
+    } catch { /* Exited meanwhile. */ }
+  }
 }
 
 function signalGroup(pgid: number, signal: NodeJS.Signals): boolean {
@@ -697,6 +781,285 @@ const ORPHAN_SWEEP_SNAPSHOT = "$snap = Ms (Get-Date); $byParent = @{}; $snapErro
 /** Test-only (#246): the orphan sweeper's head (preference, language-mode check, functions), and its snapshot. */
 export function orphanSweepFunctionsForTests(): { functions: string; snapshot: string } {
   return { functions: ORPHAN_SWEEP_FUNCTIONS.join("; "), snapshot: ORPHAN_SWEEP_SNAPSHOT };
+}
+
+// ---- #256: the tree of a live process, ended through pinned handles (exec.ts, tree.ts and git-tools.ts) -------------
+
+/**
+ * #256: a live process whose tree a kill ends: its pid, and the window its creation time must lie in for the process
+ * holding that pid to be it (ms epoch, the clock slack included).
+ */
+export interface LiveRoot {
+  readonly pid: number;
+  readonly createdFrom: number;
+  readonly createdTo: number;
+}
+
+/** What one tree kill reports (#256). */
+export interface LiveTreeKill {
+  /**
+   * The top of each tree it ended: a root it ended through its pin, or the children of a root that exited before its
+   * kill (only its tree is ended). A root it could not pin is not here.
+   */
+  readonly ended: readonly number[];
+  /** M1: each root it could not pin, and why (`gone`: no process, or one created outside the root's window; `alive`). */
+  readonly unpinned: readonly { readonly pid: number; readonly why: string }[];
+  /** M1: each root whose tree it could not see to its end (EndRoot's `incomplete` lines), and why. */
+  readonly incomplete: readonly { readonly pid: number; readonly why: string }[];
+  /** L1: the child exited before its pin was confirmed, so nothing was killed (the pin may hold a later owner of its pid). */
+  readonly skipped?: true;
+  /** Why the kill did not run to its end (a spawn error, an exit code, its bound, no marker); absent when it did. */
+  readonly failure?: string;
+}
+
+/** Options of {@link endLiveTrees} (#256). */
+export interface LiveTreeKillOptions {
+  /**
+   * L1: whether the root is still the caller's child (its `exit` not seen: libuv still holds its handle, so its pid is
+   * its own). Checked before the kill is spawned and once the roots are pinned; the kill goes ahead only if it holds
+   * both times. Default: always.
+   */
+  readonly live?: () => boolean;
+  /** Called once the roots are pinned and the kill went ahead. */
+  readonly onPinned?: () => void;
+  /** N4: the child itself, so the exit hook also ends its tree while this kill is in flight. */
+  readonly child?: ChildProcess;
+}
+
+/** #256: `pid` as a live root, spawned between `before` and `after` (Date.now() around the spawn call). */
+export function liveRoot(pid: number, before: number, after: number): LiveRoot {
+  return { pid, createdFrom: Math.floor(before - SWEEP_CLOCK_SLACK_MS), createdTo: Math.ceil(after + SWEEP_CLOCK_SLACK_MS) };
+}
+
+/**
+ * #256: cmdlet-free stand-ins for the only cmdlets the shared functions (`EndRoot`) and ORPHAN_SWEEP_SNAPSHOT call, in the
+ * forms they call them. A function wins over a cmdlet of its name (about_Command_Precedence), so those texts run byte
+ * for byte as armSweeper runs them. The first cmdlet a Windows PowerShell 5.1 start calls makes it discover the modules
+ * on its path (~16 s per start on a host with a long module path, #254); without one the kill takes about a second, and
+ * it sits on the timeout and abort path. `[wmisearcher]` returns the WMI objects Get-WmiObject returns (DMTF times).
+ * N1: each is an advanced function with only the parameters those calls use (no positional binding where the cmdlet's
+ * own differs), so any other call fails loudly under the script's 'Stop' instead of meaning something else.
+ */
+const CMDLET_FREE: readonly string[] = [
+  "function Get-Date { [CmdletBinding(PositionalBinding = $false)] param() [DateTime]::UtcNow }",
+  "function New-Object { [CmdletBinding(PositionalBinding = $false)] param([Parameter(Mandatory = $true, Position = 0)][string]$TypeName) $t = [type]$TypeName; $PSCmdlet.WriteObject($t::new(), $false) }",
+  "function Get-WmiObject { [CmdletBinding(PositionalBinding = $false)] param([Parameter(Mandatory = $true)][string]$Class, [string]$Filter, [Parameter(Mandatory = $true)][string[]]$Property) $w = 'SELECT ' + ($Property -join ',') + ' FROM ' + $Class; if ($PSBoundParameters.ContainsKey('Filter')) { $w = $w + ' WHERE ' + $Filter }; ([wmisearcher]$w).Get() }",
+];
+
+/**
+ * #256: `Live` pins a live root against its creation window into `$roots` (`Pin` without `$seen`: a process holding the
+ * pid that was created outside the window is a later owner of it, `gone`), or prints `unpinned <pid> <why>`.
+ */
+const LIVE_TREE_ROOTS: readonly string[] = [
+  "$roots = [Collections.ArrayList]::new()",
+  "function Live($id, $from, $to) { $p = Pin $id $from $to $null; if ($p -is [Diagnostics.Process]) { $null = $roots.Add($p) } else { [Console]::Out.WriteLine('unpinned ' + $id + ' ' + $p) } }",
+];
+
+/** Printed by the tree kill once its roots are pinned (`pinned <n>`), as armSweeper prints its marker (L1). */
+const TREE_KILL_PINNED = "pinned";
+/** Printed by the tree kill at its end; its absence means the kill did not run to its end. */
+const TREE_KILL_MARKER = "ended";
+const POWERSHELL_ARGS: readonly string[] = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"];
+/** Test-only (#256): PowerShell run right after the tree kill's snapshot; empty: none. */
+let treeKillSnapshotAmend = "";
+
+function validLiveRoot(r: LiveRoot): boolean {
+  return Number.isSafeInteger(r.pid) && r.pid > 0 && Number.isSafeInteger(r.createdFrom) && Number.isSafeInteger(r.createdTo);
+}
+
+/**
+ * The tree kill's script (#256): armSweeper's head (ORPHAN_SWEEP_FUNCTIONS) and snapshot (ORPHAN_SWEEP_SNAPSHOT)
+ * unchanged, with the cmdlet-free stand-ins. The roots are pinned first (`pinned <n>`), then one snapshot is taken for
+ * all of them, and `Stop-Trees` ends each tree as the orphan sweep ends one (`EndRoot`). With `handshake` (L1, the
+ * asynchronous kill) the snapshot and the kill wait for `kill` on stdin, as armSweeper's do. Single quotes only.
+ */
+function liveTreeKillScript(roots: readonly LiveRoot[], handshake: boolean): string {
+  const amend = treeKillSnapshotAmend === "" ? "" : `; ${treeKillSnapshotAmend}`;
+  const gate = handshake ? " -and [Console]::In.ReadLine() -eq 'kill'" : "";
+  return [
+    ...ORPHAN_SWEEP_FUNCTIONS,
+    ...CMDLET_FREE,
+    ...LIVE_TREE_ROOTS,
+    ...roots.filter(validLiveRoot).map((r) => `Live ${r.pid} ${r.createdFrom} ${r.createdTo}`),
+    `[Console]::Out.WriteLine('${TREE_KILL_PINNED} ' + $roots.Count)`,
+    `if ($roots.Count -gt 0${gate}) { ${ORPHAN_SWEEP_SNAPSHOT}${amend}; Stop-Trees $roots }`,
+    `[Console]::Out.WriteLine('${TREE_KILL_MARKER}')`,
+  ].join("; ");
+}
+
+/** Test-only (#256): the script the tree kill of `roots` runs; `handshake: false` is the exit hook's (synchronous). */
+export function liveTreeKillScriptForTests(roots: readonly LiveRoot[], handshake = true): string {
+  return liveTreeKillScript(roots, handshake);
+}
+
+/**
+ * Test-only (#256): PowerShell run right after the tree kill's snapshot (it may add entries to `$byParent`). N2: it
+ * throws outside vitest, so no product path can inject script text.
+ */
+export function setTreeKillSnapshotForTests(amend: string | undefined): void {
+  if (process.env.VITEST === undefined) throw new Error("setTreeKillSnapshotForTests is for tests only (VITEST is not set)");
+  treeKillSnapshotAmend = amend ?? "";
+}
+
+function readTreeKill(output: string, failure: string | undefined, skipped = false): LiveTreeKill {
+  const lines = output.split(/\r?\n/);
+  const ended = lines.filter((l) => /^\d+$/.test(l)).map(Number);
+  const pairs = (word: string): Array<{ pid: number; why: string }> => lines.flatMap((l) => {
+    const m = new RegExp(`^${word} (\\d+) (.+)$`).exec(l);
+    return m === null ? [] : [{ pid: Number(m[1]), why: m[2] ?? "" }];
+  });
+  const base: LiveTreeKill = { ended, unpinned: pairs("unpinned"), incomplete: pairs("incomplete"), ...(skipped ? { skipped: true as const } : {}) };
+  const why = failure ?? (skipped || lines.includes(TREE_KILL_MARKER) ? undefined : "no marker");
+  return why === undefined ? base : { ...base, failure: why };
+}
+
+/**
+ * #256 M1: what the tree kill of `rootPid` left undone, as a run's notes and the router's warnings name it.
+ * `unavailable`: the kill did not end the root (it could not run, e.g. Windows PowerShell under Constrained Language
+ * Mode, failed, or could not pin it), so only the root itself was killed, through its handle, and its tree may still
+ * run. `incomplete`: each tree it could not see to its end, as `pid <root> (<why>)`; also the root's own when the kill
+ * failed after the root was ended (N3: `rootGone`, its `exit` seen, or its `ended` line). A skipped kill (L1) is neither.
+ */
+export function treeKillShortfall(report: LiveTreeKill, rootPid: number, rootGone: boolean): { unavailable?: string; incomplete: string[] } {
+  if (report.skipped === true) return { incomplete: [] };
+  const incomplete = report.incomplete.map((i) => `pid ${i.pid} (${i.why})`);
+  const ended = rootGone || report.ended.includes(rootPid);
+  if (report.failure !== undefined) {
+    return ended ? { incomplete: [...incomplete, `pid ${rootPid} (${report.failure})`] } : { unavailable: report.failure, incomplete };
+  }
+  // `gone` while its `exit` is still to be seen: the root exited on its own, and what it left is swept as for any exit.
+  const unpinned = report.unpinned.find((u) => u.pid === rootPid);
+  if (unpinned !== undefined && !rootGone && unpinned.why !== "gone") {
+    return { unavailable: `pid ${rootPid} could not be pinned (${unpinned.why})`, incomplete };
+  }
+  return { incomplete };
+}
+
+function exitFailure(code: number | null, signal: NodeJS.Signals | null): string | undefined {
+  if (code === 0) return undefined;
+  if (code === 3) return "PowerShell is not in FullLanguage mode (exit 3)";
+  return code === null ? `killed by ${signal ?? "a signal"}` : `exit ${code}`;
+}
+
+/**
+ * #256: ends the tree of each live root, never with `taskkill /T` (it follows parent PIDs at kill time, reused ones too):
+ * one Windows PowerShell 5.1 at normal priority (FullLanguage mode, exit 3 otherwise), no cmdlet, bounded by `timeoutMs`.
+ * Each root is pinned by a handle against its creation window; one snapshot gives its tree, a child admitted only when it
+ * was created strictly after its parent; each admitted process is pinned against its own creation time and ended through
+ * its handle, deepest first, the root last; up to three follow-up rounds end what they started since, by the same rule.
+ * A root that cannot be pinned is left alone. L1 (armSweeper's handshake): the script prints `pinned <n>` and waits for
+ * `kill` on stdin; it gets it only while `options.live` holds, else the kill is skipped outright (`skipped`), as when
+ * `live` fails before the spawn. `done` gets the report once, never synchronously; a throw in it is dropped. Throws
+ * only when `spawn` itself throws.
+ */
+export function endLiveTrees(roots: readonly LiveRoot[], timeoutMs: number, done: (kill: LiveTreeKill) => void, options: LiveTreeKillOptions = {}): void {
+  const live = options.live ?? ((): boolean => true);
+  let output = "";
+  let settled = false;
+  let released = false;
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  const child = options.child;
+  const pending: TrackedChild[] = child === undefined ? [] : roots.filter(validLiveRoot).map((root) => ({ child, root }));
+  const finish = (failure: string | undefined, skipped = false): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(limit);
+    for (const p of pending) inFlight.delete(p);
+    try {
+      done(readTreeKill(output, failure, skipped));
+    } catch { /* A caller's failure never escapes the child's events. */ }
+  };
+  if (!live()) {
+    // L1: the child already exited, so its pid may be another process's: nothing is spawned, nothing is killed.
+    setImmediate(() => finish(undefined, true));
+    return;
+  }
+  const ps = spawn(powershell, [...POWERSHELL_ARGS, liveTreeKillScript(roots, true)], {
+    // QA-G-9: never the host's cwd (the user's project).
+    cwd: tmpdir(),
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  for (const p of pending) inFlight.add(p);
+  if (pending.length > 0) installExitHook();
+  // EPIPE: the script exited before reading (nothing pinned, or it failed).
+  ps.stdin?.on("error", () => { /* Reported through `close`. */ });
+  ps.stdout?.setEncoding("utf8");
+  ps.stdout?.on("data", (s: string) => {
+    output += s;
+    if (released || settled) return;
+    const pinned = new RegExp(`^${TREE_KILL_PINNED} (\\d+)\\r?\\n`, "m").exec(output);
+    if (pinned === null) return;
+    released = true;
+    // Nothing pinned: the script ends without reading stdin.
+    if (Number(pinned[1]) === 0) return;
+    if (!live()) {
+      // L1: the child exited before its pin was confirmed; once libuv closed its handle, the pid could be reused
+      // before the pin, so the pinned process may not be the child. Nothing is killed.
+      ps.kill();
+      finish(undefined, true);
+      return;
+    }
+    // Written, not ended (as armSweeper's `kill`, QA-1.2-19): the script's exit closes the pipe.
+    ps.stdin?.write("kill\n");
+    try {
+      options.onPinned?.();
+    } catch { /* A caller's failure never escapes the child's events. */ }
+  });
+  ps.on("error", (e) => finish(`spawn error: ${e.message}`));
+  ps.on("close", (code, signal) => finish(exitFailure(code, signal)));
+  limit = setTimeout(() => {
+    ps.kill();
+    finish(`timed out after ${timeoutMs} ms`);
+  }, timeoutMs);
+  limit.unref();
+}
+
+/**
+ * #256: {@link endLiveTrees} for the exit hook, which must be synchronous. No handshake: the hook runs while every
+ * root's libuv handle is still open (the event loop cannot deliver an `exit` meanwhile). Throws only when `spawnSync`
+ * throws.
+ */
+function endLiveTreesSync(roots: readonly LiveRoot[], timeoutMs: number): LiveTreeKill {
+  const r = spawnSync(powershell, [...POWERSHELL_ARGS, liveTreeKillScript(roots, false)], {
+    cwd: tmpdir(),
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "ignore"],
+    encoding: "utf8",
+    timeout: timeoutMs,
+  });
+  const failure = r.error === undefined
+    ? exitFailure(r.status, r.signal)
+    : (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `timed out after ${timeoutMs} ms` : `spawn error: ${r.error.message}`;
+  return readTreeKill(typeof r.stdout === "string" ? r.stdout : "", failure);
+}
+
+/**
+ * #256: ends the tree of `child`, a direct child of this process, with {@link endLiveTrees} bounded by
+ * TREE_KILL_TIMEOUT_MS. libuv holds the child's handle (so its pid is its own) only until it delivers the child's
+ * `exit`; the kill pins the child against the window around its spawn, and goes ahead only if `options.live` (the
+ * caller's "exit not seen yet") holds before the spawn and once the pin is printed (L1). Otherwise nothing is killed:
+ * the pin may have caught a later owner of the pid, within the window's clock slack. When the kill went ahead but did
+ * not end the child through its pin (it could not run, e.g. under Constrained Language Mode, hit its bound, or could
+ * not pin it), the child alone is killed through its own handle, never by pid, and its tree may still run (M1: the
+ * report says so). `done` gets the report after that. Never throws.
+ */
+export function killLiveTree(child: ChildProcess, root: LiveRoot, done?: (kill: LiveTreeKill) => void, options: Omit<LiveTreeKillOptions, "child"> = {}): void {
+  const fallback = (kill: LiveTreeKill): void => {
+    if (kill.skipped !== true && !kill.ended.includes(root.pid)) {
+      try {
+        child.kill();
+      } catch { /* Exited, or never started. */ }
+    }
+    done?.(kill);
+  };
+  try {
+    endLiveTrees([root], TREE_KILL_TIMEOUT_MS, fallback, { ...options, child });
+  } catch (e) {
+    try {
+      fallback(readTreeKill("", `spawn error: ${String(e)}`));
+    } catch { /* As endLiveTrees drops a throw of `done`. */ }
+  }
 }
 
 /**
@@ -971,10 +1334,10 @@ export interface RecordedTreeKillDeps {
 export const RECORDED_ROOT_SPAWN_MS = 10_000;
 /**
  * M1: a process the root started was created before the root's run ended: before its recorded exit (+ clock slack), else
- * before its deadline plus KILL_GRACE_MS and this slack (the most a taskkill of its tree may take). A child of the root's
+ * before its deadline plus KILL_GRACE_MS and this slack (the most the kill of its tree may take). A child of the root's
  * pid created later was started by a later owner of that pid: reported, never killed.
  */
-const DEAD_ROOT_CHILD_SLACK_MS = TASKKILL_TIMEOUT_MS;
+const DEAD_ROOT_CHILD_SLACK_MS = TREE_KILL_TIMEOUT_MS;
 /** POSIX: how long a SIGKILLed process group may take to be seen empty. */
 const GROUP_GONE_MS = 2000;
 /** Printed by the dead-tree sweep once it ran to its end. */
@@ -1113,7 +1476,7 @@ function unconfirmedGroup(g: RecordedTreeGroup, killed: readonly number[], other
  *   is the dead server and its command line names its command or the slot. A root that exited is gone, so its PID may be
  *   recycled: only its children are looked at, those created after its start and before a later owner of the PID was
  *   created. Of these, a child created after the root's run ended (its recorded exit, else its deadline plus the kill
- *   grace and taskkill's bound: M1) and before `until` is reported, never killed; one created after `until` while the
+ *   grace and the tree kill's bound: M1) and before `until` is reported, never killed; one created after `until` while the
  *   run could still start processes (#229: the dead server outlived this process's start) is reported too, never
  *   killed; one created after both is reported only when it names the slot and the root's PID is free or held by a
  *   process created after it (#239: a dead root that outlived its server), else not looked at; one created before both

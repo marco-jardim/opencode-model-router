@@ -40,7 +40,7 @@
  * - POSIX: the run's process group is killed when the call settles, but a process that
  *   left the group (`setsid`, a double fork into a new session) escapes it.
  * - win32: there is no process tree once the parent has exited, so a background process
- *   a script started and left running survives a normal exit (taskkill /T only reaches
+ *   a script started and left running survives a normal exit (the tree kill only reaches
  *   the tree while the parent lives, i.e. on timeout or abort).
  * - win32 cmd.exe searches the current directory before PATH; the run sets
  *   `NoDefaultCurrentDirectoryInExePath=1`, which cmd.exe honours, but a script can unset it.

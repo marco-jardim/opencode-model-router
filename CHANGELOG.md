@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The tree kill of a timed-out or aborted command no longer runs `taskkill /T` (#256).** On Windows, a verification
+  command still running at its deadline or abort, the runs still in flight when opencode exits, the snapshot's `git`
+  and the router's bounded processes (`router_git`, `router_run`, the executor's `git`) were ended with
+  `taskkill /T`, which follows parent PIDs at kill time, reused ones too. Each tree is now ended as the orphan sweep
+  ends one since #246: the command is pinned by a handle against its spawn time, its tree comes from one process
+  snapshot (a child only when it was created after its parent), and every process is ended through its handle,
+  deepest first, then what they started since. The kill calls no cmdlet, so its Windows PowerShell 5.1 start takes
+  about a second. It keeps the 5 s limit (10 s from the exit hook). After it, when the command cannot be pinned, or
+  when PowerShell cannot run, the command alone is killed through its handle and the run's stderr says
+  `[tree kill unavailable: <why>; only the command was killed]`; a tree not seen to its end adds
+  `[tree kill incomplete: …]`. Under Constrained Language Mode (AppLocker, WDAC) the kill cannot run (exit 3), so
+  what the command started (`npm`, `vitest`, its workers) keeps running where `taskkill`, a native program, ended
+  it; it is never used as a fallback. A command whose exit was seen before the kill pinned it is not killed. Until
+  the kill pinned it, the kill grace leaves the command to it, so under load a report may say `the process did not
+  exit` where `taskkill` used to finish first. OpenCode v1: the same fix applies.
+
 ## [2.13.1] - 2026-11-29
 
 ### Fixed
