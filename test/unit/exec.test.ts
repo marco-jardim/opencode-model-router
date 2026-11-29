@@ -135,8 +135,9 @@ function scratch(): string {
 /** OS scheduling priority of a live process: Windows base priority (normal = 8) or POSIX niceness. */
 function priorityOf(pid: number): number {
   if (isWin) {
-    // Windows PowerShell 5.1 is always installed; pwsh 7 is not (QA-1.2-11).
-    return Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').Priority`], { timeout: 30000, windowsHide: true }).toString().trim());
+    // Windows PowerShell 5.1 is always installed; pwsh 7 is not (QA-1.2-11). No cmdlet: a cmdlet loads its module first,
+    // which costs ~16-18 s on a loaded runner and timed out under load; .NET's BasePriority is Win32_Process.Priority.
+    return Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${pid}).BasePriority`], { timeout: 30000, windowsHide: true }).toString().trim());
   }
   return Number(execFileSync("ps", ["-o", "ni=", "-p", String(pid)]).toString().trim());
 }
