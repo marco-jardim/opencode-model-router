@@ -20,6 +20,8 @@ export interface HeadReadOptions {
   /** Each git process. Default 5000. */
   readonly timeoutMs?: number;
   readonly lowPriority?: boolean;
+  /** #161: SnapshotGitOptions.exits for each git process. Absent: none is tracked. */
+  readonly exits?: Set<Promise<void>>;
 }
 
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -34,6 +36,7 @@ function runner(cwd: string, opts: HeadReadOptions | undefined): (args: readonly
   const signal = opts?.signal ?? new AbortController().signal;
   return (args) => execGit([...hardeningArgs(), ...args], {
     cwd, signal, timeoutMs: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxBuffer: MAX_BUFFER, lowPriority: opts?.lowPriority === true,
+    ...(opts?.exits === undefined ? {} : { exits: opts.exits }),
   });
 }
 

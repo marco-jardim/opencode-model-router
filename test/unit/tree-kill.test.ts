@@ -98,6 +98,27 @@ describe("QA-G-6: the snapshot's git is ended with its whole tree", () => {
     forget(pid);
   }, 40_000);
 
+  it("#161: `exits` holds the process after an abort rejected, until it closed", async () => {
+    const { repo, hookPid } = repoWithHungHook();
+    const controller = new AbortController();
+    const exits = new Set<Promise<void>>();
+    const pending = execGit(["--no-pager", "status", "--porcelain=v1"], { ...options(repo, controller.signal), exits });
+    pending.catch(() => undefined);
+    expect(await waitFor(() => hookPid() > 0, 20_000)).toBe(true);
+    hooks.push(hookPid());
+    expect(exits.size).toBe(1);
+    const [exited] = [...exits];
+    let closed = false;
+    void exited?.then(() => { closed = true; });
+    controller.abort();
+    await expect(pending).rejects.toThrow(/aborted/);
+    // The abort rejected at once; git is still being ended, so its cwd is still held.
+    expect(closed).toBe(false);
+    expect(exits.size).toBe(1);
+    await exited;
+    expect(exits.size).toBe(0);
+  }, 40_000);
+
   it("the timeout ends what git spawned too", async () => {
     const { repo, hookPid } = repoWithHungHook();
     const pending = execGit(["--no-pager", "status", "--porcelain=v1"], options(repo, new AbortController().signal, 3000));

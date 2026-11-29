@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **OpenCode v2: plugin dispose ends the dispatch captures still running in the background (#161).** A dispatch's
+  change snapshot, head read and reference capture (and the snapshots of its perimeter and link pins) outlive the
+  capture wait; dispose left their git processes running in the work root, and on Windows a process's current
+  directory cannot be removed (EBUSY). Dispose now aborts them and waits, at most 5 s, until those processes have
+  exited; a capture started after that is aborted before it spawns anything. OpenCode v1 is unchanged.
+
 ## [2.12.0] - 2026-11-29
 
 ### Added

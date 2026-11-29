@@ -28,6 +28,11 @@ export interface SnapshotGitOptions {
    * guards of `cwd` (`gitExecutable(workRootGuards(cwd))`), never a bare `git` that Windows may resolve from `cwd`.
    */
   readonly executable?: string;
+  /**
+   * #161: when given, the process is held here until it closed (or failed to spawn). An abort rejects at once, before git
+   * and what it started have exited, so a caller that must not leave git running (plugin dispose) waits for this set.
+   */
+  readonly exits?: Set<Promise<void>>;
 }
 
 /**
@@ -115,6 +120,15 @@ export const execGit: SnapshotGit = (args, opts) => new Promise<string>((ok, fai
     return;
   }
   if (opts.lowPriority && isWin && child.pid !== undefined) lowerPriority(child.pid);
+  const exits = opts.exits;
+  if (exits !== undefined) {
+    const exited = new Promise<void>((done) => {
+      child.once("close", () => done());
+      child.once("error", () => done());
+    });
+    exits.add(exited);
+    void exited.then(() => exits.delete(exited));
+  }
   const chunks: Buffer[] = [];
   let bytes = 0;
   let settled = false;
@@ -181,6 +195,8 @@ export interface SnapshotOptions {
   hardened?: boolean;
   /** The git process seam (tests). Default execGit. */
   git?: SnapshotGit;
+  /** #161: SnapshotGitOptions.exits for each git process of the snapshot. Absent: none is tracked. */
+  exits?: Set<Promise<void>>;
   /** Optional failure diagnostic: scrubbed, single-line, at most 200 chars. Callback errors are ignored. */
   onError?: (reason: string) => void;
   /**
@@ -529,6 +545,7 @@ export async function snapshotTree(cwd: string, signal: AbortSignal, options: Sn
     stage = label;
     return run([...prefix, ...args], {
       cwd: gitCwd, signal, timeoutMs: SNAPSHOT_GIT_TIMEOUT_MS, maxBuffer: SNAPSHOT_GIT_MAX_BUFFER, lowPriority, ...hardening,
+      ...(options.exits === undefined ? {} : { exits: options.exits }),
     });
   };
   try {
