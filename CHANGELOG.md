@@ -43,6 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `the plan executor is still starting; call again`; after a dispose it is refused, and reads never wait.
   OpenCode v1 is unchanged.
 
+### Fixed
+
+- **OpenCode v2: a root request whose last message ends in a server tool result keeps a cache breakpoint (#233).**
+  When the orchestrator's last message held only a provider-executed tool call and result (such as a web search), the
+  router put its cache hint on the result, the host dropped it there, and the request went out with no message
+  breakpoint at all. The hint now goes on the nearest earlier part that carries one: the last visible text, else the
+  last tool result or media part, of that message or the nearest earlier message that has one. It never goes on a
+  server tool, reasoning or blank text part, and there is still at most one router hint per request; with no such part
+  there is none. Requests without server tool parts are unchanged. OpenCode v1 is unchanged.
+
 ## [2.11.0] - 2026-11-28
 
 ### Added

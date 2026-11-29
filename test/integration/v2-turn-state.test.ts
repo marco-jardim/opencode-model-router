@@ -394,6 +394,38 @@ describe("v2 turn state (Phase 1.2, integration)", () => {
     expect(e.messages[3]?.content.every(part => part.cache === undefined)).toBe(true);
   });
 
+  it("#233: a last real message ending in a server tool result hands the hint to the nearest earlier qualifying part", async () => {
+    const { hook } = await boot();
+    register(1);
+    const serverTurn = assistant(
+      { type: "reasoning", text: "I should search" },
+      { type: "tool-call", id: "ws1", name: "web_search", input: { query: "router" }, providerExecuted: true },
+      { type: "tool-result", id: "ws1", name: "web_search", providerExecuted: true, result: { type: "json", value: [] } },
+    );
+    const messages = deepFreeze([
+      user("Search the web for the release notes"),
+      assistant({ type: "text", text: "Reading the file" }, { type: "tool-call", id: "t1" }),
+      { role: "tool", content: [{ type: "tool-result", id: "t1" }] } satisfies Message,
+      serverTurn,
+    ]);
+    const e = event(messages);
+    await hook(e);
+
+    expect(e.messages).toHaveLength(5);
+    expect(cacheMarks(e.messages)).toEqual([{ message: 2, part: 0 }]);
+    expect(e.messages[2]?.content[0]).toEqual({ type: "tool-result", id: "t1", cache: { type: "ephemeral" } });
+    expect(e.messages[3]).toBe(messages[3]);
+    expect(tailOf(e)).toContain("Unverified delegations");
+    expect(e.messages[4]?.content.every(part => part.cache === undefined)).toBe(true);
+    expect(e.system.every(part => part.cache === undefined)).toBe(true);
+
+    const alone = event(deepFreeze([serverTurn]));
+    await hook(alone);
+    expect(alone.messages).toHaveLength(2);
+    expect(cacheMarks(alone.messages)).toEqual([]);
+    expect(alone.messages[0]).toBe(serverTurn);
+  });
+
   it("a whitespace-only text part is not a hint target: the hint goes to the last visible text part", async () => {
     const { hook } = await boot();
     register(1);

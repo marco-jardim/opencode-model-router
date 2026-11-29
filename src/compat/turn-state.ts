@@ -171,8 +171,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * A provider-executed (server) tool part: a `tool-call` or `tool-result` the host marks `providerExecuted: true`, such
+ * as a web search and its result. The host lowers it to a server block (`server_tool_use`, `*_tool_result`) and drops
+ * its cache hint, so it never carries the router's hint (#233).
+ */
+function isServerToolPart(part: unknown): boolean {
+  return isRecord(part) && (part.type === "tool-call" || part.type === "tool-result") && part.providerExecuted === true;
+}
+
+/**
  * The part that carries the cache hint: the last text part with visible text (the host drops whitespace-only text),
- * else the last `tool-result` or `media` part (the only other parts the host marks). None otherwise.
+ * else the last local `tool-result` or `media` part (the only other parts the host marks). None otherwise.
  */
 function hintTarget(message: unknown): { content: unknown[]; index: number; part: Record<string, unknown> } | undefined {
   if (!isRecord(message) || !Array.isArray(message.content)) return undefined;
@@ -182,33 +191,41 @@ function hintTarget(message: unknown): { content: unknown[]; index: number; part
     if (isRecord(part) && part.type === "text" && typeof part.text === "string" && part.text.trim() !== "") return { content, index, part };
   }
   // No visible text: the host marks only a tool result or media part, so only such a part carries the hint. It never
-  // marks a tool call, signed reasoning, effort or blank text, so those get no hint (a hint there would be lost).
+  // marks a tool call, signed reasoning, effort, blank text or a server tool result, so those get no hint (a hint there
+  // would be lost).
   for (let index = content.length - 1; index >= 0; index--) {
     const part = content[index];
-    if (isRecord(part) && (part.type === "tool-result" || part.type === "media")) return { content, index, part };
+    if (isRecord(part) && ((part.type === "tool-result" && !isServerToolPart(part)) || part.type === "media")) return { content, index, part };
   }
   return undefined;
 }
 
+function hasServerToolPart(message: unknown): boolean {
+  return isRecord(message) && Array.isArray(message.content) && message.content.some(isServerToolPart);
+}
+
 /**
- * Appends the tail as a new last message and puts the one router cache hint on the last real message only: on its
- * last non-blank text part, else on its last tool-result or media part, else nowhere (never on an earlier message, so a tool loop does not pin the
- * breakpoint). Pure: host messages, content arrays and parts are never mutated; the changed message is a
- * prototype-preserving copy. `undefined` tail → `undefined` (the caller leaves the messages alone).
+ * Appends the tail as a new last message and puts the one router cache hint on the last real message: on its last
+ * non-blank text part, else on its last local tool-result or media part, else nowhere. It never goes on an earlier
+ * message (a tool loop does not pin the breakpoint), with one exception (#233): a last message with no such part and a
+ * server tool part hands the hint to the nearest earlier message that has a target, else there is none. Pure: host
+ * messages, content arrays and parts are never mutated; the changed message is a prototype-preserving copy.
+ * `undefined` tail → `undefined` (the caller leaves the messages alone).
  */
 export function placeTurnState<M>(messages: readonly M[], tail: string | undefined, makeTail: (text: string) => M): M[] | undefined {
   if (tail === undefined) return undefined;
   const next = messages.slice();
-  const lastIndex = next.length - 1;
-  if (lastIndex >= 0) {
-    const message = next[lastIndex];
-    const target = hintTarget(message);
-    if (target !== undefined) {
-      const content = target.content.slice();
-      content[target.index] = { ...target.part, cache: routerCacheHint() };
-      const copy: M = Object.assign(Object.create(Object.getPrototypeOf(message)), message, { content });
-      next[lastIndex] = copy;
-    }
+  let index = next.length - 1;
+  let target = index >= 0 ? hintTarget(next[index]) : undefined;
+  if (target === undefined && index >= 0 && hasServerToolPart(next[index])) {
+    while (target === undefined && --index >= 0) target = hintTarget(next[index]);
+  }
+  if (target !== undefined) {
+    const message = next[index];
+    const content = target.content.slice();
+    content[target.index] = { ...target.part, cache: routerCacheHint() };
+    const copy: M = Object.assign(Object.create(Object.getPrototypeOf(message)), message, { content });
+    next[index] = copy;
   }
   next.push(makeTail(tail));
   return next;

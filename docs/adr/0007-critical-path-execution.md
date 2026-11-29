@@ -248,7 +248,13 @@ placeholder, `held — verdict pending (vrf_…)`, for the life of the session.
   message part gets one.
 - **Hint target (O12; QA-1.2-12, QA-1.2-16).** The hint goes on the last non-blank `text` part of the last real
   message; if that message has none, on its last `tool-result` or `media` part; if it has neither, no hint. It never
-  goes on an earlier message. Observed on v2.0.26 (`cpx-cache-prefix` smoke): the `tool_result` block carries the
+  goes on an earlier message, with one exception (#233): a provider-executed (server) tool part (`providerExecuted:
+  true`, such as a web search call or result) never carries the hint, because the host lowers it with no
+  `cache_control` (`@opencode/ai` 2.3.2 `dist/protocols/anthropic-messages.js:466-471, 484-496, 772-779`) while its
+  cache policy still counts the hint against the four markers (`dist/cache-policy.js:165-174`), so a last real message
+  that has a server tool part and no other target hands the hint to the target of the nearest earlier message that
+  has one (still one router hint, never on a server, reasoning or blank text part; none if no earlier message has a
+  target). Observed on v2.0.26 (`cpx-cache-prefix` smoke): the `tool_result` block carries the
   marker. "Never on the tail" holds only while the host's four-marker budget is used: with a single system part or no
   tools, or when the router sets no hint, the host may mark the tail itself.
 - With empty state, neither a tail nor a hint is added; the host's own breakpoint then sits on the last real message.
@@ -984,7 +990,7 @@ O11(b), recorded against the real provider).
     share).
 - **O12 — Hint on a last real message without a text part** (a tool result). Observed on v2.0.26 (`cpx-cache-prefix`
   smoke): the `tool_result` block carries the marker, so D4's hint target applies (last non-blank text part, else last
-  `tool-result` or `media` part, else no hint; never an earlier message).
+  `tool-result` or `media` part, else no hint; never an earlier message except in D4's server-tool case, #233).
   - *Host 2.4.2 (#191, 2026-11-28, run `c91f728a`): not observable in that scenario.* OpenCode 2.3 and later answer the
     `subagent` call at once with a running result and report the child to the root as a user entry. The scripted child
     ended before the root's next request, so that request (#4) carried the report right after the tool result: its last
