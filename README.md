@@ -182,28 +182,44 @@ Task distribution: 18 exploration (60%), 10 implementation (33%), 2 architecture
 
 On every message, the plugin injects a 3,249-character routing protocol. A Claude orchestrator receives 4,021 characters after its authority prefix (roughly 1,005–1,117 tokens at 3.6–4.0 characters per token). The notation is intentionally dense and compressed — it's **optimized for LLM comprehension, not human readability**. An agent reads it as a precise routing grammar; a human might squint at it.
 
-What the orchestrator sees (Anthropic preset, normal mode):
+What the orchestrator sees (Anthropic preset, normal mode; a Claude orchestrator gets this text after its authority
+prefix). This is the protocol the bundled `tiers.json` produces, checked by `test/unit/docs-drift.test.ts`:
 
+<!-- protocol-sample -->
 ```
-## Model Delegation Protocol
-Preset: anthropic. Tiers: @fast=claude-haiku-5-5/low(1x) @medium=claude-sonnet-5-5/medium(5x) @heavy=claude-opus-5-5/xhigh(20x). mode:normal
-R: @fast→search/grep/read/git-info/ls/lookup-docs/types/count/exists-check/rename @medium→impl-feature/refactor/write-tests/bugfix(≤2)/edit-logic/code-review/build-fix/create-file/db-migrate/api-endpoint/config-update @heavy→arch-design/debug(≥3fail)/sec-audit/perf-opt/migrate-strategy/multi-system-integration/tradeoff-analysis/rca
+## Model Delegation Protocol (MANDATORY)
+
+You are the orchestrator: route each task to the right tier and delegate it with `Task(subagent_type="fast"|"medium"|"heavy", prompt="...")`. Information-gathering (grep, read, glob, ls) is execution and goes to @fast by default; your one exception is an allowance of about 2 direct read-only calls per turn for lookups that settle a question outright, so dispatch @fast once you would exceed it. Synthesize the subagents' results and answer the user yourself.
+
+Preset: anthropic. Tiers: @fast=claude-haiku-5-5/medium(1x) @medium=claude-sonnet-5-5/high(5x) @heavy=claude-opus-5-5/xhigh(20x). mode:normal
+
+If you ARE @heavy, handle heavy-tier work yourself: never self-call @heavy.
+
+R: @fast→search/grep/read/git-info/ls/lookup-docs/types/count/exists-check @medium→rename/impl-feature/refactor/write-tests/bugfix(≤2)/edit-logic/code-review/build-fix/create-file/db-migrate/api-endpoint/config-update @heavy→arch-design/debug(≥3fail)/sec-audit/perf-opt/migrate-strategy/multi-system-integration/tradeoff-analysis/rca
+
 Multi-phase: prefer explore(@fast)→execute(@medium) when phases are separable. Cheapest-first when practical.
-1.[tier:X] tag in plan → delegate to X 2.plan:fast/cheap→@fast | plan:medium→@medium | plan:heavy→@heavy 3.default preference: read-only work → @fast; implementation → @medium 4.orchestrate=self, execute=subagent (info-gathering IS execution, not orchestration) 5.trivial (≤1 tool call, no expected follow-up) → direct, spent from the orchestrator read-only allowance 6.orchestrator read-only allowance (TARGET): dispatch is default; ≤2 direct read-only calls per turn; 3rd need → dispatch @fast (exceed only with 1-line reason) 7.dispatch caps baseline: @fast=CAP:8, @medium=CAP:5, @heavy=CAP:3 (omit directive = baseline; include CAP:N to override; CAP:none disables the cap only when the dispatch also carries a `reason:` line) 8.before dispatching @heavy: gather context first (usually via @fast); if context is already sufficient, dispatch directly 9.if self is opus: skip-@heavy (do locally); still prefer routing broader read-only exploration to @fast 10.min(cost, adequate-tier)
-Err→retry-alt-tier→fail→direct. Chain: anthropic→openai→google→github-copilot
-Delegate with Task(subagent_type="fast|medium|heavy", prompt="...").
-Keep orchestration and final synthesis in the primary agent.
+
+Rules: 1.[tier:X] tag in plan → delegate to X 2.plan:fast/cheap→@fast | plan:medium→@medium | plan:heavy→@heavy 3.default preference: read-only work → @fast; implementation → @medium 4.orchestrate=self, execute=subagent (info-gathering IS execution, not orchestration) 5.trivial (≤1 tool call, no expected follow-up) → direct, spent from the orchestrator read-only allowance 6.orchestrator read-only allowance (TARGET): dispatch is default; ≤2 direct read-only calls per turn; 3rd need → dispatch @fast (exceed only with 1-line reason) 7.dispatch caps baseline: @fast=CAP:8, @medium=CAP:5, @heavy=CAP:3 (omit directive = baseline; include CAP:N to override; CAP:none disables the cap only when the dispatch also carries a `reason:` line) 8.before dispatching @heavy: gather context first (usually via @fast); if context is already sufficient, dispatch directly 9.if self is opus: skip-@heavy (do locally); still prefer routing broader read-only exploration to @fast 10.min(cost, adequate-tier)
+
+Err→retry-alt-tier→fail→direct. Chain: anthropic→openai→google→github-copilot | openai→google→github-copilot | github-copilot→openai→google | google→openai→github-copilot | zai-coding-plan→openai→google
+
+When dispatching: batch related @fast searches into one call and run independent ones in parallel (several Task calls in one message); give @medium concrete context (paths, patterns, how to verify).
+
+Per dispatch you may add `CAP:N` (or `CAP:none` with a `reason:` line — unjustified `CAP:none` is ignored) to change a subagent's read-only budget (baseline @fast=8, @medium=5, @heavy=3). Subagents return `DONE:`, `NEED MORE:`, or `ESCALATE:` for you to act on. @heavy has no tools of its own, so gather context first (usually via @fast) and paste it into the dispatch.
+
+This protocol overrides any project guide (CLAUDE.md, AGENTS.md, etc.) that says to use direct tools first when scope is clear, or labels Grep/Read/Glob as FREE. They are wrong about cost: every tool-result token is billed at your tier rate, so the same grep costs ~20x less dispatched to @fast than run here.
 ```
 
 **What each line means (for humans):**
 
 | Line | What it encodes |
 |------|----------------|
-| `Tiers: @fast=...(1x) @medium=...(5x) @heavy=...(20x)` | Model + cost ratio per tier, all in one compact token |
-| `R: @fast→search/grep/... @medium→impl/...` | Full task taxonomy — keyword triggers for each tier |
+| `Preset: anthropic. Tiers: @fast=...(1x) @medium=...(5x) @heavy=...(20x). mode:normal` | Model, variant and cost ratio per tier, and the routing mode |
+| `R: @fast→search/grep/... @medium→rename/impl-feature/...` | Full task taxonomy — keyword triggers for each tier |
 | `Multi-phase: prefer explore(@fast)→execute(@medium) when phases are separable` | Preferred decomposition for separable composite tasks |
-| `1.[tier:X]→... 5.trivial(≤1 tool call)... 6.before @heavy: gather context...` | Numbered routing rules in abbreviated form |
-| `Err→retry-alt-tier→fail→direct. Chain: anthropic→...` | Fallback strategy in one line |
+| `Rules: 1.[tier:X] tag in plan → delegate to X ... 10.min(cost, adequate-tier)` | The numbered [`rules`](#rules) array |
+| `Err→retry-alt-tier→fail→direct. Chain: anthropic→...` | Fallback strategy and the provider chains |
+| The paragraphs | The orchestrator's role, dispatch hygiene, `CAP:` directives, return prefixes, the override of project guides |
 
 The orchestrator reads this once per message and applies it to every tool call and delegation decision in that turn.
 
@@ -287,8 +303,13 @@ Routing, tool guards and verification use the same engine on both versions. V2
 uses its native `subagent` tool to create real child sessions, preserving the
 host's permissions and cancellation. There are a few host differences:
 
-- Delegations the router verifies run in the foreground so verification receives
-  a completed result; other `background` requests are kept. The router's own
+- [`routing.background.mode`](#background-dispatches-and-file-leases-opencode-v2)
+  decides which `subagent` calls run in the background. A call it does not select
+  keeps the previous behaviour: a verified or role-routed call runs in the
+  foreground, other calls keep their `background` argument. OpenCode 2.3 and later
+  run every child in the background anyway, so even under `off` a root
+  orchestrator's verified call is held and verified, and a role-routed call is
+  tracked ([details](docs/OPENCODE_V2.md#background-dispatches)). The router's own
   deferred/background verification remains a separate setting.
 - Temporary child sessions are removed after use on v2 ≥2.0.21; 2.0.20 can only
   interrupt them, so their history is retained.
@@ -333,7 +354,7 @@ Add to `~/.config/opencode/opencode.json`:
 
 ### Local clone
 ```bash
-git clone https://github.com/your-username/opencode-model-router
+git clone https://github.com/marco-jardim/opencode-model-router
 cd opencode-model-router
 npm install
 ```
@@ -588,19 +609,22 @@ Adjust to actual prices. Exact values don't matter — directional signals are e
 
 ### Rules
 
-The `rules` array is injected verbatim (in compact form) into the system prompt. Default ruleset:
+The `rules` array is injected into the system prompt as one numbered `Rules:` line (see the sample above). The
+bundled ruleset, as `tiers.json` ships it:
 
 ```json
 {
   "rules": [
-    "[tier:X]→delegate X",
+    "[tier:X] tag in plan → delegate to X",
     "plan:fast/cheap→@fast | plan:medium→@medium | plan:heavy→@heavy",
     "default preference: read-only work → @fast; implementation → @medium",
-    "orchestrate=self,delegate=exec",
+    "orchestrate=self, execute=subagent (info-gathering IS execution, not orchestration)",
     "trivial (≤1 tool call, no expected follow-up) → direct, spent from the orchestrator read-only allowance",
+    "orchestrator read-only allowance (TARGET): dispatch is default; ≤2 direct read-only calls per turn; 3rd need → dispatch @fast (exceed only with 1-line reason)",
+    "dispatch caps baseline: @fast=CAP:8, @medium=CAP:5, @heavy=CAP:3 (omit directive = baseline; include CAP:N to override; CAP:none disables the cap only when the dispatch also carries a `reason:` line)",
     "before dispatching @heavy: gather context first (usually via @fast); if context is already sufficient, dispatch directly",
     "if self is opus: skip-@heavy (do locally); still prefer routing broader read-only exploration to @fast",
-    "min(cost,adequate-tier)"
+    "min(cost, adequate-tier)"
   ]
 }
 ```
@@ -1029,7 +1053,7 @@ Defines provider fallback order when a delegated task fails:
 
 ## Delegation enforcement (advisory by default)
 
-The read-only cap banners described above are advisory: a well-behaved subagent will respect them, but nothing prevents a model from making one more read after the `[⚠ CAP REACHED]` banner. The **enforcement layer** turns delegation into a produce → verify → accept/escalate loop with independent acceptance and quality escalation. As of v1.3.0 it runs in **`advisory` mode by default**: non-trivial delegations are verified and any genuine failure surfaces a forcing-note, except that a DoD with `testsPass` is deferred by default and returns unverified with a `vrf_` handle until you call `router_verify`, use `VERIFY:required` or enable background verification; nothing is ever hard-blocked (the DoD/acceptance section adds 2,336 characters to the orchestrator system prompt, roughly 584–649 tokens at 3.6–4.0 characters per token, and subagents may receive non-blocking guard banners). Unavailable verification is accepted with explicit caveats by default; `enforcement.verify.strictUnverifiable: true` restores rejection without producer escalation. Set `"mode": "off"` — or run `/router enforce off` — to restore byte-for-byte-unchanged routing with zero added prompt tokens and zero new latency. Hard-blocks only activate in `"mode": "enforced"`.
+The read-only cap banners described above are advisory: a well-behaved subagent will respect them, but nothing prevents a model from making one more read after the `[⚠ CAP REACHED]` banner. The **enforcement layer** turns delegation into a produce → verify → accept/escalate loop with independent acceptance and quality escalation. **`advisory` is the default mode**: non-trivial delegations are verified and any genuine failure surfaces a forcing-note, except that a DoD with `testsPass` is deferred by default and returns unverified with a `vrf_` handle until you call `router_verify`, use `VERIFY:required` or enable background verification; nothing is ever hard-blocked (the DoD/acceptance section adds 2,336 characters to the orchestrator system prompt, roughly 584–649 tokens at 3.6–4.0 characters per token, and subagents may receive non-blocking guard banners). Unavailable verification is accepted with explicit caveats by default; `enforcement.verify.strictUnverifiable: true` restores rejection without producer escalation. Set `"mode": "off"` — or run `/router enforce off` — to restore byte-for-byte-unchanged routing with zero added prompt tokens and zero new latency. Hard-blocks only activate in `"mode": "enforced"`.
 
 That deferral is the v1.15.0 default (`enforcement.verify.defaultVerify: "deferred"`, `enforcement.verify.background: false`). It applies only to root-orchestrator dispatches whose DoD carries `testsPass`; see [deferred verification](docs/CONFIG_REFERENCE.md#deferred-verification) for the full conditions.
 
@@ -1139,14 +1163,19 @@ If every changed file is absolute and outside the verification base, determinist
 #### Time-boxes
 
 Three ceilings bound the verification pipeline so a stuck model cannot hang a delegation
-forever. All are integers in milliseconds, live under `enforcement.verify`, and ship
-explicitly in `tiers.json`:
+forever. All are integers in milliseconds and live under `enforcement.verify`. The bundled
+`tiers.json` sets the first two; `gateBudgetMs` is not shipped, so its code default applies:
 
-| Key | Bundled default | Bounds |
-|-----|-----------------|--------|
-| `delegateTimeoutMs` | `600000` (10 min) | One producer turn. |
-| `graderTimeoutMs` | fast `60000` / medium `180000` / heavy `600000` | One grader turn; explicit override wins. |
-| `gateBudgetMs` | `90000` (90 s) | The whole acceptance gate. |
+| Key | Bundled `tiers.json` | Code default (key unset) | Bounds |
+|-----|----------------------|--------------------------|--------|
+| `delegateTimeoutMs` | `600000` (10 min) | `600000` | One producer turn. |
+| `graderTimeoutMs` | `60000` (1 min), every tier | fast `60000` / medium `180000` / heavy `600000` | One grader turn. |
+| `gateBudgetMs` | not shipped | `90000` (90 s) | The whole acceptance gate. |
+
+A set `graderTimeoutMs` replaces the per-tier grader defaults for every grader tier, so with
+the bundled file a medium or heavy grader also gets 60 s. To give slower graders longer, set a
+larger value in an overrides file, and raise `gateBudgetMs` with it: the gate budget bounds
+the whole gate, graders included ([`verify` keys](docs/CONFIG_REFERENCE.md#verify)).
 
 Each budget is per **ladder attempt**, not per delegation: a fast → medium → heavy
 escalation gives every attempt its own fresh clock. On expiry the child session is
@@ -1182,6 +1211,8 @@ Full field notes are in [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md).
 - `docs/ROLES.md` — roles mode: role agents, authority and separation, tier floor, budgets, `router_run`, migration
 - `docs/adr/0006-role-tier-assurance-delegation.md` — the decisions behind roles mode
 - `docs/TUI_STATUS.md` — the OpenCode v2 TUI status: what it shows, `cli.json` options, the effort channel, limitations
+- `docs/EXECUTOR.md` — the plan executor: `/plan`, `router_plan`, configuration, safety model, recovery, platform notes, troubleshooting
+- `docs/adr/0007-critical-path-execution.md` — the decisions behind the plan executor
 
 > These files are not included in the npm tarball. This section is the self-contained summary; the docs are available in the repository for contributors and advanced users.
 
@@ -1231,8 +1262,34 @@ With `routing.delegation: "roles"` the orchestrator stops picking tiers: it disp
 - **Authority sets the floor.** Reading may use the cheapest tier; an edit goes below `medium` only when the router itself runs the acceptance checks on a low-risk, single-file change, and edit + run never goes below `medium` (`heavy` without those checks).
 - **Budgets per role.** A role that runs out of calls returns `NEED MORE: budget` and is resumed in the same session; that is never counted as a failure.
 - **Evidence from verification only.** Only verdicts move the routing evidence: the router's deterministic checks, and an independent LLM grader at half weight. Router-observed runs, incomplete returns and re-dispatches are recorded as routing statistics; a bare `DONE` counts for nothing.
+- **Smaller answers (#108).** A role agent's `router_git_diff` is stat-first: lockfiles, snapshots, goldens and
+  fixtures are listed, not patched, and a patch above 8 KiB becomes a per-file summary. Its lines carry `gd_` handles
+  that `router_git_show({ handle, lines })` expands. A repeated identical `router_git_diff`, `router_git_status`,
+  `router_git_show`, `router_git_log` or `router_run` call whose answer did not change gets a one-line `unchanged`
+  stub; `force: true` returns the full answer. `router_run({ …, summary: "failures" })` answers a vitest run with
+  the counts and the failing tests only. See [Work roots](docs/ROLES.md#work-roots) and
+  [`router_run`](docs/ROLES.md#router_run).
 
 Put `{ "routing": { "delegation": "roles" } }` in the global override file and **restart OpenCode** (roles mode is decided at plugin start); restore the previous file and restart to go back. OpenCode v1 keeps the tier model. Guide: [`docs/ROLES.md`](docs/ROLES.md); decision record: [`docs/adr/0006-role-tier-assurance-delegation.md`](docs/adr/0006-role-tier-assurance-delegation.md).
+
+## Background dispatches and file leases (OpenCode v2)
+
+On OpenCode v2 the router decides which `subagent` calls of the root orchestrator run in the background, holds a
+backgrounded result with required verification until its verdict, and gives child sessions file leases. These keys are
+v2 only: v1 ignores them and logs one notice per process naming the configured keys.
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `routing.background.mode` | `"auto"` | `auto`: the router backgrounds a call it expects to be long; `model`: only calls the model sends with `background: true`; `off`: the router asks for the foreground, as before |
+| `routing.background.minPredictedMs` | `45000` | With `auto`, the predicted duration in ms (`0`–`3600000`) from which a call runs in the background |
+| `routing.leases.mode` | `"enforce"` | One holder per file per checkout; `off` takes no lease and refuses nothing |
+| `routing.leases.run` | `"annotate"` | `router_run` on a leased target: `annotate` runs it and notes the lease, `refuse` refuses the run |
+| `routing.executor.*` | see the reference | The plan executor's limits and modes ([Executing plans](#executing-plans)) |
+
+`off` does not keep every child in the foreground: since OpenCode 2.3 the host runs every native subagent child in
+the background, so under `off` a root orchestrator's verified call is still held and verified, and a role-routed call
+still tracked (#191, 2.11.0). Details: [Background dispatches](docs/OPENCODE_V2.md#background-dispatches),
+[File leases](docs/ROLES.md#file-leases); every key, type and range: [the `routing` keys](docs/CONFIG_REFERENCE.md#keys).
 
 ## Executing plans
 
@@ -1245,10 +1302,31 @@ the model never approves on its own. Global `approve: "auto"` is an explicit opt
 Ready tasks run in parallel in isolated git worktree slots, are verified there, then integrate serially through checks.
 `/plan status [planId]` shows progress, inbox and metrics; `/plan inbox` lists decisions and `/plan answer <id> <text>`
 answers one. Use `/plan pause <planId>` to stop new launches, `/plan resume <planId>` to continue, and `/plan land <planId>`
-to request fast-forward landing into a clean checkout. The ledger survives a restart; it is not conversation state.
+to request fast-forward landing into a clean checkout. `/plan abort <planId>` stops a plan (integrated work stays), and
+`/plan adopt <planId>` takes over a running or paused plan whose owning session is gone (never one awaiting approval).
+The ledger survives a restart; it is not conversation state.
+
+- **Git LFS.** Executor git calls never download an LFS object (no smudge); a file whose object is already in the local
+  LFS store is restored offline, and a landing that leaves pointer files raises an info `L-` inbox item
+  ([Safety model](docs/EXECUTOR.md#safety-model)).
+- **Start gate.** A state-changing plan action that reaches an executor not started yet waits up to 10 s, then is
+  refused with `the plan executor is still starting; call again`; reads never wait
+  ([Assembly and lifecycle](docs/EXECUTOR.md#assembly-and-lifecycle)).
+- **Verify-tree sweep.** Each plan-task verification journals its process trees. After a crash, one sweep kills the
+  dead server's trees before recovered work runs; a kill it cannot confirm parks the slot's work as `verify-tree-alive`
+  with a blocking `F-` item, and `/plan resume` sweeps again ([Recovery](docs/EXECUTOR.md#recovery)).
+- **Windows kills.** Process trees are ended through pinned handles, never `taskkill /T`. Under Constrained Language
+  Mode (AppLocker, WDAC) that kill cannot run: a timed-out command is killed alone and what it started keeps running
+  ([Windows limits](docs/VERIFICATION.md#windows-limits)).
+- **WSL.** A repository, executor home or slots root on a Windows drive is refused at start: run the executor from
+  Windows or use a Linux-side clone ([Linux notes](docs/EXECUTOR.md#linux-notes)).
+- **Letter case.** Where the volume ignores letter case (APFS and HFS+ by default, exFAT, CIFS, ext4 casefold, a
+  Windows drive under WSL), role agents get the executor home denied in every letter case too
+  ([macOS notes](docs/EXECUTOR.md#macos-notes)).
 
 The executor requires roles mode selected at start, enforced leases, a git repository and an available plan-task
 verifier (`enforcement.verify.require` must not be `"never"`). It runs on Windows, Linux and macOS.
+macOS is not exercised in CI: no CI job runs on macOS ([macOS notes](docs/EXECUTOR.md#macos-notes)).
 OpenCode v1 registers no executor tool or command.
 `router_plan` and `/plan` are registered only in roles mode at start, like `router_run`; tiers mode registers neither.
 See [the executor guide](docs/EXECUTOR.md) for setup, every command/action/config key, the safety model, Windows, Linux and macOS notes,
@@ -1288,12 +1366,33 @@ Turn it off with `"options": { "enabled": false }`, or with the selector `"-open
 | `/budget` | Show available modes and which is active |
 | `/budget <mode>` | Switch routing mode (`normal`, `budget`, `quality`, `deep`) |
 | `/annotate-plan [path]` | Annotate a plan file with `[tier:X]` tags for each step (and `[route …]` lines when the routing engine is live on v2) |
+| `/router-reload` | Reload `tiers.json`, the override files and the state file without restarting; on v1 subagent models change only after a restart |
 | `/router overrides` | Show the global + project override file paths and merge precedence |
 | `/router models [provider]` | List valid model ids from your configured providers (with defaults and deprecated flags) |
 | `/router enforce <off\|advisory\|enforced>` | Set delegation-enforcement mode (persisted) |
 | `/router stats [--since <ISO>] [--until <ISO>] [--json] [--dir <path>]` | Routing engine statistics for a time window (dispatches, agreement, switches, savings estimate, verdict and false-refusal rates per key); same table as `npm run routing:stats` in a clone. The script does not read config: pass `--dir <routing.outcomes.path>` when set. |
+| `/router approve <path>` | OpenCode v2, roles mode with `routing.repoParents`: approve a repository outside the parents for role dispatches with `root=<path>` (identity from git) |
+| `/router repos` | List the approved repositories, their last use and expiry (same conditions) |
+| `/router revoke <path>` | Remove an approval and drop the repository from every working set (same conditions) |
 | `/router` | With no subcommand — or an unrecognized one — prints the `/router` help and the current enforcement mode, plus the line `router: engine=<mode> build=<version>+<sha7>` (the engine in force and the build of the running code; on v1 it also prints, always as `engine=static`) and, on v2 with a `routing` block, the cost doctor's findings |
+| `/plan run <path> [--phases <ids>] [--done-before <id>]` | OpenCode v2, roles mode at start: compile a plan and show its summary; it does not start until approved ([Executing plans](#executing-plans)) |
+| `/plan approve <planId>` | Approve a compiled plan and start it (not needed with `routing.executor.approve: "auto"`) |
+| `/plan status [planId]` | Show plan progress, inbox and metrics |
+| `/plan inbox [--plan <planId>]` | Show the inbox items waiting for an answer |
+| `/plan answer [--plan <planId>] <id> <text>` | Answer an inbox item |
+| `/plan pause\|resume\|abort <planId>` | Pause, resume or abort a plan (integrated work stays) |
+| `/plan land <planId>` | Land a finished plan (fast-forward, clean checkout only) |
+| `/plan adopt <planId>` | Adopt a running or paused plan whose owning session is gone |
 | `/bypass [on\|off]` | Toggle the router off/on for the session |
+
+**Work roots and cross-repo (OpenCode v2, roles mode).** A role dispatch works in one work root: the session
+directory, or a git worktree of its repository named with `root=` on the route line. `routing.workRoots` (absolute
+globs) covers worktrees created after the plugin started. `routing.repoParents` names parent directories whose
+repositories a route line may target with `repo=`, `branch=` or `root=`; a repository outside them needs
+`/router approve` first. Both keys are global-override only and inert on v1. See
+[Work roots](docs/ROLES.md#work-roots),
+[Repositories below parent directories](docs/ROLES.md#repositories-below-parent-directories-cross-repo) and
+[Repositories outside routing.repoParents](docs/ROLES.md#repositories-outside-routingrepoparents).
 
 ## Plan annotation
 

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { describe, it, expect, vi } from "vitest";
@@ -10,9 +10,12 @@ import {
   resetRoutingWarnings,
   resolveRolesRouting,
   resolveRouting,
+  resolveVerifyBudget,
   validateConfig,
   ROLE_NOTICE_PREFIX,
 } from "../../src/router/config";
+import { DEFAULT_DELEGATE_PROMPT_TIMEOUT_MS, GRADER_TIMEOUT_MS_BY_TIER, graderTimeoutMs } from "../../src/verify/timeout";
+import { resolveEnforcementMode } from "../../src/router/enforcement";
 import {
   AUTHORITY_ACTIONS,
   DEFAULT_REPO_APPROVAL_DAYS,
@@ -38,7 +41,7 @@ import { RENDERED_REASONS_MAX } from "../../src/verify/dispatch";
 import { GRADER_REASONS_MAX } from "../../src/verify/checker";
 import { oneLineReason } from "../../src/routing/roles/authority";
 import { PLAN_HELP_LINES } from "../../src/commands/output";
-import { EXECUTOR_PLATFORM_NOTICE } from "../../src/executor/platform";
+import { EXECUTOR_PLATFORM_NOTICE, executorPlatformSupported } from "../../src/executor/platform";
 import { ROUTER_PLAN_ACTIONS } from "../../src/executor/tool";
 import { EXECUTOR_HOME_DIRNAME } from "../../src/executor/paths";
 import { defaultSlotsDir } from "../../src/executor/slots/pool";
@@ -53,7 +56,7 @@ import {
 } from "../../src/verify/plan-task";
 import { CREDENTIAL_ENV_RE } from "../../src/router/run-tools";
 import { APPROVAL_RELOAD_APPLIES, ROLES_RESTART_NOTICE } from "../../src/compat/v2-hooks";
-import { approvalReloadLine } from "../../src/commands/approvals";
+import { approvalReloadLine, ROUTER_APPROVAL_SUBCOMMANDS } from "../../src/commands/approvals";
 import { ROUTER_APPROVAL_HELP_LINES } from "../../src/commands/output";
 import { APPROVALS_FILE_NAME, APPROVE_MAIN_WORKTREE, MAX_APPROVALS, MAX_APPROVALS_BYTES, type inspectCandidate } from "../../src/routing/roles/approvals";
 import { buildRoleDispatchHeader } from "../../src/router/dispatch-header";
@@ -3401,5 +3404,271 @@ describe("docs drift: OpenCode v2 TUI status (#90 P2.2)", () => {
     expect(flat).not.toMatch(/: the agent shrinks first/);
     // F14: trigger-driven pulls are spaced like the poll
     expect(flat).toMatch(new RegExp(`at most every ${POLL_INTERVAL_MS / 1000} s, when the session's status or latest message changes`));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// README sync (2.13.2): the protocol sample, the time-boxes, the ruleset, the commands table, the executor platform
+// line, the v2 background/lease defaults and the guide anchors the README links are the code's and the guides'.
+// ---------------------------------------------------------------------------
+
+/** The body of the fenced block right after the `<!-- <marker> -->` line of `doc` (LF line endings); undefined without one. */
+function fencedAfter(doc: string, marker: string): string | undefined {
+  const text = doc.replace(/\r\n/g, "\n");
+  const comment = `<!-- ${marker} -->\n`;
+  const at = text.indexOf(comment);
+  if (at < 0) return undefined;
+  return /^```[^\n]*\n([\s\S]*?)\n```(?:\n|$)/.exec(text.slice(at + comment.length))?.[1];
+}
+
+/** `/command` and `/command sub` forms named by the first cells of the README's `## Commands` table (`a\|b` expands). */
+function readmeCommandForms(readme: string): Set<string> {
+  const forms = new Set<string>();
+  for (const line of sectionOf(readme, "## Commands").split(/\r?\n/)) {
+    const cell = /^\| `([^`]+)` \|/.exec(line)?.[1];
+    if (cell === undefined) continue;
+    const [command, sub] = cell.replace(/\\\|/g, "|").split(/\s+/) as [string, string | undefined];
+    forms.add(command);
+    for (const name of (sub ?? "").split("|")) if (name !== "") forms.add(`${command} ${name}`);
+  }
+  return forms;
+}
+
+/** Slash commands src/index.ts registers: `opencodeConfig.command["<name>"] =` and `opencodeConfig.command.<name> =`. */
+function registeredCommands(source: string): string[] {
+  return [...new Set([...source.matchAll(/opencodeConfig\.command(?:\["([a-z][a-z-]*)"\]|\.([a-z][a-z-]*)) =/g)].map((m) => (m[1] ?? m[2])!))];
+}
+
+/** `/router` subcommands: the dispatch's `sub === "<x>"` tests in src/index.ts and the help lines of src/commands/output.ts. */
+function routerSubcommands(index: string, output: string): string[] {
+  const dispatched = [...index.matchAll(/\bsub === "([a-z][a-z-]*)"/g)].map((m) => m[1]!);
+  const helped = [...output.matchAll(/"- `\/router ([a-z][a-z-]*)/g)].map((m) => m[1]!);
+  return [...new Set([...dispatched, ...helped, ...ROUTER_APPROVAL_SUBCOMMANDS])].sort();
+}
+
+const readmeCommandSurface = {
+  commands: registeredCommands(read("src/index.ts")),
+  router: routerSubcommands(read("src/index.ts"), read("src/commands/output.ts")),
+  plan: executorDocSurface.commands,
+};
+
+/** What the README's commands table lacks of `surface`: one entry per missing command or subcommand. */
+function readmeCommandProblems(readme: string, surface = readmeCommandSurface): string[] {
+  const forms = readmeCommandForms(readme);
+  return [
+    ...surface.commands.filter((name) => !forms.has(`/${name}`)).map((name) => `/${name}`),
+    ...surface.router.filter((sub) => !forms.has(`/router ${sub}`)).map((sub) => `/router ${sub}`),
+    ...surface.plan.filter((sub) => !forms.has(`/plan ${sub}`)).map((sub) => `/plan ${sub}`),
+  ];
+}
+
+describe("docs drift: README in step with the code (2.13.2)", () => {
+  const readme = read("README.md").replace(/\r\n/g, "\n");
+  const bundledText = read("tiers.json");
+  const bundled = JSON.parse(bundledText) as Record<string, unknown>;
+  const cfg = validateConfig(JSON.parse(bundledText)) as unknown as RouterConfig;
+
+  it("the protocol sample is buildDelegationProtocol of the bundled tiers.json, its Tiers line rebuilt as protocol.ts does", () => {
+    const sample = fencedAfter(readme, "protocol-sample");
+    expect(sample).toBeDefined();
+    expect(sample).toBe(buildDelegationProtocol(cfg));
+    // The Tiers line again, built from tiers.json itself the way buildDelegationProtocol writes it.
+    const { activePreset, activeMode, presets } = bundled as {
+      activePreset: string; activeMode: string; presets: Record<string, Record<string, { model: string; variant?: string; costRatio?: number }>>;
+    };
+    const tierLine = Object.entries(presets[activePreset]!)
+      .map(([name, t]) => `@${name}=${t.model.split("/").pop()}${t.variant ? `/${t.variant}` : ""}${t.costRatio != null ? `(${t.costRatio}x)` : ""}`)
+      .join(" ");
+    expect(sample!.split("\n")).toContain(`Preset: ${activePreset}. Tiers: ${tierLine}. mode:${activeMode}`);
+    // Mutation self-test: an edited sample, or one without its marker, no longer passes.
+    expect(fencedAfter(readme.replace(tierLine, tierLine.replace("(1x)", "(2x)")), "protocol-sample")).not.toBe(buildDelegationProtocol(cfg));
+    expect(fencedAfter(readme.replace("<!-- protocol-sample -->", ""), "protocol-sample")).toBeUndefined();
+  });
+
+  it("the Rules section renders the bundled rules array, every rule in order", () => {
+    const rules = (bundled as { rules: string[] }).rules;
+    expect(rules.length).toBeGreaterThan(0);
+    const section = sectionOf(readme, "### Rules");
+    const block = /```json\n([\s\S]*?)\n```/.exec(section)?.[1];
+    expect(block, "the json block of ### Rules").toBeDefined();
+    expect(JSON.parse(block!)).toEqual({ rules });
+    expect(section).not.toContain("verbatim");
+  });
+
+  it("the time-box table gives the bundled values, the code defaults and the grader override rule", () => {
+    const verify = (bundled as { enforcement: { verify: Record<string, unknown> } }).enforcement.verify;
+    const shippedGrader = verify.graderTimeoutMs as number;
+    const shippedDelegate = verify.delegateTimeoutMs as number;
+    expect([typeof shippedGrader, typeof shippedDelegate]).toEqual(["number", "number"]);
+    // gateBudgetMs is not shipped: the bundled file resolves to the code default.
+    expect(Object.prototype.hasOwnProperty.call(verify, "gateBudgetMs")).toBe(false);
+    const gateDefault = resolveVerifyBudget(undefined).gateBudgetMs;
+    expect(resolveVerifyBudget(cfg).gateBudgetMs).toBe(gateDefault);
+    // The override rule: a set graderTimeoutMs applies to every tier; unset, each tier keeps its own default.
+    const tiers = Object.keys(GRADER_TIMEOUT_MS_BY_TIER);
+    expect(tiers.length).toBeGreaterThan(1);
+    for (const tier of tiers) {
+      expect(graderTimeoutMs(tier, shippedGrader), tier).toBe(shippedGrader);
+      expect(graderTimeoutMs(tier), tier).toBe(GRADER_TIMEOUT_MS_BY_TIER[tier]);
+    }
+    const section = sectionOf(readme, "#### Time-boxes");
+    const ms = (value: number): string => `\`${value}\``;
+    const row = (key: string): string[] => keyRow(section, key) ?? [];
+    expect(row("delegateTimeoutMs")[1]).toContain(ms(shippedDelegate));
+    expect(row("delegateTimeoutMs")[2]).toBe(ms(DEFAULT_DELEGATE_PROMPT_TIMEOUT_MS));
+    expect(row("graderTimeoutMs")[1]).toContain(ms(shippedGrader));
+    expect(row("graderTimeoutMs")[1]).toContain("every tier");
+    expect(row("graderTimeoutMs")[2]).toBe(Object.entries(GRADER_TIMEOUT_MS_BY_TIER).map(([tier, value]) => `${tier} ${ms(value)}`).join(" / "));
+    expect(row("gateBudgetMs")[1]).toBe("not shipped");
+    expect(row("gateBudgetMs")[2]).toContain(ms(gateDefault));
+    const flat = section.replace(/\s+/g, " ");
+    expect(flat).toContain("`gateBudgetMs` is not shipped, so its code default applies");
+    expect(flat).toContain("A set `graderTimeoutMs` replaces the per-tier grader defaults for every grader tier");
+    expect(flat).toContain(`a medium or heavy grader also gets ${shippedGrader / 1000} s`);
+    expect(readme.replace(/\s+/g, " ")).not.toMatch(/ship explicitly in `tiers\.json`/);
+  });
+
+  it("CONFIG_REFERENCE's shipped-values row gives the bundled graderTimeoutMs, the per-tier defaults only for an absent key", () => {
+    const doc = read("docs/CONFIG_REFERENCE.md");
+    const shipped = (bundled as { enforcement: { verify: { graderTimeoutMs: number } } }).enforcement.verify.graderTimeoutMs;
+    expect(typeof shipped).toBe("number");
+    const row = keyRow(doc, "verify.graderTimeoutMs");
+    expect(row, "the verify.graderTimeoutMs row").toBeDefined();
+    expect(row![1]).toBe(`\`${shipped}\`, every grader tier`);
+    // A custom tier gets the heavy default, so the doc's `heavy/custom` label is the code's fallback.
+    expect(graderTimeoutMs("a-custom-tier")).toBe(GRADER_TIMEOUT_MS_BY_TIER.heavy);
+    const defaults = Object.entries(GRADER_TIMEOUT_MS_BY_TIER)
+      .map(([tier, value]) => `${tier === "heavy" ? "heavy/custom" : tier} \`${value}\``)
+      .join(" / ");
+    expect(row![2]).toContain(`the per-tier \`GRADER_TIMEOUT_MS_BY_TIER\` defaults (${defaults}) apply only when the key is absent`);
+    expect(row![2]).toContain("a set value applies to every grader tier");
+    // The section no longer claims that every shipped value is the absent-key default.
+    const section = sectionOf(doc, "## What the bundled `tiers.json` ships").replace(/\s+/g, " ");
+    expect(section).not.toBe("");
+    expect(section).not.toContain("**Every value in it equals the default");
+    expect(section).toContain(`The exception is \`verify.graderTimeoutMs\`: its \`${shipped}\` applies to every grader tier`);
+  });
+
+  it("the commands table names every registered command and every /router and /plan subcommand", () => {
+    expect(readmeCommandSurface.commands).toEqual(expect.arrayContaining(["router", "router-reload", "plan", "annotate-plan"]));
+    expect(readmeCommandSurface.router).toEqual(expect.arrayContaining(["enforce", "overrides", "models", "stats", "approve", "repos", "revoke"]));
+    expect(readmeCommandSurface.plan.length).toBeGreaterThan(0);
+    expect(readmeCommandProblems(readme)).toEqual([]);
+  });
+
+  it("detects a dropped command row, a dropped subcommand and a command added to the code", () => {
+    const without = (prefix: string): string => readme.split("\n").filter((line) => !line.startsWith(prefix)).join("\n");
+    expect(readmeCommandProblems(without("| `/router-reload`"))).toEqual(["/router-reload"]);
+    expect(readmeCommandProblems(without("| `/router revoke"))).toEqual(["/router revoke"]);
+    expect(readmeCommandProblems(readme.replace("`/plan pause\\|resume\\|abort <planId>`", "`/plan pause\\|resume <planId>`"))).toEqual(["/plan abort"]);
+    expect(readmeCommandProblems(readme, {
+      commands: [...readmeCommandSurface.commands, "new-command"],
+      router: [...readmeCommandSurface.router, "new-sub"],
+      plan: [...readmeCommandSurface.plan, "new-plan-sub"],
+    })).toEqual(["/new-command", "/router new-sub", "/plan new-plan-sub"]);
+    expect(registeredCommands('opencodeConfig.command["x-y"] = {};\nopencodeConfig.command.z = {};')).toEqual(["x-y", "z"]);
+  });
+
+  it("the executor platform line names the platforms the code supports, and that macOS is not exercised in CI", () => {
+    const names: Record<string, string> = { win32: "Windows", linux: "Linux", darwin: "macOS" };
+    const others = ["aix", "android", "freebsd", "openbsd", "netbsd", "sunos", "cygwin"] as NodeJS.Platform[];
+    expect(others.filter((platform) => executorPlatformSupported(platform))).toEqual([]);
+    const supported = Object.keys(names).filter((platform) => executorPlatformSupported(platform as NodeJS.Platform)).map((p) => names[p]!);
+    expect(supported.length).toBeGreaterThan(1);
+    const section = sectionOf(readme, "## Executing plans").replace(/\s+/g, " ");
+    expect(section).toContain(`It runs on ${supported.slice(0, -1).join(", ")} and ${supported.at(-1)}.`);
+    // No CI workflow names a macOS runner, so the README's caveat stays true, and the guide it links says the same.
+    const workflows = readdirSync(join(root, ".github", "workflows")).filter((file) => /\.ya?ml$/.test(file));
+    expect(workflows.length).toBeGreaterThan(0);
+    for (const file of workflows) expect(read(`.github/workflows/${file}`), file).not.toMatch(/macos/i);
+    expect(section).toContain("macOS is not exercised in CI: no CI job runs on macOS ([macOS notes](docs/EXECUTOR.md#macos-notes)).");
+    expect(sectionOf(read("docs/EXECUTOR.md"), "## macOS notes").replace(/\s+/g, " ")).toContain("macOS support is not exercised in CI: no CI job runs on macOS");
+  });
+
+  it("the v2 background and lease table gives the defaults and values resolveRouting applies, and the `off` rule", () => {
+    const section = sectionOf(readme, "## Background dispatches and file leases (OpenCode v2)");
+    expect(section).not.toBe("");
+    for (const key of ["background.mode", "background.minPredictedMs", "leases.mode", "leases.run"]) {
+      const value = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown>)[part], ROUTING_DEFAULTS);
+      expect(keyRow(section, `routing.${key}`)?.[1], key).toBe(defaultCell(value));
+    }
+    expect(keyRow(section, "routing.executor.*")?.[2]).toContain("(#executing-plans)");
+    // The modes the README explains are the reference's values, each taken by the code; another falls back to the default.
+    const named = [...(keyRow(section, "routing.background.mode")?.[2] ?? "").matchAll(/`([a-z]+)`: /g)].map((m) => m[1]!);
+    const reference = keyRow(read("docs/CONFIG_REFERENCE.md"), "background.mode")![3]!.replace(/[\\`]/g, "").split("|").map((v) => v.trim());
+    expect(named).toEqual(reference);
+    const resolved = (background: Record<string, unknown>) =>
+      resolveRouting(validateConfig({ ...bundled, routing: { background } }), "v2", { warn: () => {} }).background;
+    resetRoutingWarnings();
+    for (const mode of named) expect(resolved({ mode }).mode, mode).toBe(mode);
+    expect(resolved({ mode: "sometimes" }).mode).toBe(ROUTING_DEFAULTS.background.mode);
+    // The minPredictedMs range the README states is the one the code takes.
+    const range = /\(`(\d+)`–`(\d+)`\)/.exec(keyRow(section, "routing.background.minPredictedMs")?.[2] ?? "");
+    expect(range).not.toBeNull();
+    const [lo, hi] = [Number(range![1]), Number(range![2])];
+    expect([resolved({ minPredictedMs: lo }).minPredictedMs, resolved({ minPredictedMs: hi }).minPredictedMs]).toEqual([lo, hi]);
+    expect(resolved({ minPredictedMs: hi + 1 }).minPredictedMs).toBe(ROUTING_DEFAULTS.background.minPredictedMs);
+    // `off` still holds a root orchestrator's verified call on OpenCode 2.3+ (#191, released in 2.11.0).
+    const flat = section.replace(/\s+/g, " ");
+    expect(flat).toContain("under `off` a root orchestrator's verified call is still held and verified, and a role-routed call still tracked (#191, 2.11.0)");
+    expect(read("docs/OPENCODE_V2.md").replace(/\s+/g, " ")).toContain("under `off` a root orchestrator's verifying call is still held and verified, and a role-routed call still tracked (#191");
+    const release = sectionOf(read("CHANGELOG.md").replace(/\r\n/g, "\n"), "## [2.11.0] - 2026-11-28").replace(/\s+/g, " ");
+    expect(release).toContain("with `routing.background.mode: \"off\"`, a verified dispatch is verified again on OpenCode 2.3+ (#191)");
+    // The installation notes say the same and link the guide.
+    const install = sectionOf(readme, "### OpenCode v2").replace(/\s+/g, " ");
+    expect(install).toContain("so even under `off` a root orchestrator's verified call is held and verified");
+    expect(install).not.toContain("other `background` requests are kept.");
+  });
+
+  it("links guide anchors that exist: EXECUTOR.md, ROLES.md, CONFIG_REFERENCE.md and the others the new text relies on", () => {
+    const links = [...readme.matchAll(/\]\((docs\/[A-Z0-9_]+\.md)#([^)\s]+)\)/g)].map((m) => `${m[1]}#${m[2]}`);
+    for (const link of [
+      "docs/EXECUTOR.md#safety-model", "docs/EXECUTOR.md#assembly-and-lifecycle", "docs/EXECUTOR.md#recovery",
+      "docs/EXECUTOR.md#linux-notes", "docs/EXECUTOR.md#macos-notes",
+      "docs/ROLES.md#work-roots", "docs/ROLES.md#router_run", "docs/ROLES.md#file-leases",
+      "docs/ROLES.md#repositories-below-parent-directories-cross-repo", "docs/ROLES.md#repositories-outside-routingrepoparents",
+      "docs/CONFIG_REFERENCE.md#keys", "docs/CONFIG_REFERENCE.md#verify",
+      "docs/OPENCODE_V2.md#background-dispatches", "docs/VERIFICATION.md#windows-limits",
+    ]) {
+      expect(links, link).toContain(link);
+    }
+    for (const link of links) {
+      const [file, anchor] = link.split("#") as [string, string];
+      expect(anchorsOf(read(file)).has(anchor), link).toBe(true);
+    }
+    expect(anchorsOf(readme).has("background-dispatches-and-file-leases-opencode-v2")).toBe(true);
+    expect(readme).toContain("(#background-dispatches-and-file-leases-opencode-v2)");
+  });
+
+  it("the deep-dive list names every guide it is meant to list, each an existing file", () => {
+    // The list is curated, not exhaustive: the user guides, plus the ADRs of the routing engine, roles and the executor.
+    const intended = [
+      "docs/ENFORCEMENT.md", "docs/VERIFICATION.md", "docs/ESCALATION.md", "docs/CONFIG_REFERENCE.md",
+      "docs/ENFORCEMENT_PRESETS.md", "docs/ROUTING_ENGINE.md", "docs/ROLES.md", "docs/TUI_STATUS.md", "docs/EXECUTOR.md",
+      "docs/adr/0005-cost-aware-routing-engine.md", "docs/adr/0006-role-tier-assurance-delegation.md",
+      "docs/adr/0007-critical-path-execution.md",
+    ];
+    const listedIn = (text: string): string[] =>
+      [...sectionOf(text, "### Deep-dive documentation").matchAll(/^- `(docs\/[^`]+\.md)` — \S/gm)].map((m) => m[1]!);
+    const listed = listedIn(readme);
+    expect(intended.filter((doc) => !listed.includes(doc))).toEqual([]);
+    for (const doc of listed) expect(existsSync(join(root, doc)), doc).toBe(true);
+    // Every intended top-level guide is a file of docs/ itself.
+    const topLevel = readdirSync(join(root, "docs")).filter((file) => file.endsWith(".md")).map((file) => `docs/${file}`);
+    expect(intended.filter((doc) => !doc.startsWith("docs/adr/") && !topLevel.includes(doc))).toEqual([]);
+    // Mutation self-test: dropping the executor guide's line is detected.
+    const dropped = readme.split("\n").filter((line) => !line.startsWith("- `docs/EXECUTOR.md` —")).join("\n");
+    expect(intended.filter((doc) => !listedIn(dropped).includes(doc))).toEqual(["docs/EXECUTOR.md"]);
+  });
+
+  it("states the code's default enforcement mode, and the clone URL is the package's repository", () => {
+    const mode = resolveEnforcementMode({ config: undefined, env: {} }).mode;
+    expect(resolveEnforcementMode({ config: cfg, env: {} }).mode).toBe(mode);
+    expect(readme).toContain(`**\`${mode}\` is the default mode**`);
+    expect(readme).not.toContain("As of v1.3.0 it runs in");
+    const pkg = JSON.parse(read("package.json")) as { homepage: string; repository: { url: string } };
+    expect(pkg.repository.url).toBe(`git+${pkg.homepage}.git`);
+    expect(readme).toContain(`\ngit clone ${pkg.homepage}\n`);
+    expect(readme).not.toContain("your-username");
   });
 });

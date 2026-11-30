@@ -1658,9 +1658,11 @@ one. `CAP:N` is unaffected. Prompt rules asked for a reason; this makes it deter
 
 ## What the bundled `tiers.json` ships
 
-The bundled file ships an explicit `enforcement` block. **Every value in it equals the
-default the code already applied when the key was absent**, so shipping it changed no
-behaviour — it only makes the defaults readable and reviewable. `test/unit/enforcement-defaults.test.ts`
+The bundled file ships an explicit `enforcement` block. **Every value in it but one equals the
+default the code applies when the key is absent**, so shipping it changes no behaviour — it
+only makes the defaults readable and reviewable. The exception is `verify.graderTimeoutMs`: its
+`60000` applies to every grader tier, where an absent key gives medium and heavy graders longer
+(see its row below). `test/unit/enforcement-defaults.test.ts`
 pins this: it resolves the real policies from the shipped file and from the same file with
 `enforcement` deleted and requires the results to be identical.
 
@@ -1682,7 +1684,7 @@ pins this: it resolves the real policies from the shipped file and from the same
 | `verify.graderTemperatureModels` | absent | `src/compat/v2-hooks.ts` (context hook; v2 grader temperature exact-model allowlist, absent means none) |
 | `verify.requireExplicitDoD` | `false` | `src/router/protocol.ts` |
 | `verify.delegateTimeoutMs` | `600000` | `src/index.ts` (`delegate` producer prompt) |
-| `verify.graderTimeoutMs` | fast `60000` / medium `180000` / heavy/custom `600000` | `src/verify/timeout.ts` (`graderTimeoutMs`), consumed by `dispatchGrader` |
+| `verify.graderTimeoutMs` | `60000`, every grader tier | `src/verify/timeout.ts` (`graderTimeoutMs`), consumed by `dispatchGrader`; a set value applies to every grader tier, and the per-tier `GRADER_TIMEOUT_MS_BY_TIER` defaults (fast `60000` / medium `180000` / heavy/custom `600000`) apply only when the key is absent |
 | `verify.strictUnverifiable` | `false` | `src/verify/gate.ts` |
 | `escalate.ladder` | `["fast","medium","heavy"]` | `src/escalate/ladder.ts` |
 | `escalate.floorTier` | `null` | `src/escalate/ladder.ts` |

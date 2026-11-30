@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **README brought in line with 2.13.2.** The protocol sample is now the text the bundled `tiers.json` produces
+  (`@fast` at `medium`, `@medium` at `high`), and the ruleset is the shipped array. The time-box table gives the
+  bundled values: `graderTimeoutMs` is `60000` for every grader tier, and `gateBudgetMs` is not shipped (code default
+  `90000`). New: `/plan`, `/router-reload` and `/router approve|repos|revoke` in the commands table, work roots and
+  cross-repo, `routing.background.*`, `routing.leases.*` and `routing.executor.*`, the #108 role-tool answers, the
+  executor's LFS, start-gate, sweep, Windows-kill, WSL and letter-case notes, and that macOS is not exercised in CI.
+  The clone URL names the real repository, and the deep-dive list names the executor guide and ADR 0007. In
+  docs/CONFIG_REFERENCE.md the shipped-values row of `verify.graderTimeoutMs` now gives the bundled `60000`, and the
+  per-tier defaults apply only when the key is absent. New docs-drift pins keep these parts in step with the code.
+
 ## [2.13.2] - 2026-11-29
 
 ### Fixed
