@@ -91,13 +91,15 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 const isWin = process.platform === "win32";
 /**
- * #246 N1's wait for the real sweeper's `pinned` marker, measured at --maxWorkers=2 (with verify-tree-sweep and
- * executor-slots-git): 31.7 s from the run's start, nearly all of it Windows PowerShell 5.1 start-up (its first cmdlet
- * costs ~16 s per start on a host with a long module path, doubled by the other worker's PowerShell starting at the same
- * moment). The product bounds the sweeper only from the kill on (SWEEP_TIMEOUT_MS), so this wait is the test's own:
- * the measurement with a 4x margin.
+ * #246 N1's wait for the real sweeper's `pinned` marker, measured on 2026-11-29 at --maxWorkers=2 (with verify-tree-sweep
+ * and executor-slots-git, three runs): 1.30 s, 1.32 s, 1.32 s from the run's start. It was 31.7 s while every PowerShell
+ * start's first cmdlet rediscovered each module (~16 s on a host with a long module path, doubled by the other worker's
+ * PowerShell starting at the same moment); since #260/#262 the sweeper (helperCwd) and each PowerShell this suite starts
+ * find the warm module analysis cache (helpers/ps-cwd). The product bounds the sweeper only from the kill on
+ * (SWEEP_TIMEOUT_MS), so this wait is the test's own: the slowest measurement with a 4x margin (5.3 s), never below 60 s,
+ * because a fresh CI runner can still start the sweeper with a cold cache (the 31.7 s case above).
  */
-const N1_PIN_WAIT_MS = 4 * 31_700;
+const N1_PIN_WAIT_MS = Math.max(4 * 1_324, 60_000);
 const TREE = fileURLToPath(new URL("../fixtures/exec/tree.cjs", import.meta.url));
 const dirs: string[] = [];
 
