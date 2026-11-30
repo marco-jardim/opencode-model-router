@@ -211,14 +211,16 @@ async function deadPid(): Promise<number> {
 interface ServerRoot { pid: number; startedAtMs: number; pgid: number | null; deadlineMs: number | null; command: string }
 
 /**
- * Load: the first test's sweep, measured at --maxWorkers=2 (with executor-slots-git and exec-branches): 32.4 s. Nearly
- * all of it is Windows PowerShell 5.1 start-up: its first cmdlet costs ~16 s per start on a host with a long module path,
- * and this file's first sweep starts at the same moment as the other worker's first PowerShell, which doubles it. Under
- * more load it once missed the product's 60 s budget (VERIFY_TREE_SWEEP_MS, "the sweep did not finish within 60000 ms").
- * The test asserts attribution, not that budget (executor-verify-trees.test.ts covers the budget), so its sweep gets the
- * measurement with a 4x margin; `sweepMs` stays in the failure message.
+ * Load: the first test's sweep, measured on 2026-11-29 at --maxWorkers=2 (with executor-slots-git and exec-branches, three
+ * runs): 1.74 s, 1.51 s, 1.50 s. It was 32.4 s while every PowerShell start's first cmdlet rediscovered each module (~16 s
+ * on a host with a long module path, doubled by the other worker's first PowerShell starting at the same moment); since
+ * #260/#262 each one this suite starts finds the warm module analysis cache (helpers/ps-cwd). The test asserts
+ * attribution, not the product's budget (VERIFY_TREE_SWEEP_MS, 60 s; executor-verify-trees.test.ts covers it), so its
+ * sweep gets the slowest measurement with a 4x margin (7 s), never below 60 s: a fresh CI runner can still start the
+ * file's first PowerShell with a cold cache (the 32.4 s case above), and only that first sweep pays it. `sweepMs` stays
+ * in the failure message.
  */
-const FIRST_SWEEP_BUDGET_MS = 4 * 32_400;
+const FIRST_SWEEP_BUDGET_MS = Math.max(4 * 1_740, 60_000);
 
 describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's verification tree (Windows, real PowerShell)", () => {
   it("kills the slot's grandchild left by a server killed without its exit hook, and leaves an unattributable one alone", async () => {
@@ -261,7 +263,9 @@ describe.runIf(isWin)("#189 R2-pre-2: the restart sweep ends a dead server's ver
     expect(sweep.killed).not.toContain(g1);
     expect(sweep.alive).toEqual([expect.objectContaining({ slot: "slot-1", taskId: "T1", n: 1, serverPid: server, pids: [g1] })]);
     expect(sweep.alive[0]?.reason).toContain(`pid ${g1} could not be attributed to a recorded tree (its command line does not name the slot`);
-  }, FIRST_SWEEP_BUDGET_MS + 60_000);
+    // The test's own bounded waits besides the sweep (setup 30 s, two 20 s waits, the kill check 10 s) plus slack, so a
+    // slow run fails inside a wait, with its message, not as a bare test timeout.
+  }, FIRST_SWEEP_BUDGET_MS + 80_000 + 20_000);
 
   it("M1: a child naming the slot that a later owner of a dead root's pid started after the run's deadline is reported, never killed", async () => {
     const l = layout();
