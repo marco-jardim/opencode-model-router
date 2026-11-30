@@ -15,6 +15,7 @@ import {
   type RunRecord, type RunToolDeps,
 } from "../../src/router/run-tools";
 import type { SlotBin } from "../../src/executor/slots/env";
+import { psCwd } from "../helpers/ps-cwd";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -668,8 +669,10 @@ describe("router_run work roots", () => {
     const long = join(sibling, "a rather long directory name");
     mkdirSync(long);
     project(long);
+    // cwd: psCwd (helpers/ps-cwd). New-Object is a cmdlet: under the home guard, in the project's cwd its module
+    // discovery took 15-33 s per start, 0.4 s in LocalAppData.
     const short = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${long}').ShortPath`], { encoding: "utf8", windowsHide: true }).trim();
+      `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${long}').ShortPath`], { cwd: psCwd(), encoding: "utf8", windowsHide: true }).trim();
     if (short === "" || short.toLowerCase() === long.toLowerCase() || !short.includes("~")) ctx.skip("8.3 names are disabled on this volume");
     expect(authorizeCwd(long, short)).toBe(realpathSync.native(long));
     expect(authorizeCwd(short, long)).toBe(realpathSync.native(long));

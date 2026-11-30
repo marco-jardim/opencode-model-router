@@ -11,6 +11,7 @@ import {
   setTreeKillSnapshotForTests, type LiveRoot, type LiveTreeKill,
 } from "../../src/verify/exec";
 import { killOwned, ownedPid, type OwnedPid } from "../helpers/owned-process";
+import { psCwd } from "../helpers/ps-cwd";
 import { claimAsChild } from "../helpers/reused-parent";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 
@@ -160,10 +161,14 @@ async function hold(dir: string, name: string): Promise<{ pid: number; startedAt
   return { pid, startedAtMs };
 }
 
-/** The sweep's own PowerShell functions (exec.ts), then `body`; its output lines. */
+/**
+ * The sweep's own PowerShell functions (exec.ts), then `body`; its output lines. Every PowerShell this file starts
+ * itself runs in psCwd (helpers/ps-cwd), the cwd exec.ts gives its own (helperCwd): never the project nor a temp dir, and
+ * under the home guard the only one where a cmdlet finds PowerShell 5.1's warm module analysis cache.
+ */
 function sweepFunctions(body: string): string[] {
   const out = execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${deadSweepFunctionsForTests()}; ${body}`], {
-    encoding: "utf8", windowsHide: true, timeout: 60_000,
+    cwd: psCwd(), encoding: "utf8", windowsHide: true, timeout: 60_000,
   });
   return out.split(/\r?\n/).filter((line) => line !== "");
 }
@@ -171,7 +176,7 @@ function sweepFunctions(body: string): string[] {
 /** #246: the orphan sweeper's own PowerShell functions (exec.ts armSweeper), then `body`; its output lines. */
 function orphanSweep(body: string): string[] {
   const out = execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${orphanSweepFunctionsForTests().functions}; ${body}`], {
-    encoding: "utf8", windowsHide: true, timeout: 60_000,
+    cwd: psCwd(), encoding: "utf8", windowsHide: true, timeout: 60_000,
   });
   return out.split(/\r?\n/).filter((line) => line !== "");
 }
@@ -893,7 +898,7 @@ describe.runIf(isWin)("#256: the tree kill of a live process ends its tree throu
   /** The tree kill's own script (exec.ts, the exit hook's form: no handshake), between `head` and `tail`; its output lines. */
   const treeKill = (head: string, roots: readonly LiveRoot[], tail = ""): string[] =>
     execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${head}${liveTreeKillScriptForTests(roots, false)}${tail}`], {
-      encoding: "utf8", windowsHide: true, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+      cwd: psCwd(), encoding: "utf8", windowsHide: true, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
     }).split(/\r?\n/).filter((line) => line !== "");
 
   /** A live root (holder.cjs) this test spawned, pinned by the window around its spawn, and the kid it starts after 1 s. */
@@ -963,7 +968,7 @@ describe.runIf(isWin)("#256: the tree kill of a live process ends its tree throu
     const off = "$PSModuleAutoLoadingPreference = 'None'; ";
     // The control: under that preference a cmdlet of a module not loaded yet cannot even be found.
     expect(() => execFileSync(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${off}$ErrorActionPreference = 'Stop'; $null = Get-WmiObject -Class Win32_OperatingSystem`], {
-      stdio: "pipe", windowsHide: true, timeout: 60_000,
+      cwd: psCwd(), stdio: "pipe", windowsHide: true, timeout: 60_000,
     })).toThrow();
     const startedAt = Date.now();
     const out = treeKill(off, [t.root]);

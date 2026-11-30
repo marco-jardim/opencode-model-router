@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { psCwd } from "./ps-cwd";
 
 /**
  * Test cleanup of processes a test knows only by pid (grandchildren, detached roots, a stand-in another process spawned).
@@ -75,9 +76,9 @@ function exists(pid: number): boolean {
   }
 }
 
-function run(file: string, args: readonly string[], timeoutMs: number): Promise<{ stdout: string; failure: string | undefined }> {
+function run(file: string, args: readonly string[], timeoutMs: number, cwd?: string): Promise<{ stdout: string; failure: string | undefined }> {
   return new Promise((resolve) => {
-    execFile(file, [...args], { encoding: "utf8", windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(file, [...args], { encoding: "utf8", windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, cwd }, (error, stdout, stderr) => {
       const err = String(stderr ?? "").trim();
       resolve({ stdout: String(stdout ?? ""), failure: error === null ? undefined : `${error.message}${err === "" ? "" : `; stderr: ${err}`}` });
     });
@@ -136,7 +137,8 @@ function parseReports(stdout: string, records: readonly OwnedPid[], failure: str
 }
 
 async function killOwnedWindows(records: readonly OwnedPid[], timeoutMs: number): Promise<KillReport[]> {
-  const { stdout, failure } = await run(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", killOwnedScriptForTests(records)], timeoutMs);
+  // psCwd: neither the project nor a temp dir the caller is about to remove (it would stay busy while this runs).
+  const { stdout, failure } = await run(POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", killOwnedScriptForTests(records)], timeoutMs, psCwd());
   return parseReports(stdout, records, failure);
 }
 
