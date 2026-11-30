@@ -728,7 +728,7 @@ let powershell = DEFAULT_POWERSHELL;
  * the Windows directory, the PowerShell executable's own directory, and only without any of them the temp directory.
  * A candidate is used only when it is an existing absolute directory outside the temp directory.
  */
-function helperCwd(): string {
+export function helperCwd(): string {
   const temp = tmpdir();
   const usable = (dir: string | undefined): dir is string => {
     if (dir === undefined || dir === "" || !isAbsolute(dir)) return false;

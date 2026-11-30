@@ -10,6 +10,7 @@ import {
   setSweeperExecutableForTests, setTreeKillSnapshotForTests, trackingForTests, type LiveTreeKill,
 } from "../../src/verify/exec";
 import { KILL_OWNED_TIMEOUT_MS, killOwned, ownedPid, ownedPidFile, type OwnedPid } from "../helpers/owned-process";
+import { psCwd } from "../helpers/ps-cwd";
 import { claimAsChild } from "../helpers/reused-parent";
 
 // Branches of src/verify/exec.ts that test/unit/exec.test.ts reaches only in a
@@ -21,7 +22,10 @@ import { claimAsChild } from "../helpers/reused-parent";
 // reused parent pid (helpers/reused-parent).
 
 const STAND_IN = "omr-stand-in-sweeper";
-/** The node tee of `state.tee`: argv is the real executable, the copy file, then exec.ts's arguments. */
+/**
+ * The node tee of `state.tee`: argv is the real executable, the copy file, then exec.ts's arguments. Its PowerShell
+ * keeps the tee's cwd on purpose: the one exec.ts spawned its sweeper with (helperCwd), which is what runs here.
+ */
 const TEE = vi.hoisted(() => [
   "const { spawn } = require('node:child_process');",
   "const fs = require('node:fs');",
@@ -655,8 +659,9 @@ describe.runIf(isWin)("orphan sweep branches (Windows-only: the sweeper runs onl
     const after = Date.now();
     try {
       const script = liveTreeKillScriptForTests([liveRoot(root.pid ?? 0, before, after)]);
+      // cwd: the one exec.ts gives this script (helperCwd, mirrored by helpers/ps-cwd).
       const out = execFileSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { input: "", encoding: "utf8", windowsHide: true, timeout: 60_000 });
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { cwd: psCwd(), input: "", encoding: "utf8", windowsHide: true, timeout: 60_000 });
       expect(out.split(/\r?\n/).filter((line) => line !== "")).toEqual(["pinned 1", "ended"]);
       expect(root.exitCode).toBeNull();
       expect(root.signalCode).toBeNull();

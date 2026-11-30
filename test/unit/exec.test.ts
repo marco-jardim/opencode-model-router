@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { killOwned, ownedPid, ownedPidFile, type OwnedPid } from "../helpers/owned-process";
+import { psCwd } from "../helpers/ps-cwd";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 import { DEFAULT_TIMEOUT_MS, KILL_GRACE_MS, SWEEP_TIMEOUT_MS, deadlineOf, runArgv, runShell, setSweeperExecutableForTests, trackingForTests } from "../../src/verify/exec";
 
@@ -137,7 +138,8 @@ function priorityOf(pid: number): number {
   if (isWin) {
     // Windows PowerShell 5.1 is always installed; pwsh 7 is not (QA-1.2-11). No cmdlet: a cmdlet loads its module first,
     // which costs ~16-18 s on a loaded runner and timed out under load; .NET's BasePriority is Win32_Process.Priority.
-    return Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${pid}).BasePriority`], { timeout: 30000, windowsHide: true }).toString().trim());
+    // cwd: psCwd (helpers/ps-cwd), as exec.ts's helper PowerShells: never the project nor a temp dir.
+    return Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${pid}).BasePriority`], { cwd: psCwd(), timeout: 30000, windowsHide: true }).toString().trim());
   }
   return Number(execFileSync("ps", ["-o", "ni=", "-p", String(pid)]).toString().trim());
 }

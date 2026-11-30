@@ -17,6 +17,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { realpathSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
+import { psCwd } from "../../helpers/ps-cwd";
 
 export interface ProcSample {
   pid: number;
@@ -227,6 +228,9 @@ export function startSampler(opts?: {
     // quoting would otherwise mangle on the way into powershell.exe.
     const encoded = Buffer.from(windowsScript(intervalMs), "utf16le").toString("base64");
     child = spawn(exe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+      // psCwd (helpers/ps-cwd), as exec.ts's helper PowerShells: never the project nor a temp dir, and where
+      // Get-CimInstance finds PowerShell 5.1's warm module analysis cache even with a redirected USERPROFILE.
+      cwd: psCwd(),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env,

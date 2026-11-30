@@ -24,6 +24,7 @@ import { runArgv, runShell } from "../../src/verify/exec";
 import { captureReference, materialize, nodeReferenceFs, REF_DIR_PREFIX } from "../../src/verify/reference";
 import { isScopedSpec, isUnverifiable, planScopedRun, resolveEntry, type PlannerFs } from "../../src/verify/runner";
 import { acquireSlot, machineClockFrom } from "../../src/verify/slot";
+import { psCwd } from "../helpers/ps-cwd";
 
 const SELF = fileURLToPath(import.meta.url);
 const REPO = join(dirname(SELF), "..", "..");
@@ -198,7 +199,8 @@ async function execChecks(work: string): Promise<void> {
       const pid = list[0];
       if (isWin) {
         const ps = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-        const r = await runArgv(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').Priority`], { timeoutMs: 60_000 });
+        // cwd: psCwd (helpers/ps-cwd), as exec.ts's helper PowerShells: where Get-CimInstance finds the warm module cache.
+        const r = await runArgv(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').Priority`], { cwd: psCwd(), timeoutMs: 60_000 });
         const prio = Number(r.stdout.trim());
         assert(r.code === 0 && Number.isFinite(prio) && r.stdout.trim() !== "", `powershell: code ${r.code} ${q(r.stdout)} ${q(r.stderr)}`);
         assert(prio <= 6, `base priority ${prio}, expected <= 6 (below normal)`);

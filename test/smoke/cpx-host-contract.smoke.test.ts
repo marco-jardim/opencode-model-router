@@ -47,6 +47,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { historyToolInFlight } from "../../src/compat/v2-hooks";
+import { psCwd } from "../helpers/ps-cwd";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
 import { c16StoredTool, parseC16Processes, type C16Process } from "./helpers/cpx-c16";
 import type { CpxFront, CpxRequest, FaultKind, UsageLimitVariant } from "./helpers/cpx-scripted-provider";
@@ -1837,9 +1838,11 @@ async function c16ProcessTable(pids?: number[], timeout = 5000): Promise<C16Proc
   let stdout: string;
   if (process.platform === "win32") {
     const filter = pids ? ` -Filter '${pids.map(pid => `ProcessId=${pid}`).join(" OR ")}'` : "";
+    // cwd: psCwd (helpers/ps-cwd), not ROOT: no check reads this query's cwd. With a redirected USERPROFILE (the home
+    // guard's), Get-CimInstance in the project found no warm module analysis cache: ~15 s per start, over the 5 s bound.
     ({ stdout } = await c16Exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
       `$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process${filter} | Where-Object { $_.CreationDate } | Select-Object ProcessId,ParentProcessId,Name,@{Name='CreationDate';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}},CommandLine | ConvertTo-Json -Compress`],
-    { cwd: ROOT, encoding: "utf8", windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024 }));
+    { cwd: psCwd(), encoding: "utf8", windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024 }));
   } else {
     ({ stdout } = await c16Exec("ps", [...(pids ? ["-p", pids.join(",")] : ["-e"]), "-o", "pid=,ppid=,pgid=,lstart=,args="],
       { cwd: ROOT, encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } }).catch(error => {

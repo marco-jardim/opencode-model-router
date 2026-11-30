@@ -10,6 +10,7 @@
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { psCwd } from "../../helpers/ps-cwd";
 
 const execFileAsync = promisify(execFile);
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -30,7 +31,8 @@ async function queryProcesses(filter?: string): Promise<ProcessRow[]> {
   const where = filter === undefined ? "" : ` -Filter "${filter}"`;
   // The querying pwsh never reports itself (it is a fresh child of the caller, R2-2).
   const script = "$ErrorActionPreference='Stop'; $rows = @(Get-CimInstance Win32_Process" + where + " | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { [pscustomobject]@{ ProcessId = [int]$_.ProcessId; ParentProcessId = [int]$_.ParentProcessId; Name = [string]$_.Name; CreationDate = $(if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 0 }) } }); ConvertTo-Json -Compress -Depth 2 -InputObject $rows";
-  const { stdout } = await execFileAsync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: PROCESS_CALL_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  // cwd: psCwd (helpers/ps-cwd), as exec.ts's helper PowerShells: never the project nor a temp dir a host removes.
+  const { stdout } = await execFileAsync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], { cwd: psCwd(), encoding: "utf8", timeout: PROCESS_CALL_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
   const parsed: unknown = JSON.parse(stdout.trim() || "[]");
   return Array.isArray(parsed) ? parsed as ProcessRow[] : [];
 }
