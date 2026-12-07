@@ -44,6 +44,9 @@ export const DEFAULT_RUN_TIMEOUT_MS = 600_000;
 export const DEFAULT_REPO_DEPTH = 2;
 export const RUN_TIMEOUT_BOUNDS = { min: 1_000, max: 3_600_000 } as const;
 export const ROLES_V1_NOTICE = "roles delegation requires OpenCode v2; using tiers";
+/** ADR 0009 D2 (#279): logged once per process on OpenCode v1; a log line only, nothing else changes on v1. */
+export const V1_DEPRECATION_NOTICE =
+  'OpenCode v1 support ends in opencode-model-router 3.0.0; upgrade OpenCode with "opencode upgrade --major" (https://anoma.ly/notes/opencode-2-0)';
 
 const AUTHORITY_ACTION_LIST = [
   "read", "glob", "grep", "router_git", "router_run", "edit", "webfetch", "websearch", "context7", "execute",

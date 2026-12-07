@@ -1058,6 +1058,10 @@ keeps the tier model. `routing.background` and `routing.leases` are likewise Ope
 policy, held results or leases, and its protocol has no `Background dispatches` block.
 `routing.orphans.resume` is also inert on v1: the existing single v2-only-features notice names the configured key
 and **orphan cleanup**; no separate notice or resume check is added.
+OpenCode v1 itself is deprecated ([ADR 0009](./adr/0009-opencode-v1-sunset.md)): on v1 the plugin also logs, once per
+process, `OpenCode v1 support ends in opencode-model-router 3.0.0; upgrade OpenCode with "opencode upgrade --major"
+(https://anoma.ly/notes/opencode-2-0)`; 3.0.0 removes v1 support, and the 2.x line gets security fixes only, until
+2027-03-31.
 
 ## Migration from `subagentTiers` and `agents`
 

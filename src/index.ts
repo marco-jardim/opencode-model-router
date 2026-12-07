@@ -103,9 +103,12 @@ import { v2Instructions } from "./compat/v2-vocabulary";
 import { ADOPTION_REFUSED, ROUTER_FINISH_ATTACH, type AdoptedRecords, type AdoptionRefused, type FinishApi, type FinishAttach, type FinishInput, type FinishResult, type HeldSink, type InflightJournal, type LeaseGuard, type PersistedRecord, type RestoredDispatch, type RoutedRoleSnapshot } from "./compat/background";
 import type { DispatchDelta } from "./verify/dispatch";
 import { configAsWritten, configuredV2OnlyKeys, setConfigNoticeHost } from "./router/config";
+import { V1_DEPRECATION_NOTICE } from "./router/roles-config";
 
 /** Phase 2.1: the v2-only config keys already announced as ignored on a v1 host (once per key per process). */
 const warnedV2OnlyKeys = new Set<string>();
+/** ADR 0009 D2 (#279): the OpenCode v1 deprecation notice was logged (once per process, v1 only). */
+let warnedV1Deprecation = false;
 import { checkpointLine, formatStatsReply, runStatsCommand } from "./routing/commands/stats";
 import { agentInfosForPlan, buildAnnotateDirectives } from "./routing/commands/annotate-plan";
 import { annotateSteps } from "./routing/engine/plan";
@@ -991,6 +994,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   // QA-4.1-9: on v1 the executor validation issues are not logged; the notice below names the keys.
   setConfigNoticeHost(isV2Host ? "v2" : "v1");
   if (!isV2Host) {
+    // ADR 0009 D2 (#279): v1 support ends in 3.0.0. One notice per process, a log line only: no prompt, tool or command change.
+    if (!warnedV1Deprecation) {
+      warnedV1Deprecation = true;
+      logger.warn(V1_DEPRECATION_NOTICE);
+    }
     // Phase 2.1: the background and lease keys exist on v2 only; a v1 host does nothing with them. QA-2.1-12 (AGENTS.md: at most
     // one notice per process for a v2-only feature): one notice names every configured key, and no later instance logs another.
     // QA-4.1-9: the keys as written (the merged layers), so a value validation dropped is still named.
