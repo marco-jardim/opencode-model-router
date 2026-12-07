@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Repository tools: the soak's idle oracle accepts one capacity re-init per plan (#275).** The plan executor
+  replaces a plan's capacity controller at most once after attaching it, at approval, but the idle oracle that
+  `npm run soak:analyze` and the throughput smoke use accepted any number of re-inits before the first launch. A
+  second one now makes that plan's idle evidence insufficient (`duplicate capacity-init`), never a violation. The
+  other four observation-accuracy findings of #275 are settled in
+  `docs/qa/critical-path-execution/deferred-findings.md`.
+
 ## [2.14.0] - 2026-12-07
 
 ### Added
