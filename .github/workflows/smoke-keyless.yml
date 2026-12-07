@@ -111,16 +111,13 @@ jobs:
           (opencode serve --port 4567 --print-logs --log-level DEBUG 2>&1 | ts > "$H/serve.log") &
           for i in $(seq 1 90); do grep -q "listening" "$H/serve.log" && break; sleep 1; done
           echo "$(date +%T) listening after ${i}s"
-          S=$(curl -s -m 30 -X POST localhost:4567/session -H 'content-type: application/json' -d '{}')
-          echo "$(date +%T) session: $S" | cut -c1-300
-          ID=$(echo "$S" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-          curl -s -m 120 -o /dev/null -w "%{http_code} in %{time_total}s\n" -X POST "localhost:4567/session/$ID/message" -H 'content-type: application/json' -d '{"parts":[{"type":"text","text":"hi"}]}'
-          echo "$(date +%T) turn done"
-          pkill -f "opencode serve" ; sleep 1
-          echo "---- serve log (first 250 lines) ----"; head -250 "$H/serve.log"
-          echo "---- serve log (last 60 lines) ----"; tail -60 "$H/serve.log"
+          S=$(curl -s -m 60 -X POST localhost:4567/session -H 'content-type: application/json' -d '{}')
+          echo "$(date +%T) session: $S" | cut -c1-200
+          pkill -f "opencode serve"; sleep 1
+          echo "---- serve log ----"; cut -c1-260 "$H/serve.log" | head -300
           echo "---- slowest gaps ----"
           awk '{ split($1,a,":"); t=a[1]*3600+a[2]*60+a[3]; if (NR>1 && t-p>2) printf "%6.1fs before: %s\n", t-p, substr($0,1,200); p=t }' "$H/serve.log" | sort -rn | head -15
+          echo "---- processes started under the project ----"; ls -la "$P" "$P/.opencode" 2>&1 | head -40
       # No global plugin config step, deliberately. Unlike smoke.yml, these
       # tests are self-contained: each writes its own project-level
       # opencode.json registering the checkout, and repoints HOME at a temp
