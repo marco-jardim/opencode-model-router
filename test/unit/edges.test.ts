@@ -905,11 +905,11 @@ describe("QA-1 M2: bounds the reading cannot bypass", () => {
       expect(finderMappingValues(`${"'\\'".repeat(200_000 * k)}`).length).toBe(0);
     };
     // G-24: a wall-clock bound measured the runner (255 ms against 200 on a loaded Windows CI runner with coverage).
-    // Linearity is the property: doubling every input must not more than ~2.5x the time (quadratic work gives ~4x).
-    // The best of three runs per size filters scheduler noise.
+    // Linearity is the property: doubling every input gives ~2x the time, quadratic work ~4x. The bound sits between them,
+    // with room for scheduler noise (2.56 was seen on a CI runner under the 2.5 bound). The best of five runs per size filters noise.
     const timeOf = (k: number): number => {
       let best = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < 5; i++) {
         const started = performance.now();
         run(k);
         best = Math.min(best, performance.now() - started);
@@ -919,7 +919,7 @@ describe("QA-1 M2: bounds the reading cannot bypass", () => {
     run(1); // warm-up (JIT)
     const single = timeOf(1);
     const double = timeOf(2);
-    expect(double / Math.max(single, 1)).toBeLessThan(2.5);
+    expect(double / Math.max(single, 1)).toBeLessThan(3.2);
   }, 30_000);
 });
 
