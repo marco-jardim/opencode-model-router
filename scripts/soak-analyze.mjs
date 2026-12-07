@@ -3,7 +3,8 @@
  * Offline, read-only A-6.1-3 evidence inventory (not an acceptance certificate).
  * Usage: node scripts/soak-analyze.mjs --observations <dir> [--outcomes <dir>]
  *   [--pending <file>] [--since <ISO>] [--until <ISO>] [--json <out>]
- * Collect at least five working days with MODEL_ROUTER_V2_OBSERVATIONS enabled.
+ * A-6.1-8: collect real plans with MODEL_ROUTER_V2_OBSERVATIONS enabled until every observable subcase has >= 3
+ * occurrences and no violation; the working-day count is reported for information only (no calendar gate).
  * Keep original files, including seals; a live/unsealed stream is insufficient evidence.
  * Missing evidence is never a pass. JSON defaults to ./soak-analysis.json, outside input trees.
  * A-6.1-6: criterion status checks observable subcases only. Not-observable subcases
@@ -38,7 +39,6 @@ export function evidenceStatus(observed, violations) {
 
 export function overallVerdict(report) {
   const reasons = [], declaredGaps = [];
-  if (report.coverage.workingDays < 5) reasons.push(`working days: ${report.coverage.workingDays} < 5`);
   if (report.unreadable) reasons.push(`unreadable inputs: ${report.unreadable}`);
   for (const [id, c] of Object.entries(report.criteria)) {
     for (const [name, s] of Object.entries(c.subcases ?? {})) if (s.status === "not-observable") {
@@ -162,7 +162,7 @@ export async function analyze(options) {
   };
   const report = { version: 1, inputs, interval: { since: options.since ?? null, until: options.until ?? null }, criteria,
     unreadable: 0, unreadableEvidence: [], missingInputs: [], coverage: { firstAt: null, lastAt: null, workingDays: 0,
-      note: "UTC weekdays containing evidence; not proof of five full working days. Rotations/compaction may remove history." },
+      note: "UTC weekdays containing evidence; informational only under A-6.1-8. Rotations/compaction may remove history." },
     dogfood: { plansRun: 0, tasksIntegrated: 0, childProcesses: 0, restartsRecovered: 0, evidence: [] } };
   const sample = (list, value) => { if (list.length < MAX_EXAMPLES) list.push(value); };
   const targets = (id, subcase = PRIMARY[id]) => [criteria[id], ...(subcase ? [criteria[id].subcases[subcase]] : [])];
@@ -693,7 +693,7 @@ export function formatReport(report) {
   }
   const widths = rows[0].map((_, i) => Math.max(...rows.map(row => String(row[i]).length)));
   return rows.map(row => row.map((cell, i) => String(cell).padEnd(widths[i])).join("  ")).join("\n")
-    + `\nUnreadable: ${report.unreadable}; UTC working days with evidence: ${report.coverage.workingDays} (target >= 5)\n`
+    + `\nUnreadable: ${report.unreadable}; UTC working days with evidence: ${report.coverage.workingDays} (informational, A-6.1-8)\n`
     + `G1 modes: ${JSON.stringify(report.criteria.G1.modes)}; windows checked: ${report.criteria.G1.windowChecked}\n`
     + `G6 slot rows: ${report.criteria.G6.slotRows ?? 0}\n`
     + `G8 ratio: ${JSON.stringify(report.criteria.G8.g8Ratio)}\n`
