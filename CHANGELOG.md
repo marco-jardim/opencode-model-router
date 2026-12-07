@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenCode v2: a background dispatch still running at dispose is reported.** One warning names the lost dispatches
   (agent, description, child session) and the fix, instead of the work disappearing silently.
 
+### Deprecated
+
+- **OpenCode v1 support is deprecated; 3.0.0 removes it (#279).** On OpenCode v1 the plugin logs one notice per
+  process at start, `OpenCode v1 support ends in opencode-model-router 3.0.0; upgrade OpenCode with "opencode upgrade
+  --major" (https://anoma.ly/notes/opencode-2-0)`, and otherwise works as before: no prompt, tool or command change.
+  OpenCode moved to 2.0, where 1.0 plugins do not work. 3.0.0 (at least 30 days after this release) removes v1
+  support; the 2.x line then gets security fixes only, until 2027-03-31. OpenCode v2 is unchanged. Decision record:
+  [ADR 0009](docs/adr/0009-opencode-v1-sunset.md).
+
 ### Documentation
 
 - **README brought in line with 2.13.2.** The protocol sample is now the text the bundled `tiers.json` produces

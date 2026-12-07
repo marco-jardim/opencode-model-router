@@ -294,10 +294,18 @@ For a local checkout, replace the package name with its absolute directory path.
 V2 loads the package's `server.ts` definition; v1 continues to load the original
 function from `src/index.ts`. Existing v1 configuration does not need to change.
 
-> **OpenCode v1: feature freeze.** Since 2026-10-09, v1 support gets fixes for
-> regressions and security issues only. Every new feature targets OpenCode v2 and
-> stays inert on v1 (at most one notice, no behaviour), as roles mode already does.
-> See the [changelog entry](CHANGELOG.md#250---2026-10-09).
+> **OpenCode v1: deprecated, removed in 3.0.0.** OpenCode moved to 2.0, where 1.0
+> plugins do not work ([release note](https://anoma.ly/notes/opencode-2-0)), and
+> upstream no longer fixes 1.x. On v1 the plugin works as before and logs one
+> deprecation notice per process. opencode-model-router 3.0.0 removes v1 support;
+> the 2.x line then gets security fixes only, until 2027-03-31. Upgrade OpenCode
+> with `opencode upgrade --major`. Decision record:
+> [ADR 0009](docs/adr/0009-opencode-v1-sunset.md).
+>
+> **OpenCode v1: feature freeze.** Since 2026-10-09, and until the removal, v1
+> support gets fixes for regressions and security issues only. Every new feature
+> targets OpenCode v2 and stays inert on v1 (at most one notice, no behaviour), as
+> roles mode already does. See the [changelog entry](CHANGELOG.md#250---2026-10-09).
 
 Routing, tool guards and verification use the same engine on both versions. V2
 uses its native `subagent` tool to create real child sessions, preserving the
@@ -1432,7 +1440,11 @@ These are character counts of the prompts the shipped config actually produces, 
 
 ## Requirements
 
-- [OpenCode](https://opencode.ai) v1 (`>=1.0.0 <2.0.0`) or v2 **2.0.20+** (TUI status: 2.0.24+)
+- [OpenCode](https://opencode.ai) v1 (`>=1.0.0 <2.0.0`) or v2 **2.0.20+** (TUI status: 2.0.24+). OpenCode v1 is
+  **deprecated**: opencode-model-router 3.0.0 removes v1 support, and the 2.x line then gets security fixes only, until
+  2027-03-31. Upgrade OpenCode with `opencode upgrade --major`
+  ([OpenCode 2.0 release note](https://anoma.ly/notes/opencode-2-0); decision record:
+  [ADR 0009](docs/adr/0009-opencode-v1-sunset.md)).
 - Node.js 22+ (developing the plugin itself needs Node 22.18+, see [CONTRIBUTING.md](CONTRIBUTING.md#node-versions))
 - Provider API keys configured in OpenCode
 
