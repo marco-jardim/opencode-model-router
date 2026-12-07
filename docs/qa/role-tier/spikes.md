@@ -268,14 +268,15 @@ Re-run: for all four agents the call was the held acknowledgement and the verdic
 override it, and which model and effort reach the provider?
 
 **Method.** Test `S13 (#168) agent registered WITH its own model …` in `test/smoke/role-spikes.smoke.test.ts`. The agent
-`custom-pinned` is registered with `model: anthropic/claude-opus-5-5` (and `variant: "xhigh"`). It is dispatched from
+`custom-pinned` is registered with `model: anthropic/claude-opus-5-5#xhigh`. It is dispatched from
 one root with a per-call `sonnet#medium` (Anthropic Messages), with a per-call `luna#high` (OpenAI Responses), and with
 no per-call model.
 
 **Result (OpenCode 2.4.5).** The per-call model and variant win over the agent's own model on both protocols: the
 stored child model, the wire model and the effort follow the per-call ref (`claude-sonnet-5-5` / `medium`,
-`gpt-6-luna` / `high`). With no per-call model, the child runs on the agent's own model. The entry's `variant` key does
-not reach the host's agent record (`{ providerID, id }` only), so that child runs on `#default` with no effort.
+`gpt-6-luna` / `high`). With no per-call model, the child runs on the agent's own model and variant (`#xhigh`).
+(#273: a first run used a separate `variant` key, v1 syntax, which v2 does not read; v2 takes the variant in
+`model: provider/model#variant`.)
 
 **Design consequence.** The #168 direction needs no per-tier copies of an agent: the router can pick the model of each
 dispatch of a custom agent through the per-call `model`, and the agent keeps its own prompt, permissions and tools.

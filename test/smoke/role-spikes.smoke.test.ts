@@ -304,7 +304,7 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
 
   it("S13 (#168) agent registered WITH its own model: does a per-call model and variant override it?", async () => {
     const PINNED = "custom-pinned";
-    const host = await startSpikeHost("s13", { [PINNED]: { mode: "subagent", description: "custom agent with its own model", model: OPUS, variant: "xhigh" } });
+    const host = await startSpikeHost("s13", { [PINNED]: { mode: "subagent", description: "custom agent with its own model", model: `${OPUS}#xhigh` } });
     try {
       const onDisk = obj(obj((await host.hostConfigOnDisk()).agents)[PINNED]);
       const hostAgent = (await host.client.agent.list()).data.find(a => a.id === PINNED);
@@ -331,10 +331,9 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
         expect(row.storedAgent).toBe(PINNED);
         expect(row.wire).toHaveLength(1);
       }
-      // Without a per-call model the agent runs on its own model. Observed (host 2.4.5): the entry's `variant` key does not reach the
-      // host's agent record, so the child runs on the model's default variant.
-      expect(hostAgent?.model).toEqual({ providerID: "anthropic", id: "claude-opus-5-5" });
-      expect(bare).toMatchObject({ storedModel: `${OPUS}#default`, wire: [{ wireModel: "claude-opus-5-5", effort: undefined }] });
+      // Without a per-call model the agent runs on its own model and variant (#273: v2 takes the variant as `model: provider/model#variant`).
+      expect(hostAgent?.model).toEqual({ providerID: "anthropic", id: "claude-opus-5-5", variant: "xhigh" });
+      expect(bare).toMatchObject({ storedModel: `${OPUS}#xhigh`, wire: [{ wireModel: "claude-opus-5-5", effort: "xhigh" }] });
       // The question of #168: the per-call model and variant win over the agent's own, on both protocols.
       expect(sonnet).toMatchObject({ storedModel: `${SONNET}#medium`, wire: [{ wireModel: "claude-sonnet-5-5", catalogModel: `${SONNET}#medium`, effort: "medium" }] });
       expect(responses).toMatchObject({ storedModel: `${LUNA}#high`, wire: [{ protocol: "responses", wireModel: "gpt-6-luna", catalogModel: `${LUNA}#high`, effort: "high" }] });
