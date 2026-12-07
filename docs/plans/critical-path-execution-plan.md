@@ -4742,6 +4742,19 @@ Node ≥ 22.18; DF-2 switch procedure and the 24 h pending TTL from DF-1; QA tas
   Code v2.0.29 (`opencode --version`), not the 1.x executable required by `scripts/smoke-v1-preflight.mjs`.
   It remains a **6.2 full-matrix obligation**, not a pass; see the report's m-C row and Handoffs.
 
+- **A-6.1-8** (Phase 6.1, owner decision **2026-12-07**) — **Soak ends on occurrences, not on the calendar.** Amends
+  A-6.1-3 and A-6.1-6 (#140):
+
+  > The ≥5-working-day window is replaced by a directed real-use soak that ends when `npm run soak:analyze` reports
+  > at least 3 observed occurrences and zero violations for every observable subcase of G1, G2, G6, G8 and G9. The
+  > workload is real work run through `/plan` with `MODEL_ROUTER_V2_OBSERVATIONS` enabled, chosen and varied so that
+  > each observable subcase occurs (verification modes, parallel independent tasks, edits, reads and runs).
+
+  Unchanged: real use only (no synthetic scenarios, A-6.1-3), the analyzer, the ≥3 occurrences with zero violations,
+  the not-observable G6/G9 subcases as **DECLARED GAPS** (A-6.1-6), G3 and G11 as declared gaps, and "missing evidence
+  is not a pass". The five observation-accuracy findings folded into #140 (Oracle-R3-P2-1..3, R2-2, R2-10, see
+  `docs/qa/critical-path-execution/deferred-findings.md`) are settled before the soak is analysed. The DF-1-6 cache
+  re-measure is split from #140 and is not part of the soak. Recorded in the Phase 6.1 report and its Handoffs.
 - **A-6.2-1** (Phase 6.2, owner decision **2026-10-15**) — **One smoke run per lane, on the final code.** Applies to the
   6.2 pre-flight and 6.2.4.
 
