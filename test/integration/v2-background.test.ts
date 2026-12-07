@@ -379,7 +379,8 @@ describe("one-shot runs: MODEL_ROUTER_BACKGROUND and background dispatches lost 
     const call = await h.before(dispatch({ background: true }));
     expect(inputOf(call).background).toBe(false);
     const ack = await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
-    expect(JSON.stringify(ack.result)).not.toContain("Running in the background");
+    // #191: a 2.3+ host backgrounds the child anyway; the verifying call is then held, not lost silently.
+    expect(JSON.stringify(ack.result)).toContain("Its result is held until verification finishes.");
   });
 
   it("a background child still running at dispose is reported as lost, with the fix", async () => {

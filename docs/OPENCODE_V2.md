@@ -177,7 +177,9 @@ running: the protocol tells the orchestrator to end its turn after one, and a on
 exits right there, taking the running child with it. Set `MODEL_ROUTER_BACKGROUND=off` for those
 runs: it overrides `routing.background.mode` without editing the config (`off`, `model` or
 `auto`, case-insensitive; an unknown value warns once and the configured mode applies). With
-`off` every dispatch stays in the foreground and the orchestrator waits for its result. When the
+`off` every dispatch stays in the foreground and the orchestrator waits for its result on OpenCode
+2.0.x to 2.2; from 2.3 the host runs every subagent in the background whatever the router asks
+(#191), so there only the warning below reports the loss. When the
 plugin is disposed with a background child still running, it logs one warning naming the lost
 dispatches and this fix.
 
