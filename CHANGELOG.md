@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode v2: `MODEL_ROUTER_BACKGROUND` overrides `routing.background.mode` at runtime.** `off`, `model` or
+  `auto` (case-insensitive); an unknown value warns once and the configured mode applies. For one-shot runs
+  (`opencode run`, CI, scripts), which exit when the orchestrator ends its turn: a background dispatch was lost with
+  the process. `MODEL_ROUTER_BACKGROUND=off` keeps every dispatch in the foreground without editing the config.
+  This holds on OpenCode 2.0.x to 2.2 only: from 2.3 the host runs every subagent in the background whatever the
+  router asks (#191), and only the dispose warning reports the loss.
+- **OpenCode v2: a background dispatch still running at dispose is reported.** One warning names the lost dispatches
+  (agent, description, child session) and the fix, instead of the work disappearing silently.
+
 ### Documentation
 
 - **README brought in line with 2.13.2.** The protocol sample is now the text the bundled `tiers.json` produces
