@@ -367,11 +367,12 @@ describe("MA-2 subcase evidence and overall verdict", () => {
     expect(c.subcases.heldPendingAcrossRestart).toMatchObject({ status: "ok", observed: 3 });
     expect(c.subcases.deferredPendingAcrossRestart).toMatchObject({ status: "not-observable", observed: 0, evidence: [] });
   });
-  it("rejects four working days even with all currently observable required subcases ok", async () => {
+  it("A-6.1-8: has no calendar gate; four working days pass when every observable required subcase is ok", async () => {
     const s = await setup(); await observableEvidence(s, 4);
     const report = await analyze(s);
     expect(report.coverage.workingDays).toBe(4);
-    expect(report.verdict.status).toBe("fail"); expect(report.verdict.reasons).toContain("working days: 4 < 5");
+    expect(report.verdict.reasons.some((reason: string) => reason.startsWith("working days"))).toBe(false);
+    expect(report.verdict.status).toBe("pass");
   });
   it("passes under A-6.1-6 after five working days with observable subcases ok and not-observable subcases declared gaps", async () => {
     const s = await setup(); await observableEvidence(s, 5);
