@@ -369,7 +369,7 @@ describe("CPX e2e assertion negative controls", () => {
     const file = path.join(ROOT, "node-npm", "test", "phase.test.js");
     const details = { duration_ms: 1, type: "test" as const, error: Object.assign(new Error("negative total was clamped"), { cause: new Error("expected -5, got 0"), failureType: "testCodeFailure" }) };
     const failure: TestEvent = { type: "test:fail", data: { file, line: 5, column: 1, name: "phase suite preserves negative totals", nesting: 0, testNumber: 1, parentId: undefined, tags: [], testId: 1, details } };
-    const summary: TestEvent = { type: "test:summary", data: { file: undefined, duration_ms: 2, success: false, counts: { tests: 2, passed: 1, cancelled: 0, skipped: 0, todo: 0, suites: 0, topLevel: 2 } } };
+    const summary: TestEvent = { type: "test:summary", data: { file: undefined, duration_ms: 2, success: false, counts: { tests: 2, passed: 1, failed: 1, cancelled: 0, skipped: 0, todo: 0, suites: 0, topLevel: 2 } } };
     const saved = process.env.CPX_E2E_REPORT_ROOT;
     process.env.CPX_E2E_REPORT_ROOT = ROOT;
     try {
