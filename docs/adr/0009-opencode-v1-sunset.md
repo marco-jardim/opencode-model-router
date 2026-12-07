@@ -1,6 +1,6 @@
 # ADR 0009 — Sunset of OpenCode v1 Support
 
-> **Status:** Proposed **Date:** 2026-12-07
+> **Status:** Accepted **Date:** 2026-12-07
 > **Supersedes:** the "Host support policy" of `AGENTS.md` (v1 feature freeze, owner decision 2026-10-09) from the
 > removal release on
 > **Deciders:** owner (Marco Jardim)
