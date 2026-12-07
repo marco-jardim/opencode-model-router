@@ -38,6 +38,8 @@ export function isolatedEnv(home: string): Record<string, string> {
   }
   env.HOME = home;
   env.USERPROFILE = home;
+  // #270: no models.dev download per run; the private cache starts empty, so every start would fetch it.
+  env.OPENCODE_DISABLE_MODELS_FETCH = "true";
   for (const [name, dir] of Object.entries(V1_ISOLATED_DIRS)) {
     env[name] = path.join(home, dir);
     fs.mkdirSync(env[name], { recursive: true });
