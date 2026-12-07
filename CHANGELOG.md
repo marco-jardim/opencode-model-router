@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-07
+
 ### Added
 
 - **OpenCode v2: `MODEL_ROUTER_BACKGROUND` overrides `routing.background.mode` at runtime.** `off`, `model` or
