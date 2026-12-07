@@ -30,7 +30,7 @@ Evidence:
 | Id | Evidence | Source |
 |---|---|---|
 | E1 | On OpenCode 2.4.5 a per-call `model: provider/model#variant` wins over a custom agent's own `model`, on Anthropic Messages (`claude-sonnet-5-5`, effort `medium`) and OpenAI Responses (`gpt-6-luna`, effort `high`): stored child model, wire model and effort all follow the per-call ref. With no per-call model the child runs on the agent's own model. | S13, `docs/qa/role-tier/spikes.md`; `test/smoke/role-spikes.smoke.test.ts` |
-| E2 | The agent entry's `variant` key does not reach the host's agent record (`{ providerID, id }` only), so a dispatch without a per-call model runs on `#default` with no effort. | S13 |
+| E2 | Corrected (#273): v2 reads an agent's variant only inside `model: provider/model#variant`; a separate `variant` key (v1 syntax, used by a first S13 run) is ignored. With the v2 syntax the agent's own model and variant reach the provider. | S13, `docs/qa/role-tier/spikes.md` |
 | E3 | An agent without a model, dispatched without a per-call model, runs on the **parent session's** model and variant, not on the host default. | S1, `docs/qa/role-tier/spikes.md:22-36` |
 | E4 | A resume with another `model#variant` moves the same child, history kept, even across providers. The per-call model overriding the agent model was already observed on 2.0.x. | S7, `docs/qa/role-tier/spikes.md:136-150`; ADR 0006 E10 |
 | E5 | A host-defined agent's own policy binds a child only when the parent session grants nothing broader; under an allow-all parent the host advertises and applies tools the agent's policy does not list. Only router-registered agents are narrowed by the router's own hooks. | S9, S11, `docs/qa/role-tier/spikes.md` |
@@ -220,7 +220,7 @@ A user with no `routing` block therefore gets class-based selection inside the r
 - **`pin`** keeps the static default (`kept:pinned`).
 - **Agents that pin a model on purpose** are not listed (D1). To fix one tier and get its variant on every call, use
   `floor == ceiling` (the `db-migrator` example in D2). There is no "respect the agent's own model" flag: the host
-  loses the agent's variant (E2), and an off-preset model has no capability rank to place in a window.
+  adds a second path (E2: the variant is kept only with the v2 `#variant` syntax), and an off-preset model has no capability rank to place in a window.
 
 ### D7 — Resumes
 
@@ -255,7 +255,7 @@ A user with no `routing` block therefore gets class-based selection inside the r
   - On v1, `subagentTiers` works exactly as before.
   - One notice per name when the `subagentTiers` tier lies outside the window ("its fallback runs outside the
     range").
-  - Fallback order on v2: custom routing → `subagentTiers` per-call model → the agent's own model (variant lost, E2) →
+  - Fallback order on v2: custom routing → `subagentTiers` per-call model → the agent's own model (E2) →
     the parent's model (E3).
 - **`routing.roles`** (ADR 0005 D12). An opted-in agent listed there is excluded from the tier engine's candidates
   with reason `custom-agent` (`roleAgentExclusion`, `ladders.ts:238-247`) and a config notice. An `enforce` switch of
@@ -289,7 +289,7 @@ A user with no `routing` block therefore gets class-based selection inside the r
   - `chosen` = the static-default rung, `best` and `switched` as for role rows (`dispatch.ts:2234-2235`, `:2259`), and
     `capability`;
   - `reason` = `<code>; custom @<agent> on <tier> in <floor>..<ceiling> [notes; own=<ref|none>]`, where `own` is the
-    agent's record model, shown with `#default` per E2, so a reader can see what the agent would have run on.
+    agent's record model and variant (E2), so a reader can see what the agent would have run on.
   - The row is written only at `commit`, so a call the hook chain rejects writes none (`dispatch.ts:2562-2570`).
 - **D10a — `agentKind`, not a boolean.** The row and the dispatch record get an optional
   `agentKind: "tier" | "role" | "custom"` instead of a `custom: true` flag. Only `"custom"` is written in this ADR;
@@ -327,8 +327,8 @@ A user with no `routing` block therefore gets class-based selection inside the r
 - The variant always comes from the window's rung and travels inside `model#variant`. It is checked against the live
   catalog: a missing variant gives the bare model when its capability rank reaches the floor, else the next present
   rung, else the call is untouched (`placeInCatalog`, `dispatch.ts:1286-1323`; D11).
-- The agent entry's `variant` is never read for routing. The host record carries none (E2), so `agentModelRef` yields
-  a bare ref and the row's `own=` shows `#default`.
+- The agent entry's `variant` is never read for routing. The host record carries the variant only when the agent uses the
+  v2 `model#variant` syntax (E2).
 - `customAgents` has no `model` or `variant` keys (D2). A bare rung is stored by the host as `#default` and keyed as
   `default` (ADR 0005 A9).
 
@@ -369,7 +369,7 @@ A user with no `routing` block therefore gets class-based selection inside the r
   policy the router enforces (E5), which host-defined agents are not.
 - **Route only in `enforce`** (tier-path semantics). Nothing would move without evidence, and users on `static`, the
   default, would get nothing (E7).
-- **Use the agent's own model as the default for unclassified tasks.** The host drops its variant (E2), and a model
+- **Use the agent's own model as the default for unclassified tasks.** It would add a second path (E2), and a model
   off the preset has no capability rank. Revisit with `shadow` data (resolved question 2).
 - **An authority floor from the agent's own permissions.** It would be fiction under an allow-all parent (E5).
 - **Fail closed.** It protects no authority (D3) and would block work that runs fine today (D11).
@@ -472,7 +472,7 @@ agent with its own code-quality tooling): the agent owns its tools, the router o
    opted-in agent that holds `edit` or `write` in its host record and has no configured `floor`, and the user guide
    recommends `floor: "medium"` (or the preset's second tier) for agents that edit.
 2. **Unclassified tasks** (`other`, or a class tier off the ladder) **go to the floor**, as in D4 step 6. Using the
-   agent's own model would add a second path and loses its variant anyway (E2). Revisit with `shadow` data.
+   agent's own model would add a second path (E2). Revisit with `shadow` data.
 3. **Cheaper grading: deferred** to its own issue, together with role dispatches, which have the same cost today
    (`src/verify/plan-task.ts:220-222`). One grader rule for both.
 4. **Host built-ins** (`explore`, `general`): **deferred**; they interact with roles mode's alias and replacement.
@@ -480,7 +480,7 @@ agent with its own code-quality tooling): the agent owns its tools, the router o
 6. **Resume without a per-call model: measured** by the real-host smoke of slice 1. The MVP always sends a model, so
    the answer only affects the fallback chain; it does not block this ADR.
 7. **Delegate dispatches: deferred.**
-8. **Variant loss (E2): tracked separately.** It is a current defect outside this feature: a `variant` set on an agent
-   does not reach the host's agent record, which likely affects the record variant `subagentTiers` writes
-   (`src/router/subagents.ts:108-110`). The correct config syntax is confirmed before it is reported upstream.
+8. **Variant loss (E2): not a defect (#273).** The first S13 run used the v1 `variant` key; v2 takes the variant in
+   `model: provider/model#variant`, and `subagentTiers` already writes it that way on v2 (`modelRef`,
+   `src/compat/v2-hooks.ts`). Nothing to report upstream.
 9. **Row field: `agentKind: "custom"`** (D10a).
