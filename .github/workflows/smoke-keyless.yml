@@ -94,34 +94,40 @@ jobs:
           npm i -g opencode-ai@1.18.19
           opencode --version
 
-      # #270 diagnostic (experiment branch only): time an isolated `opencode serve` with the plugin, as the smokes start it, one session and one turn.
+      # #270 diagnostic (experiment branch only): what an isolated `opencode serve` with the plugin waits on.
       - name: Diagnose opencode serve startup (#270)
-        timeout-minutes: 6
+        timeout-minutes: 5
         run: |
           set +e
+          D=$RUNNER_TEMP/diag; mkdir -p $D
+          exec > >(tee -a $D/report.txt) 2>&1
           ts() { while IFS= read -r l; do printf '%s %s\n' "$(date +%H:%M:%S.%N | cut -c1-12)" "$l"; done; }
           H=$(mktemp -d); P=$(mktemp -d)
           export HOME=$H XDG_CONFIG_HOME=$H/c XDG_DATA_HOME=$H/d XDG_CACHE_HOME=$H/k XDG_STATE_HOME=$H/s
           mkdir -p $XDG_CONFIG_HOME $XDG_DATA_HOME $XDG_CACHE_HOME $XDG_STATE_HOME
-          cd "$P"
-          mkdir -p .opencode
+          cd "$P"; mkdir -p .opencode
           printf '{"plugin":["%s"]}' "$GITHUB_WORKSPACE" > opencode.json
-          printf '{"activePreset":"anthropic"}' > .opencode/opencode-model-router.overrides.jsonc
           echo "$(date +%T) start"
-          (opencode serve --port 4567 --print-logs --log-level DEBUG 2>&1 | ts > "$H/serve.log") &
-          for i in $(seq 1 90); do grep -q "listening" "$H/serve.log" && break; sleep 1; done
+          (timeout 200 opencode serve --port 4567 --print-logs --log-level DEBUG 2>&1 | ts > $D/serve.log) &
+          for i in $(seq 1 60); do grep -q "listening" $D/serve.log && break; sleep 1; done
           echo "$(date +%T) listening after ${i}s"
-          (curl -s -m 240 -o "$H/session.json" -w "session %{http_code} in %{time_total}s\n" -X POST localhost:4567/session -H 'content-type: application/json' -d '{}' > "$H/session.out") &
+          (timeout 150 curl -s -m 150 -o $D/session.json -w "session %{http_code} in %{time_total}s\n" -X POST localhost:4567/session -H 'content-type: application/json' -d '{}' > $D/session.out) &
           sleep 20
-          echo "---- 20s into the session call: processes ----"; ps -eo pid,ppid,etimes,args --forest | grep -v grep | grep -E -A3 'opencode|bun|npm|node ' | cut -c1-250 | head -40
-          echo "---- tcp connections ----"; ss -tnp 2>/dev/null | grep -v '127.0.0.1' | head -20
-          echo "---- .opencode ----"; ls -la "$P/.opencode"; cat "$P/.opencode/package.json" 2>&1; ls "$P/.opencode/node_modules" | head -40
-          for i in $(seq 1 44); do [ -s "$H/session.out" ] && break; sleep 5; done
-          echo "$(date +%T) $(cat "$H/session.out" 2>/dev/null || echo 'session call still pending')"
+          echo "---- 20s into the session call: processes ----"; timeout 10 ps -eo pid,ppid,etimes,args --forest | grep -v grep | grep -E -A3 'opencode|bun|npm' | cut -c1-250 | head -40
+          echo "---- tcp connections ----"; timeout 10 ss -tnp | grep -v '127.0.0.1' | head -20
+          echo "---- .opencode ----"; ls -la .opencode; timeout 5 cat .opencode/package.json; ls .opencode/node_modules | head -40
+          for i in $(seq 1 26); do [ -s $D/session.out ] && break; sleep 5; done
+          echo "$(date +%T) $(cat $D/session.out 2>/dev/null || echo 'session call still pending')"
           pkill -f "opencode serve"; sleep 1
-          echo "---- serve log after the config load ----"; grep -n -A60 'opencode.jsonc' "$H/serve.log" | tail -70 | cut -c1-260
           echo "---- slowest gaps ----"
-          awk '{ split($1,a,":"); t=a[1]*3600+a[2]*60+a[3]; if (NR>1 && t-p>2) printf "%6.1fs before: %s\n", t-p, substr($0,1,200); p=t }' "$H/serve.log" | sort -rn | head -15
+          awk '{ split($1,a,":"); t=a[1]*3600+a[2]*60+a[3]; if (NR>1 && t-p>2) printf "%6.1fs before: %s\n", t-p, substr($0,1,200); p=t }' $D/serve.log | sort -rn | head -15
+          echo "$(date +%T) diag done"
+      - name: Upload #270 diagnostic
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: smoke-270-diag
+          path: ${{ runner.temp }}/diag
       # No global plugin config step, deliberately. Unlike smoke.yml, these
       # tests are self-contained: each writes its own project-level
       # opencode.json registering the checkout, and repoints HOME at a temp
