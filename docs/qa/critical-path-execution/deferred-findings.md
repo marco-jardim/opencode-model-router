@@ -15,11 +15,11 @@ nothing; phase 1.4 defers nothing but records one pre-existing item in its Hando
 
 ## Summary
 
-118 findings. 46 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
+118 findings. 47 are fixed since they were deferred (the five N2 rows by #188, the five N1 rows by #187, G-14 by #191,
 QA-4.2-31 and R2-pre-2 by #189, Recovery-R1-m1, Recovery-R1-m2, the phase-6.1 N1 and N2 rows and QA-5.1-29, -32, -33
-and -34 by #190, QA-4.2-39, QA-4.2-41, QA-4.2-43, 3.1-r3-d, 0.1-r3-c, PF-4 and m-B by #193), 18 are obsolete or
-superseded, 54 are open (8 of them re-checked in the code or docs, 1 re-probed on OpenCode 2.4.2 on 2026-11-28, 45 not
-re-verified).
+and -34 by #190, QA-4.2-39, QA-4.2-41, QA-4.2-43, 3.1-r3-d, 0.1-r3-c, PF-4 and m-B by #193, R2-10 by #275), 18 are
+obsolete or superseded, 53 are open (12 of them re-checked in the code or docs, 1 re-probed on OpenCode 2.4.2 on
+2026-11-28, 40 not re-verified).
 
 Updated **2026-11-28** for the N5 re-probe on OpenCode v2.4.2 (#191): R2-5 is superseded (C16 still holds; triage
 `won't fix`), G-14 is fixed (S11 passed on 2.4.2 with the updated test; triage `none`), and rows 1.2-r3-a and 1.2-r3-b
@@ -46,25 +46,36 @@ Updated **2026-11-28** for #193 (test hygiene):
 - m-B is fixed: the env-gated restart-while-verifying smoke point passed on OpenCode 2.4.2 (one re-grade after the
   restart, the same attempt, then integration).
 
+Updated **2026-12-07** for #275, the five observation-accuracy rows folded into #140, which A-6.1-8 requires settled
+before the soak is analysed. All five were re-checked against the code:
+- R2-10 is fixed: the idle oracle accepts one controller replacement only.
+- Oracle-R3-P2-1, -2 and -3 are real, but `won't fix`: they live in the G8 service oracle only, which the soak
+  analyzer runs on an authored `g8-inputs.jsonl` alone, for the disclosed g8Ratio, not for an A-6.1-8 criterion.
+- R2-2 is real and fails closed. Its fix changes the observation wire format, so it waits for an owner decision and
+  stays folded into #140.
+
+The tests are in `test/unit/soak-analyze.test.ts` and `test/smoke/helpers/cpx-idle-oracle.test.ts`. No other row was
+re-checked for this update.
+
 | Area | Findings | Open | Fixed since | Obsolete / superseded |
 |---|---|---|---|---|
 | Executor fail-closed | 34 | 10 | 22 | 2 |
-| Observation accuracy | 15 | 11 | 2 | 2 |
+| Observation accuracy | 15 | 10 | 3 | 2 |
 | POSIX | 2 | 2 | 0 | 0 |
 | Test hygiene | 18 | 5 | 12 | 1 |
 | Docs | 24 | 9 | 6 | 9 |
 | Other | 25 | 17 | 4 | 4 |
-| **Total** | **118** | **54** | **46** | **18** |
+| **Total** | **118** | **53** | **47** | **18** |
 
 | Triage outcome | Findings |
 |---|---|
 | `file issue` (in five open proposed issues, below) | 17 |
 | `file issue` (router follow-up #233, for 1.2-r3-b) | 1 |
-| `fold into #140` (A-6.1-3 soak) | 5 |
+| `fold into #140` (A-6.1-3 soak; R2-2, owner decision pending) | 1 |
 | `fold into #162` (executor and repository-only filters) | 1 |
 | `fold into #80` (override layer drop) | 1 |
-| `won't fix` (reason in the row) | 47 |
-| none: already fixed | 46 |
+| `won't fix` (reason in the row) | 50 |
+| none: already fixed | 47 |
 | **Total** | **118** |
 
 Proposed issues (the `file issue (Nx)` tag in the table):
@@ -104,7 +115,16 @@ Most worth an issue:
    (`RUN_OC_SMOKE_CPX_RESTART_VERIFYING=1`, `test/smoke/cpx-e2e.smoke.test.ts`) passed on OpenCode 2.4.2 on 2026-11-28.
 9. **Oracle-R3-P2-1..3, R2-2, R2-10 (fold into #140):** `scripts/soak-analyze.mjs:94, :671` loads the G8 and idle
    smoke oracles that the Oracle findings and R2-10 describe, and R2-2 can cut the observation stream the analyzer
-   reads, so all five can skew the soak's evidence. Settle them before the soak is analysed.
+   reads, so all five can skew the soak's evidence. Settle them before the soak is analysed. *Settled 2026-12-07
+   (#275), all five re-checked in the code:*
+   - R2-10 is fixed: a second capacity re-init is now a fault, so that plan's G8 evidence is insufficient, never a
+     violation.
+   - Oracle-R3-P2-1..3 are `won't fix`. Only the G8 service oracle (`reconstructG8`) reads service spans. The analyzer
+     runs it only on an authored `g8-inputs.jsonl` that nothing emits (`scripts/soak-analyze.mjs:666-679`). It feeds
+     only g8Ratio, which A-6.1-2 made a disclosed metric and which is not an A-6.1-8 criterion.
+   - R2-2 fails closed: a capped stream is unreadable and fails the verdict, never a false pass or violation. It can
+     cost a stream's G2/G6/G8/G9 evidence. The fix, a compact watermark row, changes the observation wire format and
+     its readers, so it waits for an owner decision.
 10. **G-10 (N7):** load-sensitive tests keep failing under full parallel runs. This may overlap the flaky-test work on
     the `test/stabilize-flaky` branch (issue number not verified).
 
@@ -194,10 +214,10 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | N-3 | pdf2-1.md:126 | `slotHeldBy` returns true when the pool lookup fails; as a release gate it should fail closed. | executor fail-closed | nit, pre-existing | fixed since #187: a failed lookup keeps the slot at the release gates (`parkTask`, `retryHeldSave`, `releaseBlockedSlot`) | none |
 | N-4 | pdf2-1.md:127 | `blockedSweeps` entries are not removed when the queue's release never runs. | other | nit | open, not verified | won't fix (at most one entry per task) |
 | Scope-P3 | phase-6.1.md:644 | `failingFiles` reporting is wrong for explicit `cwd` overrides. | observation accuracy | P3 | fixed since `f802e9a`: full runs resolve failing files at the command's cwd (`src/executor/integrate/checks.ts:802`, `:1066`) and a command with its own cwd is never scoped or rerun from the slot root (`:756`); re-checked and pinned by tests in #188 | none |
-| Oracle-R3-P2-1 | phase-6.1.md:645 | The oracle does not correlate the verification candidate with the checked candidate. | observation accuracy | P2 | open, not verified; the soak analyzer loads the smoke oracles (`scripts/soak-analyze.mjs:94, :671`) | fold into #140 |
-| Oracle-R3-P2-2 | phase-6.1.md:646 | Required-service coverage is component-level, not operation-level. | observation accuracy | P2 | open, not verified | fold into #140 |
-| Oracle-R3-P2-3 | phase-6.1.md:647 | Abnormal service spans can include post-exit drain/kill tails. | observation accuracy | P2 | open, not verified | fold into #140 |
-| R2-2 | phase-6.1.md:648 | A graph row per metric-only batch can exhaust the 16 MiB observation cap. | observation accuracy | minor | open, not verified | fold into #140 |
+| Oracle-R3-P2-1 | phase-6.1.md:645 | The oracle does not correlate the verification candidate with the checked candidate. | observation accuracy | P2 | open: checked `test/smoke/helpers/cpx-g8-oracle.ts:286-292` (#275, 2026-12-07). Verify spans are keyed by task and attempt only. Their `candidate` is the verified commit (`src/verify/plan-task.ts:639-640`), and the oracle never compares it with the `tip` the entry's rebase step consumed (`src/executor/integrate/queue.ts:125`). No soak path: only `reconstructG8` reads service spans, the soak analyzer calls it only for an authored `g8-inputs.jsonl` that nothing emits (`scripts/soak-analyze.mjs:666-679`), and its result is g8Ratio, a disclosed metric (A-6.1-2), not an A-6.1-8 criterion. Pinned by `test/unit/soak-analyze.test.ts` ("Oracle-R3-P2-1..3"). A fix needs a real-host smoke to show that real verify spans carry the `tip` the rebase step consumed | won't fix (no soak path; affects only the disclosed g8Ratio) |
+| Oracle-R3-P2-2 | phase-6.1.md:646 | Required-service coverage is component-level, not operation-level. | observation accuracy | P2 | open: checked `test/smoke/helpers/cpx-g8-oracle.ts:313-317` (#275, 2026-12-07). A task or batch entry needs one `service` span per component (rebase, checks, fast-forward), not one per journal step, so a repeated step without its own span goes uncounted. That can only lower I_service and the bound (a higher, pessimistic g8Ratio): every counted span is still tied to a matching step and candidate (`:302-305`). No soak path, as Oracle-R3-P2-1 | won't fix (no soak path; errs pessimistic) |
+| Oracle-R3-P2-3 | phase-6.1.md:647 | Abnormal service spans can include post-exit drain/kill tails. | observation accuracy | P2 | open: checked `src/verify/exec.ts:291-294` (#275, 2026-12-07). A process-backed service span ends at the run's settlement. After a kill, settlement can come up to `KILL_GRACE_MS` later (`:102`, `:353-376`); after an exit whose pipes a descendant still holds, it waits for their close (`:454-461`). So an abnormal span can include those tails, which can only raise service and lower g8Ratio. No soak path, as Oracle-R3-P2-1. A fix would move the end observation in `src/verify/exec.ts`, the shared process runner | won't fix (no soak path; affects only the disclosed g8Ratio) |
+| R2-2 | phase-6.1.md:648 | A graph row per metric-only batch can exhaust the 16 MiB observation cap. | observation accuracy | minor | open: checked (#275, 2026-12-07). Every committed batch, metric-only included, emits a full graph row (`src/executor/ledger.ts:1330-1332`, `src/executor/observations.ts:192-211`). The sink drops rows past 50,000 events / 16 MiB (`src/compat/v2-observations.ts:70-72`, `:219`, `:226`), and a seal with `dropped>0` fails `checkV2ObservationStream` (`:322`). The soak analyzer then counts the whole stream unreadable: it never yields a false pass or violation, but G2/G6/G8/G9 lose that stream's evidence and the verdict fails while the file is among the inputs (`test/unit/soak-analyze.test.ts`, "R2-2"). Needs an owner decision: the compact watermark row changes the observation wire format and its three readers (idle oracle, G8 oracle, analyzer) | fold into #140 (owner decision pending, #275) |
 | R2-3 | phase-6.1.md:649 | No `assertLive()` after the queued base lookup; a hung lookup blocks claims for up to 120 s. | executor fail-closed | minor | open, not verified | file issue (N3) |
 | R2-4 | phase-6.1.md:650 | G9 normalization can excuse a lost attempt in the uninterrupted baseline. | test hygiene | minor | fixed since 6.2.FIX (global.md:72, :193) | none |
 | R2-5 | phase-6.1.md:651 | A host that resumes orphaned children would invalidate C16's premise; only 2.0.26 is pinned. | other | minor (hypothesis) | superseded by the 2.4.2 re-probe (#191, 2026-11-28, run `79f20f19`): C16 passed 15 of 15 checks; after the server-pid-only kill and relaunch no child was resumed (no terminal event, not active, stored context unchanged, tool calls still `running`). A later host needs the same re-probe | won't fix (superseded by the #191 re-probe) |
@@ -205,7 +225,7 @@ Status: `open` (with `checked: file:line` when re-checked today, else "not verif
 | R2-7 | phase-6.1.md:653 | Snapshot stage labels omit `harden`/`finalize`. | observation accuracy | nit | open, not verified | file issue (N8) |
 | R2-8 | phase-6.1.md:654 | The G9 session assertion is always true. | test hygiene | nit | fixed since 6.2.FIX (global.md:73, :200) | none |
 | R2-9 | phase-6.1.md:655 | CHANGELOG/ROLES describe `roleFloor` as "global only". | docs | nit | fixed since 6.2.FIX (global.md:74, :189) | none |
-| R2-10 | phase-6.1.md:656 | The idle oracle accepts multiple pre-launch capacity re-inits. | observation accuracy | nit | open, not verified; the soak analyzer loads the idle oracle (`scripts/soak-analyze.mjs:94`) | fold into #140 |
+| R2-10 | phase-6.1.md:656 | The idle oracle accepts multiple pre-launch capacity re-inits. | observation accuracy | nit | fixed since #275 (2026-12-07). The product makes a capacity controller at attach and replaces it only at approval (`makeCapacity` in `src/executor/runtime.ts:4484`, `:6357`). The idle oracle now accepts that one replacement only (`test/smoke/helpers/cpx-idle-oracle.ts:368-370`), and a second pre-launch re-init is `duplicate capacity-init`, which the soak analyzer reports as insufficient G8 evidence, never a violation. Tests: `test/smoke/helpers/cpx-idle-oracle.test.ts` ("R2-10") and `test/unit/soak-analyze.test.ts` ("R2-10") | none |
 | R2-pre-1 | phase-6.1.md:657 | Interrupted provisioning reruns while its install lock is already stale. | executor fail-closed | not assigned, pre-existing | fixed since #187: only the heartbeat age (60 s) makes an install lock stale, a dead owner pid no longer does, and the fresh removal runs under the lock; this supersedes the phase-2.4.md:403 rule ("stale when the pid is dead on this host or the heartbeat is older than 60 s") | none |
 | R2-pre-2 | phase-6.1.md:658 | Restart re-verification can overlap the dead server's verification tree. | executor fail-closed | not assigned, pre-existing | fixed since #189: plan-task verifications journal their process trees at spawn and the activation kills a dead server's trees before recovered work runs; an unconfirmed kill parks the slot's work (`verify-tree-alive`) with a blocking item (`src/executor/verify-trees.ts`, `killRecordedTrees` in `src/verify/exec.ts`) | none |
 | R2-pre-3 | phase-6.1.md:659 | `resetSlotContents` swallows a failed reset. | executor fail-closed | not assigned, pre-existing | fixed since #187: a non-zero git exit is detected and logged with the slot; the next launch resets the slot through the pool first and is skipped if that reset fails | none |

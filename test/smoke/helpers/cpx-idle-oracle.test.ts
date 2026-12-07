@@ -188,6 +188,14 @@ describe("G8 independent maximal idle episodes (no host)", () => {
     expect(() => reconstruct(f)).toThrow(/duplicate capacity-init/);
   });
 
+  it("R2-10: rejects a second pre-launch controller replacement after the approval-time one", () => {
+    const f = fixture([task()], 4, 4);
+    f.raw("capacity-init", 100, { maxParallel: 4, providers: [] });
+    f.query(100);
+    f.finish(1_000);
+    expect(() => reconstruct(f)).toThrow(/duplicate capacity-init/);
+  });
+
   it("requires the deferred sink's disposal/close seal; flush alone cannot produce passing evidence", () => {
     const f = fixture();
     f.finish(1_000);

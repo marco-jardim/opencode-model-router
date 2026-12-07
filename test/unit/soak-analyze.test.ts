@@ -537,6 +537,56 @@ describe("G2 durable journal deliveries", () => {
   });
 });
 
+describe("#275 observation-accuracy findings before the soak", () => {
+  const capture = async (s: Setup): Promise<Row[]> => (await readFile(path.join(s.observations, "123-fixture.jsonl"), "utf8"))
+    .trimEnd().split("\n").map(line => JSON.parse(line)).filter(row => row.kind !== "end");
+  it.each([1, 2])("R2-10: %i pre-launch capacity re-init(s) of one plan", async replacements => {
+    const s = await setup(); await populate(s, "G8", 3);
+    const rows = await capture(s), attach = rows.findIndex(row => row.planId === "plan-0" && row.action === "attach");
+    rows.splice(attach + 1, 0, ...Array.from({ length: replacements }, () =>
+      scheduler("capacity-init", { maxParallel: 4, providers: [] }, rows[attach].at, "plan-0")));
+    await stream(s, rows);
+    const c = (await analyze(s)).criteria.G8;
+    expect(c.violationCount).toBe(0);
+    if (replacements === 1) expect(c.subcases.idleEpisodes).toMatchObject({ status: "ok", observed: 3, faultCount: 0 });
+    else {
+      // Approval replaces the controller once; a second re-init is insufficient evidence, never a violation.
+      expect(c.subcases.idleEpisodes).toMatchObject({ status: "insufficient", observed: 2, faultCount: 1 });
+      expect(c.faults[0]).toMatchObject({ id: "plan-0", reason: expect.stringContaining("duplicate capacity-init") });
+    }
+  });
+  it("Oracle-R3-P2-1..3: service spans feed no soak criterion without an authored g8-inputs.jsonl", async () => {
+    const s = await setup(); await populate(s, "G8", 3); await completeIdleTelemetry(s);
+    const counts = (report: Row) => Object.fromEntries(Object.entries(report.criteria).map(([id, c]: [string, any]) => [id,
+      [c.status, c.observed, c.violationCount, c.faultCount,
+        Object.entries(c.subcases ?? {}).map(([name, sub]: [string, any]) => [name, sub.status, sub.observed, sub.faultCount])]]));
+    const baseline = await analyze(s);
+    const rows = await capture(s), at = rows.at(-1)!.at;
+    // A verify span whose candidate no check used, and a checks span with no journal step and a long post-exit tail.
+    const span = (operationId: string, identity: Row, ms: number) => ["start", "end"].map(action => ({ at, family: "service",
+      planId: "plan-0", attempt: null, phaseId: null, ...identity, spanKind: "service", operationId, stage: "command", action,
+      clockMs: action === "start" ? 0 : ms, durationMs: action === "start" ? 0 : ms, result: action === "start" ? null : "timed-out" }));
+    rows.push(...span("service-1", { taskId: "a", attempt: 1, entryId: null, taskIds: ["a"], component: "verify", candidate: "unchecked" }, 5_000),
+      ...span("service-2", { taskId: null, entryId: "i-9", taskIds: ["a"], component: "checks", candidate: "other" }, 60_000));
+    await stream(s, rows);
+    const report = await analyze(s);
+    expect(report.unreadable).toBe(0); expect(report.criteria.G8.g8Ratio).toBe("not applicable");
+    expect(counts(report)).toEqual(counts(baseline));
+    expect(report.criteria.G8).toMatchObject({ status: "ok", observed: 3 });
+  });
+  it("R2-2: a stream whose sink dropped rows at its cap is unreadable, never passing or violating evidence", async () => {
+    const s = await setup(); await populate(s, "G8", 3);
+    const file = path.join(s.observations, "123-fixture.jsonl");
+    const lines: Row[] = (await readFile(file, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
+    Object.assign(lines.at(-1)!, { attempted: lines.length, dropped: 1 }); // One graph row did not fit.
+    await jsonl(file, lines);
+    const report = await analyze(s);
+    expect(report.unreadable).toBe(1); expect(report.unreadableEvidence[0].reason).toContain("incomplete observation stream");
+    expect(report.criteria.G8).toMatchObject({ observed: 0, violationCount: 0, status: "insufficient" });
+    expect(report.verdict.status).toBe("fail"); expect(report.verdict.reasons).toContain("unreadable inputs: 1");
+  });
+});
+
 describe("real soak analyzer CLI (without Vitest's TypeScript transforms)", () => {
   it.each(["empty", "fixtures", "passing", "violation", "unreadable", "missing"] as const)("runs on %s inputs from the repository root", async kind => {
     const s = await setup();
