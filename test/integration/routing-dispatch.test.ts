@@ -162,7 +162,7 @@ async function makeWorld(routing: Record<string, unknown> | null, extra: Record<
     agent: { reload: vi.fn(async () => {}), list: vi.fn(async () => ({ data: Object.values(agents) })), transform: vi.fn(async () => register()) },
     command: { reload: vi.fn(async () => {}), transform: vi.fn(async () => register()) },
     model: { list: vi.fn(async () => ({ data: catalog() })) },
-    generate: { text: generate },
+    experimental: { generate: { text: generate } },
     permission: { hook: vi.fn(async () => register()) },
     tool: {
       list: vi.fn(async () => [{ id: "subagent", execute: hostSubagent }]),

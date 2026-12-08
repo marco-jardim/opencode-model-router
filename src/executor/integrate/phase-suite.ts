@@ -70,11 +70,42 @@ function clip(s: string, max: number): string {
 }
 
 /**
+ * #288 D13/D14: the waits before the second and the third try of a step refused for a transient reason (a slot that
+ * could not be prepared, a spawn failure, a lost verification slot). Retrying at once repeated the same refusal.
+ */
+export const STEP_BACKOFF_MS: readonly number[] = [2000, 10_000];
+const TRANSIENT: ReadonlySet<CheckErrorReason> = new Set<CheckErrorReason>(["prepare", "spawn", "slot-lost"]);
+
+/** Waits `ms` on the clock; resolves early, with the timer cleared, when `signal` aborts. */
+type Backoff = (ms: number, signal: AbortSignal) => Promise<void>;
+
+function clockBackoff(clock: Clock): Backoff {
+  return (ms, signal) => new Promise<void>(resolve => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = (): void => {
+      clock.clearTimer(timer);
+      resolve();
+    };
+    const timer = clock.setTimer(ms, () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Runs `op` while `step` is open. A preempted attempt closes the step as refused and reopens it with the same
  * detail (it does not use the try budget, M38). Any other error does the same, at most CHECK_TRIES times; after
- * that no step is left open. An interrupted run leaves the step open and journals nothing more.
+ * that no step is left open. A transient refusal (prepare, spawn, slot-lost) waits STEP_BACKOFF_MS before the step
+ * reopens. A timeout (#288 D8) is not retried: the step closes refused and the error returns at once. An interrupted
+ * run leaves the step open and journals nothing more, except an abort during a backoff: the refused step stays closed.
  */
-async function stepped<T>(j: StepJournal, step: IntegrationStep, detail: StepDetail, op: () => Promise<Attempt<T>>): Promise<Stepped<T>> {
+async function stepped<T>(j: StepJournal, step: IntegrationStep, detail: StepDetail, op: () => Promise<Attempt<T>>,
+  backoff: Backoff): Promise<Stepped<T>> {
   let tries = 0;
   let preempts = 0;
   for (;;) {
@@ -91,7 +122,11 @@ async function stepped<T>(j: StepJournal, step: IntegrationStep, detail: StepDet
     }
     tries++;
     await j.end("refused", { v: 1, reason: e.reason, message: clip(e.message, 1000) });
-    if (tries >= CHECK_TRIES) return { kind: "error", reason: e.reason, message: e.message };
+    if (e.reason === "timeout" || tries >= CHECK_TRIES) return { kind: "error", reason: e.reason, message: e.message };
+    if (TRANSIENT.has(e.reason)) {
+      await backoff(STEP_BACKOFF_MS[Math.min(tries, STEP_BACKOFF_MS.length) - 1] ?? 0, j.signal);
+      if (j.signal.aborted) return { kind: "interrupted", by: interruptedBy(j) };
+    }
     await j.start(step, detail);
   }
 }
@@ -128,6 +163,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
   // QA-3.2-8 (M38): one preemption budget for the whole suite entry, shared by every run below. Once spent, the
   // entry's runs register with nothing left, so a foreground check waits instead of preempting again.
   const preempt: PreemptBudget = { left: PREEMPT_BUDGET };
+  const backoff = clockBackoff(d.clock);
   const exec = async (commit: string, mode: CommandRunRequest["mode"], requireRun = false): Promise<Attempt<CommandRunResult>> => {
     await j.assertWriteCwd(req.slot.path, "slot");
     const r = await d.checks.runCommands({
@@ -142,12 +178,12 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
   };
 
   // 1. The full run; the phase-suite step is already open (the queue journaled it with the entry).
-  const first = await stepped(j, "phase-suite", startDetail, () => exec(req.commit, "full"));
+  const first = await stepped(j, "phase-suite", startDetail, () => exec(req.commit, "full"), backoff);
   if (first.kind !== "ok") return first;
   const full = first.value;
   if (full.verdict === "pass") return { kind: "passed" };
   // The full run names its failing ids from the output (QA-3.2-1). ids = [] only when the failure cannot be
-  // attributed to ids (collection error, a timeout, an incomplete inventory): then reruns and probes run the full
+  // attributed to ids (collection error, an incomplete inventory): then reruns and probes run the full
   // commands (M22), and a base that fails too pauses the phase (unattributed, fail closed).
   const attributable = !full.idsUnparsed && full.ids.length > 0 && full.files.length > 0;
   const ids = attributable ? full.ids : [];
@@ -166,7 +202,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
   for (const n of [1, 2] as const) {
     const detail: StepDetail = { v: 1, n, files };
     await j.start("suite-rerun", detail);
-    const s = await stepped(j, "suite-rerun", detail, () => exec(req.commit, mode, true));
+    const s = await stepped(j, "suite-rerun", detail, () => exec(req.commit, mode, true), backoff);
     if (s.kind !== "ok") return s;
     rerunFailed.push(failedIdsOf(s.value, ids));
     if (s.value.verdict === "fail") anyRerunFailed = true;
@@ -186,7 +222,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
       // QA-3.2-23, NEW-2: reruns of the failing files never clear an id alone. Whenever they cleared any, one run of
       // the full commands (in the same open step) checks them: an id it fails with is reproduced (by the full run
       // only, so it never seeds a file-scoped bisect), all of them when it fails naming none; the rest are flaky.
-      const whole = await stepped(j, "suite-rerun", detail, () => exec(req.commit, "full"));
+      const whole = await stepped(j, "suite-rerun", detail, () => exec(req.commit, "full"), backoff);
       if (whole.kind !== "ok") return whole;
       last = whole.value;
       const again = new Set(failedIdsOf(last, ids));
@@ -209,7 +245,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
   const base = req.base;
   const baseDetail: StepDetail = { v: 1, at: "base", commit: base, files };
   await j.start("suite-rerun", baseDetail);
-  const atBase = await stepped(j, "suite-rerun", baseDetail, () => exec(base, "full"));
+  const atBase = await stepped(j, "suite-rerun", baseDetail, () => exec(base, "full"), backoff);
   if (atBase.kind !== "ok") return atBase;
   const baseRun = atBase.value;
   // QA-3.2-1 (2): fail closed. When the base failure cannot be split by ids (the suite's failure has none, or the base
@@ -264,7 +300,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
     const label = labels.get(commit) ?? { taskId: ordered[0]?.taskId ?? "", probe: "to" as const };
     const detail: StepDetail = { v: 1, candidate: commit, taskId: label.taskId, probe: label.probe };
     await j.start("bisect", detail);
-    const s = await stepped(j, "bisect", detail, () => exec(commit, probeMode));
+    const s = await stepped(j, "bisect", detail, () => exec(commit, probeMode), backoff);
     if (s.kind !== "ok") throw new ProbeStop(s);
     probes++;
     // Historical runner/config changes can force a full fallback even after the suite commit genuinely scoped.
@@ -311,6 +347,7 @@ async function runRevert(d: PhaseSuiteDeps, req: RevertRequest, j: StepJournal):
   const { culprit } = req;
   const range = { taskId: culprit.taskId, from: culprit.from, to: culprit.to };
   const buildDetail: StepDetail = { v: 1, culprit: range, suiteCommit: req.suiteCommit, head: req.head, files: [...req.regression.files] };
+  const backoff = clockBackoff(d.clock);
   const built = await stepped<BuiltRevert>(j, "revert-build", buildDetail, async () => {
     await j.assertWriteCwd(cwd, "integration");
     try {
@@ -330,7 +367,7 @@ async function runRevert(d: PhaseSuiteDeps, req: RevertRequest, j: StepJournal):
     } catch (e) {
       return { error: { reason: "spawn", message: e instanceof Error ? e.message : String(e) } };
     }
-  });
+  }, backoff);
   if (built.kind !== "ok") return built;
   if (built.value.kind === "conflict") return { kind: "conflict", at: built.value.at, paths: built.value.paths };
   const { head: revertHead, reverted } = built.value;
@@ -345,7 +382,7 @@ async function runRevert(d: PhaseSuiteDeps, req: RevertRequest, j: StepJournal):
       ...(observation === undefined ? {} : { observation }),
     });
     return r.verdict === "error" ? { error: { reason: r.reason, message: r.message } } : { error: null, value: r };
-  });
+  }, backoff);
   if (checked.kind !== "ok") return checked;
   const result = checked.value;
   // The revert-checks step stays open: the queue closes it (ok) or closes the entry with the failure.

@@ -132,7 +132,11 @@ describe("executor compile: footprint (2.3.3)", () => {
     });
 
     it("fails when git cannot find the toplevel", async () => {
-      await expect(loadRepoView({ run: async () => ({ code: 128, stdout: "" }) }, "X:\\none")).rejects.toThrow(/show-toplevel/);
+      await expect(loadRepoView({ run: async () => ({ code: 128, stdout: "" }) }, "X:\\none")).rejects.toMatchObject({
+        code: "E_INVALID_INPUT",
+        message: "X:\\none is not inside a git repository; the plan file must be inside the session repository",
+        detail: { cwd: "X:\\none", exitCode: 128 },
+      });
     });
 
     it("builds the same view from plain data", () => {

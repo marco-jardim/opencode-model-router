@@ -260,9 +260,15 @@ function recordingRuntime(): { rt: ExecutorRuntime; calls: string[]; args: unkno
     done: () => rec("done"),
     pause: () => rec("pause"),
     resume: () => rec("resume"),
-    abort: () => rec("abort"),
+    abort: async () => {
+      await rec("abort");
+      return { kind: "aborted" as const };
+    },
     land: () => rec("land"),
-    adopt: () => rec("adopt"),
+    adopt: async () => {
+      await rec("adopt");
+      return { kind: "adopted" as const };
+    },
     async gc() {
       calls.push("gc");
       return { removed: [], reported: [] };

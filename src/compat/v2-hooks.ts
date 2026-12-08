@@ -101,6 +101,12 @@ export { processToken } from "../executor/process-identity";
 import { grantFor } from "../routing/roles/policy";
 import { NEEDS, UNKNOWN_FACTS, type Need } from "../routing/classify/types";
 import { observeV2, timingWriteObserver, type V2Observations } from "./v2-observations";
+import { createGoalLoop, type GoalCommandResult } from "../goal/loop";
+import { createGoalStore } from "../goal/store";
+import { pickGrader, type GraderCandidate } from "../goal/grader";
+import { readGoalBaseRef, type GoalHardGate } from "../goal/verify-port";
+import { graderTierFor, planTaskGit } from "../verify/plan-task";
+import { tierModel } from "../verify/dispatch";
 
 /** §7 grammar (`formatLaunchPrompt`): every launcher prompt starts with this line. */
 const PLAN_CONTEXT_PREFIX = "PLAN CONTEXT\n";
@@ -1042,6 +1048,49 @@ function routerPlanCommands(): Map<object, string> {
   Reflect.set(globalThis, ROUTER_PLAN_COMMANDS_KEY, created);
   return created;
 }
+/** P2 router goal (docs/GOAL.md): the v2-only command. A listed `router-goal` with another description is the user's own. */
+const GOAL_COMMAND = "router-goal";
+export const GOAL_COMMAND_DESCRIPTION =
+  "Router goal: work toward an objective until the hard gate and an independent grader pass (status | pause | resume | clear)";
+/** The description of the goal's notices (command answers, end notices); a continuation carries none. */
+const GOAL_DESCRIPTION = "Model router goal";
+/** Every `/router-goal` answer when the host refused the `experimental.idle` hook (or has no plugin storage). */
+export const GOAL_UNSUPPORTED = "router goal needs OpenCode ≥ 2.2.1 (experimental.idle)";
+const GOAL_VERIFY_DISABLED =
+  "Router goal refused: it needs router verification (router_verify), which this configuration disables " +
+  "(enforcement.verify.require is never, or delegation is off without the delegate tool).";
+/** The host events the goal loop and its foreign-goal flag follow. */
+const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set(["session.execution.interrupted", "session.deleted", "session.synthetic"]);
+/** What the goal loop receives as an idle event's background work: the idle session and the work still running. */
+interface GoalIdleBackground {
+  readonly sessionID: string;
+  readonly items: ReadonlyArray<{ readonly sessionID: string }>;
+}
+const GOAL_GRADER_LADDER: readonly string[] = ["fast", "medium", "heavy"];
+/**
+ * The goal grader's candidates, top tier first: from the grader tier of an unknown producer (the top of the ladder) down to
+ * the lowest tier `minGraderTier` allows (verify/plan-task.ts `graderTierFor`), each tier's model (`tierModel`). Tiers without
+ * a `provider/model` are skipped. `pickGrader` takes the first one that is not the session's model.
+ */
+function goalGraderCandidates(cfg: RouterConfig): GraderCandidate[] {
+  const top = GOAL_GRADER_LADDER.indexOf(graderTierFor("", cfg));
+  const floor = Math.max(0, GOAL_GRADER_LADDER.indexOf(graderTierFor(GOAL_GRADER_LADDER[0]!, cfg)));
+  const candidates: GraderCandidate[] = [];
+  for (let index = top; index >= floor; index -= 1) {
+    const tier = GOAL_GRADER_LADDER[index]!;
+    const model = tierModel(cfg, tier);
+    if (model !== null) candidates.push({ providerID: model.providerID, id: model.modelID, tier });
+  }
+  return candidates;
+}
+/** `provider/model` of a host session record's `model`; null when it has none (the agent's default applies: unknown). */
+function sessionModelOf(session: unknown): string | null {
+  const model: unknown = session !== null && typeof session === "object" ? Reflect.get(session, "model") : undefined;
+  if (model === null || typeof model !== "object") return null;
+  const providerID: unknown = Reflect.get(model, "providerID");
+  const id: unknown = Reflect.get(model, "id");
+  return typeof providerID === "string" && providerID !== "" && typeof id === "string" && id !== "" ? `${providerID}/${id}` : null;
+}
 /** QA-5.1-29: whether a listed host command is a `/plan` some live router copy of this process registered. */
 function isRouterPlanCommand(command: unknown): boolean {
   const description: unknown = typeof command === "object" && command !== null ? Reflect.get(command, "description") : undefined;
@@ -1219,6 +1268,10 @@ export async function registerV2Hooks(
      * guard round and read-cap round, and a freshly bound child's read cap from its launch prompt's cap line. Absent: neither.
      */
     executorChildGuard?: ExecutorChildGuardPort;
+    /** P2 router goal: the hard gate over the plugin's verification engine (index.ts `routerOnGoalVerify`). Absent: `/router-goal` refuses to start. */
+    goalVerify?: GoalHardGate;
+    /** P2 router goal: a new goal's base ref in a session directory. Default: HEAD's commit through the hardened git seam. */
+    goalBaseRef?: (directory: string) => Promise<string | null>;
   } = {},
 ): Promise<() => Promise<void>> {
   // The old plugin surface uses separate mutable input/output bags. Keep those
@@ -1524,11 +1577,14 @@ export async function registerV2Hooks(
    */
   let registeredRole: (agent: string) => boolean = () => false;
   options.onRoleLive?.((agent) => rolesStarted === true && registeredRole(agent));
+  // `experimental.generate` (OpenCode ≥ 2.2.0) replaces the deprecated `ctx.generate` (same `text(input, { signal })` → `{ text }`);
+  // on 2.0.20–2.1.x `ctx.experimental` has only `terminal`, so `ctx.generate` is the only one there.
+  const hostGenerate = ctx.experimental?.generate ?? ctx.generate;
   const engine = createEngineRuntime({
     loadConfig: () => loadConfig(ctx.location.directory),
     listAgents: async () => (await ctx.agent.list()).data,
     listModels: async () => (await ctx.model.list({ location: { directory: ctx.location.directory } })).data,
-    ...(ctx.generate === undefined ? {} : { generate: ctx.generate }),
+    ...(hostGenerate === undefined ? {} : { generate: hostGenerate }),
     logger: ingestLogger,
   });
   const dispatchRouter = createDispatchRouter({
@@ -2899,9 +2955,13 @@ export async function registerV2Hooks(
     const agents = await ctx.agent.list();
     // The legacy config bridge has no host commands. Capture the real registry before our transform owns /plan.
     // QA-5.1-29: a `/plan` a live router copy registered (the old copy of a hot reload) is not a user command.
-    const userPlanCommandDefined = (await ctx.command.list?.())?.data
-      .some((command) => command.name === "plan" && !isRouterPlanCommand(command)) ?? false;
+    const hostCommands = (await ctx.command.list?.())?.data;
+    const userPlanCommandDefined = hostCommands?.some((command) => command.name === "plan" && !isRouterPlanCommand(command)) ?? false;
     let warnedPlanCommand = false;
+    // P2 router goal: the `/plan` rule for a user's own `/router-goal` (the router's always carries GOAL_COMMAND_DESCRIPTION).
+    const userGoalCommandDefined = hostCommands?.some((command) =>
+      command.name === GOAL_COMMAND && Reflect.get(command, "description") !== GOAL_COMMAND_DESCRIPTION) ?? false;
+    let warnedGoalCommand = false;
     const baseSeed: Record<string, LegacyAgent> = {};
     for (const agent of agents.data) baseSeed[agent.id] = {
       mode: agent.mode,
@@ -3142,7 +3202,116 @@ export async function registerV2Hooks(
       }
     }));
 
+    // P2 router goal (`/router-goal`, docs/GOAL.md), OpenCode v2 only: the pure core (src/goal) over the host's ports. The
+    // command is added outside `config.command` below, so OpenCode v1 never sees it.
+    // The process-wide token (one per process, whatever the copies of this module: a hot reload shares it): only a real process
+    // restart, which loses the round in flight, pauses an active goal as "restart".
+    const goalBootId = processToken();
+    /**
+     * Sessions where the host's built-in /goal (plugin `opencode.goal`, its state private to it) was seen: its synthetics carry
+     * `metadata.source: "goal"`. Cleared by an explicit `/router-goal resume` or `/router-goal <objective>` (the user was told
+     * to `/goal clear` first) and with the session. Bounded.
+     */
+    const foreignGoals = new Set<string>();
+    const noteForeignGoal = (sessionID: string): void => {
+      foreignGoals.delete(sessionID);
+      foreignGoals.add(sessionID);
+      while (foreignGoals.size > MAX_SESSION_DIRS) foreignGoals.delete(foreignGoals.values().next().value!);
+    };
+    const goalEnabled = (): boolean => options.routerVerifyEnabled?.() === true && options.goalVerify !== undefined;
+    type GoalSyntheticMetadata = NonNullable<Parameters<typeof ctx.session.synthetic>[0]["metadata"]>;
+    const goalLoop = createGoalLoop<GoalIdleBackground>({
+      store: createGoalStore({ storage: ctx.storage, bootId: goalBootId, logger: ingestLogger }),
+      synthetic: async (sessionID, text, { resume, metadata }) => {
+        await ctx.session.synthetic({
+          sessionID, text, metadata: JSON.parse(JSON.stringify(metadata)) as GoalSyntheticMetadata, resume,
+          ...(resume ? {} : { description: GOAL_DESCRIPTION }),
+        } as Parameters<typeof ctx.session.synthetic>[0]);
+      },
+      verify: async ({ sessionID, baseRef, signal }) => {
+        const gate = options.goalVerify;
+        if (gate === undefined) throw new Error("the router's verification engine is not available");
+        return gate({ cwd: await sessionDirectoryOf(sessionID), baseRef, signal });
+      },
+      generateText: async ({ model, prompt, signal }) => {
+        const generate = ctx.experimental?.generate;
+        if (generate === undefined) throw new Error("this host has no experimental.generate");
+        const slash = model.indexOf("/");
+        const reply = await generate.text({ prompt, model: { providerID: model.slice(0, slash), id: model.slice(slash + 1) } }, { signal });
+        return reply.text;
+      },
+      // `undefined` session model (the agent's default applies) is unknown: pickGrader then finds no independent grader.
+      graderModel: async (sessionID) => pickGrader(goalGraderCandidates(loadConfig(ctx.location.directory)), sessionModelOf(await sessionOf(sessionID))),
+      baseRef: async (sessionID) => (options.goalBaseRef ?? ((directory: string) => readGoalBaseRef(planTaskGit(), directory)))(await sessionDirectoryOf(sessionID)),
+      isRoot: async (sessionID) => (await sessionKindOf(sessionID)) === "root",
+      foreignGoal: (sessionID) => foreignGoals.has(sessionID),
+      hasOwnBackground: ({ sessionID, items }) => items.some((item) => item.sessionID === sessionID),
+      hasLivePlan: (sessionID) => {
+        const line = executor?.runtime.planLine(sessionID);
+        return line !== null && line !== undefined;
+      },
+      lastReply: async (sessionID) =>
+        lastAssistantReply(await ctx.session.context({ sessionID } as Parameters<typeof ctx.session.context>[0]))?.text ?? null,
+      clock: nowMs,
+      logger: ingestLogger,
+    });
+    // Unloading this copy aborts the round in flight and turns the loop off; the goal's state stays, and the copy that replaces
+    // this one (same process, same boot id) continues an active goal on its next idle.
+    registrations.push({ dispose: async () => { goalLoop.dispose(); } });
+    /** The host accepted the idle hook (OpenCode ≥ 2.2.1) and has plugin storage: only then does a goal run. */
+    let goalSupported = false;
+    if (ctx.storage !== undefined) {
+      try {
+        registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
+          if (!goalEnabled()) return;
+          const sessionID = String(event.sessionID);
+          await goalLoop.onIdle({ sessionID, background: { sessionID, items: Array.isArray(event.background) ? event.background : [] } });
+        }));
+        goalSupported = true;
+      } catch (error) {
+        ingestLogger.warn(`[router] router goal: the host refused the experimental.idle hook; ${GOAL_UNSUPPORTED}`, { error: String(error) });
+      }
+    }
+    /** The event loop's goal path: the foreign-goal flag, then the loop (interrupt pauses, delete removes). Never awaited. */
+    const routeGoalEvent = (type: string, sessionID: string, data: Record<string, unknown>): void => {
+      if (type === "session.synthetic") {
+        const metadata: unknown = data.metadata;
+        if (metadata !== null && typeof metadata === "object" && Reflect.get(metadata, "source") === "goal") noteForeignGoal(sessionID);
+      } else if (type === "session.deleted") {
+        foreignGoals.delete(sessionID);
+      }
+      trackBackground(goalLoop.onEvent({ type, sessionID }));
+    };
+    const goalCommand = async (sessionID: string, args: string): Promise<GoalCommandResult> => {
+      if (!goalSupported) return { text: GOAL_UNSUPPORTED };
+      const word = args.trim().toLowerCase();
+      const starts = word !== "" && !["status", "pause", "clear", "resume"].includes(word);
+      if (starts || word === "resume") {
+        if (!goalEnabled()) return { text: GOAL_VERIFY_DISABLED };
+        foreignGoals.delete(sessionID);
+      }
+      return goalLoop.command(sessionID, args);
+    };
+
     registrations.push(await ctx.command.transform((editor) => {
+      if (userGoalCommandDefined) {
+        if (!warnedGoalCommand) {
+          warnedGoalCommand = true;
+          ingestLogger.warn("[router] /router-goal command conflict: preserving the user-defined /router-goal; the router goal is not available");
+        }
+      } else {
+        editor.add({
+          name: GOAL_COMMAND,
+          description: GOAL_COMMAND_DESCRIPTION,
+          execute: async (invocation) => {
+            const answer = await goalCommand(String(invocation.sessionID), invocation.prompt.text);
+            await ctx.session.synthetic({ sessionID: invocation.sessionID, text: answer.text, description: GOAL_DESCRIPTION, resume: false });
+            if (answer.prompt !== undefined) {
+              await ctx.session.prompt({ ...invocation.prompt, sessionID: invocation.sessionID, delivery: invocation.delivery, text: answer.prompt });
+            }
+          },
+        });
+      }
       const commands = Object.entries(config.command).filter(([name]) => {
         if (name !== "plan" || !userPlanCommandDefined) return true;
         if (!warnedPlanCommand) {
@@ -3242,6 +3411,8 @@ export async function registerV2Hooks(
     }));
 
     registrations.push(await ctx.session.hook("prompt", async (event) => {
+      // P2 router goal: an admitted message of the built-in /goal marks its session (as its `session.synthetic` event does).
+      if (goalSupported && event.metadata?.source === "goal") noteForeignGoal(String(event.sessionID));
       const session = await ctx.session.get({ sessionID: event.sessionID });
       // Phase 2.1 (memo §4.5): a session without a parent is a root: its turns are timed and its kind is known to the leases.
       noteSessionKind(String(event.sessionID), session.parentID ? "child" : "root");
@@ -4811,6 +4982,8 @@ export async function registerV2Hooks(
             const sid: string = data.sessionID;
             // 3.1.7 W4/W6 (M46): the executor's one host-event path; a no-op without an executor.
             forwardHostEvent(event.type, sid, data, (event as { created?: unknown }).created);
+            // P2 router goal: interrupt, delete and the built-in /goal's synthetics (a no-op where the goal is unsupported).
+            if (goalSupported && GOAL_EVENT_TYPES.has(event.type)) routeGoalEvent(event.type, sid, data);
             if (event.type === "session.created") {
               noteSessionKind(sid, data.parentID ? "child" : "root");
               if (!data.parentID) timings?.markRootSession(sid);

@@ -15,5 +15,7 @@ export function createRunResolver(config: () => RunConfig, host: RunHost = { pla
         return { ok: false, reason: error instanceof Error ? error.message : String(error) };
       }
     },
+    // The same configuration the production spawner kills a check command by (create.ts), read when a timeout is reported.
+    timeoutMs: () => config().timeoutMs,
   };
 }

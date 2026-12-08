@@ -28,6 +28,8 @@ vi.mock("../../src/compat/v2-hooks", () => ({
 }));
 
 import v2Plugin from "../../src/v2";
+import ModelRouterPlugin from "../../src/index";
+import { registerV2Hooks } from "../../src/compat/v2-hooks";
 
 const bundled = JSON.parse(readFileSync(new URL("../../tiers.json", import.meta.url), "utf8")) as Record<string, unknown>;
 function configuration(delegation = "tiers", leases = "enforce", require = "always", workRoots: string[] = []) {
@@ -151,9 +153,10 @@ describe("src/v2.ts: the host objects the plugin receives", () => {
     expect(ctx.session.synthetic).toHaveBeenCalledWith({ sessionID: "ses_1", text: "hello", description: "Model router cost doctor", resume: false });
   });
 
-  it("routerCatalog keeps listing the models of the location, and routerGenerate is the host's generate when it has one", async () => {
+  it("routerCatalog keeps listing the models of the location, and routerGenerate prefers the host's experimental.generate", async () => {
     const generate = { text: vi.fn() };
-    const ctx = context({ generate });
+    const deprecated = { text: vi.fn() };
+    const ctx = context({ experimental: { generate }, generate: deprecated });
     await v2Plugin.setup(ctx as unknown as Plugin.Context);
     expect(captured.input?.routerGenerate).toBe(generate);
     await (captured.input?.routerCatalog as () => Promise<unknown>)();
@@ -161,5 +164,26 @@ describe("src/v2.ts: the host objects the plugin receives", () => {
     const withoutGenerate = context();
     await v2Plugin.setup(withoutGenerate as unknown as Plugin.Context);
     expect(captured.input).not.toHaveProperty("routerGenerate");
+  });
+
+  it("OpenCode 2.0.20–2.1.x has only the deprecated ctx.generate (experimental has just `terminal`): routerGenerate falls back to it", async () => {
+    const withTerminal = { text: vi.fn() };
+    await v2Plugin.setup(context({ experimental: { terminal: {} }, generate: withTerminal }) as unknown as Plugin.Context);
+    expect(captured.input?.routerGenerate).toBe(withTerminal);
+    const withoutExperimental = { text: vi.fn() };
+    await v2Plugin.setup(context({ generate: withoutExperimental }) as unknown as Plugin.Context);
+    expect(captured.input?.routerGenerate).toBe(withoutExperimental);
+  });
+
+  it("P2 router goal: the plugin's hard gate (routerOnGoalVerify) reaches the adapter as goalVerify", async () => {
+    const gate = vi.fn(async () => ({ outcome: "pass" as const, reasons: [], changedPaths: [], changedDigest: "" }));
+    vi.mocked(ModelRouterPlugin).mockImplementationOnce(async (input) => {
+      captured.input = input as unknown as Record<string, unknown>;
+      (captured.input.routerOnGoalVerify as (fn: typeof gate) => void)(gate);
+      return {};
+    });
+    await v2Plugin.setup(context() as unknown as Plugin.Context);
+    const options = vi.mocked(registerV2Hooks).mock.calls.at(-1)?.[3];
+    expect(options?.goalVerify).toBe(gate);
   });
 });

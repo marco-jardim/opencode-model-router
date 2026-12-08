@@ -1962,8 +1962,9 @@ class Queue implements IntegrationQueue {
     const head = l.integration.head;
     if (ph.gate === "pending") {
       if (!phaseIntegrated(l, p) || this.suites.some(s => s.phaseId === p) || this.background?.entry.phaseId === p) return;
-      // QA-3.2-19: a phase with no task of its own (qa only) has nothing for a suite to attribute: it skips the suite.
-      const res: SuiteResolution = phaseHasOwnTasks(l, p) ? await this.d.suite.resolve(l, p, head) : { kind: "none" };
+      // QA-3.2-19 + #288 (D7): a phase whose own tasks integrated no change (qa only, read-only tasks, emptied commits)
+      // has nothing for a suite to test or attribute: it skips the suite.
+      const res: SuiteResolution = phaseHasOwnChanges(l, p) ? await this.d.suite.resolve(l, p, head) : { kind: "none" };
       if (res.kind === "runs") {
         this.suites.push({ phaseId: p, gate: "start" });
         this.suiteWaiting(l, p);
@@ -2250,7 +2251,11 @@ class Queue implements IntegrationQueue {
     if (gate === "rerun" && ph.gate !== "suite-failed") return;
     if (gate === "none" && ph.gate !== "suite-running") return;
     const head = l.integration.head;
-    const res: SuiteResolution = gate === "start" && !phaseHasOwnTasks(l, p) ? { kind: "none" } : await this.d.suite.resolve(l, p, head);
+    // #288 (D7, D15): no change of its own, whatever the gate kind: no resolution and no run. A suite state left without a
+    // change to test (A2-1 recovery, a rerun) leaves the gate here instead of pausing below.
+    const changes = phaseHasOwnChanges(l, p);
+    if (!changes && gate !== "start") return this.closeUnchangedSuite(p);
+    const res: SuiteResolution = changes ? await this.d.suite.resolve(l, p, head) : { kind: "none" };
     if (res.kind === "refused") {
       await this.suiteRefused(p, res.reason);
       return;
@@ -2296,6 +2301,28 @@ class Queue implements IntegrationQueue {
         await this.d.pool.release(ci.slot).catch((e: unknown) => this.d.logger.warn(`integration queue: ci release failed: ${message(e)}`));
       }
     }
+  }
+
+  /**
+   * #288 (D15): a phase at `suite-running` or `suite-failed` whose own tasks integrated no change leaves the gate without a
+   * run, in one batch: suite-running -> awaiting-qa (suite-passed); suite-failed passes through suite-running (suite-rerun)
+   * first, as the transition table has no direct pair. No entry is opened; the counter records verdict `none`.
+   */
+  private async closeUnchangedSuite(p: PhaseId): Promise<void> {
+    let opened = false;
+    const next = await this.append(lg => {
+      const cur = lg.phases.find(x => x.id === p);
+      if (cur === undefined || cur.paused || (cur.gate !== "suite-running" && cur.gate !== "suite-failed")) return [];
+      opened = true;
+      const out: ExecutorEventInput[] = [];
+      if (cur.gate === "suite-failed") {
+        out.push({ type: "gate-changed", phaseId: p, from: "suite-failed", to: "suite-running", trigger: "suite-rerun", qaRound: cur.qaRound });
+      }
+      out.push({ type: "gate-changed", phaseId: p, from: "suite-running", to: "awaiting-qa", trigger: "suite-passed", qaRound: cur.qaRound },
+        counterEvent("integration.suite", 0, { verdict: "none" }));
+      return out;
+    });
+    if (opened && next.phases.find(x => x.id === p)?.gate === "awaiting-qa" && !this.disposed) this.safe(() => this.d.listener.onGate(p, "awaiting-qa"));
   }
 
   /** §4.4 step 9 closing batches; the runner leaves its final step open. */
@@ -3185,6 +3212,14 @@ export function dependentPhases(l: Readonly<LedgerV1>, ps: Iterable<PhaseId>): P
 /** True when phase `p` has at least one non-qa task of its own (a suite has something to attribute). */
 export function phaseHasOwnTasks(l: Readonly<LedgerV1>, p: PhaseId): boolean {
   return Object.values(l.tasks).some(t => t.phase === p && t.kind !== "qa");
+}
+
+/**
+ * #288 (D7): true when a non-qa task of phase `p` integrated a change. A task without changes never integrates (it ends
+ * `done`, `integrated` null); one whose commits became empty on the head integrates with `from = to` (git rebase drops them).
+ */
+export function phaseHasOwnChanges(l: Readonly<LedgerV1>, p: PhaseId): boolean {
+  return Object.values(l.tasks).some(t => t.phase === p && t.kind !== "qa" && t.integrated !== null && t.integrated.from !== t.integrated.to);
 }
 
 function phasePaused(l: Readonly<LedgerV1>, p: PhaseId | null): boolean {

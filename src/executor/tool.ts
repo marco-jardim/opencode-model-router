@@ -4,7 +4,8 @@
  */
 import { posix, win32 } from "node:path";
 import { tool } from "@opencode-ai/plugin";
-import { ExecutorError, type CompileSummary, type ExecutorRuntime } from "./types.js";
+import { MAX_ID, validId } from "./compile/structured.js";
+import { ExecutorError, type CompileSummary, type ExecutorRuntime, type StructuredTaskInput } from "./types.js";
 
 /** The `action` values of `router_plan`. */
 export const ROUTER_PLAN_ACTIONS = [
@@ -26,6 +27,8 @@ export interface RouterPlanArgs {
   task?: string;
   /** status: true renders only the inbox section of the board. */
   inbox?: boolean;
+  /** compile (P1b): a structured task list used instead of parsing the plan file; the compiler validates every field. */
+  tasks?: readonly StructuredTaskInput[];
 }
 
 /** The part of the host tool context this tool reads. */
@@ -45,7 +48,7 @@ interface ActionSpec {
 
 /** Which arguments each action takes; anything else is refused (strict schema, 4.1.2.b). */
 const ACTION_SPECS: Readonly<Record<RouterPlanAction, ActionSpec>> = {
-  compile: { required: ["path"], optional: ["phases", "doneBefore"] },
+  compile: { required: ["path"], optional: ["phases", "doneBefore", "tasks"] },
   residue: { required: ["planId", "text"], optional: [] },
   approve: { required: ["planId"], optional: [] },
   status: { required: [], optional: ["planId", "inbox"] },
@@ -65,9 +68,8 @@ const ACTION_SPECS: Readonly<Record<RouterPlanAction, ActionSpec>> = {
   purge: { required: ["planId"], optional: [] },
 };
 
-const KNOWN_KEYS: ReadonlySet<string> = new Set(["action", "planId", "path", "phases", "doneBefore", "text", "inboxId", "task", "inbox"]);
+const KNOWN_KEYS: ReadonlySet<string> = new Set(["action", "planId", "path", "phases", "doneBefore", "text", "inboxId", "task", "inbox", "tasks"]);
 
-const MAX_ID = 200;
 const MAX_PATH = 4096;
 const MAX_TEXT = 2_000_000;
 const MAX_PHASES = 200;
@@ -90,17 +92,6 @@ function typeName(v: unknown): string {
 function oneLine(s: string, max: number): string {
   const flat = s.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
-}
-
-/** A plan id names a ledger directory and the `omr/<planId>/` ref namespace: no separators, wildcards or whitespace. */
-function validId(v: string): boolean {
-  if (v.length === 0 || v.length > MAX_ID) return false;
-  for (const ch of v) {
-    const c = ch.codePointAt(0) ?? 0;
-    if (c <= 0x20 || c === 0x7f) return false;
-    if (ch === "/" || ch === "\\" || ch === "*" || ch === "?") return false;
-  }
-  return true;
 }
 
 type Parsed =
@@ -157,6 +148,15 @@ function parseArgs(raw: unknown): Parsed {
     if (k === "inbox") {
       if (typeof v !== "boolean") return refuse(`inbox must be a boolean; got ${typeName(v)}.`);
       a.inbox = v;
+      continue;
+    }
+    if (k === "tasks") {
+      // Shape only: the compiler (compile/structured.ts) validates every field and key strictly and names every problem at once.
+      if (!Array.isArray(v)) return refuse(`tasks must be an array of task objects; got ${typeName(v)}.`);
+      const list: readonly unknown[] = v;
+      const bad = list.findIndex(t => typeof t !== "object" || t === null || Array.isArray(t));
+      if (bad !== -1) return refuse(`tasks[${bad}] must be an object with id and title; got ${typeName(list[bad])}.`);
+      a.tasks = list as readonly StructuredTaskInput[];
       continue;
     }
     if (!isString(v)) return refuse(`${k} must be a string; got ${typeName(v)}.`);
@@ -259,8 +259,15 @@ function fmtSummary(planId: string, s: CompileSummary): string {
   return lines.join("\n");
 }
 
+/** Whether an error's detail is the compiler's rejection of a structured task list (`structured-invalid`, P1b). */
+function structuredRejection(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const detail = (error as { detail?: unknown }).detail;
+  return typeof detail === "object" && detail !== null && (detail as { code?: unknown }).code === "structured-invalid";
+}
+
 /** What to do next after a refusal, by error code. */
-function hint(code: string): string {
+function hint(code: string, action: string, error: unknown): string {
   switch (code) {
     // QA-4.1-16 (round 3): adopt is no way around the user's approval.
     case "E_NOT_OWNER": return "That plan belongs to another session; do not act on it. Adoption is only for a running or paused plan " +
@@ -269,10 +276,19 @@ function hint(code: string): string {
     case "E_PLAN_STATE": return "The plan is not in a state that allows this; action=status shows its status.";
     case "E_LEDGER_NOT_FOUND": return "No such plan; action=status (without planId) shows the plan of this session.";
     case "E_INVALID_INPUT": return "Fix the input and call again.";
-    case "E_COMPILE": return "Fix the plan file at the line named and call action=compile again.";
+    case "E_COMPILE":
+      return structuredRejection(error)
+        ? "Fix the tasks named and call action=compile again."
+        : "Fix the plan file at the line named and call action=compile again.";
     case "E_CYCLE": return "Remove one dependency from the cycle.";
     case "E_RESIDUE": return "Re-dispatch the residue prompt, or fix the JSON, and call action=residue again.";
-    case "E_LOCK_HELD": return "Another process holds this plan's lock; retry later or, once it is gone, use action=adopt for a running or paused plan (a plan awaiting approval is never adopted).";
+    case "E_LOCK_HELD":
+      // P1a: an abort asks a live holder in another process by itself, so what reaches here is a holder it cannot ask now.
+      if (action === "action=abort") {
+        return "The lock holder could not be asked to abort (a takeover or removal is in progress, or a holder that stopped beating cannot be taken over here); " +
+          "call action=abort again shortly or, once that process is gone, use action=adopt for a running or paused plan (a plan awaiting approval is never adopted).";
+      }
+      return "Another process holds this plan's lock; retry later or, once it is gone, use action=adopt for a running or paused plan (a plan awaiting approval is never adopted).";
     default: return "";
   }
 }
@@ -281,7 +297,7 @@ function describeError(action: string, error: unknown): string {
   if (error instanceof ExecutorError || (error instanceof Error && error.name === "ExecutorError")) {
     const code = (error as { code?: unknown }).code;
     const c = isString(code) ? code : "E_UNKNOWN";
-    const h = hint(c);
+    const h = hint(c, action, error);
     return `${PREFIX} ${action} refused (${c}): ${oneLine(error.message, MAX_ERROR)}${h ? ` ${h}` : ""}`;
   }
   const msg = error instanceof Error ? error.message : String(error);
@@ -399,6 +415,7 @@ async function run(runtime: ExecutorRuntime, a: RouterPlanArgs, rc: RunContext):
         path,
         ...(a.phases !== undefined ? { phases: a.phases } : {}),
         ...(a.doneBefore !== undefined ? { doneBefore: a.doneBefore } : {}),
+        ...(a.tasks !== undefined ? { tasks: a.tasks } : {}),
         sessionID,
       });
       if (r.residuePrompt !== null) {
@@ -431,9 +448,15 @@ async function run(runtime: ExecutorRuntime, a: RouterPlanArgs, rc: RunContext):
     }
     case "ready": {
       const r = await runtime.ready(planId);
-      const lines = [`plan ${planId} ready: launchable ${r.launchable.length} (${listIds(r.launchable)}); manual ${r.manual.length} (${listIds(r.manual)}).`];
       // `ready` does not carry the plan status; the board head does (a read-only call). Its failure only drops the guard.
-      const guard = approvalGuard(await boardOrEmpty(runtime, planId, sessionID), rc);
+      const board = await boardOrEmpty(runtime, planId, sessionID);
+      // #288 D11: a plan this process could not attach has no computed launchable set; the board says why.
+      const unattached = /^Not attached in this process: (.*)$/m.exec(board)?.[1];
+      const launchable = unattached === undefined
+        ? `launchable ${r.launchable.length} (${listIds(r.launchable)})`
+        : `launchable not computed (plan not attached in this process: ${unattached})`;
+      const lines = [`plan ${planId} ready: ${launchable}; manual ${r.manual.length} (${listIds(r.manual)}).`];
+      const guard = approvalGuard(board, rc);
       if (r.manual.length > 0 && guard === "") lines.push(`Run each manual task yourself, then report it: router_plan action=done planId=${planId} task=<id>.`);
       return `${lines.join("\n")}${guard}`;
     }
@@ -460,15 +483,28 @@ async function run(runtime: ExecutorRuntime, a: RouterPlanArgs, rc: RunContext):
     case "resume":
       await runtime.resume(planId, sessionID);
       return `plan ${planId} resumed.`;
-    case "abort":
-      await runtime.abort(planId, sessionID);
+    case "abort": {
+      const outcome = await runtime.abort(planId, sessionID);
+      if (outcome.kind === "requested") {
+        const h = outcome.holder;
+        return `plan ${planId}: abort ${outcome.already ? `already requested at ${outcome.at}` : "requested"}; ` +
+          `the holder (pid ${h.pid} on ${h.hostname}, session ${h.sessionID}) will abort within ~10 s. ` +
+          "If it has not aborted within 60 s, call abort again: a holder that stopped beating is taken over and aborted here. " +
+          "If that process runs an older router that does not read abort requests, nothing happens until it is stopped.";
+      }
       return `plan ${planId} aborted. Integrated work stays. Clean up: router_plan action=gc, or action=purge planId=${planId}.`;
+    }
     case "land":
       await runtime.land(planId, sessionID);
       return `plan ${planId}: landing requested. Check router_plan action=status planId=${planId}.`;
-    case "adopt":
-      await runtime.adopt(planId, sessionID);
+    case "adopt": {
+      const adopted = await runtime.adopt(planId, sessionID);
+      if (adopted.kind === "aborted") {
+        return `plan ${planId} aborted instead of adopted: this session had asked to abort it (abort requested while another process held it). ` +
+          `Integrated work stays. Clean up: router_plan action=gc, or action=purge planId=${planId}.`;
+      }
       return `plan ${planId} adopted by this session; it resumes after your next router call. Check router_plan action=status planId=${planId}.`;
+    }
     case "gc": {
       const r = await runtime.gc();
       return `gc: removed ${r.removed.length} (${listIds(r.removed)}); reported ${r.reported.length} (${listIds(r.reported)}).` +
@@ -510,7 +546,11 @@ export async function executeRouterPlan(
 export function createRouterPlanTool(runtime: ExecutorRuntime, options?: RouterPlanToolOptions): ReturnType<typeof tool> {
   return tool({
     description:
-      "Drive the plan executor. Actions: compile (path, phases?, doneBefore?) -> summary or a residue prompt to dispatch; " +
+      "Drive the plan executor. Actions: compile (path, phases?, doneBefore?, tasks?) -> summary or a residue prompt to dispatch; " +
+      "the plan grammar: dotted task ids start a list item (`1.1`, `P2.1`, `T1.2`), phases are `## Phase 1` headings, order is " +
+      "`Depends on: 1.1` or `after 1.1`; bare `T1`, `[id:T1]`, `{#T2}`, `A5` are not ids, and a plan without ids is refused above 20 items; " +
+      "compile also accepts `tasks: [{id,title,dependsOn?,files?,phase?,acceptance?}]` instead of parsing the file: explicit edges, " +
+      "no residue; the path is still required (it anchors the repository and the plan id); " +
       "residue (planId, text = architect JSON); approve (planId; only after the user approves it after seeing its summary (a request to run it is not approval); " +
       "with approve: auto, compile and residue approve by itself); " +
       "status (planId?, inbox?); ready (planId); add-tasks (planId, text); " +
@@ -526,6 +566,15 @@ export function createRouterPlanTool(runtime: ExecutorRuntime, options?: RouterP
       inboxId: tool.schema.string().optional().describe("answer: the inbox item id."),
       task: tool.schema.string().optional().describe("done: the task id."),
       inbox: tool.schema.boolean().optional().describe("status: true shows only the open inbox items."),
+      tasks: tool.schema.array(tool.schema.object({
+        id: tool.schema.string(),
+        title: tool.schema.string(),
+        dependsOn: tool.schema.array(tool.schema.string()).optional().describe("Ids of tasks that finish first."),
+        files: tool.schema.array(tool.schema.string()).optional()
+          .describe("Repo-relative paths the task writes; omitted: unknown (the task runs serialized); []: writes nothing."),
+        phase: tool.schema.string().optional().describe("Phase id; phases run in order of first appearance."),
+        acceptance: tool.schema.string().optional().describe("An [acceptance] block, or its inner lines."),
+      })).optional().describe("compile: the tasks, used instead of parsing the file (explicit edges, no residue); path is still required."),
     },
     async execute(args: RouterPlanArgs, toolCtx?: RouterPlanContext): Promise<string> {
       return executeRouterPlan(runtime, args, toolCtx, options);

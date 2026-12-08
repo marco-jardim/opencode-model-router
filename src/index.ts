@@ -150,19 +150,22 @@ import { createTrajectoryStore } from "./telemetry/trajectory";
 import { createGuardStore } from "./guard/store";
 import { createIdleTtlSweeper } from "./router/idle-sweep";
 import { guardBeforeCall, guardAfterCall, guardRefusedCall, formatScorecard } from "./guard/enforce";
-import { mkdirSync, writeFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { constants as fsConstants, mkdirSync, writeFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, isAbsolute } from "node:path";
-import { access, readFile as fsReadFile } from "node:fs/promises";
+import { access, lstat as fsLstat, open as fsOpen, readlink as fsReadlink, type FileHandle } from "node:fs/promises";
 import { tool } from "@opencode-ai/plugin";
 import { scrubText } from "./guard/scrub";
 import { accept, unverifiableGateResult } from "./verify/gate";
-import { applyDispatchCaveats, createVerificationWiring, resolvePendingTtlMs, dispatchDirectiveText, extractAssistantText, parseRouterVerifyArgs, type DispatchStart, type HandleReport } from "./verify/wiring";
+import { applyDispatchCaveats, createVerificationWiring, resolvePendingTtlMs, dispatchDirectiveText, extractAssistantText, parseRouterVerifyArgs, type DispatchStart, type HandleReport, type PreparedVerification } from "./verify/wiring";
 import { waitTreeFreeExcept } from "./verify/wiring";
 import { createLeaseSelfExemptions, createPlanTaskVerifier, planTaskGit, planTreeKey } from "./verify/plan-task";
 import { locationOutsideWorkRoots } from "./router/work-roots";
 import { CLAIM_REFRESH_MS, HEAD_LOST_REASON, PENDING_INSTANCES_DIRNAME, PERIMETER_LOST_REASON, type DispatchHeadState, claimPendingSession, createInstanceClaimToken, createPendingFileJournal, foldDormantRecords, refreshPendingClaims, releasePendingClaim, resolvePendingJournalDir, processedKeyOf, appendRouterFooter, buildLateNoticeBlock, buildPendingListBlock, unattributedRisk, type DormantSession, type LateNotice, type PendingEntry, type SettledVerification } from "./verify/pending";
-import { createDeadline } from "./verify/deterministic";
+import { createDeadline, runDeterministic } from "./verify/deterministic";
+import type { DoD } from "./verify/dod";
+import type { ScopedOutcome } from "./verify/types";
+import { createGoalHardGate, goalDigestOpenFlags, type GoalFileInfo, type GoalHardGate, type GoalTestsOutcome } from "./goal/verify-port";
 import {
   DEFAULT_DELEGATE_PROMPT_TIMEOUT_MS,
   RouterTimeoutError,
@@ -1284,6 +1287,117 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       log: (message, detail) => logger.warn(`[verify] ${message}`, detail === undefined ? undefined : { error: describeError(detail) }),
     });
     (ctx as RouterPluginInput & { routerOnSlotVerifier?: (verifier: typeof planTaskVerifier) => void }).routerOnSlotVerifier?.(planTaskVerifier);
+    // P2 router goal (v2 only, src/goal/verify-port.ts): the hard gate of a `/router-goal` round is ONE deterministic testsPass
+    // run of this instance's verification engine over the paths changed since the goal's base ref. No dispatch reference is
+    // captured (`disabled`: no recheck runs): the goal judges the failing tests themselves, from the raw scoped outcome.
+    const GOAL_TESTS_DOD: DoD = { kind: "deterministic", checks: [{ kind: "testsPass" }], criteria: [], deliverable: null, source: "explicit" };
+    const runGoalTestsPass = async (input: { readonly cwd: string; readonly changedFiles: readonly { path: string; status: string; previousPath?: string }[]; readonly signal: AbortSignal }): Promise<GoalTestsOutcome> => {
+      const deadline = createDeadline(resolveVerifyBudget(cfg).gateBudgetMs);
+      const stop = (): void => deadline.abort("router goal: the round was aborted");
+      input.signal.addEventListener("abort", stop, { once: true });
+      if (input.signal.aborted) stop();
+      try {
+        const prepared: PreparedVerification = {
+          changedFiles: [...input.changedFiles], changeBaseline: "available", reference: { kind: "disabled" }, snapshot: undefined,
+        };
+        const gateDeps = buildGateDeps(undefined, undefined, prepared, deadline);
+        const hook = gateDeps.deterministic.testsPass;
+        const seen: { scoped?: ScopedOutcome } = {};
+        const verdict = await runDeterministic(GOAL_TESTS_DOD, {
+          ...gateDeps.deterministic,
+          cwd: input.cwd,
+          ...(hook === undefined ? {} : {
+            testsPass: async (request) => {
+              const run = await hook(request);
+              seen.scoped = run.scoped;
+              return run;
+            },
+          }),
+        });
+        if (seen.scoped !== undefined) return { kind: "ran", scoped: seen.scoped };
+        // Nothing reached the S5 hook (the command is not allowlisted, no absolute cwd, …): the verdict says why.
+        return { kind: "not-run", reasons: verdict.reasons.length > 0 ? verdict.reasons : (verdict.caveats ?? []) };
+      } finally {
+        input.signal.removeEventListener("abort", stop);
+        deadline.dispose();
+      }
+    };
+    // Built on the first round, not at start: a plugin whose host never runs a goal does no work for it.
+    let goalHardGate: GoalHardGate | undefined;
+    /** One bounded read of a digest file: the abort is checked between two of them. */
+    const GOAL_DIGEST_READ_CHUNK_BYTES = 64 * 1024;
+    const buildGoalHardGate = (): GoalHardGate => createGoalHardGate({
+      git: planTaskGit(),
+      lstat: async (path) => {
+        try {
+          const info = await fsLstat(path);
+          return { kind: info.isSymbolicLink() ? "symlink" : info.isFile() ? "file" : "other", size: info.size, mtimeMs: info.mtimeMs };
+        } catch {
+          // Deleted or unreadable: the digest records it as absent.
+          return null;
+        }
+      },
+      readlink: async (path) => {
+        try {
+          return await fsReadlink(path);
+        } catch {
+          // A link that vanished or cannot be read: the digest records that.
+          return null;
+        }
+      },
+      openRead: async (path, options) => {
+        if (options.signal.aborted) return null;
+        let handle: FileHandle;
+        try {
+          // O_NOFOLLOW and O_NONBLOCK where defined (not on Windows): see goalDigestOpenFlags.
+          handle = await fsOpen(path, goalDigestOpenFlags(fsConstants));
+        } catch {
+          // Deleted, unreadable, or a symlink swapped in after lstat (ELOOP): the digest records it as absent.
+          return null;
+        }
+        let stat: GoalFileInfo;
+        try {
+          const info = await handle.stat();
+          stat = { kind: info.isFile() ? "file" : "other", size: info.size, mtimeMs: info.mtimeMs };
+        } catch {
+          // fstat failed: nothing is known of what was opened, so it is treated as a special file and never read.
+          stat = { kind: "other", size: 0, mtimeMs: 0 };
+        }
+        return {
+          stat,
+          read: async (maxBytes) => {
+            const chunks: Uint8Array[] = [];
+            let total = 0;
+            try {
+              // Chunk by chunk from the start, at most maxBytes, so an abort lands between two bounded reads.
+              while (total < maxBytes) {
+                if (options.signal.aborted) return null;
+                const want = Math.min(GOAL_DIGEST_READ_CHUNK_BYTES, maxBytes - total);
+                const chunk = new Uint8Array(want);
+                const { bytesRead } = await handle.read(chunk, 0, want, total);
+                if (bytesRead === 0) break;
+                chunks.push(chunk.subarray(0, bytesRead));
+                total += bytesRead;
+              }
+            } catch {
+              // A read error: the digest records the file as unreadable (absent).
+              return null;
+            }
+            return Buffer.concat(chunks, total);
+          },
+          close: async () => {
+            try {
+              await handle.close();
+            } catch (error) {
+              logger.warn("[router] goal digest: closing a file failed", { path, error: describeError(error) });
+            }
+          },
+        };
+      },
+      testsPass: runGoalTestsPass,
+    });
+    const lazyGoalHardGate: GoalHardGate = (input) => (goalHardGate ??= buildGoalHardGate())(input);
+    (ctx as RouterPluginInput & { routerOnGoalVerify?: (gate: GoalHardGate) => void }).routerOnGoalVerify?.(lazyGoalHardGate);
   }
 
   // Phase 1.2 (v2 only): the turn-state registry the adapter injects. Without it (v1, or a v2 host that injects none) nothing

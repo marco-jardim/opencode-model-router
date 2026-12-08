@@ -11,7 +11,7 @@ import { join } from "node:path";
 import type { RunConfig } from "../../src/router/roles";
 import {
   firstErrorBlock, newRunReportPath, oneLine, parseVitestReport, renderFailureSummary, renderSummaryUnavailable, RUN_REPORT_MAX_BYTES, RUN_SUMMARY_MAX_BYTES,
-  runReportPathAllowed, vitestScriptRefusal, type VitestReportSummary,
+  runReportPathAllowed, vitestScriptRefusal, type VitestFileFailures, type VitestReportSummary,
 } from "../../src/router/run-summary";
 import { planRun, routerRunTool, type RunRecord, type WorkRootAnswer } from "../../src/router/run-tools";
 import { reportPathAllowed, REPORT_NAME_RE } from "../../src/verify/runner";
@@ -110,17 +110,18 @@ describe("run-summary helpers (#108)", () => {
   it("parses a vitest report into counts and failures grouped by file (a file error counts as one failure)", () => {
     const cwd = realpathSync.native(tmpdir());
     const parsed = parseVitestReport(report(cwd, { "test/a.test.ts": ["adds", "subtracts"], "test/broken.test.ts": [] }), cwd)!;
-    expect(parsed).toMatchObject({ total: 12, passed: 9, failed: 2, skipped: 1, files: 5, failedFiles: 2 });
+    // Test files are the report's testResults entries (ok, a, broken), not its numTotalTestSuites (describe blocks included).
+    expect(parsed).toMatchObject({ total: 12, passed: 9, failed: 2, skipped: 1, files: 3, failedFiles: 2 });
     expect(parsed.groups).toEqual([
       { file: "test/a.test.ts", failures: [
         { name: "suite > adds", error: "AssertionError: expected adds to pass" },
         { name: "suite > subtracts", error: "AssertionError: expected subtracts to pass" },
       ] },
-      { file: "test/broken.test.ts", failures: [{ name: "(file error)", error: "Error: Cannot find module './gone'" }] },
+      { file: "test/broken.test.ts", failures: [{ name: "(file error)", error: "Error: Cannot find module './gone'", fileError: true }] },
     ]);
     expect(parseVitestReport("not json", cwd)).toBeUndefined();
     expect(parseVitestReport("{\"numTotalTests\":1}", cwd)).toBeUndefined();
-    expect(parseVitestReport("{\"testResults\":[]}", cwd)).toEqual({ groups: [] });
+    expect(parseVitestReport("{\"testResults\":[]}", cwd)).toEqual({ files: 0, failedFiles: 0, groups: [] });
   });
 
   it("finding 3: test names, ancestor titles and file paths are redacted and kept on one line", () => {
@@ -150,7 +151,7 @@ describe("run-summary helpers (#108)", () => {
     for (let f = 0; f < 6; f++) files[`test/unit/area-${f}.test.ts`] = Array.from({ length: 5 }, (_, t) => `case ${f}.${t} handles input`);
     const text = renderFailureSummary(STATUS, parseVitestReport(report(cwd, files), cwd)!, 1, "");
     expect(bytes(text)).toBeLessThanOrEqual(RUN_SUMMARY_MAX_BYTES);
-    expect(text.startsWith(`${STATUS}\n[router_run] vitest: 30 failed, 9 passed, 1 skipped of 40 tests; 6 of 9 test files failed\n`)).toBe(true);
+    expect(text.startsWith(`${STATUS}\n[router_run] vitest: 30 failed, 9 passed, 1 skipped of 40 tests; 6 of 7 test files failed\n`)).toBe(true);
     for (const [file, titles] of Object.entries(files)) {
       const at = text.indexOf(`FAIL ${file}\n`);
       expect(at, file).toBeGreaterThan(-1);
@@ -167,7 +168,7 @@ describe("run-summary helpers (#108)", () => {
     const text = renderFailureSummary(STATUS, parsed, 1, "");
     expect(bytes(text)).toBeLessThanOrEqual(RUN_SUMMARY_MAX_BYTES);
     const names = text.split("\n").filter(line => line.startsWith("  × ")).length;
-    const left = /not shown, to keep this summary within 4096 bytes: (\d+) more failures in (\d+) files(?:; the error blocks? of (\d+) listed failures?)?\. Run without summary/
+    const left = /\[router_run\] … and (\d+) more failing tests in (\d+) files not shown(?:; the error blocks? of (\d+) listed failures? not shown)? \(to keep this summary within 4096 bytes\)\. Run without summary/
       .exec(text);
     expect(left, text).not.toBeNull();
     expect(names + Number(left![1])).toBe(400);
@@ -187,7 +188,8 @@ describe("run-summary helpers (#108)", () => {
     expect(withBlocks.split("\n").filter(line => line.startsWith("  × "))).toHaveLength(30);
     const shownBlocks = withBlocks.split("\n").filter(line => line.startsWith("    E: ")).length;
     expect(shownBlocks).toBeGreaterThan(0);
-    expect(withBlocks).toContain(`not shown, to keep this summary within 4096 bytes: the error blocks of ${30 - shownBlocks} listed failures.`);
+    expect(withBlocks).toContain(`[router_run] the error blocks of ${30 - shownBlocks} listed failures not shown (to keep this summary within 4096 bytes).`);
+    expect(withBlocks).not.toContain("more failing");
   });
 
   it("a passing run, a failing exit without failures in the report, and a missing report", () => {
@@ -324,7 +326,7 @@ describe("router_run summary failures end to end (#108)", () => {
     const records: RunRecord[] = [];
     const answer = await makeTool(config(), records)({ script: "test", cwd: root, summary: "failures" });
     expect(bytes(answer)).toBeLessThanOrEqual(RUN_SUMMARY_MAX_BYTES);
-    expect(answer).toMatch(/^\[router_run\] package\.json script "test": exit code: \d+; duration [\d.]+ s\n\[router_run\] vitest: 3 failed, 9 passed, 1 skipped of 13 tests; 2 of 5 test files failed\n/);
+    expect(answer).toMatch(/^\[router_run\] package\.json script "test": exit code: \d+; duration [\d.]+ s\n\[router_run\] vitest: 3 failed, 9 passed, 1 skipped of 13 tests; 2 of 3 test files failed\n/);
     expect(answer).toContain("FAIL test/a.test.ts\n  × suite > adds\n    AssertionError: expected adds to pass\n  × suite > subtracts\n");
     expect(answer).toContain("FAIL test/b.test.ts\n  × suite > divides\n");
     expect(answer).not.toContain("stderr noise");
@@ -416,5 +418,198 @@ describe("router_run summary failures end to end (#108)", () => {
     const malformed = await makeTool(config())({ script: "test", cwd: root, summary: "failures" });
     expect(malformed).toContain("[router_run] vitest summary unavailable: the vitest report is not a vitest JSON report; the last lines of the output:\n");
     expect(existsSync(outputFileOfLastSpawn())).toBe(false);
+  }, SPAWN_TIMEOUT);
+});
+
+/** The verify runner's recorded vitest 5 reports; `<ROOT>` becomes `cwd` as vitest spells it (forward slashes). */
+const REPORTS = join(__dirname, "..", "fixtures", "runner", "reports");
+const recorded = (name: string, cwd: string) => readFileSync(join(REPORTS, name), "utf8").split("<ROOT>").join(cwd.split("\\").join("/")).split("<REPO>").join("repo");
+
+type FixtureTest = { readonly title: string; readonly status: "passed" | "failed" | "skipped" | "todo"; readonly ancestors: readonly string[] };
+type FixtureFile = { readonly file: string; readonly tests: readonly FixtureTest[]; readonly message?: string };
+const t = (title: string, status: FixtureTest["status"], ...ancestors: string[]): FixtureTest => ({ title, status, ancestors });
+
+/**
+ * A `--reporter=json` report counted the way vitest 5's JsonReporter counts it: `numTotalTestSuites` and `numFailedTestSuites`
+ * are test files PLUS describe blocks (`getSuites` recurses into them), `testResults` has one entry per test file, names use `/`.
+ */
+function vitestJson(cwd: string, files: readonly FixtureFile[], over: Record<string, unknown> = {}): string {
+  const describes = (file: FixtureFile, failedOnly: boolean) => new Set(file.tests.filter(test => !failedOnly || test.status === "failed")
+    .flatMap(test => test.ancestors.map((_, depth) => test.ancestors.slice(0, depth + 1).join("\u0000")))).size;
+  const failed = (file: FixtureFile) => file.message !== undefined || file.tests.some(test => test.status === "failed");
+  const tests = files.flatMap(file => file.tests);
+  const of = (status: FixtureTest["status"]) => tests.filter(test => test.status === status).length;
+  const suites = files.reduce((sum, file) => sum + 1 + describes(file, false), 0);
+  const failedSuites = files.reduce((sum, file) => sum + (failed(file) ? 1 + describes(file, true) : 0), 0);
+  const base = cwd.split("\\").join("/");
+  return JSON.stringify({
+    numTotalTestSuites: suites, numPassedTestSuites: suites - failedSuites, numFailedTestSuites: failedSuites, numPendingTestSuites: 0,
+    numTotalTests: tests.length, numPassedTests: of("passed"), numFailedTests: of("failed"), numPendingTests: of("skipped"), numTodoTests: of("todo"),
+    startTime: 1, success: failedSuites === 0,
+    testResults: files.map(file => ({
+      assertionResults: file.tests.map(test => ({
+        ancestorTitles: test.ancestors, fullName: [...test.ancestors, test.title].join(" "), status: test.status, title: test.title, duration: 1,
+        failureMessages: test.status === "failed" ? [`AssertionError: expected '${test.title}' to pass\n    at ${base}/${file.file}:3:7`] : [], meta: {}, tags: [],
+      })),
+      startTime: 1, endTime: 2, status: failed(file) ? "failed" : "passed", message: file.message ?? "", name: `${base}/${file.file}`,
+    })),
+    ...over,
+  });
+}
+const listedNames = (text: string) => text.split("\n").filter(line => line.startsWith("  × "));
+
+describe("summary totals and omitted failures match vitest's own counts", () => {
+  it("recorded vitest 5 reports: test files are the testResults entries, not numTotalTestSuites (which adds describe blocks)", () => {
+    const cwd = realpathSync.native(tmpdir());
+    const project = join(cwd, "vitest-proj");
+    // vitest printed `Test Files  1 failed | 1 passed (2)` and `Tests  1 failed | 2 passed (3)`; its report says 4 suites, 2 failed.
+    const failing = parseVitestReport(recorded("vitest-fail.json", cwd), project)!;
+    expect(failing).toMatchObject({ total: 3, passed: 2, failed: 1, skipped: 0, files: 2, failedFiles: 1 });
+    expect(renderFailureSummary(STATUS, failing, 1, "")).toBe(`${STATUS}\n[router_run] vitest: 1 failed, 2 passed, 0 skipped of 3 tests; 1 of 2 test files failed\n`
+      + "FAIL test/str.test.js\n  × str > bad\n    AssertionError: expected 'A' to be 'b' // Object.is equality\n");
+    // `Test Files  1 failed | 1 passed (2)`, `Tests  1 passed (1)`; the report says 3 suites, 1 failed.
+    const collect = parseVitestReport(recorded("vitest-collect-error.json", cwd), project)!;
+    expect(renderFailureSummary(STATUS, collect, 1, "")).toBe(`${STATUS}\n[router_run] vitest: 0 failed, 1 passed, 0 skipped of 1 tests; 1 of 2 test files failed\n`
+      + "FAIL test/throws.test.js\n  × (file error)\n    boom at import\n");
+    // `Test Files  1 passed (1)`; the report says 2 suites.
+    const passing = parseVitestReport(recorded("vitest-pass.json", cwd), project)!;
+    expect(renderFailureSummary(STATUS, passing, 0, "")).toBe(`${STATUS}\n[router_run] vitest: 0 failed, 1 passed, 0 skipped of 1 tests; 0 of 1 test files failed\n`);
+  });
+
+  it("a single-file run reports 1 test file however many describe blocks it has (it said 2 of 17, and 0 of 6)", () => {
+    const cwd = realpathSync.native(tmpdir());
+    const one = vitestJson(cwd, [{ file: "test/unit/area.test.ts",
+      tests: Array.from({ length: 16 }, (_, b) => [0, 1, 2].map(n => t(`case ${b}.${n}`, b === 3 && n === 1 ? "failed" : "passed", `block ${b}`))).flat() }]);
+    expect(JSON.parse(one)).toMatchObject({ numTotalTestSuites: 17, numFailedTestSuites: 2 });
+    const summary = renderFailureSummary(STATUS, parseVitestReport(one, cwd)!, 1, "");
+    expect(summary.split("\n")[1]).toBe("[router_run] vitest: 1 failed, 47 passed, 0 skipped of 48 tests; 1 of 1 test files failed");
+    expect(summary).toContain("FAIL test/unit/area.test.ts\n  × block 3 > case 3.1\n    AssertionError: expected 'case 3.1' to pass\n");
+    const green = vitestJson(cwd, [{ file: "test/unit/ok.test.ts", tests: Array.from({ length: 5 }, (_, b) => t(`case ${b}`, "passed", `block ${b}`)) }]);
+    expect(JSON.parse(green)).toMatchObject({ numTotalTestSuites: 6, numFailedTestSuites: 0 });
+    expect(renderFailureSummary(STATUS, parseVitestReport(green, cwd)!, 0, ""))
+      .toBe(`${STATUS}\n[router_run] vitest: 0 failed, 5 passed, 0 skipped of 5 tests; 0 of 1 test files failed\n`);
+  });
+
+  it("a full-suite run: 8 of 356 files, and every failing test is listed or counted in `… and K more failing tests in J files not shown`", () => {
+    const cwd = realpathSync.native(tmpdir());
+    const outer = "router_run summary failures end to end (#108)";
+    const perFile = [4, 3, 2, 2, 2, 2, 1, 1];
+    const failing = perFile.map((count, f): FixtureFile => ({ file: `test/unit/failing-${f}.test.ts`, tests: [
+      t("still passes", "passed", outer),
+      ...Array.from({ length: count }, (_, i) => t(`finding ${f}.${i}: ${"a descriptive name as long as this repository's test titles, ".repeat(3)}case ${i}`, "failed", outer, `nested ${i}`)),
+    ] }));
+    const passing = Array.from({ length: 344 }, (_, f): FixtureFile => ({ file: `test/unit/passing-${f}.test.ts`, tests: [t("works", "passed", "area", "nested")] }));
+    const skipped = Array.from({ length: 4 }, (_, f): FixtureFile => ({ file: `test/unit/skipped-${f}.test.ts`, tests: [t("later", "skipped", "off")] }));
+    const json = vitestJson(cwd, [...passing.slice(0, 100), ...failing, ...passing.slice(100), ...skipped]);
+    expect(JSON.parse(json)).toMatchObject({ numTotalTestSuites: 1073, numFailedTestSuites: 33 });
+    const text = renderFailureSummary(STATUS, parseVitestReport(json, cwd)!, 1, "");
+    expect(bytes(text)).toBeLessThanOrEqual(RUN_SUMMARY_MAX_BYTES);
+    // vitest: `Test Files  8 failed | 344 passed | 4 skipped (356)`, `Tests  17 failed | 352 passed | 4 skipped (373)`.
+    expect(text.split("\n")[1]).toBe("[router_run] vitest: 17 failed, 352 passed, 4 skipped of 373 tests; 8 of 356 test files failed");
+    const names = failing.flatMap(file => file.tests.filter(test => test.status === "failed").map(test => `  × ${[...test.ancestors, test.title].join(" > ")}`));
+    const listed = listedNames(text);
+    expect(listed.length).toBeGreaterThan(0);
+    expect(listed.length).toBeLessThan(17);
+    expect(listed).toEqual(names.slice(0, listed.length));
+    let start = 0;
+    let files = 0;
+    for (const count of perFile) {
+      if (start + count > listed.length) files++;
+      start += count;
+    }
+    const more = 17 - listed.length;
+    expect(text).toContain(`\n[router_run] … and ${more} more failing ${more === 1 ? "test" : "tests"} in ${files} ${files === 1 ? "file" : "files"} not shown`);
+  });
+
+  it("a failed-test count the report does not name is reported as a mismatch, not passed off as the whole list (it listed 7 of 14)", () => {
+    const cwd = realpathSync.native(tmpdir());
+    const files = [0, 1, 2].map((f): FixtureFile => ({ file: `test/unit/m${f}.test.ts`, tests: Array.from({ length: f === 0 ? 3 : 2 }, (_, i) => t(`fails ${f}.${i}`, "failed", "suite")) }));
+    const fewer = renderFailureSummary(STATUS, parseVitestReport(vitestJson(cwd, files, { numFailedTests: 14 }), cwd)!, 1, "");
+    expect(listedNames(fewer)).toHaveLength(7);
+    expect(fewer).toContain(`${STATUS}\n[router_run] vitest: 14 failed, 0 passed, 0 skipped of 7 tests; 3 of 3 test files failed\n`
+      + "[router_run] mismatch: the report counts 14 failed tests but names 7 by file; 7 cannot be listed here. Run without summary for the full output.\n");
+    expect(fewer).not.toContain("more failing");
+    const more = renderFailureSummary(STATUS, parseVitestReport(vitestJson(cwd, files, { numFailedTests: 1 }), cwd)!, 1, "");
+    expect(more).toContain("\n[router_run] mismatch: the report counts 1 failed test but names 7 by file. Run without summary for the full output.\n");
+    // A consistent report has no such line, and a file error is not a failing test.
+    const consistent = renderFailureSummary(STATUS, parseVitestReport(vitestJson(cwd, [...files, { file: "test/unit/gone.test.ts", tests: [], message: "Cannot find module './gone'" }]), cwd)!, 1, "");
+    expect(consistent).not.toContain("mismatch");
+    expect(consistent).toContain("; 4 of 4 test files failed\n");
+    expect(consistent).toContain("FAIL test/unit/gone.test.ts\n  × (file error)\n    Cannot find module './gone'\n");
+  });
+
+  it("file errors left out are counted apart from failing tests", () => {
+    const group = (f: number, withTest: boolean): VitestFileFailures => ({ file: `test/unit/${"deep/".repeat(20)}gone-${f}.test.ts`, failures: [
+      { name: "(file error)", error: "Error: Cannot find module './gone'", fileError: true },
+      ...(withTest ? [{ name: `suite > still runs ${f}`, error: "AssertionError: no" }] : []),
+    ] });
+    const errorsOnly = renderFailureSummary(STATUS, { failed: 0, passed: 0, skipped: 0, total: 0, files: 60, failedFiles: 60,
+      groups: Array.from({ length: 60 }, (_, f) => group(f, false)) }, 1, "");
+    const shown = listedNames(errorsOnly).length;
+    expect(shown).toBeLessThan(59);
+    expect(errorsOnly).toContain(`\n[router_run] … and ${60 - shown} more file errors in ${60 - shown} files not shown`);
+    expect(errorsOnly).not.toContain("failing test");
+    // Flattened as error, test, error, test…: of the first `listed`, ceil(listed / 2) are file errors.
+    const mixed = renderFailureSummary(STATUS, { failed: 60, passed: 0, skipped: 0, total: 60, files: 60, failedFiles: 60,
+      groups: Array.from({ length: 60 }, (_, f) => group(f, true)) }, 1, "");
+    const listed = listedNames(mixed).length;
+    expect(mixed).not.toContain("mismatch");
+    expect(mixed).toContain(`\n[router_run] … and ${60 - Math.floor(listed / 2)} more failing tests and ${60 - Math.ceil(listed / 2)} file errors `
+      + `in ${60 - Math.floor(listed / 2)} files not shown`);
+  });
+
+  it("totals the report does not carry are unavailable, never 0", () => {
+    const cwd = realpathSync.native(tmpdir());
+    const bare = JSON.stringify({ testResults: JSON.parse(vitestJson(cwd, [{ file: "test/a.test.ts", tests: [t("adds", "failed", "suite")] }])).testResults });
+    expect(renderFailureSummary(STATUS, parseVitestReport(bare, cwd)!, 1, "").split("\n")[1])
+      .toBe("[router_run] vitest: test totals unavailable (the report carries none); 1 of 1 test files failed");
+    // No test file in the report (vitest printed no `Test Files` line): no totals, and the output's last lines.
+    const none = renderFailureSummary(STATUS, parseVitestReport(recorded("vitest-none.json", cwd), cwd)!, 1, "No test files found, exiting with code 1\n");
+    expect(none).toBe(`${STATUS}\n[router_run] vitest: totals unavailable (the report lists no test file)\n`
+      + "[router_run] the run ended with exit code 1 but its report lists no failing test; the last lines of its output:\nNo test files found, exiting with code 1\n");
+  });
+
+  it("a real vitest run: the summary's totals and failing tests match vitest's own Test Files, Tests and FAIL lines", () => {
+    const cli = join(__dirname, "..", "..", "node_modules", "vitest", "vitest.mjs");
+    writeFileSync(join(root, "failing.test.js"), [
+      "describe(\"outer\", () => {",
+      "  describe(\"inner\", () => {",
+      "    it(\"passes\", () => {});",
+      "    it(\"fails\", () => { throw new Error(\"boom\"); });",
+      "  });",
+      "  describe(\"other\", () => { it(\"also fails\", () => { throw new Error(\"bang\"); }); });",
+      "});",
+      "",
+    ].join("\n"));
+    writeFileSync(join(root, "passing.test.js"), "describe(\"ok\", () => { describe(\"deep\", () => { it(\"one\", () => {}); it(\"two\", () => {}); }); });\n");
+    writeFileSync(join(root, "skipped.test.js"), "describe.skip(\"off\", () => { it(\"a\", () => {}); it(\"b\", () => {}); });\n");
+    const reportPath = join(root, "report.json");
+    // The nested vitest gets none of this worker's VITEST_* variables, and coloured output as a terminal would.
+    const env = Object.fromEntries(Object.entries(testEnv()).filter(([name]) => !/^(?:VITEST|NODE_OPTIONS$)/i.test(name)));
+    const run = childProcess.spawnSync(process.execPath, [cli, "run", "--globals", "--reporter=default", "--reporter=json", `--outputFile=${reportPath}`],
+      { cwd: root, env: { ...env, FORCE_COLOR: "1" }, encoding: "utf8", timeout: 80_000 });
+    const raw = `${run.stdout}${run.stderr}`;
+    const text = raw.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r\n/g, "\n");
+    const totals = (title: string): Record<string, number> => {
+      const match = new RegExp(`^\\s*${title}\\s+(.+?)\\s+\\((\\d+)\\)\\s*$`, "m").exec(text);
+      expect(match, `no "${title}" line in:\n${text}`).not.toBeNull();
+      const parts: Record<string, number> = { total: Number(match![2]) };
+      for (const part of match![1]!.split("|")) {
+        const [, count, word] = /^(\d+) (\w+)/.exec(part.trim()) ?? [];
+        if (count !== undefined && word !== undefined) parts[word] = Number(count);
+      }
+      return parts;
+    };
+    const files = totals("Test Files");
+    const tests = totals("Tests");
+    expect(files).toEqual({ failed: 1, passed: 1, skipped: 1, total: 3 });
+    expect(tests).toEqual({ failed: 2, passed: 3, skipped: 2, total: 7 });
+    const json = readFileSync(reportPath, "utf8");
+    expect((JSON.parse(json) as { numTotalTestSuites: number }).numTotalTestSuites).toBeGreaterThan(files.total!);
+    const summary = renderFailureSummary(STATUS, parseVitestReport(json, root)!, run.status, raw);
+    expect(summary.split("\n")[1]).toBe(`[router_run] vitest: ${tests.failed} failed, ${tests.passed} passed, ${tests.skipped} skipped of ${tests.total} tests; `
+      + `${files.failed} of ${files.total} test files failed`);
+    expect(summary).toContain("FAIL failing.test.js\n  × outer > inner > fails\n    Error: boom\n  × outer > other > also fails\n    Error: bang\n");
+    expect(listedNames(summary)).toHaveLength(text.split("\n").filter(line => /^\s*FAIL\s/.test(line)).length);
   }, SPAWN_TIMEOUT);
 });

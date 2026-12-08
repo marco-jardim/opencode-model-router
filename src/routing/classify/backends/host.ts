@@ -1,6 +1,6 @@
 /**
  * `host` backend (amendment A4): classifies through the host's own
- * `ctx.generate.text`. The model is passed as the object `{ providerID, id,
+ * `ctx.experimental.generate.text`. The model is passed as the object `{ providerID, id,
  * variant? }` — never the `provider/model` string, never the raw
  * `/api/experimental/generate` HTTP route, never `fetch`.
  *

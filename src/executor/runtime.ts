@@ -40,6 +40,7 @@ import type { ProcessIdentity } from "./process-identity";
 import type { ProcessJournal } from "../verify/types";
 import type { AliveVerifyTree, VerifyTrees, VerifyTreeSweep } from "./verify-trees";
 import { createQaLoop } from "./qa-loop";
+import { ABORTABLE_STATUSES, ADOPT_TAKEOVER_REASON } from "./ledger";
 import {
   RECOVER_TAKEOVER_REASON,
   RECOVERY_LIVENESS_MS,
@@ -65,6 +66,9 @@ import {
   nextInboxNumber,
   leaseTaskRef,
   qaUnparsableCount,
+  type AbortOutcome,
+  type AbortRequest,
+  type AdoptOutcome,
   type Attempt,
   type AttemptOutcome,
   type BatchBuilder,
@@ -86,8 +90,10 @@ import {
   type HostSessionEvent,
   type HostSessions,
   type InboxItem,
+  type IntegrationEntry,
   type IntegrationListener,
   type IntegrationQueue,
+  type IntegrationStep,
   type IsoTime,
   type JsonValue,
   type LaunchConfirmation,
@@ -102,6 +108,7 @@ import {
   type LedgerWriter,
   type LockHolder,
   type MetricPayload,
+  type PhaseId,
   type PhaseRecord,
   type PlanCompiler,
   type PlanId,
@@ -331,6 +338,79 @@ function errorCode(e: unknown): string | null {
     if (typeof c === "string") return c;
   }
   return null;
+}
+
+/** #288 D10: whether an E_LOCK_HELD error names `me` (same pid and host) as the lock's holder (its detail is the public holder). */
+function lockHeldBy(e: unknown, me: LockHolder): boolean {
+  if (!(e instanceof ExecutorError) || typeof e.detail !== "object" || e.detail === null || Array.isArray(e.detail)) return false;
+  return e.detail.pid === me.pid && e.detail.hostname === me.hostname;
+}
+
+/** The session `store.remove` records as the holder of the writer lock it takes while it deletes a plan (ledger.ts `remove`). */
+const REMOVE_HOLDER_SESSION = "remove";
+
+/** Whether an E_LOCK_HELD error names the lock `store.remove` holds: that lock is never taken over. */
+function lockHeldByRemove(e: unknown): boolean {
+  return e instanceof ExecutorError && typeof e.detail === "object" && e.detail !== null && !Array.isArray(e.detail)
+    && e.detail.sessionID === REMOVE_HOLDER_SESSION;
+}
+
+/** P1a: the holder an E_LOCK_HELD error names (its detail is the public holder), or null when it names none (a takeover in progress). */
+function lockHolderOf(e: unknown): { pid: number; hostname: string; sessionID: string } | null {
+  if (!(e instanceof ExecutorError) || typeof e.detail !== "object" || e.detail === null || Array.isArray(e.detail)) return null;
+  const { pid, hostname, sessionID } = e.detail;
+  return typeof pid === "number" && typeof hostname === "string" && typeof sessionID === "string" ? { pid, hostname, sessionID } : null;
+}
+
+/** #288 D15: a duration as the board shows it: `850 ms`, `42s`, `1m 5s`, `10m`, `2h 3m`. */
+function humanMs(ms: number): string {
+  const v = Math.max(0, Math.round(ms));
+  if (v < 1000) return `${v} ms`;
+  const s = Math.floor(v / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return s % 60 === 0 ? `${m}m` : `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  return m % 60 === 0 ? `${h}h` : `${h}h ${m % 60}m`;
+}
+
+/** #288 D15: the command labels and commit of a phase-suite entry's opening step detail (queue.ts `runSuite`); empty when unreadable. */
+function suiteDetailOf(detail: string | null): { labels: string[]; commit: string | null } {
+  const none = { labels: [], commit: null };
+  if (detail === null) return none;
+  let v: unknown;
+  try {
+    v = JSON.parse(detail);
+  } catch {
+    return none;
+  }
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return none;
+  const o = v as { commands?: unknown; commit?: unknown };
+  const labels: string[] = [];
+  if (Array.isArray(o.commands)) {
+    for (const c of o.commands as unknown[]) {
+      const label = typeof c === "object" && c !== null ? (c as { label?: unknown }).label : undefined;
+      if (typeof label === "string") labels.push(label);
+    }
+  }
+  return { labels, commit: typeof o.commit === "string" ? o.commit : null };
+}
+
+/** #288 D15: an open phase-suite entry of a phase at gate `suite-running`, as the board shows it. */
+interface SuiteRun {
+  labels: string[];
+  commit: string;
+  step: IntegrationStep;
+  /** Journal time of the entry's opening step; null when the journal could not be read. */
+  startedAt: IsoTime | null;
+}
+
+/** #288 D15: what `status` learned about the phases at gate `suite-running` before rendering the board. */
+interface BoardFacts {
+  /** Phase -> its open phase-suite entry (a phase at `suite-running` missing here has none open); null when unknown. */
+  suites: Map<PhaseId, SuiteRun> | null;
+  /** Phase -> the reason of its latest pause still in the journal. */
+  pauseReasons: Map<PhaseId, string>;
 }
 
 /** Git errors keep stderr in details; carry a safe summary through logs, contexts and blocking items. */
@@ -607,6 +687,11 @@ export interface RuntimeDeps {
    * foreign plan whose lock is free be driven actively (QA-4.2 NEW-1).
    */
   toplevel: string;
+  /**
+   * #288 D15: `routing.run.timeoutMs`, the limit a phase-suite command is killed at; the board names it beside a running
+   * suite. Absent (or throwing): the board omits it.
+   */
+  runTimeoutMs?(): number;
 }
 
 /** What `RuntimeDeps.collaborators` receives for one plan. */
@@ -1155,6 +1240,24 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * caller may start twice). `dispose` waits for them, bounded by QUEUE_DISPOSE_MS, before closing the plans.
    */
   const startRuns = new Set<Promise<void>>();
+  /** #288 D10: the open of each plan in flight (`serialOpen`): two of them never take the same plan's writer lock from each other. */
+  const opens = new Map<PlanId, Promise<unknown>>();
+  /**
+   * #288 D10: the writers this runtime opened, took over or created and has not finished closing, by plan. A live lock of this
+   * process on a plan listed here is one of them (an attachment, one `closePlan` is still closing, one an open is about to
+   * attach): never an orphan, so never adopted.
+   */
+  const heldWriters = new Map<PlanId, number>();
+  /**
+   * #288 D15: the opening step (journal time and detail) of each open phase-suite entry of an attached plan, by plan and entry
+   * id. The step never changes, so `status` reads the journal for an entry once; dropped once the entry closes or the plan detaches.
+   */
+  const suiteOpenings = new Map<PlanId, Map<string, { at: IsoTime; detail: string | null }>>();
+  /**
+   * #288 D11: why this process could not attach a plan (startup or an action's open failed), by plan; cleared once an
+   * attachment of the plan registers. The board of such a plan says why and does not pretend its Ready list is empty.
+   */
+  const notAttached = new Map<PlanId, string>();
   const collected = new Set<PlanId>();
   const forgotten = new Set<string>();
   /** The child's final text of a completed attempt (row 15), by `<plan>/<task>#<n>`, for the plan-task verifier's `observe`. */
@@ -1298,6 +1401,15 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * then its reset and release, or its hold when the save fails. Until that ends the slot is neither collectable nor known held.
    */
   const abortReleases = new WeakMap<PlanRt, Set<TaskId>>();
+  /** P1a: the abort of each attached plan that is running now: one per plan, whoever asks (attach, a beat, the owner's direct call). */
+  const abortInFlight = new WeakMap<PlanRt, Promise<void>>();
+  /**
+   * P1a: plans whose attach honoured a pending abort request, with the value of `attachAbortSeq` at that moment. The owner's `abort`
+   * answers `aborted` once when the attach happened inside that same call (its mark is newer than the counter it read when it
+   * began); a mark of an attach by `residue`/`answer`/start recovery/`adopt` is older than any later `abort` and never answers one.
+   */
+  const abortedOnAttach = new WeakMap<PlanRt, number>();
+  let attachAbortSeq = 0;
 
   /**
    * No live child, no task in flight, no abort release running, no stop of an adopted child running (N-B) and no open
@@ -4382,6 +4494,31 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     try {
       const p = await build(writer, refusedBy !== null);
       onRegistered();
+      // P1a: this writer's heartbeat hands over an abort request made while another process held the lock (outside the writer's
+      // queue, so the abort may append). One already pending when this process opened or took the plan over (the earlier holder
+      // died first) is honoured here, before the first tick or recovery can launch anything.
+      writer.onAbortRequest?.(() => track(serviceAbortRequest(p).then(() => undefined)));
+      try {
+        if (await serviceAbortRequest(p)) {
+          abortedOnAttach.set(p, ++attachAbortSeq);
+          return p;
+        }
+      } catch (e) {
+        // The abort failed: the plan stays attached and latched (no launch), its file stays, and the next beat retries it.
+        d.log("error", `abort request of plan ${planId} could not be honoured; the next heartbeat retries`, errorText(e));
+        return p;
+      }
+      // An abort of this plan started while the file was read (the owner's direct one, or a beat's): the plan is registered, so
+      // either may run beside this attach. Activation would rebuild leases and resume the queue under it: wait for it instead.
+      const inFlight = abortInFlight.get(p);
+      if (inFlight !== undefined) {
+        try {
+          await inFlight;
+        } catch (e) {
+          d.log("error", `abort of plan ${planId} failed while it was being attached; the next heartbeat retries a pending request`, errorText(e));
+        }
+        return p;
+      }
       if (refusedBy !== null) {
         // #190: no refusal item or orchestrator wake once dispose began.
         if (!disposed) await refusePassive(p, refusedBy);
@@ -4390,7 +4527,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       const st = writer.ledger.status;
       // An existing ledger (start, adopt, a plan opened by an action) is recovered; a just-created one is not (4.2.5).
       // #190: never once dispose began (the plan is registered: dispose closes it).
-      if ((st === "running" || st === "paused") && !disposed) await activate(p, existingLedger);
+      // An aborted (latched) plan is never activated: a latch set while the file was read, or after an abort that failed.
+      if ((st === "running" || st === "paused") && !disposed && !p.latch) await activate(p, existingLedger);
       return p;
     } finally {
       if (reserved) unreserve(planId);
@@ -4555,6 +4693,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       throw new ExecutorError("E_DISPOSED", "the runtime is disposing; no new attachment");
     }
     plans.set(planId, p);
+    notAttached.delete(planId);
     observeSchedulerLedger(d.observations, writer.ledger, "attach");
     observe(p, "runtime-attach");
     return p;
@@ -5824,25 +5963,34 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     closeIdle(p);
     await p.metricChain;
     plans.delete(p.planId);
-    // QA-3.1-15: the plan detaches, so do the per-session entries of its orchestrator and children.
-    const l = p.writer.ledger;
-    forgetSession(l.orchestrator.sessionID);
-    for (const t of Object.values(l.tasks)) for (const a of t.attempts) if (a.childSessionID !== null) forgetSession(a.childSessionID);
-    p.handles.clear();
-    p.probation.clear();
-    p.probationTimer = null;
-    p.lostStreak.clear();
-    p.capacityStopped.clear();
-    p.wakeRetry.clear();
-    p.interrupting.clear();
-    p.leaseHeld.clear();
-    // QA-4.2-23: the plan detaches, so do the bindings of the children recovery adopted (a new attachment re-binds them).
-    for (const id of [...p.rebound.keys()]) evictRebound(p, id, null);
-    p.history = null;
-    // QA-4.2-3: the queue's lanes stop and its repo lock goes before the writer closes (adopt, dispose, purge).
-    await disposeQueue(p);
-    detachSlotObservations(d.clock, p.writer);
-    await p.writer.close();
+    suiteOpenings.delete(p.planId);
+    // #288 D10: a plan that left `plans` never keeps a live writer: its lock and heartbeat would outlive every handle to it
+    // (an orphan of this process that no attach, abort or recovery could reach). The close runs whatever fails below.
+    try {
+      // QA-3.1-15: the plan detaches, so do the per-session entries of its orchestrator and children.
+      const l = p.writer.ledger;
+      forgetSession(l.orchestrator.sessionID);
+      for (const t of Object.values(l.tasks)) for (const a of t.attempts) if (a.childSessionID !== null) forgetSession(a.childSessionID);
+      p.handles.clear();
+      p.probation.clear();
+      p.probationTimer = null;
+      p.lostStreak.clear();
+      p.capacityStopped.clear();
+      p.wakeRetry.clear();
+      p.interrupting.clear();
+      p.leaseHeld.clear();
+      // QA-4.2-23: the plan detaches, so do the bindings of the children recovery adopted (a new attachment re-binds them).
+      for (const id of [...p.rebound.keys()]) evictRebound(p, id, null);
+      p.history = null;
+      // QA-4.2-3: the queue's lanes stop and its repo lock goes before the writer closes (adopt, dispose, purge).
+      await disposeQueue(p);
+    } finally {
+      try {
+        detachSlotObservations(d.clock, p.writer);
+      } finally {
+        await p.writer.close();
+      }
+    }
   }
 
   /**
@@ -5905,13 +6053,123 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
   }
 
+  /**
+   * #288 D10: `queue.abort()`, bounded by QUEUE_DISPOSE_MS like `disposeQueue`. The abort takes the repo lock, which the queue of an
+   * orphan of this process may still hold; a wait that long is cut (the queue is disposed, ending the lock wait) and the
+   * entries left open are rolled back by the resume of the plan.
+   */
+  async function abortQueue(p: PlanRt): Promise<void> {
+    const fire: { timeout: () => void } = { timeout: () => undefined };
+    const timeout = new Promise<"timeout">((resolve) => {
+      fire.timeout = () => resolve("timeout");
+    });
+    const h = d.clock.setTimer(QUEUE_DISPOSE_MS, () => fire.timeout());
+    try {
+      const done = Promise.resolve()
+        .then(() => p.collab.queue.abort())
+        .then(() => "aborted" as const);
+      if ((await Promise.race([done, timeout])) === "timeout") {
+        d.log("warn", `integration queue abort of ${p.planId} did not finish in ${QUEUE_DISPOSE_MS} ms; its open entries are rolled back when the plan resumes`);
+        await disposeQueue(p);
+      }
+    } catch (e) {
+      d.log("error", "queue abort failed", errorText(e));
+    } finally {
+      d.clock.clearTimer(h);
+    }
+  }
+
+  /**
+   * #288 D10: runs `run` once any open of `planId` still in flight has settled, so two opens of one plan never take its writer
+   * lock from each other (the second would adopt the first's lock, as both are this process).
+   */
+  async function serialOpen<T>(planId: PlanId, run: () => Promise<T>): Promise<T> {
+    const prev = opens.get(planId);
+    const turn = (async (): Promise<T> => {
+      if (prev !== undefined) await Promise.allSettled([prev]);
+      return run();
+    })();
+    opens.set(planId, turn);
+    try {
+      return await turn;
+    } finally {
+      if (opens.get(planId) === turn) opens.delete(planId);
+    }
+  }
+
+  /**
+   * #288 D10: `store.open`; when the writer lock is held, the takeover its holder allows. A live holder that is this very process
+   * and a writer this runtime does not hold (an orphan no attachment owns: `serialOpen` callers check `plans` first) is adopted;
+   * a stale one is recovered when recovery is wired. A lock of this process that a writer of this runtime still holds (one
+   * `closePlan` is closing, one an open is attaching) or that `store.remove` holds is never taken over, and neither is any other
+   * live holder: the original E_LOCK_HELD, which names the holder, is rethrown.
+   */
+  async function openOrTakeOver(planId: PlanId, holder: LockHolder): Promise<LedgerWriter> {
+    try {
+      return await openWriter(planId, holder);
+    } catch (err) {
+      if (errorCode(err) !== "E_LOCK_HELD") throw err;
+      refuseDisposed(); // #190: a disposing runtime takes nothing over
+      let reason: string;
+      if (lockHeldBy(err, holder)) {
+        if ((heldWriters.get(planId) ?? 0) > 0 || lockHeldByRemove(err)) throw err;
+        reason = ADOPT_TAKEOVER_REASON;
+      } else {
+        if (d.recovery === null) throw err; // as `start`: without recovery a stale lock is not this process's to take
+        reason = RECOVER_TAKEOVER_REASON;
+      }
+      try {
+        return holdWriter(await d.store.takeover(planId, holder, reason));
+      } catch (e) {
+        if (errorCode(e) === "E_LOCK_HELD") throw err;
+        throw e;
+      }
+    }
+  }
+
+  /** #288 D10: records `writer` as held by this runtime until its `close()` has completed (success or failure). */
+  function holdWriter(writer: LedgerWriter): LedgerWriter {
+    const planId = writer.planId;
+    heldWriters.set(planId, (heldWriters.get(planId) ?? 0) + 1);
+    const close = writer.close.bind(writer);
+    let released = false;
+    writer.close = async (): Promise<void> => {
+      try {
+        await close();
+      } finally {
+        if (!released) {
+          released = true;
+          const n = (heldWriters.get(planId) ?? 1) - 1;
+          if (n > 0) heldWriters.set(planId, n);
+          else heldWriters.delete(planId);
+        }
+      }
+    };
+    return writer;
+  }
+
+  /** `store.open`, the writer recorded as held (`holdWriter`). */
+  async function openWriter(planId: PlanId, holder: LockHolder): Promise<LedgerWriter> {
+    return holdWriter(await d.store.open(planId, holder));
+  }
+
   async function planFor(planId: PlanId, sessionID: string): Promise<PlanRt> {
     const have = plans.get(planId);
     if (have !== undefined) return have;
-    const ledger = await d.store.read(planId);
-    if (isForeign(ledger.repo.toplevel)) return attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
-    const writer = await d.store.open(planId, d.holder(sessionID));
-    return attachOpened(writer);
+    try {
+      return await serialOpen(planId, async () => {
+        const again = plans.get(planId);
+        if (again !== undefined) return again;
+        const ledger = await d.store.read(planId);
+        if (isForeign(ledger.repo.toplevel)) return attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
+        const writer = await openOrTakeOver(planId, d.holder(sessionID));
+        return attachOpened(writer);
+      });
+    } catch (err) {
+      // #288 D11: the board of a plan this process could not open says why (an unknown plan id has no board).
+      if (!plans.has(planId) && errorCode(err) !== "E_LEDGER_NOT_FOUND") notAttached.set(planId, errorText(err));
+      throw err;
+    }
   }
 
   /** #190: an action that would open, take over or create a ledger refuses once dispose began, before any store change. */
@@ -5925,7 +6183,17 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    */
   async function attachOpened(writer: LedgerWriter, o: { existing?: boolean; onRegistered?: () => void } = {}): Promise<PlanRt> {
     try {
-      return await attach(writer, o.existing ?? true, o.onRegistered);
+      const p = await attach(writer, o.existing ?? true, o.onRegistered);
+      // A plan already attached keeps its attachment (`attach` returns it): the writer opened for this call is a duplicate and is
+      // closed here, so no writer outlives its caller with a live heartbeat and no handle to it.
+      if (p.writer !== writer) {
+        try {
+          await writer.close();
+        } catch (e) {
+          d.log("warn", `ledger of ${writer.planId} could not be closed`, errorText(e));
+        }
+      }
+      return p;
     } catch (err) {
       if (plans.get(writer.planId)?.writer !== writer) {
         try {
@@ -5950,7 +6218,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         await attach(readOnlyWriter(ledger), true, onRegistered, { foreign: true });
         return;
       }
-      const writer = await d.store.open(planId, d.holder(orchestrator));
+      const writer = await openWriter(planId, d.holder(orchestrator));
       await attachOpened(writer, { onRegistered });
       d.log("warn", `adopt of ${planId} failed; the plan is attached again for ${orchestrator}`);
     } catch (e) {
@@ -6186,26 +6454,140 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
 
   // ---------- rendering
 
+  /** #288 D15: `routing.run.timeoutMs` for the board, or null when it is not wired or not readable. */
+  function runTimeout(): number | null {
+    if (d.runTimeoutMs === undefined) return null;
+    try {
+      const v = d.runTimeoutMs();
+      return Number.isFinite(v) && v > 0 ? v : null;
+    } catch (e) {
+      d.log("warn", "status: routing.run.timeoutMs is not readable", errorText(e));
+      return null;
+    }
+  }
+
+  /**
+   * #288 D15: for the phases of `l` at gate `suite-running`, the open phase-suite entry of each (its command labels, commit
+   * and the journal time of its opening step) and the reason of a phase pause. The open entries are the attachment's
+   * (`openIntegration`); without an attachment of this repository they are derived from the history journal, which keeps
+   * every integration step since seq 1. A journal that cannot be read only drops the labels, the start and the reasons.
+   */
+  async function suiteFacts(l: Readonly<LedgerV1>, p: PlanRt | null): Promise<BoardFacts> {
+    const suites = new Map<PhaseId, SuiteRun>();
+    const pauseReasons = new Map<PhaseId, string>();
+    const parked = new Set(l.phases.filter((ph) => ph.gate === "suite-running").map((ph) => ph.id));
+    if (parked.size === 0) return { suites, pauseReasons };
+    const isParkedSuite = (e: IntegrationEntry): boolean => e.kind === "phase-suite" && e.phaseId !== null && parked.has(e.phaseId);
+    // A foreign attachment's writer is a snapshot without history: its open entries come from the journal too.
+    const foreign = foreignPlans.has(l.planId) || isForeign(l.repo.toplevel);
+    const live = p === null || foreign ? null : p.writer.openIntegration().filter((o) => isParkedSuite(o.entry));
+    // The opening step of an entry never changes: an attached plan's open entries are read from the journal once, then cached.
+    const cached = live === null ? null : (suiteOpenings.get(l.planId) ?? new Map<string, { at: IsoTime; detail: string | null }>());
+    if (live !== null && cached !== null) {
+      for (const id of [...cached.keys()]) if (!live.some((o) => o.entry.id === id)) cached.delete(id);
+    }
+    let events: readonly ExecutorEvent[] | null = null;
+    if (live === null || live.some((o) => !(cached?.has(o.entry.id) ?? false)) || l.phases.some((ph) => ph.paused && parked.has(ph.id))) {
+      try {
+        events = (await d.store.exportPlan(l.planId)).events;
+      } catch (e) {
+        d.log("warn", `status: the journal of ${l.planId} is not readable; suite details are omitted`, errorText(e));
+      }
+    }
+    const firstSteps = new Map<number, { at: IsoTime; detail: string | null }>();
+    const fromJournal = new Map<string, { entry: IntegrationEntry; startSeq: number; step: IntegrationStep }>();
+    for (const e of events ?? []) {
+      if (e.type === "phase-paused") {
+        if (e.paused) pauseReasons.set(e.phaseId, e.reason);
+        else pauseReasons.delete(e.phaseId);
+        continue;
+      }
+      if (e.type !== "integration-step" || !isParkedSuite(e.entry)) continue;
+      const cur = fromJournal.get(e.entry.id);
+      if (e.closes) fromJournal.delete(e.entry.id);
+      else if (cur !== undefined) fromJournal.set(e.entry.id, { entry: e.entry, startSeq: cur.startSeq, step: e.step });
+      else if (e.edge === "start") fromJournal.set(e.entry.id, { entry: e.entry, startSeq: e.seq, step: e.step });
+      if (e.edge === "start" && e.entry.id === `i-${e.seq}`) firstSteps.set(e.seq, { at: e.at, detail: e.detail });
+    }
+    const open = live ?? (events === null ? null : [...fromJournal.values()]);
+    if (open === null) return { suites: null, pauseReasons };
+    for (const o of open) {
+      if (o.entry.phaseId === null) continue;
+      const first = firstSteps.get(o.startSeq) ?? cached?.get(o.entry.id);
+      if (live !== null && cached !== null && first !== undefined) cached.set(o.entry.id, first);
+      const detail = suiteDetailOf(first?.detail ?? null);
+      suites.set(o.entry.phaseId, {
+        labels: detail.labels,
+        commit: detail.commit ?? o.entry.candidate ?? o.entry.baseHead,
+        step: o.step,
+        startedAt: first?.at ?? null,
+      });
+    }
+    if (live !== null && cached !== null && p !== null && plans.get(l.planId) === p) {
+      if (cached.size > 0) suiteOpenings.set(l.planId, cached);
+      else suiteOpenings.delete(l.planId);
+    }
+    return { suites, pauseReasons };
+  }
+
+  /**
+   * #288 D15: the line under a phase parked at gate `suite-running`: the suite that runs (commands, commit, since when), or
+   * that none runs and why. Null for any other gate, or when the open entries are unknown. The gate itself is untouched:
+   * a resume or an unpause continues from it.
+   */
+  function suiteLine(l: Readonly<LedgerV1>, ph: Readonly<PhaseRecord>, attached: boolean, facts: BoardFacts): string | null {
+    if (ph.gate !== "suite-running" || facts.suites === null) return null;
+    const run = facts.suites.get(ph.id);
+    if (run !== undefined) {
+      const timeout = runTimeout();
+      const limit = timeout === null ? "" : `timeout ${humanMs(timeout)}`;
+      const since = run.startedAt === null
+        ? (limit === "" ? "" : ` (${limit})`)
+        : ` since ${run.startedAt} (${humanMs(d.clock.now() - Date.parse(run.startedAt))}${limit === "" ? "" : `; ${limit}`})`;
+      const what = run.labels.length > 0 ? run.labels.join(", ") : "the phase suite";
+      return `  suite: running ${what} at ${run.commit.slice(0, 7)}${since}${run.step === "phase-suite" ? "" : `; step ${run.step}`}`;
+    }
+    if (l.status === "completed" || l.status === "aborted") return `  suite: NOT running (plan ${l.status})`;
+    const why: string[] = [];
+    if (l.status === "paused") why.push("plan paused");
+    if (ph.paused) {
+      const reason = facts.pauseReasons.get(ph.id);
+      why.push(reason === undefined ? "phase paused" : `phase paused: ${reason}`);
+    }
+    if (why.length > 0) return `  suite: NOT running (${why.join("; ")}); resume/unpause continues it`;
+    return attached ? "  suite: NOT running yet (the integration queue starts it)" : "  suite: NOT running (plan not attached here)";
+  }
+
   /** The status board of `l`; `p` is its attachment in this process, or null when the board is read from the store. */
-  function renderBoard(l: Readonly<LedgerV1>, p: PlanRt | null): string {
+  function renderBoard(l: Readonly<LedgerV1>, p: PlanRt | null, facts: BoardFacts): string {
     const by = new Map<TaskState, number>();
     for (const t of Object.values(l.tasks)) by.set(t.state, (by.get(t.state) ?? 0) + 1);
     const out: string[] = [`Plan ${l.planId} [${l.status}] ${l.planPath}`];
     // QA-3.1-19: a passively attached (refused) plan says why nothing launches. QA-4.2-21: a plan of another toplevel says
     // so on a board read from the store too (its attachment still in progress, or none), not only once it is attached.
     const foreign = (p === null || p.passive) && (foreignPlans.has(l.planId) || isForeign(l.repo.toplevel));
+    // #288 D11: a running or paused plan of this repository that this process has not attached: its launchable tasks are
+    // not computed here, and the board says why instead of showing an empty Ready list.
+    const unattached = p === null && !foreign && (l.status === "running" || l.status === "paused");
     if (foreign) {
       // QA-4.2-17: a plan of another toplevel is attached passively, never run by this process.
       out.push(`Foreign: this plan belongs to ${l.repo.toplevel}; read-only here; mutate it from a session in that repository`);
     } else if (p !== null && p.passive) {
       out.push("Refused: another plan holds this process's active slot; only abort, answer, status, pause, resume and purge apply");
+    } else if (unattached) {
+      const why = notAttached.get(l.planId) ?? (disposed ? "this runtime is disposing" : "no action has opened it in this process yet");
+      out.push(`Not attached in this process: ${why}`);
     }
     out.push(`Tasks: ${[...by.entries()].map(([s, c]) => `${s} ${c}`).join(", ") || "none"}`);
-    for (const ph of l.phases) out.push(`Phase ${ph.id}: gate ${ph.gate}${ph.paused ? " PAUSED" : ""} - ${ph.title}`);
+    for (const ph of l.phases) {
+      out.push(`Phase ${ph.id}: gate ${ph.gate}${ph.paused ? " PAUSED" : ""} - ${ph.title}`);
+      const suite = suiteLine(l, ph, p !== null, facts);
+      if (suite !== null) out.push(suite);
+    }
     // A RouteResolver error never breaks the board (QA-3.1-11): that task is listed as unroutable instead.
     const unroutable = new Map<TaskId, string>();
     const launchable = p === null ? [] : readyOf(p, l, unroutable).map((r) => r.taskId);
-    out.push("Ready:");
+    out.push(unattached ? "Ready: (not computed: plan not attached here)" : "Ready:");
     for (const [id, msg] of unroutable) out.push(`  ${id} unroutable - ${msg}`);
     for (const id of launchable) out.push(`  ${id}`);
     for (const t of Object.values(l.tasks)) {
@@ -6270,37 +6652,296 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       if (disposed) break;
       if (plans.has(e.planId)) continue;
       try {
-        const ledger = await d.store.read(e.planId);
-        if (disposed) break;
-        if (isForeign(ledger.repo.toplevel)) {
-          await attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
-          continue;
-        }
-        const holder = d.holder(e.orchestratorSessionID);
-        let writer: LedgerWriter;
-        try {
-          writer = await d.store.open(e.planId, holder);
-        } catch (err) {
-          // L2: `open` never takes over; a stale holder of an eligible plan is (the store refuses a live one with
-          // E_LOCK_HELD: skipped and logged below, nothing interrupted). Plans of another toplevel are never taken over.
-          // QA-4.2-33 (#189): eligible is this repository's plan (foreign ones attached above), whether or not the
-          // recover() report carried it; the attachment reconciles a plan the report missed (QA-4.2-21).
-          if (errorCode(err) !== "E_LOCK_HELD" || d.recovery === null) throw err;
-          writer = await d.store.takeover(e.planId, holder, RECOVER_TAKEOVER_REASON);
-        }
-        if (disposed) {
-          // QA-5.1-33: opened while dispose ran: closed, never attached (the next process recovers the plan).
-          await writer.close();
-          break;
-        }
-        // A same-repo plan the report missed still attaches actively and recoverPlan reconciles it.
-        await attachOpened(writer);
+        // #288 D10: under the plan's open turn, so a user action that opens the same plan meanwhile (`planFor`) never races it.
+        const stop = await serialOpen(e.planId, async (): Promise<boolean> => {
+          if (plans.has(e.planId)) return false;
+          const ledger = await d.store.read(e.planId);
+          if (disposed) return true;
+          if (isForeign(ledger.repo.toplevel)) {
+            await attach(readOnlyWriter(ledger), true, undefined, { foreign: true });
+            return false;
+          }
+          const holder = d.holder(e.orchestratorSessionID);
+          let writer: LedgerWriter;
+          if (d.recovery === null) {
+            writer = await openWriter(e.planId, holder);
+          } else {
+            // L2: `open` never takes over; a stale holder of an eligible plan is (the store refuses a live one of another
+            // process with E_LOCK_HELD: skipped and logged below, nothing interrupted), and one of this process, an orphan
+            // writer, is adopted (#288 D10). Plans of another toplevel are never taken over.
+            // QA-4.2-33 (#189): eligible is this repository's plan (foreign ones attached above), whether or not the
+            // recover() report carried it; the attachment reconciles a plan the report missed (QA-4.2-21).
+            writer = await openOrTakeOver(e.planId, holder);
+          }
+          if (disposed) {
+            // QA-5.1-33: opened while dispose ran: closed, never attached (the next process recovers the plan).
+            await writer.close();
+            return true;
+          }
+          // A same-repo plan the report missed still attaches actively and recoverPlan reconciles it.
+          await attachOpened(writer);
+          return false;
+        });
+        if (stop) break;
       } catch (err) {
         d.log("warn", `plan ${e.planId} not attached`, errorText(err));
+        if (!plans.has(e.planId)) notAttached.set(e.planId, errorText(err));
       }
     }
     // A report no activation consumed (a refused or failed attach) is stale for any later activation.
     recoverReports.clear();
+  }
+
+  // ---------- abort
+
+  /**
+   * P1a: the owner's abort while a live process of another pid holds the plan's writer lock: writes `abort.request` (lock-free)
+   * instead of failing. The holder aborts on its next beat; a process that takes the lock over honours it before any launch.
+   * Only the owning session asks (checked against a lock-free read, as `planFor` does); a non-owner keeps E_NOT_OWNER.
+   */
+  async function requestForeignAbort(
+    planId: PlanId,
+    sessionID: string,
+    holder: { pid: number; hostname: string; sessionID: string },
+    locked: unknown,
+  ): Promise<AbortOutcome> {
+    const ledger = await d.store.read(planId);
+    if (ledger.orchestrator.sessionID !== sessionID) {
+      throw new ExecutorError("E_NOT_OWNER", `plan ${planId} belongs to another session`, ledger.orchestrator.sessionID);
+    }
+    const me = d.holder(sessionID);
+    let result: Awaited<ReturnType<LedgerStore["requestAbort"]>>;
+    try {
+      result = await d.store.requestAbort(planId, {
+        by: sessionID, boundAt: ledger.orchestrator.boundAt, pid: me.pid, hostname: me.hostname, at: d.clock.iso(), reason: "user-abort",
+      });
+    } catch (e) {
+      // The lock was released or taken over meanwhile: the caller sees the refusal it got, not a half-answer.
+      if (errorCode(e) === "E_LOCK_HELD") throw locked;
+      throw e;
+    }
+    const request = result.already ? result.existing : result.request;
+    d.log("info", `plan ${planId}: abort requested from the holder of its writer lock (pid ${holder.pid} on ${holder.hostname})`, {
+      by: request.by, pid: request.pid, hostname: request.hostname, at: request.at, already: result.already,
+    });
+    return { kind: "requested", holder, at: request.at, already: result.already };
+  }
+
+  /** The request file of `p`'s plan is removed; a failure is logged (the next open of a terminal plan removes it again). */
+  async function clearAbortRequest(p: PlanRt): Promise<void> {
+    try {
+      await d.store.clearAbortRequest(p.planId);
+    } catch (e) {
+      d.log("warn", `abort request of plan ${p.planId} could not be removed`, errorText(e));
+    }
+  }
+
+  /**
+   * P1a: whether `sessionID` has an abort request pending against the plan's current binding (`by` is that session, `boundAt` is the
+   * ledger's `orchestrator.boundAt`, the plan can still be aborted). Only then does the owner's `adopt` abort instead of adopting.
+   * An unreadable request or ledger is "no": the adopt goes on as before.
+   */
+  async function ownAbortRequestPending(planId: PlanId, sessionID: string): Promise<boolean> {
+    try {
+      const req = await d.store.readAbortRequest(planId);
+      if (req === null || req.by !== sessionID) return false;
+      const l = await d.store.read(planId);
+      return ABORTABLE_STATUSES.includes(l.status) && req.boundAt === l.orchestrator.boundAt;
+    } catch (e) {
+      d.log("warn", `abort request of plan ${planId} could not be checked before adopt`, errorText(e));
+      return false;
+    }
+  }
+
+  /**
+   * P1a: honours the pending `abort.request` of `p`'s plan, if any: from the holder's heartbeat, and from `attach` (a process that
+   * opened or took over the plan, before its first tick). The file is read again here: a plan that is already terminal, or that
+   * another session adopted since the request was made (`by` is no longer the orchestrator), voids it (removed, plan untouched).
+   * Resolves with whether this call aborted the plan; rejects when the abort failed (the file stays and the next beat retries).
+   */
+  async function serviceAbortRequest(p: PlanRt): Promise<boolean> {
+    if (p.disposed || disposed || plans.get(p.planId) !== p) return false;
+    // An abort of this plan is running (the attach-time one, a direct one, an earlier beat's): it clears the file when it is done.
+    if (abortInFlight.has(p)) return false;
+    let req: AbortRequest | null;
+    try {
+      req = await d.store.readAbortRequest(p.planId);
+    } catch (e) {
+      d.log("warn", `abort request of plan ${p.planId} could not be read`, errorText(e));
+      return false;
+    }
+    if (req === null) return false;
+    if (abortInFlight.has(p)) return false; // one started while the file was read
+    const l = p.writer.ledger;
+    if (!ABORTABLE_STATUSES.includes(l.status)) {
+      await clearAbortRequest(p); // nothing left to abort
+      return false;
+    }
+    if (req.by !== l.orchestrator.sessionID) {
+      d.log("warn", `abort request of plan ${p.planId} voided: it was made by ${req.by}, the plan belongs to ${l.orchestrator.sessionID} now`);
+      await clearAbortRequest(p);
+      return false;
+    }
+    if (req.boundAt !== l.orchestrator.boundAt) {
+      // Another incarnation of the plan (removed and made again under the id) or another binding of it (adopted since).
+      d.log("warn", `abort request of plan ${p.planId} voided: it was made against the binding of ${req.boundAt}, the plan is bound since ${l.orchestrator.boundAt}`);
+      await clearAbortRequest(p);
+      return false;
+    }
+    d.log("info", `plan ${p.planId}: honouring the abort request of ${req.by} (pid ${req.pid} on ${req.hostname}, made ${req.at})`);
+    await abortAttached(p, req);
+    return true;
+  }
+
+  /**
+   * The abort of an attached plan (A1-8 order below). `request` is the abort.request that caused it (the owner asked while another
+   * process held the lock), null for the owner's direct abort; the journal reason is `user-abort` either way. A second ask while an
+   * abort of the plan runs gets that abort's promise (so one terminal batch, and the cleanup marker is dropped by its owner only);
+   * the slot is free again once the abort settles, whether it succeeded or failed (a failed one keeps its file for the next beat).
+   */
+  function abortAttached(p: PlanRt, request: AbortRequest | null): Promise<void> {
+    const running = abortInFlight.get(p);
+    if (running !== undefined) return running;
+    const run = (async (): Promise<void> => {
+      try {
+        await abortAttachedOnce(p, request);
+      } finally {
+        abortInFlight.delete(p);
+      }
+    })();
+    abortInFlight.set(p, run);
+    return run;
+  }
+
+  async function abortAttachedOnce(p: PlanRt, request: AbortRequest | null): Promise<void> {
+      const cleanup = abortReleases.get(p) ?? new Set<TaskId>();
+      abortReleases.set(p, cleanup);
+      // Covers the interval between the terminal ledger batch and registering live-child releases, and saves of
+      // already-ended children too. No real task id contains NUL.
+      cleanup.add("\0abort");
+      try {
+      // Whole-plan cancellation stops progression; unlike a done task, it must not reopen gates or launch QA.
+      p.latch = true;
+      observe(p, "abort", request === null ? undefined : () => ({ requestedBy: request.by, pid: request.pid, hostname: request.hostname, at: request.at }));
+      // G-1: the live children recovery adopted (no launch of this process tracks them) of the attempts this abort closes;
+      // read before `dropRecoveredWork` forgets the recovered ends that mark a finished child.
+      const adopted = new Map<TaskId, { n: number; child: string }>();
+      for (const t of Object.values(p.writer.ledger.tasks)) {
+        const a = t.attempts[t.attempts.length - 1];
+        if (a === undefined || a.outcome !== null || (t.state !== "dispatched" && t.state !== "running")) continue;
+        const child = adoptedChildOf(p, t.id, a.n);
+        if (child !== null) adopted.set(t.id, { n: a.n, child });
+      }
+      // Request the cut, but never wait for an external verifier before queue abort and durable cancellation. Slot
+      // cleanup below waits in the background instead, so a verifier that ignores the cut cannot deadlock abort.
+      p.attachment.abort();
+      dropRecoveredWork(p, true);
+      await abortQueue(p);
+      const cancelled = new Map<TaskId, string | null>();
+      const at = d.clock.iso();
+      await p.writer.append((cur) => {
+        cancelled.clear();
+        const ev: ExecutorEventInput[] = [];
+        for (const t of Object.values(cur.tasks)) {
+          if (t.state === "done" || t.state === "cancelled" || t.state === "integrated" || t.state === "integrating") continue;
+          const a = t.attempts[t.attempts.length - 1];
+          if ((t.state === "dispatched" || t.state === "running") && a !== undefined && a.outcome === null) {
+            ev.push(ae(t.id, a.n, "interrupted", clampEnd(a, at), "abort"));
+          }
+          ev.push(tt(t.id, t.state, "cancelled", "abort"));
+          if (t.slot !== null) ev.push(ts(t.id, null, null));
+          cancelled.set(t.id, t.slot);
+        }
+        ev.push({ type: "status-changed", from: cur.status, to: "aborted", reason: "user-abort" });
+        return ev;
+      });
+      // P1a: the terminal batch is durable, so a pending request is done (a failed abort never gets here and keeps it).
+      await clearAbortRequest(p);
+      // Phase-6.1 N2 (#190): the cut verifications keep their plan-task records for a next attachment; an aborted plan has
+      // none, so the closed attempts are forgotten now, before any slot release below can throw or wait.
+      await forgetClosed(p);
+      closeIdle(p);
+      unpinPlan(p);
+      const attachmentWork = [...p.attachmentWork.keys()];
+      const attachmentsSettled = Promise.allSettled(attachmentWork);
+      // QA-4.2-23: the abort closed every attempt, the adopted children's bindings go with them.
+      for (const id of [...p.rebound.keys()]) evictRebound(p, id, null);
+      const live = new Set<TaskId>();
+      for (const f of d.launcher.inFlight()) {
+        const h = p.handles.get(f.taskId);
+        if (!cancelled.has(f.taskId) || h === undefined || h.n !== f.attempt) continue;
+        live.add(f.taskId);
+        const slotName = cancelled.get(f.taskId) ?? null;
+        // QA-PDF21-15: the plan is not idle until this release ends (`idle`): a collection between the launch's settling and
+        // the slot's save would remove the worktree with work whose save then fails, before its hold names the slot.
+        const releasing = abortReleases.get(p) ?? new Set<TaskId>();
+        abortReleases.set(p, releasing);
+        releasing.add(f.taskId);
+        bg("abort cancel", async () => {
+          try {
+            await d.launcher.cancel(f.taskId, f.attempt, "abort");
+            await h.completion;
+            await attachmentsSettled;
+            await releaseResources(p, f.taskId, slotName);
+            releaseToken(p, f.taskId, f.attempt, "other");
+          } finally {
+            releasing.delete(f.taskId);
+            // The finished plan's collection runs now (a held slot is retried there and refuses it), not at the next backoff.
+            bg("finished slot collection", () => collectFinished(p));
+          }
+        });
+      }
+      // G-1: an adopted child is interrupted and awaited (bounded) before its slot is saved and released; a failed stop
+      // keeps the slot leased under a hold (one blocking item), which also keeps the collection off its worktree.
+      for (const [id, { n, child }] of adopted) {
+        if (!cancelled.has(id) || live.has(id)) continue;
+        live.add(id);
+        const slotName = cancelled.get(id) ?? null;
+        const releasing = abortReleases.get(p) ?? new Set<TaskId>();
+        abortReleases.set(p, releasing);
+        releasing.add(id);
+        bg("abort adopted child stop", async () => {
+          try {
+            const r = await stopAdoptedChild(p, id, n, child);
+            if (r === "cut" || p.disposed || disposed) return;
+            releaseToken(p, id, n, "other");
+            if (r === "held") {
+              releaseLeases(p, id);
+              if (slotName !== null) await holdAdoptedSlot(p, id, slotName, child, "abort");
+              return;
+            }
+            await attachmentsSettled;
+            await releaseResources(p, id, slotName);
+          } finally {
+            releasing.delete(id);
+            bg("finished slot collection", () => collectFinished(p));
+          }
+        });
+      }
+      for (const [id, slotName] of cancelled) {
+        if (live.has(id)) continue;
+        if (slotName !== null && attachmentWork.length > 0) {
+          // Keep the unsaved slot leased while its pipeline settles. The abort-cleanup marker keeps purge/gc out
+          // until this save/release (or durable WIP hold) finishes, without making abort wait for a verdict.
+          cleanup.add(id);
+          bg("abort release", async () => {
+            try {
+              await attachmentsSettled;
+              await releaseResources(p, id, slotName);
+            } finally {
+              cleanup.delete(id);
+              bg("finished slot collection", () => collectFinished(p));
+            }
+          });
+        } else if (slotName !== null) await releaseResources(p, id, slotName);
+        else p.leases.releaseTask(id);
+      }
+      await forgetClosed(p);
+      cleanup.delete("\0abort");
+      await collectFinished(p);
+      } finally {
+        cleanup.delete("\0abort");
+      }
   }
 
   const handle: ExecutorRuntimeHandle = {
@@ -6309,13 +6950,18 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       const r = await d.compiler.compile(i.path, {
         ...(i.phases === undefined ? {} : { phases: i.phases }),
         ...(i.doneBefore === undefined ? {} : { doneBefore: i.doneBefore }),
+        ...(i.tasks === undefined ? {} : { structured: i.tasks }),
         config: d.config(),
         orchestratorSessionID: i.sessionID,
         now: d.clock.iso(),
       });
-      if (isForeign(r.draft.repo.toplevel)) throw new ExecutorError("E_INVALID_INPUT", "the plan belongs to another repository");
+      if (isForeign(r.draft.repo.toplevel)) {
+        // #288 D3: name the repository the plan belongs to, and where it can run.
+        const top = r.draft.repo.toplevel;
+        throw new ExecutorError("E_INVALID_INPUT", `the plan belongs to another repository (${top}); compile and run it from a session in ${top}`);
+      }
       refuseDisposed();
-      const writer = await d.store.create(r.draft, d.holder(i.sessionID));
+      const writer = holdWriter(await d.store.create(r.draft, d.holder(i.sessionID)));
       const planId = r.draft.planId;
       d.forgetSlots?.(planId);
       collected.delete(planId);
@@ -6363,14 +7009,27 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     },
 
     async status(planId, sessionID) {
-      if (planId !== null) {
-        const p = plans.get(planId) ?? null;
-        return renderBoard(p === null ? await d.store.read(planId) : p.writer.ledger, p);
+      const board = async (id: PlanId): Promise<string> => {
+        const p = plans.get(id) ?? null;
+        const l = p === null ? await d.store.read(id) : p.writer.ledger;
+        return renderBoard(l, p, await suiteFacts(l, p));
+      };
+      if (planId !== null) return board(planId);
+      // #288 D9: the session's plans ranked running > paused > compiling/awaiting > finished, newest first within a rank
+      // (plan ids are date-prefixed; the store's list carries no time). An attached plan's own ledger is the fresher one.
+      const ofSession = new Map<PlanId, LedgerStatus>();
+      for (const e of await d.store.list()) if (e.orchestratorSessionID === sessionID) ofSession.set(e.planId, e.status);
+      for (const p of plans.values()) {
+        if (p.writer.ledger.orchestrator.sessionID === sessionID) ofSession.set(p.planId, p.writer.ledger.status);
+        else ofSession.delete(p.planId);
       }
-      for (const p of plans.values()) if (p.writer.ledger.orchestrator.sessionID === sessionID) return renderBoard(p.writer.ledger, p);
-      const found = (await d.store.list()).find((e) => e.orchestratorSessionID === sessionID);
-      if (found === undefined) throw new ExecutorError("E_LEDGER_NOT_FOUND", "no plan for this session", sessionID);
-      return renderBoard(await d.store.read(found.planId), plans.get(found.planId) ?? null);
+      const rank = (s: LedgerStatus): number => (s === "running" ? 0 : s === "paused" ? 1 : s === "completed" || s === "aborted" ? 3 : 2);
+      const ranked = [...ofSession].sort(([a, sa], [b, sb]) => rank(sa) - rank(sb) || (a < b ? 1 : a > b ? -1 : 0));
+      const first = ranked[0];
+      if (first === undefined) throw new ExecutorError("E_LEDGER_NOT_FOUND", "no plan for this session", sessionID);
+      const shown = await board(first[0]);
+      const others = ranked.slice(1).map(([id, s]) => `${id} (${s})`);
+      return others.length === 0 ? shown : `${shown}\nOther plans of this session: ${others.join(", ")}`;
     },
 
     async ready(planId) {
@@ -6569,137 +7228,43 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     },
 
     async abort(planId, sessionID) {
-      const p = await mine(planId, sessionID);
-      requireStatus(p, ["compiling", "awaiting-residue", "awaiting-approval", "running", "paused"]);
-      const cleanup = abortReleases.get(p) ?? new Set<TaskId>();
-      abortReleases.set(p, cleanup);
-      // Covers the interval between the terminal ledger batch and registering live-child releases, and saves of
-      // already-ended children too. No real task id contains NUL.
-      cleanup.add("\0abort");
-      try {
-      // Whole-plan cancellation stops progression; unlike a done task, it must not reopen gates or launch QA.
-      p.latch = true;
-      observe(p, "abort");
-      // G-1: the live children recovery adopted (no launch of this process tracks them) of the attempts this abort closes;
-      // read before `dropRecoveredWork` forgets the recovered ends that mark a finished child.
-      const adopted = new Map<TaskId, { n: number; child: string }>();
-      for (const t of Object.values(p.writer.ledger.tasks)) {
-        const a = t.attempts[t.attempts.length - 1];
-        if (a === undefined || a.outcome !== null || (t.state !== "dispatched" && t.state !== "running")) continue;
-        const child = adoptedChildOf(p, t.id, a.n);
-        if (child !== null) adopted.set(t.id, { n: a.n, child });
-      }
-      // Request the cut, but never wait for an external verifier before queue abort and durable cancellation. Slot
-      // cleanup below waits in the background instead, so a verifier that ignores the cut cannot deadlock abort.
-      p.attachment.abort();
-      dropRecoveredWork(p, true);
-      try {
-        await p.collab.queue.abort();
-      } catch (e) {
-        d.log("error", "queue abort failed", errorText(e));
-      }
-      const cancelled = new Map<TaskId, string | null>();
-      const at = d.clock.iso();
-      await p.writer.append((cur) => {
-        cancelled.clear();
-        const ev: ExecutorEventInput[] = [];
-        for (const t of Object.values(cur.tasks)) {
-          if (t.state === "done" || t.state === "cancelled" || t.state === "integrated" || t.state === "integrating") continue;
-          const a = t.attempts[t.attempts.length - 1];
-          if ((t.state === "dispatched" || t.state === "running") && a !== undefined && a.outcome === null) {
-            ev.push(ae(t.id, a.n, "interrupted", clampEnd(a, at), "abort"));
+      // The lock can be released between the refusal and the request (nobody would read the file): that one retry goes through
+      // `mine` again, which opens the free plan and aborts it here.
+      let retried = false;
+      const seqAtStart = attachAbortSeq;
+      for (;;) {
+        let p: PlanRt;
+        try {
+          p = await mine(planId, sessionID);
+        } catch (err) {
+          // P1a: a live process of another pid holds the writer lock. Only the owner's abort becomes a request to that holder; the
+          // same process (an orphan writer) and `store.remove`'s lock are handled by `mine` and never asked.
+          const holder = lockHolderOf(err);
+          if (errorCode(err) !== "E_LOCK_HELD" || holder === null || lockHeldBy(err, d.holder(sessionID)) || lockHeldByRemove(err)) throw err;
+          try {
+            return await requestForeignAbort(planId, sessionID, holder, err);
+          } catch (e) {
+            if (errorCode(e) !== "E_LOCK_LOST") throw e;
+            if (retried) throw err; // gone again: the caller sees the refusal it got
+            retried = true;
+            continue;
           }
-          ev.push(tt(t.id, t.state, "cancelled", "abort"));
-          if (t.slot !== null) ev.push(ts(t.id, null, null));
-          cancelled.set(t.id, t.slot);
         }
-        ev.push({ type: "status-changed", from: cur.status, to: "aborted", reason: "user-abort" });
-        return ev;
-      });
-      // Phase-6.1 N2 (#190): the cut verifications keep their plan-task records for a next attachment; an aborted plan has
-      // none, so the closed attempts are forgotten now, before any slot release below can throw or wait.
-      await forgetClosed(p);
-      closeIdle(p);
-      unpinPlan(p);
-      const attachmentWork = [...p.attachmentWork.keys()];
-      const attachmentsSettled = Promise.allSettled(attachmentWork);
-      // QA-4.2-23: the abort closed every attempt, the adopted children's bindings go with them.
-      for (const id of [...p.rebound.keys()]) evictRebound(p, id, null);
-      const live = new Set<TaskId>();
-      for (const f of d.launcher.inFlight()) {
-        const h = p.handles.get(f.taskId);
-        if (!cancelled.has(f.taskId) || h === undefined || h.n !== f.attempt) continue;
-        live.add(f.taskId);
-        const slotName = cancelled.get(f.taskId) ?? null;
-        // QA-PDF21-15: the plan is not idle until this release ends (`idle`): a collection between the launch's settling and
-        // the slot's save would remove the worktree with work whose save then fails, before its hold names the slot.
-        const releasing = abortReleases.get(p) ?? new Set<TaskId>();
-        abortReleases.set(p, releasing);
-        releasing.add(f.taskId);
-        bg("abort cancel", async () => {
-          try {
-            await d.launcher.cancel(f.taskId, f.attempt, "abort");
-            await h.completion;
-            await attachmentsSettled;
-            await releaseResources(p, f.taskId, slotName);
-            releaseToken(p, f.taskId, f.attempt, "other");
-          } finally {
-            releasing.delete(f.taskId);
-            // The finished plan's collection runs now (a held slot is retried there and refuses it), not at the next backoff.
-            bg("finished slot collection", () => collectFinished(p));
-          }
-        });
-      }
-      // G-1: an adopted child is interrupted and awaited (bounded) before its slot is saved and released; a failed stop
-      // keeps the slot leased under a hold (one blocking item), which also keeps the collection off its worktree.
-      for (const [id, { n, child }] of adopted) {
-        if (!cancelled.has(id) || live.has(id)) continue;
-        live.add(id);
-        const slotName = cancelled.get(id) ?? null;
-        const releasing = abortReleases.get(p) ?? new Set<TaskId>();
-        abortReleases.set(p, releasing);
-        releasing.add(id);
-        bg("abort adopted child stop", async () => {
-          try {
-            const r = await stopAdoptedChild(p, id, n, child);
-            if (r === "cut" || p.disposed || disposed) return;
-            releaseToken(p, id, n, "other");
-            if (r === "held") {
-              releaseLeases(p, id);
-              if (slotName !== null) await holdAdoptedSlot(p, id, slotName, child, "abort");
-              return;
-            }
-            await attachmentsSettled;
-            await releaseResources(p, id, slotName);
-          } finally {
-            releasing.delete(id);
-            bg("finished slot collection", () => collectFinished(p));
-          }
-        });
-      }
-      for (const [id, slotName] of cancelled) {
-        if (live.has(id)) continue;
-        if (slotName !== null && attachmentWork.length > 0) {
-          // Keep the unsaved slot leased while its pipeline settles. The abort-cleanup marker keeps purge/gc out
-          // until this save/release (or durable WIP hold) finishes, without making abort wait for a verdict.
-          cleanup.add(id);
-          bg("abort release", async () => {
-            try {
-              await attachmentsSettled;
-              await releaseResources(p, id, slotName);
-            } finally {
-              cleanup.delete(id);
-              bg("finished slot collection", () => collectFinished(p));
-            }
-          });
-        } else if (slotName !== null) await releaseResources(p, id, slotName);
-        else p.leases.releaseTask(id);
-      }
-      await forgetClosed(p);
-      cleanup.delete("\0abort");
-      await collectFinished(p);
-      } finally {
-        cleanup.delete("\0abort");
+        // An abort of this plan already runs (the attach that opened it honoured a request, a beat, an earlier call): it is the answer.
+        const running = abortInFlight.get(p);
+        if (running !== undefined) {
+          await running;
+          return { kind: "aborted" };
+        }
+        // The open that `mine` just did aborted the plan on a pending request (the holder died, or an orphan writer of this process):
+        // this retry is answered `aborted`, once; a later one finds a finished plan as before. A mark older than this call is that of
+        // an attach by another action (`residue`, `answer`, start recovery, `adopt`): not this call's answer.
+        const marked = abortedOnAttach.get(p);
+        abortedOnAttach.delete(p);
+        if (marked !== undefined && marked > seqAtStart && p.writer.ledger.status === "aborted") return { kind: "aborted" };
+        requireStatus(p, ABORTABLE_STATUSES);
+        await abortAttached(p, null);
+        return { kind: "aborted" };
       }
     },
 
@@ -6756,56 +7321,80 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       // confirmations wait on this gate instead of reaching the closed writer.
       // `dispose` opens it too (`reattachOpeners`), so a stuck adopt never keeps a waiter (or `dispose`) waiting.
       let gated = false;
+      let honouring = false;
+      let outcome: AdoptOutcome = { kind: "adopted" };
       const openGate = (): void => {
         if (!gated) return;
         gated = false;
         openReattach(planId);
       };
-      const oldOrchestrator = old === undefined ? null : old.writer.ledger.orchestrator.sessionID;
       try {
-        if (old !== undefined) {
-          if (!reattaching.has(planId)) {
-            const gate: { open: () => void } = { open: () => undefined };
-            reattaching.set(planId, new Promise<void>((resolve) => (gate.open = resolve)));
-            reattachOpeners.set(planId, gate.open);
-            closing.set(planId, old);
-            gated = true;
+        // #288 D10: one open turn of the plan (`serialOpen`) from the close of the old attachment until the new one is
+        // registered: a concurrent `planFor` (or startup) neither opens the plan in between, which recovery's or this
+        // adopt's takeover would fence, nor takes over (and fences) the writer this adopt opened. The attachment is read
+        // again inside the turn: one an open just before it registered is the one closed here.
+        await serialOpen(planId, async () => {
+          const prev = plans.get(planId);
+          const oldOrchestrator = prev === undefined ? null : prev.writer.ledger.orchestrator.sessionID;
+          if (prev !== undefined) {
+            if (!reattaching.has(planId)) {
+              const gate: { open: () => void } = { open: () => undefined };
+              reattaching.set(planId, new Promise<void>((resolve) => (gate.open = resolve)));
+              reattachOpeners.set(planId, gate.open);
+              closing.set(planId, prev);
+              gated = true;
+            }
+            // D12: launches this process tracks stay untouched; the new attachment takes their handles over (only the ones
+            // still unsettled when it is built, see `build`).
+            const carried = [...prev.handles].filter(([, h]) => !h.settled);
+            if (carried.length > 0) carriedHandles.set(planId, carried);
+            await closePlan(prev);
           }
-          // D12: launches this process tracks stay untouched; the new attachment takes their handles over (only the ones
-          // still unsettled when it is built, see `build`).
-          const carried = [...old.handles].filter(([, h]) => !h.settled);
-          if (carried.length > 0) carriedHandles.set(planId, carried);
-          await closePlan(old);
-        }
-        try {
-          await recovery.adopt(planId, sessionID);
-          // Re-check before opening too: an injected/failed recovery or an external snapshot replacement may change it.
-          const adopted = await d.store.read(planId);
-          if (isForeign(adopted.repo.toplevel)) {
-            throw new ExecutorError("E_PLAN_STATE", `plan ${planId} belongs to another repository; its attachment is read-only`, { planId });
-          }
-          // L3: the reopened local ledger is reconciled on activation.
-          // #190: a dispose that landed meanwhile opens and takes over nothing.
-          refuseDisposed();
-          let writer: LedgerWriter;
           try {
-            writer = await d.store.open(planId, d.holder(sessionID));
+            // P1a: this session's own pending abort request (made while another process held the plan) is honoured instead of
+            // adopting: `recovery.adopt` would journal a new binding, which voids the request. The attach below honours it before
+            // anything launches; a request of another session, or against another binding, is voided there as before.
+            honouring = await ownAbortRequestPending(planId, sessionID);
+            if (!honouring) await recovery.adopt(planId, sessionID);
+            // Re-check before opening too: an injected/failed recovery or an external snapshot replacement may change it.
+            const adopted = await d.store.read(planId);
+            if (isForeign(adopted.repo.toplevel)) {
+              throw new ExecutorError("E_PLAN_STATE", `plan ${planId} belongs to another repository; its attachment is read-only`, { planId });
+            }
+            // L3: the reopened local ledger is reconciled on activation.
+            // #190: a dispose that landed meanwhile opens and takes over nothing.
+            refuseDisposed();
+            let writer: LedgerWriter;
+            try {
+              writer = await openWriter(planId, d.holder(sessionID));
+            } catch (e) {
+              if (errorCode(e) !== "E_LOCK_HELD") throw e;
+              writer = holdWriter(await d.store.takeover(planId, d.holder(sessionID), "adopt"));
+            }
+            // The gate opens once the new attachment is registered (before its recovery runs: recovery takes task mutexes).
+            const attached = await attachOpened(writer, { onRegistered: openGate });
+            if (honouring) {
+              if (attached.writer.ledger.status !== "aborted") {
+                throw new ExecutorError(
+                  "E_PLAN_STATE",
+                  `plan ${planId} was not adopted: the abort you requested could not be honoured yet (the next heartbeat retries it); call abort, or adopt again`,
+                  { planId },
+                );
+              }
+              outcome = { kind: "aborted" };
+            }
           } catch (e) {
-            if (errorCode(e) !== "E_LOCK_HELD") throw e;
-            writer = await d.store.takeover(planId, d.holder(sessionID), "adopt");
+            // QA-4.2-25: the old attachment is closed and the adopt failed: the plan is attached again under its own
+            // orchestrator, so it is not stranded and the ends waiting on the gate are processed (#190: not once disposing).
+            if (oldOrchestrator !== null && !plans.has(planId) && !disposed) await reattachAfterFailedAdopt(planId, oldOrchestrator, openGate);
+            throw e;
           }
-          // The gate opens once the new attachment is registered (before its recovery runs: recovery takes task mutexes).
-          await attachOpened(writer, { onRegistered: openGate });
-        } catch (e) {
-          // QA-4.2-25: the old attachment is closed and the adopt failed: the plan is attached again under its own
-          // orchestrator, so it is not stranded and the ends waiting on the gate are processed (#190: not once disposing).
-          if (oldOrchestrator !== null && !plans.has(planId) && !disposed) await reattachAfterFailedAdopt(planId, oldOrchestrator, openGate);
-          throw e;
-        }
+        });
       } finally {
         openGate();
         if (reserved) unreserve(planId);
       }
+      return outcome;
     },
 
     async gc() {
@@ -6815,10 +7404,15 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       for (const entry of await d.store.list()) {
         if (entry.status !== "completed" && entry.status !== "aborted") continue;
         if (plans.has(entry.planId)) continue;
-        const ledger = await d.store.read(entry.planId);
-        if (isForeign(ledger.repo.toplevel)) continue;
-        refuseDisposed();
-        await attachOpened(await d.store.open(entry.planId, d.holder(ledger.orchestrator.sessionID)));
+        // #288 D10: under the plan's open turn, so a concurrent `planFor` of it neither adopts this writer nor attaches twice;
+        // a plan attached meanwhile is the one used.
+        await serialOpen(entry.planId, async () => {
+          if (plans.has(entry.planId)) return;
+          const ledger = await d.store.read(entry.planId);
+          if (isForeign(ledger.repo.toplevel)) return;
+          refuseDisposed();
+          await attachOpened(await openWriter(entry.planId, d.holder(ledger.orchestrator.sessionID)));
+        });
       }
       // QA-PDF21-15: a finished plan's slot whose work could not be saved is saved again first; a save that fails again
       // refuses the gc (its worktree would be deleted with the work).

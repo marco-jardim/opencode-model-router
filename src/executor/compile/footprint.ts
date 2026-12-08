@@ -5,7 +5,7 @@
 // structurally; this module does not import `parse.ts` (D9).
 
 import { posix, win32 } from "node:path";
-import type { Footprint, TaskKind } from "../types.js";
+import { ExecutorError, type Footprint, type TaskKind } from "../types.js";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Types
@@ -79,7 +79,8 @@ export const MAX_DIR_EXPANSION = 50;
 
 /** The read-only git runner `loadRepoView` needs (the `git` member of the compiler's dependencies). */
 export interface RepoGit {
-  run(args: readonly string[], cwd: string): Promise<{ code: number; stdout: string }>;
+  /** `stderr`, when given, lets `loadRepoView` tell git's ownership (safe.directory) refusal from "not a repository". */
+  run(args: readonly string[], cwd: string): Promise<{ code: number; stdout: string; stderr?: string }>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -183,7 +184,30 @@ export function repoViewFrom(
 export async function loadRepoView(git: RepoGit, cwd: string): Promise<RepoView> {
   const top = await git.run(["rev-parse", "--show-toplevel"], cwd);
   if (top.code !== 0 || top.stdout.trim() === "") {
-    throw new Error(`git rev-parse --show-toplevel failed in ${cwd} (exit ${top.code})`);
+    // #288: git also exits 128 when it refuses a repository owned by another user ("dubious ownership").
+    const stderr = top.stderr ?? "";
+    if (/dubious ownership|safe\.directory/i.test(stderr)) {
+      const at = /repository at '([^']+)'/.exec(stderr)?.[1] ?? cwd;
+      throw new ExecutorError(
+        "E_INVALID_INPUT",
+        `git refuses the repository at ${at} because of its ownership (dubious ownership); if you trust it, add it with `
+          + `\`git config --global --add safe.directory "${at}"\``,
+        { cwd, exitCode: top.code },
+      );
+    }
+    // Only git's own "not a repository" exit (128) says so; a killed or timed-out git (-1) or any other code keeps its exit code.
+    if (top.code === 128) {
+      throw new ExecutorError(
+        "E_INVALID_INPUT",
+        `${cwd} is not inside a git repository; the plan file must be inside the session repository`,
+        { cwd, exitCode: top.code },
+      );
+    }
+    throw new ExecutorError(
+      "E_INVALID_INPUT",
+      `git rev-parse --show-toplevel failed in ${cwd} (exit ${top.code})`,
+      { cwd, exitCode: top.code },
+    );
   }
   const toplevel = top.stdout.trim();
   const wt = await git.run(["worktree", "list", "--porcelain"], toplevel);

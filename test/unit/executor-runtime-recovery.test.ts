@@ -4256,7 +4256,7 @@ describe("Recovery-R1-m1 (#190): an adopt never waits on what its cut pipelines 
     const release = h.slots.release.bind(h.slots);
     const releaseGate = deferred<void>();
     let releasing = false;
-    let aborting: Promise<void> | null = null;
+    let aborting: Promise<unknown> | null = null;
     try {
       await h.restart();
       await until(() => claim.claims.length === 1, "the re-provisioning claim is queued");

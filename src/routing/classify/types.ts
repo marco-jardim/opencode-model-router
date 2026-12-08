@@ -244,7 +244,7 @@ export interface HostGenerateInput {
   } | null;
 }
 
-/** The slice of the v2 plugin context the `host` backend uses (`ctx.generate`, amendment A4). */
+/** The slice of the v2 plugin context the `host` backend uses (`ctx.experimental.generate`, amendment A4). */
 export interface HostGenerate {
   text(
     input: HostGenerateInput,
@@ -252,8 +252,8 @@ export interface HostGenerate {
   ): Promise<{ readonly text: string }>;
 }
 
-/** Compile-time proof that the real `ctx.generate` satisfies `HostGenerate`. */
-export const HOST_GENERATE_COMPATIBLE: V2PluginContext["generate"] extends HostGenerate
+/** Compile-time proof that the real `ctx.experimental.generate` (the deprecated `ctx.generate`'s successor) satisfies `HostGenerate`. */
+export const HOST_GENERATE_COMPATIBLE: V2PluginContext["experimental"]["generate"] extends HostGenerate
   ? true
   : false = true;
 
