@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Plan executor: the owner's `router_plan abort` reaches a plan that another process runs (#288).** When another
+  live OpenCode process holds the plan's ledger writer lock, the owning session's abort no longer fails with
+  `E_LOCK_HELD`: it writes an `abort.request` file in the plan directory, without taking the lock, and answers
+  `abort requested` with the holder's pid, host and session. The holder aborts on its next heartbeat (about 10 s)
+  and removes the file. A request is bound to the plan's `orchestrator.boundAt`: a second call of the same session
+  against that binding keeps it (`already requested at <time>`), a new owner's request replaces an older one, and
+  a stale request (of an earlier owner or binding: the plan was adopted by another session, or removed and compiled
+  again under its id) is voided: removed, the plan untouched. If the holder is dead, the next process to take the plan
+  over honours the request before it launches anything: a repeated `abort` after the holder died does that takeover
+  and answers `aborted` (once, and only when its own open did the abort), and the owner's `adopt` aborts the plan
+  instead of adopting it and says so, while another session's `adopt` voids the request. When nobody holds the lock,
+  no request is written: abort retries and aborts the plan directly. A session that does not own the plan gets
+  `E_NOT_OWNER`, and no file is written. `E_LOCK_HELD` remains for a holder that
+  cannot be asked now (a takeover or removal of the plan in progress, or a holder that stopped beating and cannot be
+  taken over here): call `abort` again shortly. If the holder runs an older router that does not read abort requests,
+  nothing happens until that process is stopped. See `abort` under
+  [`router_plan` tool](docs/EXECUTOR.md#router_plan-tool).
+- **Plan executor: `router_plan compile` takes a structured task list (#288).** With `tasks: [{id, title, dependsOn?,
+  files?, phase?, acceptance?}]`, compile builds the plan from the list instead of parsing the plan file. Every
+  dependency is an explicit edge, so there is no residue round: the draft never waits in `awaiting-residue`.
+  Validation is strict, and every problem is counted in one `E_COMPILE` (`structured plan rejected (<n> problems):
+  …`), which lists the first 50 and then `… and <k> more problems`; a value echoed in a problem or a warning is cut
+  to 80 characters and ends in `…`. Caps: 1 to 500 tasks; per task, a title of at most 500 characters, `acceptance`
+  of at most 8000, at most 200 `files` and 200 `dependsOn` entries, and a path of at most 400 characters. Each
+  `dependsOn` entry must be a task id (up to 64 letters, digits, `.`, `_` or `-`, not only digits) and name another
+  task of the list. A `files` path is repo-relative, and its spelling is normalized: `\` becomes `/`, a repeated
+  `/` becomes one, and `.` segments (a leading `./`, a `/./`) and a trailing `/` are dropped, so `.\src\a.ts`,
+  `./src/a.ts`, `src//a.ts`, `src/./a.ts` and `src/a.ts` are one path (and one plan id). The plan `path` is still
+  required: the file must exist, and it anchors the repository and the plan id. A task without `files` (and no path
+  in its title) has an unknown write set and runs serialized against every editing task, with the warning
+  `structured-no-files`; `files: []` means it writes nothing, and on a task of a writing kind (not QA or manual)
+  compile then warns `structured-files-empty`: an edit it makes anyway surfaces only as an integration conflict.
+  Order comes from `dependsOn` only: a task whose title names another task of its phase (or a file that task
+  creates) without depending on it warns `structured-unordered-mention`. All structured warnings together (these
+  three, `structured-depends-duplicate` and `acceptance-malformed`) are capped at 50, then one
+  `structured-warnings-capped` counts the rest exactly (`… and <k> more warnings`).
+  Details: [Structured compile](docs/EXECUTOR.md#structured-compile).
+- **OpenCode v2: `/router-goal` keeps a session working until a hard gate and an independent grader agree (#288).**
+  `/router-goal <objective>` starts a goal in a root session; `/router-goal status` (or no argument), `pause`,
+  `resume` and `clear` manage it. Each time the session goes idle, one round runs: first the hard gate, one
+  deterministic `testsPass` run of the router's verification engine on the paths changed since the goal started,
+  then, only after a pass, a grader on a different model than the session's. A failing round posts what is missing
+  and resumes the session; a gate that cannot run, or a grader that fails, pauses the goal. Fixed caps block it: 30
+  rounds, 3 stalled rounds in a row, 2 h of active time (paused time does not count). `pause` and `clear` abort the
+  round in flight, which then posts nothing. Only a real process restart pauses an active goal (reason `restart`;
+  `/router-goal resume` continues it): the goal's boot id is the process-wide token, so a hot reload of the plugin
+  leaves it active. An unloaded copy of the plugin disposes its loop: it aborts the round in flight and does nothing
+  more. The grader prompt puts the objective, the agent's last reply, the gate summary and the changed paths each in
+  a block fenced with a random per-call nonce and tells the grader that a block's content is untrusted data. The
+  change digest that detects stalled rounds is bounded: it uses `lstat` (a symlink counts by its target string,
+  never followed) and opens a regular file without following a final symlink and without blocking where the OS
+  supports it (`O_NOFOLLOW`, `O_NONBLOCK`; Windows has neither). It reads the file only when the open file's `fstat`
+  shows a regular file within the caps of 8 MiB per file and 64 MiB per round; a file over 8 MiB, or over what is
+  left of the round's budget, counts by its size and mtime. At most 2000 files are inspected; the files past that cap
+  still count through their `lstat` size and mtime. The base ref (the commit at the goal's start) must be exactly
+  40 or 64 hex characters; nothing else is passed to git.
+  It is exclusive with the built-in `/goal`: once the router has seen the built-in goal's messages in a
+  session, the next round blocks the router goal and says to run `/goal clear`, then `/router-goal resume`. It needs
+  OpenCode ≥ 2.2.1 (`experimental.idle`): on an older v2 host every `/router-goal` answers `router goal needs
+  OpenCode ≥ 2.2.1 (experimental.idle)`. On OpenCode v1 the command is not registered and nothing changes. Guide:
+  [docs/GOAL.md](docs/GOAL.md).
+
+### Changed
+
+- **Plan executor: a phase-suite command killed at `routing.run.timeoutMs` fails after one run (#288).** The timeout
+  is an infrastructure error (`timeout`): no full rerun and no run at the phase base follow it. The plan pauses with
+  `integration-infrastructure`, and the item names the limit: `<command> exceeded routing.run.timeoutMs (<n> ms) and
+  was killed; raise run.timeoutMs or narrow the phase suite`. A transient refusal (`prepare`, `spawn`, `slot-lost`)
+  is no longer retried at once: the second try waits 2 s and the third 10 s. When the command itself exited but a
+  process it left running held its output until the limit, the message says so and no longer suggests raising
+  `run.timeoutMs`: `<command> exited, but a process it left running held its output until routing.run.timeoutMs
+  (<n> ms) and was killed; end background processes in the command (raising run.timeoutMs will not help)`.
+- **Plan executor: a phase whose tasks changed no files skips the phase suite (#288).** Only a phase whose own
+  (non-QA) tasks integrated a change runs its suite; a phase of read-only tasks, or whose commits became empty on the
+  integration head, goes to its QA gate without a run. On resume, a phase parked at `suite-running` or
+  `suite-failed` with no change leaves the gate the same way, instead of running the suite or pausing the phase.
+- **Plan executor: `router_plan status` shows the plan you are running (#288).** Without a plan id it shows the
+  session's running plan first and lists the others. The board says whether a phase suite is really running (its
+  command, commit and elapsed time) or parked; a plan that is not attached says why, and `Ready` says it was not
+  computed instead of showing an empty list. The error for a plan of another repository names that repository. For a
+  plan not attached in this process, `router_plan ready` prints `launchable not computed (plan not attached in this
+  process: <reason>)` instead of `launchable 0`.
+- **Plan executor: `compile` refuses a plan written as prose (#288).** A plan with no explicit task id and more than
+  20 list items is refused with `E_INVALID_INPUT` and the plan grammar, instead of turning every bullet into a task.
+  The `router_plan` description and docs/EXECUTOR.md ([Plan file grammar](docs/EXECUTOR.md#plan-file-grammar))
+  document the grammar. Clearer errors for a plan outside a git repository, for a missing plan file, and for
+  `E_STALE_BASE`, which now lists the changed paths and says to commit the plan file before compile. A repository git
+  refuses because of its ownership (`dubious ownership`) is no longer reported as "not inside a git repository": the
+  error names it and says how to trust it (`git config --global --add safe.directory <path>`).
+
 ### Fixed
 
 - **Repository tools: the soak's idle oracle accepts one capacity re-init per plan (#275).** The plan executor
@@ -15,6 +107,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   second one now makes that plan's idle evidence insufficient (`duplicate capacity-init`), never a violation. The
   other four observation-accuracy findings of #275 are settled in
   `docs/qa/critical-path-execution/deferred-findings.md`.
+- **Plan executor: `router_plan abort` no longer fails with `E_LOCK_HELD` on a lock nobody uses (#288).** When the
+  plan's ledger writer lock was held by an orphaned writer of the same process, or by a dead or stale holder, abort
+  and every other plan action failed with `E_LOCK_HELD`. They now take the lock over. A plan that leaves memory always
+  closes its writer, and abort's wait on the integration queue is bounded. `E_LOCK_HELD` now says `(this process)`
+  for a holder in this process, and for a live holder in another process how to free it (abort from that process, or
+  stop it: the lock frees when it exits on the same host, and a set time after it exits on another host). The owning
+  session's abort no longer gets it from a live holder in another process: it asks that holder to abort (see Added).
+- **`router_run` summary "failures": test files are counted as vitest counts them.** Describe blocks counted as files
+  (a one-file run said `2 of 17`). A failed-test total the report does not name is now flagged, missing totals say
+  `unavailable`, and failures left out to fit 4 KiB are counted: `… and K more failing tests in J files not shown`.
 
 ## [2.14.0] - 2026-12-07
 
