@@ -2731,6 +2731,14 @@ function culpritOf(taskId: string, ids: string[] = [`test:${taskId}`]): (req: Su
   };
 }
 
+/**
+ * A non-qa task of `phase` that integrated a change (from != to). A phase whose tasks integrated no change skips its suite
+ * (#288 D7), so a hand-made suite gate needs one for the suite to have something to run.
+ */
+function changedTask(l: LedgerV1, id = "C", phase = "p1"): void {
+  l.tasks[id] = taskNode(id, { phase, state: "integrated", integrated: { from: hex(1), to: hex(2) } });
+}
+
 async function suiteEnv(tasks: number, onRun: (req: SuiteRunRequest) => SuiteVerdict): Promise<Env> {
   const env = await setup({ tasks, batchMax: 1 });
   env.suite.resolution = RUNS;
@@ -3324,10 +3332,11 @@ describe("lanes (M4): no lost wake-up", () => {
 
   it("background: a suite queued after the loop found no suite, before it cleared its running flag, still runs", async () => {
     const env = await setup({ tasks: 0, resume: false, mutate: l => {
-      // p1's only task is settled (cancelled), so it is integrated and resume starts its suite (a phase with no task of its
-      // own skips the suite, QA-3.2-19). p2 is `suite-running` with no open entry (the A2-1 recovery row) but paused, so
-      // resume leaves it alone until the test unpauses it.
-      l.tasks.D = taskNode("D", { state: "cancelled" });
+      // p1's only task integrated a change, so resume starts its suite (a phase whose tasks integrated no change skips the
+      // suite, QA-3.2-19, #288 D7). p2 (a change of its own too) is `suite-running` with no open entry (the A2-1 recovery
+      // row) but paused, so resume leaves it alone until the test unpauses it.
+      changedTask(l, "D");
+      changedTask(l, "E", "p2");
       l.phases.push({ id: "p2", title: "Phase 2", wave: "w1", dependsOn: [], gate: "suite-running", qaRound: 1, paused: true, tag: null });
       l.waves[0]?.phases.push("p2");
     } });
@@ -4277,8 +4286,102 @@ describe("resume of open tag, land and suite entries", () => {
 // checkPhase gates (4.3), culprit bookkeeping, dependents of a reverted task
 // ---------------------------------------------------------------------------------------------------------------
 
+describe("#288 D7/D15: a phase whose tasks integrated no change runs no suite", () => {
+  /** p1's own tasks changed nothing: a read-only task ended `done` (no-changes), and one integrated with from = to. */
+  const unchanged = (l: LedgerV1): void => {
+    l.tasks.R = taskNode("R", { state: "done" });
+    l.tasks.E = taskNode("E", { state: "integrated", integrated: { from: hex(1), to: hex(1) } });
+  };
+  const gateLog = async (env: Env): Promise<string[]> =>
+    (await env.events()).flatMap(e => e.type === "gate-changed" ? [`${e.from}>${e.to}:${e.trigger}`] : []);
+  const suiteCounters = (env: Env): string[] => env.w.journal.flatMap(e =>
+    e.type === "metric" && e.metric.name === "counter" && e.metric.key === "integration.suite"
+      ? [`${e.metric.value}:${e.metric.labels.verdict ?? ""}`] : []);
+
+  it("a phase whose tasks integrated no commits skips the suite", async () => {
+    // T1's commit became empty on the integration head: the rebase drops it (git's default), so T1 integrates from = to.
+    const env = await setup({ tasks: 1, batchMax: 1, mutate: l => { l.tasks.R = taskNode("R", { state: "done" }); } });
+    env.git.rebaseOnto = async (slot: string, onto: string) => {
+      env.w.write("rebaseOnto", slot);
+      return { ok: true, head: onto };
+    };
+    let resolves = 0;
+    env.suite.resolve = async () => { resolves++; return RUNS; };
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), "the gate to open");
+    await env.settle();
+    expect(env.state("T1")).toBe("integrated");
+    expect(env.ledger.tasks.T1?.integrated).toEqual({ from: env.w.base, to: env.w.base });
+    expect(resolves).toBe(0);
+    expect(env.suite.runs).toEqual([]);
+    expect(await env.steps("phase-suite")).toEqual([]);
+    expect(await gateLog(env)).toEqual(["pending>awaiting-qa:phase-integrated"]);
+    expect(suiteCounters(env)).toEqual(["0:none"]);
+    expect(env.listener.calls.filter(c => c.startsWith("gate:"))).toEqual(["gate:p1:awaiting-qa"]);
+    env.assertInvariants();
+  });
+
+  it("a phase whose tasks integrated no commits skips the suite on resume (read-only task done, empty task from = to)", async () => {
+    const env = await setup({ tasks: 0, resume: false, mutate: unchanged });
+    let resolves = 0;
+    env.suite.resolve = async () => { resolves++; return RUNS; };
+    await env.queue.resume();
+    await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), "the gate to open");
+    await env.settle();
+    expect(resolves).toBe(0);
+    expect(env.suite.runs).toEqual([]);
+    expect(await env.steps()).toEqual([]);
+    expect(await gateLog(env)).toEqual(["pending>awaiting-qa:phase-integrated"]);
+    env.assertInvariants();
+  });
+
+  for (const gate of ["suite-running", "suite-failed"] as const) {
+    it(`a phase stuck at ${gate} with no changes leaves the gate on resume without a run`, async () => {
+      const env = await setup({ tasks: 0, resume: false, mutate: l => {
+        unchanged(l);
+        const p = l.phases[0];
+        if (p !== undefined) p.gate = gate;
+      } });
+      let resolves = 0;
+      env.suite.resolve = async () => { resolves++; return RUNS; };
+      await env.queue.resume();
+      await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), `the gate to leave ${gate}`);
+      await env.settle();
+      expect(resolves).toBe(0);
+      expect(env.suite.runs).toEqual([]);
+      expect(env.suite.reverts).toEqual([]);
+      expect(await env.steps()).toEqual([]);
+      expect(env.phase().paused).toBe(false);
+      expect(env.ledger.inbox).toEqual([]);
+      expect(await gateLog(env)).toEqual(gate === "suite-running"
+        ? ["suite-running>awaiting-qa:suite-passed"]
+        : ["suite-failed>suite-running:suite-rerun", "suite-running>awaiting-qa:suite-passed"]);
+      expect(suiteCounters(env)).toEqual(["0:none"]);
+      expect(env.listener.calls.filter(c => c.startsWith("gate:"))).toEqual(["gate:p1:awaiting-qa"]);
+      env.assertInvariants();
+    });
+  }
+
+  it("a phase with one changing task still runs the suite", async () => {
+    const env = await setup({ tasks: 1, batchMax: 1, mutate: l => { l.tasks.R = taskNode("R", { state: "done" }); } });
+    let resolves = 0;
+    env.suite.resolve = async () => { resolves++; return RUNS; };
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), "the suite");
+    await env.settle();
+    expect(resolves).toBeGreaterThan(0);
+    expect(env.suite.runs).toHaveLength(1);
+    expect(env.suite.runs[0]?.ranges.map(r => r.taskId)).toEqual(["T1"]);
+    expect(await env.steps("phase-suite")).toEqual(["phase-suite:phase-suite:start", "phase-suite:phase-suite:end/ok"]);
+    expect(await gateLog(env)).toEqual(["pending>suite-running:phase-integrated", "suite-running>awaiting-qa:suite-passed"]);
+    expect(env.listener.calls.filter(c => c.startsWith("gate:"))).toEqual(["gate:p1:suite-running", "gate:p1:awaiting-qa"]);
+    env.assertInvariants();
+  });
+});
+
 describe("checkPhase and suite gates", () => {
   const gateAt = (gate: "suite-running" | "suite-failed") => (l: LedgerV1): void => {
+    changedTask(l);
     const p = l.phases[0];
     if (p !== undefined) p.gate = gate;
   };
@@ -5194,8 +5297,8 @@ describe("concurrent checkPhase calls", () => {
   });
 
   it("two calls on an integrated phase with a suite queue it twice; the second run is skipped by the gate guard", async () => {
-    // The phase needs a task of its own (settled), or it skips the suite (QA-3.2-19).
-    const env = await setup({ tasks: 0, resume: false, mutate: l => { l.tasks.D = taskNode("D", { state: "cancelled" }); } });
+    // The phase needs a task of its own that integrated a change, or it skips the suite (QA-3.2-19, #288 D7).
+    const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l, "D"); } });
     env.suite.resolution = RUNS;
     await Promise.all([env.queue.checkPhase("p1"), env.queue.checkPhase("p1")]);
     await env.queue.resume();
@@ -5207,7 +5310,7 @@ describe("concurrent checkPhase calls", () => {
   });
 
   it("two calls on a suite-failed phase without history queue two reruns; only one runs", async () => {
-    const env = await setup({ tasks: 0, resume: false, mutate: l => { const p = l.phases[0]; if (p !== undefined) p.gate = "suite-failed"; } });
+    const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l); const p = l.phases[0]; if (p !== undefined) p.gate = "suite-failed"; } });
     env.suite.resolution = RUNS;
     await Promise.all([env.queue.checkPhase("p1"), env.queue.checkPhase("p1")]);
     await env.queue.resume();
@@ -5724,7 +5827,7 @@ describe("QA-3.2 round 2", () => {
   });
 
   it("nit: a suite that is off on a suite-running gate points to phaseSuite", async () => {
-    const env = await setup({ tasks: 0, resume: false, mutate: l => { const p = l.phases[0]; if (p !== undefined) p.gate = "suite-running"; } });
+    const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l); const p = l.phases[0]; if (p !== undefined) p.gate = "suite-running"; } });
     env.suite.resolution = { kind: "off" };
     await env.queue.resume();
     await env.until(() => env.phase().paused && env.quiet(), "phase paused");
@@ -5822,7 +5925,7 @@ describe("QA-3.2-10: re-integrating a reverted task", () => {
 describe("QA-3.2-2: a suite state is never left without a run", () => {
   for (const gate of ["suite-running", "suite-failed"] as const) {
     it(`gate ${gate} while the suite resolves to none: phase paused, critical item, gate unchanged; restored tests + unpause run it`, async () => {
-      const env = await setup({ tasks: 0, resume: false, mutate: l => { const p = l.phases[0]; if (p !== undefined) p.gate = gate; } });
+      const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l); const p = l.phases[0]; if (p !== undefined) p.gate = gate; } });
       env.suite.resolution = { kind: "none" };
       await env.queue.resume();
       await env.until(() => env.phase().paused && env.quiet(), "phase paused");
@@ -6407,6 +6510,7 @@ describe("fast-forward: read errors, abort windows, lock re-check (round 2)", ()
 
 describe("suite states that cannot run, abort at suite close, revert lock errors (round 2)", () => {
   const gateAt = (gate: "suite-running" | "suite-failed") => (l: LedgerV1): void => {
+    changedTask(l);
     const p = l.phases[0];
     if (p !== undefined) p.gate = gate;
   };
@@ -7051,6 +7155,14 @@ class ResolverDouble implements RunResolver {
 
 const SUITE_CMD: ResolvedCommand = { label: "tests", file: "node", args: ["t/run.js"], source: "package-script", ref: null };
 
+/** #288 D13: the runner backs off 2 s and 10 s before retrying a transient refusal; this clock ends every wait at once. */
+class BackoffClock extends FakeClock {
+  override setTimer(ms: number, fn: () => void): { readonly id: number } {
+    this.advance(ms);
+    return super.setTimer(0, fn);
+  }
+}
+
 function runnerEnv() {
   const w = new World();
   const checks = new RunnerChecks(w);
@@ -7058,7 +7170,7 @@ function runnerEnv() {
   const resolver = new ResolverDouble();
   const background = new BackgroundRuns();
   const runner = createPhaseSuiteRunner({ checks, igit: new IntegrateGitDouble(w), git, pool: new PoolDouble(w), resolver, background,
-    clock: new FakeClock(), logger: new LoggerSpy() });
+    clock: new BackoffClock(), logger: new LoggerSpy() });
   /** n sequential single-commit tasks on top of the base. */
   const chain = (n: number): { ranges: TaskRange[]; tip: string } => {
     const ranges: TaskRange[] = [];

@@ -866,6 +866,35 @@ describe("writer lock", () => {
     await tw.close();
   });
 
+  // #288 D10: the refusal names whether the live holder is this very process (an orphan writer) or another one.
+  it("E_LOCK_HELD names this process when the holder pid and host are the current ones", async () => {
+    const root = await newRoot();
+    const a = await mk({ root, pid: 100 });
+    const same = await mk({ root, pid: 100, clock: a.clock }); // another store in process 100
+    const other = await mk({ root, pid: 200, clock: a.clock });
+    const otherHost = await mk({ root, pid: 100, host: "host-b", clock: a.clock });
+    other.proc.alive.add(100);
+    const w = await a.store.create(buildDraft(1), a.holder("session-a"));
+
+    const own = await failure(same.store.open(PLAN_ID, same.holder("session-b")));
+    expect(own.code).toBe("E_LOCK_HELD");
+    expect(own.message).toContain("pid 100 on host-a (session session-a) (this process)");
+    expect(own.message).not.toMatch(/stale/);
+
+    for (const s of [other, otherHost]) {
+      const foreign = await failure(s.store.open(PLAN_ID, s.holder("session-b")));
+      expect(foreign.code).toBe("E_LOCK_HELD");
+      expect(foreign.message).toContain("pid 100 on host-a (session session-a)");
+      expect(foreign.message).not.toContain("(this process)");
+      expect(foreign.message).toContain("abort from that process, or stop it");
+      expect(foreign.message).not.toMatch(/stale/);
+    }
+    // Holder on this host: its pid is checked, so the lock frees the moment that process exits. Another host: only the heartbeat counts.
+    expect((await failure(other.store.open(PLAN_ID, other.holder("session-b")))).message).toContain("frees as soon as that process exits");
+    expect((await failure(otherHost.store.open(PLAN_ID, otherHost.holder("session-b")))).message).toContain("60 s after it exits");
+    await w.close();
+  });
+
   it("two simultaneous takeovers: exactly one wins, the other is refused", async () => {
     const root = await newRoot();
     const a = await mk({ root, pid: 100 });
@@ -2664,5 +2693,263 @@ describe("fencing", () => {
     // The event names the public holder only (no token, no epoch).
     const ev = (await failure(e.store.open(PLAN_ID, e.holder("s2")))).detail as Record<string, unknown>;
     expect(Object.keys(ev).sort()).toEqual(["heartbeatAt", "hostname", "pid", "sessionID", "startedAt"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// P1a: the lock-free abort request (`abort.request`)
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("abort request (P1a)", () => {
+  const REQ = { by: "session-a", boundAt: "2026-10-11T00:00:00.000Z", pid: 200, hostname: "host-b", at: "2026-10-11T00:00:05.000Z", reason: "user-abort" };
+
+  /** A holder (pid 100) and a requester process (pid 200) over one plan dir and one clock. */
+  async function pair(o: { status?: "running" | "aborted" } = {}): Promise<{ a: Env; b: Env; w: LedgerWriter }> {
+    const root = await newRoot();
+    const a = await mk({ root, pid: 100 });
+    const b = await mk({ root, pid: 200, host: "host-b", clock: a.clock });
+    const w = await a.store.create(buildDraft(0), a.holder("session-a"));
+    if (o.status === "aborted") await w.append([{ type: "status-changed", from: "running", to: "aborted", reason: "user-abort" }]);
+    return { a, b, w };
+  }
+
+  /** Resolves on the next surfaced request; `calls` counts every one. */
+  function listen(w: LedgerWriter, onRequest?: (req: unknown) => Promise<void> | void): { calls: unknown[]; next(): Promise<void> } {
+    const calls: unknown[] = [];
+    let wake = (): void => undefined;
+    let waiting = new Promise<void>((r) => {
+      wake = r;
+    });
+    w.onAbortRequest?.((req) => {
+      calls.push(req);
+      wake();
+      return onRequest?.(req);
+    });
+    return {
+      calls,
+      next: async () => {
+        await waiting;
+        waiting = new Promise<void>((r) => {
+          wake = r;
+        });
+      },
+    };
+  }
+
+  /** One heartbeat of `w`'s clock, finished (the beat and the hand-off of a request). */
+  async function beat(e: Env, w: LedgerWriter): Promise<void> {
+    e.clock.advance(10_000);
+    e.clock.fire();
+    await w.append([]); // serialised after the beat
+  }
+
+  it("requestAbort writes atomically (temp file, then rename) and a second call is a no-op that returns `already`", async () => {
+    const calls: FsCall[] = [];
+    const root = await newRoot();
+    const a = await mk({ root, pid: 100 });
+    const b = await mk({ root, pid: 200, host: "host-b", clock: a.clock, fs: interceptFs(realFs, (c) => void calls.push(c)) });
+    const w = await a.store.create(buildDraft(0), a.holder("session-a"));
+    calls.length = 0;
+
+    const first = await b.store.requestAbort(PLAN_ID, REQ);
+    expect(first).toEqual({ already: false, request: REQ });
+    const tmpAt = calls.findIndex((c) => c.op === "writeText" && /abort\.request\.tmp-/.test(c.path));
+    const renameAt = calls.findIndex((c) => c.op === "rename" && /abort\.request\.tmp-/.test(c.path) && /abort\.request$/.test(c.data ?? ""));
+    expect(tmpAt).toBeGreaterThanOrEqual(0);
+    expect(renameAt).toBeGreaterThan(tmpAt);
+    expect(await readJson(join(a.dir, "abort.request"))).toEqual(REQ);
+    expect((await ls(a.dir)).filter((n) => n.includes(".tmp-"))).toEqual([]);
+
+    // The request is valid: a second one of the same session and binding (another pid, a later time) changes nothing and names the original.
+    const second = await b.store.requestAbort(PLAN_ID, { ...REQ, pid: 300, at: "2026-10-11T00:09:00.000Z" });
+    expect(second).toEqual({ already: true, existing: REQ });
+    expect(await readJson(join(a.dir, "abort.request"))).toEqual(REQ);
+
+    expect(await a.store.readAbortRequest(PLAN_ID)).toEqual(REQ);
+    await a.store.clearAbortRequest(PLAN_ID);
+    expect(await a.store.readAbortRequest(PLAN_ID)).toBeNull();
+    await a.store.clearAbortRequest(PLAN_ID); // already gone: not an error
+    await w.close();
+  });
+
+  it("a torn, invalid or oversized abort.request is ignored; a new request replaces it", async () => {
+    const { a, b, w } = await pair();
+    const file = join(a.dir, "abort.request");
+    const bad = [
+      "{\"by\":\"session-a\",\"pid\":2", // torn
+      "[1]",
+      JSON.stringify({ ...REQ, pid: "200" }),
+      JSON.stringify({ ...REQ, by: 5 }),
+      JSON.stringify({ ...REQ, at: "not a time" }),
+      JSON.stringify({ by: "s" }),
+      JSON.stringify({ ...REQ, reason: "x".repeat(5_000) }), // over the 4 KiB cap
+    ];
+    for (const text of bad) {
+      await writeFile(file, text, "utf8");
+      expect(await b.store.readAbortRequest(PLAN_ID)).toBeNull();
+    }
+    expect(await b.store.requestAbort(PLAN_ID, REQ)).toEqual({ already: false, request: REQ });
+    expect(await readJson(file)).toEqual(REQ);
+    await w.close();
+  });
+
+  it("m3: a request of another session replaces the one that is there (the plan was adopted since); the same session keeps it", async () => {
+    const { a, b, w } = await pair();
+    const file = join(a.dir, "abort.request");
+    await b.store.requestAbort(PLAN_ID, REQ);
+
+    const next = { ...REQ, by: "session-b", pid: 300, at: "2026-10-11T00:09:00.000Z" };
+    const out = await b.store.requestAbort(PLAN_ID, next);
+    expect(out).toEqual({ already: false, request: next });
+    expect(await readJson(file)).toEqual(next);
+    expect(await a.store.readAbortRequest(PLAN_ID)).toEqual(next);
+    expect((await ls(a.dir)).filter((n) => n.includes(".tmp-"))).toEqual([]);
+
+    // The new owner asking again is the idempotent case.
+    expect(await b.store.requestAbort(PLAN_ID, { ...next, at: "2026-10-11T00:10:00.000Z" })).toEqual({ already: true, existing: next });
+    await w.close();
+  });
+
+  it("m5: a request made against another binding of the plan (another incarnation) is replaced, and one without a binding is no request", async () => {
+    const { a, b, w } = await pair();
+    const file = join(a.dir, "abort.request");
+    await b.store.requestAbort(PLAN_ID, REQ);
+
+    const rebound = { ...REQ, boundAt: "2026-10-11T00:08:00.000Z", at: "2026-10-11T00:09:00.000Z" };
+    expect(await b.store.requestAbort(PLAN_ID, rebound)).toEqual({ already: false, request: rebound });
+    expect(await readJson(file)).toEqual(rebound);
+
+    const legacy = { by: REQ.by, pid: REQ.pid, hostname: REQ.hostname, at: REQ.at, reason: REQ.reason };
+    await writeFile(file, JSON.stringify(legacy), "utf8");
+    expect(await b.store.readAbortRequest(PLAN_ID)).toBeNull();
+    await w.close();
+  });
+
+  it("m4: no request is written to a plan nobody holds: E_LOCK_LOST and no file", async () => {
+    const { a, b, w } = await pair();
+    await w.close(); // the holder released the lock
+    const err = await failure(b.store.requestAbort(PLAN_ID, REQ));
+    expect(err.code).toBe("E_LOCK_LOST");
+    expect(await ls(a.dir)).not.toContain("abort.request");
+    expect((await ls(a.dir)).filter((n) => n.includes(".tmp-"))).toEqual([]);
+  });
+
+  it("m4: a lock released while the request is being written leaves no file behind", async () => {
+    const root = await newRoot();
+    const a = await mk({ root, pid: 100 });
+    let w: LedgerWriter | null = null;
+    const b = await mk({
+      root, pid: 200, host: "host-b", clock: a.clock,
+      // The holder closes (releases the lock) right after the request file is renamed into place.
+      fs: interceptFs(realFs, async (c) => {
+        if (c.op === "fsyncDir" && w !== null) {
+          const closing: LedgerWriter = w;
+          w = null;
+          await closing.close();
+        }
+      }),
+    });
+    w = await a.store.create(buildDraft(0), a.holder("session-a"));
+
+    const err = await failure(b.store.requestAbort(PLAN_ID, REQ));
+    expect(err.code).toBe("E_LOCK_LOST");
+    expect(await ls(a.dir)).not.toContain("abort.request");
+  });
+
+  it("a request needs a plan in a state that can still be aborted: a terminal plan is E_PLAN_STATE and no file is written", async () => {
+    const { a, b, w } = await pair({ status: "aborted" });
+    const err = await failure(b.store.requestAbort(PLAN_ID, REQ));
+    expect(err.code).toBe("E_PLAN_STATE");
+    expect(await ls(a.dir)).not.toContain("abort.request");
+    expect((await failure(b.store.requestAbort("plan-none", REQ))).code).toBe("E_LEDGER_NOT_FOUND");
+    await w.close();
+  });
+
+  it("a request for a holder that stopped beating is refused as a stale lock", async () => {
+    const { a, b, w } = await pair();
+    a.clock.advance(61_000);
+    const err = await failure(b.store.requestAbort(PLAN_ID, REQ));
+    expect(err.code).toBe("E_LOCK_HELD");
+    expect(err.message).toMatch(/stale/);
+    expect(await ls(a.dir)).not.toContain("abort.request");
+    await w.close();
+  });
+
+  it("the holder's beat surfaces a request exactly once, however many beats follow", async () => {
+    const { a, b, w } = await pair();
+    const l = listen(w, () => new Promise<void>(() => undefined)); // an abort that is still running
+    await beat(a, w);
+    expect(l.calls).toEqual([]); // nothing requested yet
+    await b.store.requestAbort(PLAN_ID, REQ);
+    expect(l.calls).toEqual([]); // not before the next beat
+    await beat(a, w);
+    await l.next();
+    expect(l.calls).toEqual([REQ]);
+    await beat(a, w);
+    await beat(a, w);
+    expect(l.calls).toEqual([REQ]); // the abort is still running: later beats do not re-fire
+    expect(a.clock.heldCount()).toBe(1); // and the heartbeat keeps running
+  });
+
+  it("a request whose handler failed is surfaced again by the next beat; one that was handled is not", async () => {
+    const { a, b, w } = await pair();
+    let fail = true;
+    const l = listen(w, async () => {
+      if (fail) throw new Error("abort failed");
+    });
+    await b.store.requestAbort(PLAN_ID, REQ);
+    await beat(a, w);
+    await l.next();
+    await beat(a, w); // the failure was a settled promise: the request stands and is retried
+    await l.next();
+    expect(l.calls).toEqual([REQ, REQ]);
+    fail = false;
+    await beat(a, w);
+    await l.next();
+    expect(l.calls).toHaveLength(3);
+    await a.store.clearAbortRequest(PLAN_ID);
+    await beat(a, w);
+    await beat(a, w);
+    expect(l.calls).toHaveLength(3); // cleared: nothing left to surface
+    await w.close();
+  });
+
+  it("a torn request is not surfaced", async () => {
+    const { a, w } = await pair();
+    const l = listen(w);
+    await writeFile(join(a.dir, "abort.request"), "{\"by\":", "utf8");
+    await beat(a, w);
+    await beat(a, w);
+    expect(l.calls).toEqual([]);
+    await w.close();
+  });
+
+  it("a handler that appends through the writer does not deadlock the heartbeat or the append", async () => {
+    const { a, b, w } = await pair();
+    let done = false;
+    const l = listen(w, async () => {
+      await w.append([metric(1)]); // the handler runs outside the writer's queue
+      await w.append([metric(2)]);
+      done = true;
+    });
+    await b.store.requestAbort(PLAN_ID, REQ);
+    await beat(a, w);
+    await l.next();
+    for (let i = 0; i < 200 && !done; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(done).toBe(true);
+    expect(w.ledger.seq).toBe(3);
+    await w.close();
+  });
+
+  it("a writer without a listener leaves the request alone, and a closed writer surfaces nothing", async () => {
+    const { a, b, w } = await pair();
+    await b.store.requestAbort(PLAN_ID, REQ);
+    await beat(a, w);
+    expect(await a.store.readAbortRequest(PLAN_ID)).toEqual(REQ);
+    const l = listen(w);
+    await w.close();
+    a.clock.fire();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(l.calls).toEqual([]);
   });
 });

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { createPlanCompiler, planIdOf, type CompilerDeps } from "../../src/executor/compile/index";
+import { HASH_ONLY_MAX, createPlanCompiler, planIdOf, type CompilerDeps } from "../../src/executor/compile/index";
 import { residueDigestOf } from "../../src/executor/compile/residue";
 import { ExecutorError, PLAN_ID_PATTERN, executorDefaults, type ExecutorConfig, type TaskNode } from "../../src/executor/types";
-import { NOW, ROUTE_LINE, compileOpts, makeHarness, planPathOf, stubAnnotate } from "../fixtures/cpx/plans/harness";
+import { NOW, ROUTE_LINE, compileOpts, edgeKeys, makeHarness, planPathOf, stubAnnotate } from "../fixtures/cpx/plans/harness";
 import { parseCapDirective } from "../../src/router/sessions";
 import { neutralizeDirectives } from "../../src/verify/pending";
 
@@ -156,6 +156,80 @@ describe("compile git and repo seams", () => {
     const r = await c.compile("/plans/twophase.md", compileOpts(h));
     expect(r.draft.repo.toplevel).toBe("/repo");
     expect(r.draft.repo.key).toBe("/repo/.git");
+  });
+});
+
+describe("compile ergonomics (#288)", () => {
+  /** A prose design doc: `n` top-level bullets, none of them with a task id (`T1`, `[id:T2]`, `{#T3}`, `A4` are not ids). */
+  const prose = (n: number): string => [
+    "# Design notes",
+    "",
+    "We want to restructure the loader. Notes below.",
+    "",
+    ...Array.from({ length: n }, (_, i) => {
+      const k = i + 1;
+      return [`- T${k} rework part ${k} of the loader`, `- [id:T${k}] rework part ${k} of the loader`, `- {#T${k}} rework part ${k} of the loader`, `- A${k} rework part ${k} of the loader`][i % 4] as string;
+    }),
+    "",
+  ].join("\n");
+
+  it("a prose plan with no ids above the cap is refused with the grammar hint", async () => {
+    expect(HASH_ONLY_MAX).toBe(20);
+    const h = makeHarness({ inline: { "prose.md": prose(HASH_ONLY_MAX + 1) } });
+    const e = await rejection(h.compiler.compile(planPathOf("prose.md"), compileOpts(h)));
+    expect(e.code).toBe("E_INVALID_INPUT");
+    expect(e.message).toContain(`${HASH_ONLY_MAX + 1} list items`);
+    for (const part of ["`1.1`", "`P2.1`", "`T1.2`", "## Phase 1", "## Wave 1", "Depends on: 1.1", "after 1.1", "`T1`", "`[id:T1]`", "`{#T2}`", "`A5`"]) {
+      expect(e.message).toContain(part);
+    }
+    // Refused before the annotator runs: a 123-task prose plan costs no classification.
+    expect(h.annotateCalls).toEqual([]);
+  });
+
+  it("a small id-less plan still compiles", async () => {
+    const h = makeHarness({ inline: { "prose.md": prose(HASH_ONLY_MAX) } });
+    const r = await h.compiler.compile(planPathOf("prose.md"), compileOpts(h));
+    expect(r.summary.tasks).toBe(HASH_ONLY_MAX);
+    expect(Object.keys(r.draft.tasks).every((id) => /^S[0-9a-f]{8}-\d+$/.test(id))).toBe(true);
+  });
+
+  it("a plan with one explicit id is never refused for its id-less items", async () => {
+    const plan = ["# Plan", "", "- **1.1** Add the widget", "  Writes: `src/widget.ts`", "", prose(HASH_ONLY_MAX + 5)].join("\n");
+    const h = makeHarness({ inline: { "mixed-ids.md": plan } });
+    const r = await h.compiler.compile(planPathOf("mixed-ids.md"), compileOpts(h));
+    expect(r.draft.tasks["1.1"]).toBeDefined();
+  });
+
+  it("the grammar the hint states compiles as stated", async () => {
+    const plan = [
+      "# Plan", "", "## Phase 1", "",
+      "- **1.1** Add the widget", "  Writes: `src/widget.ts`",
+      "- **1.2** Use the widget", "  Writes: `src/use.ts`", "  Depends on: 1.1",
+      "- **1.3** Document the widget after 1.2.", "  Writes: `docs/widget.md`", "",
+      "## Phase 2", "",
+      "- **2.1** Ship it", "  Writes: `src/ship.ts`", "  Depends on: 1.3", "",
+    ].join("\n");
+    const h = makeHarness({ inline: { "grammar.md": plan } });
+    const r = await h.compiler.compile(planPathOf("grammar.md"), compileOpts(h));
+    expect(r.draft.phases.map((p) => p.id)).toEqual(["1", "2"]);
+    expect(Object.keys(r.draft.tasks)).toEqual(["1.1", "1.2", "1.3", "2.1"]);
+    expect(edgeKeys(r.draft)).toEqual(expect.arrayContaining(["1.1>1.2", "1.2>1.3", "1.3>2.1"]));
+  });
+
+  it("missing plan file names the resolved path", async () => {
+    const h = makeHarness();
+    const missing = planPathOf("no-such-plan.md");
+    const e = await rejection(h.compiler.compile(missing, compileOpts(h)));
+    expect(e.code).toBe("E_INVALID_INPUT");
+    expect(e.message).toContain(`plan file not found: ${missing}`);
+    expect(e.detail).toEqual({ planPath: missing });
+  });
+
+  it("an unreadable plan file keeps its own error", async () => {
+    const h = makeHarness();
+    const denied = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    const c = createPlanCompiler({ ...h.deps, fs: { readText: async () => { throw denied; } } });
+    await expect(c.compile(planPathOf("simple.md"), compileOpts(h))).rejects.toBe(denied);
   });
 });
 

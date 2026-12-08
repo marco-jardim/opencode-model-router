@@ -1027,11 +1027,17 @@ function suiteEnv(over: {
     },
     ...over.checks,
   });
+  // #288 D13: a transient refusal backs off on the clock before the retry; here every wait ends at once (recorded).
+  const sleeps: number[] = [];
+  const clock = stub<Clock>({
+    setTimer: (ms, fn) => { sleeps.push(ms); queueMicrotask(fn); return { id: sleeps.length }; },
+    clearTimer: () => undefined,
+  });
   const runner = createPhaseSuiteRunner({
     checks, igit: stub<IntegrateGit>({ ...over.igit }), git: stub<GitOps>({ ...over.git }), pool: stub<SlotPool>({}),
-    resolver: stub<RunResolver>({ ...over.resolver }), background, clock: stub<Clock>({}), logger: { warn: () => undefined },
+    resolver: stub<RunResolver>({ ...over.resolver }), background, clock, logger: { warn: () => undefined },
   });
-  return { runner, requests, background };
+  return { runner, requests, background, sleeps };
 }
 
 function suiteReq(o: Partial<SuiteRunRequest> = {}): SuiteRunRequest {
@@ -2364,8 +2370,9 @@ describe("integration checks: runCommands", () => {
     expect(r).toMatchObject({ verdict: "fail", ids: [], files: [], idsUnparsed: true, output: "lint-out-err" });
     expect(spawned.map(s => s.c.label)).toEqual(["lint"]);
     expect(spawned[0]?.low).toBe(true);
+    // #288 D8: a command killed at the run limit is an error (reason timeout), not an unparsed failure.
     const t = checksEnv({ spawn: () => noneOut(0, { timedOut: true }) });
-    expect(await t.checks.runCommands(cmdReq())).toMatchObject({ verdict: "fail", idsUnparsed: true });
+    expect(await t.checks.runCommands(cmdReq())).toMatchObject({ verdict: "error", idsUnparsed: false, error: { reason: "timeout" } });
   });
 
   it("a rerun narrows a test command to the failing files and collects sorted ids and files", async () => {
@@ -2404,7 +2411,7 @@ describe("integration checks: runCommands", () => {
     expect(spawned.map(s => s.c.args)).toEqual(fullFirst ? [["run", "lint"], ["rr"]] : [["rr"], ["run", "lint"]]);
   });
 
-  it("an unparsed or timed out scoped failure marks the ids unparsed; a rerun with nothing affected is skipped", async () => {
+  it("an unparsed scoped failure marks the ids unparsed, a timed out one is a timeout error; a rerun with nothing affected is skipped", async () => {
     runnerHooks.detectRunner = async () => detected;
     runnerHooks.planRerun = async () => scoped({ mode: "rerun" });
     runnerHooks.readResult = async () => report({ complete: false });
@@ -2412,8 +2419,8 @@ describe("integration checks: runCommands", () => {
     expect(await a.checks.runCommands(cmdReq({ mode: { rerun: ["t"] } }))).toMatchObject({ verdict: "fail", ids: [], idsUnparsed: true });
     runnerHooks.readResult = async () => report({ failingIds: ["a"], failingFiles: ["/slot/a"] });
     const b = checksEnv({ spawn: () => noneOut(0, { timedOut: true }) });
-    // A timed out run's inventory is partial whatever its report says.
-    expect(await b.checks.runCommands(cmdReq({ mode: { rerun: ["t"] } }))).toMatchObject({ verdict: "fail", ids: ["a"], idsUnparsed: true });
+    // #288 D8: a timed out run names no ids whatever its report says: it is an error (reason timeout), never a failure.
+    expect(await b.checks.runCommands(cmdReq({ mode: { rerun: ["t"] } }))).toMatchObject({ verdict: "error", ids: [], idsUnparsed: false, error: { reason: "timeout" } });
     runnerHooks.planRerun = async () => noAffected;
     const c = checksEnv();
     expect(await c.checks.runCommands(cmdReq({ mode: { rerun: ["t"] } }))).toMatchObject({ verdict: "pass" });
@@ -2762,10 +2769,11 @@ describe("phase suite runner: run", () => {
   });
 
   it("a failed run without an error object is a spawn error; three tries then give up with a clipped message", async () => {
-    const { runner, requests } = suiteEnv({ runCommands: () => ({ ...runRes("error"), error: null }) });
+    const { runner, requests, sleeps } = suiteEnv({ runCommands: () => ({ ...runRes("error"), error: null }) });
     const { j, log } = journalOf();
     expect(await runner.run(suiteReq(), j)).toEqual({ kind: "error", reason: "spawn", message: "the run failed without a reason" });
     expect(requests).toHaveLength(3);
+    expect(sleeps).toEqual([2000, 10_000]); // #288 D13: a spawn refusal backs off before each retry
     expect(log.order).toEqual(["end:refused", "start:phase-suite", "end:refused", "start:phase-suite", "end:refused"]);
 
     const long = suiteEnv({ runCommands: () => errRes("prepare", "z".repeat(1500)) });

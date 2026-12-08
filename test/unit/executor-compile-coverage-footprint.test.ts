@@ -14,6 +14,7 @@ import {
   type RepoView,
   type TaskFootprint,
 } from "../../src/executor/compile/footprint";
+import { ExecutorError } from "../../src/executor/types";
 
 const BIG = Array.from({ length: MAX_DIR_EXPANSION + 5 }, (_, i) => `lib/f${i}.ts`);
 const FILES = [
@@ -61,7 +62,7 @@ describe("repoViewFrom", () => {
 });
 
 describe("loadRepoView", () => {
-  const git = (over: Record<string, { code: number; stdout: string }>): RepoGit => ({
+  const git = (over: Record<string, { code: number; stdout: string; stderr?: string }>): RepoGit => ({
     run: async (args) => over[args.join(" ")] ?? { code: 0, stdout: "" },
   });
   const ok = {
@@ -85,9 +86,57 @@ describe("loadRepoView", () => {
     expect(v.caseInsensitive).toBe(false);
   });
 
-  it("fails when the toplevel or the file list cannot be read", async () => {
-    await expect(loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 128, stdout: "" } }), "/cwd")).rejects.toThrow(/show-toplevel failed in \/cwd \(exit 128\)/);
-    await expect(loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 0, stdout: "  \n" } }), "/cwd")).rejects.toThrow(/show-toplevel/);
+  it("outside a repository throws E_INVALID_INPUT", async () => {
+    const outside = loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 128, stdout: "" } }), "/cwd");
+    await expect(outside).rejects.toBeInstanceOf(ExecutorError);
+    await expect(outside).rejects.toMatchObject({
+      code: "E_INVALID_INPUT",
+      message: "/cwd is not inside a git repository; the plan file must be inside the session repository",
+      detail: { cwd: "/cwd", exitCode: 128 },
+    });
+    await expect(loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 0, stdout: "  \n" } }), "/cwd")).rejects.toMatchObject({
+      code: "E_INVALID_INPUT",
+      detail: { cwd: "/cwd", exitCode: 0 },
+    });
+  });
+
+  it("a rev-parse that did not exit 128 (a killed or timed-out git) keeps its exit code and is not reported as 'not a repository'", async () => {
+    const killed = loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: -1, stdout: "", stderr: "" } }), "/cwd");
+    await expect(killed).rejects.toBeInstanceOf(ExecutorError);
+    await expect(killed).rejects.toMatchObject({
+      code: "E_INVALID_INPUT",
+      message: "git rev-parse --show-toplevel failed in /cwd (exit -1)",
+      detail: { cwd: "/cwd", exitCode: -1 },
+    });
+    await expect(loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 0, stdout: "  \n" } }), "/cwd")).rejects.toMatchObject({
+      message: "git rev-parse --show-toplevel failed in /cwd (exit 0)",
+    });
+  });
+
+  it("a repository git refuses for its ownership throws E_INVALID_INPUT naming safe.directory (#288)", async () => {
+    const stderr = "fatal: detected dubious ownership in repository at '/top'\n"
+      + "To add an exception for this directory, call:\n\n\tgit config --global --add safe.directory /top\n";
+    const refused = loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 128, stdout: "", stderr } }), "/cwd");
+    await expect(refused).rejects.toBeInstanceOf(ExecutorError);
+    await expect(refused).rejects.toMatchObject({
+      code: "E_INVALID_INPUT",
+      message: "git refuses the repository at /top because of its ownership (dubious ownership); if you trust it, add it with "
+        + "`git config --global --add safe.directory \"/top\"`",
+      detail: { cwd: "/cwd", exitCode: 128 },
+    });
+    // Only a safe.directory mention, no repository path: the command names the plan's directory.
+    await expect(loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 128, stdout: "", stderr: "fatal: unsafe repository; see safe.directory\n" } }), "/cwd"))
+      .rejects.toMatchObject({
+        code: "E_INVALID_INPUT",
+        message: "git refuses the repository at /cwd because of its ownership (dubious ownership); if you trust it, add it with "
+          + "`git config --global --add safe.directory \"/cwd\"`",
+      });
+    // Any other exit-128 stderr keeps the "not inside a git repository" message.
+    await expect(loadRepoView(git({ ...ok, "rev-parse --show-toplevel": { code: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git\n" } }), "/cwd"))
+      .rejects.toMatchObject({ message: "/cwd is not inside a git repository; the plan file must be inside the session repository" });
+  });
+
+  it("fails when the file list cannot be read", async () => {
     await expect(loadRepoView(git({ ...ok, "ls-files -z": { code: 2, stdout: "" } }), "/cwd")).rejects.toThrow(/ls-files failed in \/top \(exit 2\)/);
   });
 });

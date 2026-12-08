@@ -27,6 +27,7 @@ import {
   isLedgerV1,
   ledgerSchemaOf,
   ledgerViolations,
+  type AbortRequest,
   type Attempt,
   type BatchBuilder,
   type Clock,
@@ -578,6 +579,11 @@ function illegal(e: ExecutorEvent, code: string, codes: string[] = [code]): Exec
 /** `ledger.<writerEpoch>.json`: one snapshot per writer epoch; the loader takes the highest epoch (see `snapshotName`). */
 const SNAPSHOT_PATTERN = /^ledger\.(\d+)\.json$/;
 const LOCK_FILE = "writer.lock";
+/** P1a: the owner's lock-free request to abort a plan whose writer lock another process holds; the holder reads it on its heartbeat. */
+export const ABORT_REQUEST_FILE = "abort.request";
+const ABORT_REQUEST_MAX_BYTES = 4096;
+/** The ledger statuses an abort (and so an abort request) applies to. */
+export const ABORTABLE_STATUSES: readonly LedgerStatus[] = ["compiling", "awaiting-residue", "awaiting-approval", "running", "paused"];
 const LOCK_GUARD_FILE = "writer.lock.guard";
 const LOCK_GUARD_BREAK_FILE = "writer.lock.guard.break";
 const HISTORY_FILE = "history.jsonl";
@@ -767,6 +773,32 @@ function parseBeatText(text: string): number | null {
   } catch {
     return null; // torn beat file: the lock's own heartbeat stands
   }
+}
+
+/** Strict: every field present with its type, `at` a time, and at most 4 KiB of text. Anything else (torn, foreign, oversized) is no request. */
+function parseAbortRequestText(text: string): AbortRequest | null {
+  if (Buffer.byteLength(text, "utf8") > ABORT_REQUEST_MAX_BYTES) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null; // torn request file: no request
+  }
+  if (!isRec(v)) return null;
+  const { by, boundAt, pid, hostname: host, at, reason } = v;
+  if (typeof by !== "string" || typeof host !== "string" || typeof reason !== "string") return null;
+  if (typeof pid !== "number" || !Number.isInteger(pid)) return null;
+  if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return null;
+  if (typeof boundAt !== "string" || !Number.isFinite(Date.parse(boundAt))) return null;
+  return { by, boundAt, pid, hostname: host, at, reason };
+}
+
+async function readAbortRequestFile(fs: FileSystem, dir: string): Promise<AbortRequest | null> {
+  const path = join(dir, ABORT_REQUEST_FILE);
+  const st = await fs.lstat(path);
+  if (st === null || st.kind !== "file" || st.size > ABORT_REQUEST_MAX_BYTES) return null;
+  const text = await readOptional(fs, path);
+  return text === null ? null : parseAbortRequestText(text);
 }
 
 /** Fails with E_LOCK_LOST unless `writer.lock` names `lock`. Used before every destructive step, by writers and by the open path. */
@@ -1142,6 +1174,9 @@ class StoreWriter implements LedgerWriter {
   private closed = false;
   private chain: Promise<void> = Promise.resolve();
   private timer: { readonly id: number } | null = null;
+  private abortListener: ((req: AbortRequest) => void | Promise<void>) | null = null;
+  /** A handler for the pending request is running: later beats do not hand the same request over again. */
+  private requestPending = false;
 
   constructor(private readonly env: WriterEnv, init: WriterInit) {
     this.planId = init.planId;
@@ -1607,7 +1642,11 @@ class StoreWriter implements LedgerWriter {
     this.timer = this.env.clock.setTimer(this.env.heartbeatMs, () => {
       this.timer = null;
       this.serial(() => this.beat()).then(
-        () => this.armHeartbeat(),
+        (req) => {
+          this.armHeartbeat();
+          // Outside the queue and unawaited: the handler appends through this writer, which waits on the same queue.
+          if (req !== null) this.surfaceAbortRequest(req);
+        },
         (e: unknown) => {
           this.env.warn(`heartbeat of ${this.planId} failed: ${errMessage(e)}`);
           this.armHeartbeat();
@@ -1623,12 +1662,46 @@ class StoreWriter implements LedgerWriter {
     }
   }
 
-  private async beat(): Promise<void> {
-    if (this.closed || this.lost) return;
+  /** One beat. Returns the abort request it found (read after the beat file is written), when a handler is registered and idle. */
+  private async beat(): Promise<AbortRequest | null> {
+    if (this.closed || this.lost) return null;
     await this.verifyLock();
     // The heartbeat never rewrites writer.lock (a late rename could restore a lock a takeover replaced): it stamps this holder's own
     // beat file, which only this holder writes and which `isStale` reads.
     await writeBeatFile(this.env, this.lock);
+    if (this.abortListener === null || this.requestPending) return null;
+    try {
+      return await readAbortRequestFile(this.env.fs, this.env.dir);
+    } catch (e) {
+      this.env.warn(`abort request of ${this.planId} could not be read: ${errMessage(e)}`);
+      return null;
+    }
+  }
+
+  onAbortRequest(cb: (req: AbortRequest) => void | Promise<void>): void {
+    this.abortListener = cb;
+  }
+
+  /** Runs the handler once per pending request: while its promise is pending nothing else is handed over, and a failure re-arms it. */
+  private surfaceAbortRequest(req: AbortRequest): void {
+    const cb = this.abortListener;
+    if (cb === null || this.requestPending || this.closed || this.lost) return;
+    this.requestPending = true;
+    let run: Promise<void>;
+    try {
+      run = Promise.resolve(cb(req));
+    } catch (e) {
+      run = Promise.reject(e);
+    }
+    run.then(
+      () => {
+        this.requestPending = false;
+      },
+      (e: unknown) => {
+        this.requestPending = false;
+        this.env.warn(`abort request of ${this.planId} was not honoured, the next heartbeat retries: ${errMessage(e)}`);
+      },
+    );
   }
 }
 
@@ -1744,9 +1817,20 @@ export function createLedgerStore(deps: LedgerStoreDeps): LedgerStore {
     const cur = await readLock(dir);
     const stale = cur.exists && isStale(cur);
     const who = cur.holder === null ? "unknown holder" : `pid ${cur.holder.pid} on ${cur.holder.hostname} (session ${cur.holder.sessionID})`;
+    // #288 D10: tell an orphan writer of this very process apart from a live process elsewhere (which only that process can
+    // release). The wording avoids "stale": callers and tests read that word as "takeover is allowed".
+    const self = cur.holder !== null && cur.holder.pid === proc.pid && cur.holder.hostname === proc.hostname;
+    const sameHost = cur.holder !== null && cur.holder.hostname === proc.hostname;
+    const hint = stale
+      ? "; it is stale, use takeover"
+      : self || cur.holder === null
+        ? ""
+        : sameHost
+          ? "; abort from that process, or stop it — the lock frees as soon as that process exits"
+          : `; abort from that process, or stop it — the lock expires ${Math.round(staleMs / 1000)} s after it exits`;
     return new ExecutorError(
       "E_LOCK_HELD",
-      `ledger writer lock is held by ${who}${stale ? "; it is stale, use takeover" : ""}`,
+      `ledger writer lock is held by ${who}${self ? " (this process)" : ""}${hint}`,
       jsonDetail(cur.holder === null ? null : publicHolder(cur.holder)),
     );
   };
@@ -2116,6 +2200,57 @@ export function createLedgerStore(deps: LedgerStoreDeps): LedgerStore {
         warn(`plan ${planId} was removed but its tombstone ${tomb} could not be deleted: ${errMessage(e)}`);
       }
       return true;
+    },
+
+    async requestAbort(planId, req) {
+      const dir = await requireDir(planId);
+      const status = (await read(planId)).status;
+      if (!ABORTABLE_STATUSES.includes(status)) {
+        throw new ExecutorError("E_PLAN_STATE", `plan ${planId} is ${status}; it cannot be aborted`, { planId, status });
+      }
+      const request: AbortRequest = { by: req.by, boundAt: req.boundAt, pid: req.pid, hostname: req.hostname, at: req.at, reason: req.reason };
+      const text = JSON.stringify(request);
+      if (parseAbortRequestText(text) === null) {
+        throw new ExecutorError("E_INVALID_INPUT", `abort request for ${planId} is malformed or over ${ABORT_REQUEST_MAX_BYTES} bytes`, { planId });
+      }
+      // A holder that stopped beating reads no request: the caller is told the lock is stale (and takes it over where it may).
+      const cur = await readLock(dir);
+      if (cur.exists && isStale(cur)) throw await lockHeld(dir);
+      // Nobody holds the plan: nobody would read the file before the next open, while the caller is told a holder will abort.
+      const unheld = (): ExecutorError => new ExecutorError("E_LOCK_LOST", `plan ${planId} has no writer lock; no abort was requested`, { planId, unheld: true });
+      if (!cur.exists) throw unheld();
+      const existing = await readAbortRequestFile(fs, dir);
+      // The same session's request against the same binding is kept; another session's (the plan was adopted since) or another
+      // binding's would be voided by the holder, so it is replaced.
+      if (existing !== null && existing.by === request.by && existing.boundAt === request.boundAt) return { already: true, existing };
+      const path = join(dir, ABORT_REQUEST_FILE);
+      const tmp = `${path}.tmp-${proc.pid}-${clock.randomHex(4)}`;
+      try {
+        await fs.writeText(tmp, text, { fsync: true });
+        await retryBusy(clock, () => fs.rename(tmp, path));
+      } catch (e) {
+        try {
+          await rmQuiet(fs, tmp);
+        } catch (cleanup) {
+          warn(`could not remove temp abort request ${tmp}: ${errMessage(cleanup)}`);
+        }
+        throw e;
+      }
+      await fs.fsyncDir(dir);
+      // The holder may have released the lock while the file was being written: nobody would service it, so it is taken back.
+      if (!(await readLock(dir)).exists) {
+        if ((await readOptional(fs, path)) === text) await rmQuiet(fs, path); // only our own file, not a later requester's
+        throw unheld();
+      }
+      return { already: false, request };
+    },
+
+    async readAbortRequest(planId) {
+      return readAbortRequestFile(fs, await requireDir(planId));
+    },
+
+    async clearAbortRequest(planId) {
+      await rmQuiet(fs, join(dirOf(planId), ABORT_REQUEST_FILE));
     },
   };
 }

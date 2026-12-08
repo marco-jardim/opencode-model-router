@@ -48,6 +48,7 @@ import {
   validateResidue,
   type ResidueCandidate,
 } from "./residue";
+import { Capped, cappedWarnings, structuredPlan, type StructuredTask } from "./structured";
 import { isTopNode, validateLedger } from "./validate";
 
 export { formatSummary };
@@ -75,12 +76,17 @@ function baseName(p: string): string {
   return dot > 0 ? last.slice(0, dot) : last;
 }
 
-/** Slug of the plan file name (plus the selected phases); at most 41 chars, else cut to 34 plus `-` and 6 hex of its sha1. */
-export function planIdOf(planPath: string, phases: readonly string[] | undefined, doneBefore?: string): PlanId {
+/**
+ * Slug of the plan file name (plus the selected phases, doneBefore and, for a structured plan, `-s-` and the first 8 hex
+ * of its tasks digest); at most 41 chars, else cut to 34 plus `-` and 6 hex of its sha1. Without `tasksDigest` the id
+ * is the one of the markdown compile.
+ */
+export function planIdOf(planPath: string, phases: readonly string[] | undefined, doneBefore?: string, tasksDigest?: string): PlanId {
   let id = slug(baseName(planPath));
   // QA-2.3-17: `--` cannot occur inside a slugged phase id, so ["1.1.2"] and ["1.1","2"] stay distinct; doneBefore is part of the id.
   if (phases !== undefined && phases.length > 0) id = `${id}-${phases.map(slug).join("--")}`;
   if (doneBefore !== undefined) id = `${id}-db-${slug(doneBefore)}`;
+  if (tasksDigest !== undefined) id = `${id}-s-${slug(tasksDigest).slice(0, 8)}`;
   if (id === "") id = "plan";
   if (id.length > 41) id = `${id.slice(0, 34).replace(/-+$/, "")}-${sha1Hex(id).slice(0, 6)}`;
   if (!PLAN_ID_PATTERN.test(id)) id = `p-${sha1Hex(id).slice(0, 8)}`;
@@ -571,6 +577,64 @@ function lexical(p: string): string {
   return p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
+/** The editing tasks (`task`, `tests`, `fix`) of each phase, in plan order. */
+function editingByPhase(nodes: readonly TaskNode[]): Map<string, TaskNode[]> {
+  const byPhase = new Map<string, TaskNode[]>();
+  for (const n of nodes) {
+    if (n.phase === null || (n.kind !== "task" && n.kind !== "tests" && n.kind !== "fix")) continue;
+    const l = byPhase.get(n.phase);
+    if (l === undefined) byPhase.set(n.phase, [n]);
+    else l.push(n);
+  }
+  return byPhase;
+}
+
+interface UnorderedMention {
+  from: TaskId;
+  to: TaskId;
+  /** True: `to` names `from`'s id; false: `to` names a file `from` creates. */
+  mentionsId: boolean;
+}
+
+/**
+ * Concurrent same-phase pairs where the later task mentions the earlier one's id or (without a Reads line) a file it
+ * creates. Residue check 4 of a markdown plan; compile warnings of a structured plan, which is ordered by `dependsOn` only.
+ */
+function unorderedMentions(a: {
+  parsedTasks: ReadonlyMap<string, ParsedTask>;
+  nodes: readonly TaskNode[];
+  edges: readonly Edge[];
+  phases: readonly PhaseRecord[];
+  repo: RepoView;
+}): UnorderedMention[] {
+  const out: UnorderedMention[] = [];
+  const ids = a.nodes.map((n) => n.id);
+  const phaseOf = new Map(a.nodes.map((n) => [n.id, n.phase] as const));
+  const reach = new Reach(ids, (id) => phaseOf.get(id) ?? null, a.phases.map((p) => p.id));
+  for (const e of a.edges) {
+    if (phaseOf.has(e.to) && (phaseOf.has(e.from) || e.from.startsWith("gate:"))) {
+      if (e.from.startsWith("gate:") && !a.phases.some((p) => `gate:${p.id}` === e.from)) continue;
+      reach.add(e.from, e.to);
+    }
+  }
+  for (const list of editingByPhase(a.nodes).values()) {
+    for (let j = 1; j < list.length; j += 1) {
+      const v = list[j] as TaskNode;
+      const pv = a.parsedTasks.get(v.id);
+      if (pv === undefined) continue;
+      for (let i = 0; i < j; i += 1) {
+        const u = list[i] as TaskNode;
+        if (!reach.concurrent(u.id, v.id)) continue;
+        const mentionsId = pv.body.includes(u.id);
+        const created = u.footprint.writes.filter((w) => !a.repo.files.has(w) && !a.repo.dirs.has(w));
+        const mentionsFile = pv.readsLine === null && created.some((w) => pv.body.includes(w));
+        if (mentionsId || mentionsFile) out.push({ from: u.id, to: v.id, mentionsId });
+      }
+    }
+  }
+  return out;
+}
+
 function residueCandidates(a: {
   parsedTasks: ReadonlyMap<string, ParsedTask>;
   nodes: readonly TaskNode[];
@@ -581,13 +645,7 @@ function residueCandidates(a: {
   repo: RepoView;
 }): ResidueCandidate[] {
   const out: ResidueCandidate[] = [];
-  const byPhase = new Map<string, TaskNode[]>();
-  for (const n of a.nodes) {
-    if (n.phase === null || (n.kind !== "task" && n.kind !== "tests" && n.kind !== "fix")) continue;
-    const l = byPhase.get(n.phase);
-    if (l === undefined) byPhase.set(n.phase, [n]);
-    else l.push(n);
-  }
+  const byPhase = editingByPhase(a.nodes);
   // 1. consecutive hash-id steps (unannotated plans)
   for (const list of byPhase.values()) {
     for (let i = 1; i < list.length; i += 1) {
@@ -613,33 +671,55 @@ function residueCandidates(a: {
     }
   }
   // 4. concurrent same-phase pairs where v mentions u's id or a file u creates, without a Reads line
-  const ids = a.nodes.map((n) => n.id);
-  const phaseOf = new Map(a.nodes.map((n) => [n.id, n.phase] as const));
-  const reach = new Reach(ids, (id) => phaseOf.get(id) ?? null, a.phases.map((p) => p.id));
-  for (const e of a.edges) {
-    if (phaseOf.has(e.to) && (phaseOf.has(e.from) || e.from.startsWith("gate:"))) {
-      if (e.from.startsWith("gate:") && !a.phases.some((p) => `gate:${p.id}` === e.from)) continue;
-      reach.add(e.from, e.to);
-    }
-  }
-  for (const list of byPhase.values()) {
-    for (let j = 1; j < list.length; j += 1) {
-      const v = list[j] as TaskNode;
-      const pv = a.parsedTasks.get(v.id);
-      if (pv === undefined) continue;
-      for (let i = 0; i < j; i += 1) {
-        const u = list[i] as TaskNode;
-        if (!reach.concurrent(u.id, v.id)) continue;
-        const mentionsId = pv.body.includes(u.id);
-        const created = u.footprint.writes.filter((w) => !a.repo.files.has(w) && !a.repo.dirs.has(w));
-        const mentionsFile = pv.readsLine === null && created.some((w) => pv.body.includes(w));
-        if (mentionsId || mentionsFile) {
-          out.push({ from: u.id, to: v.id, why: mentionsId ? `${v.id} mentions ${u.id} but no order is stated` : `${v.id} mentions a file ${u.id} creates` });
-        }
-      }
-    }
+  for (const m of unorderedMentions(a)) {
+    out.push({ from: m.from, to: m.to, why: m.mentionsId ? `${m.to} mentions ${m.from} but no order is stated` : `${m.to} mentions a file ${m.from} creates` });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Plan grammar guard and plan file read (#288)
+
+/**
+ * Most id-less list items a plan may turn into tasks when it has no task id at all. Above it the file is a prose
+ * document (every bullet would become a task, ordered only by residue guesses), so compile refuses it with the grammar.
+ */
+export const HASH_ONLY_MAX = 20;
+
+/** The plan grammar in one paragraph; every form in it is what `parse.ts` reads (EXPLICIT_ID_RE, phase headings, `Depends on:`, `after`). */
+export const PLAN_GRAMMAR_HINT =
+  "task ids are dotted and start a list item (`1.1`, `P2.1`, `T1.2`; for example `- **1.1** Add the parser`); " +
+  "phases are headings (`## Phase 1`, grouped by `## Wave 1`); order is a `Depends on: 1.1` line in the task or `after 1.1` in its text; " +
+  "bare `T1`, `[id:T1]`, `{#T2}` and `A5` are not ids";
+
+function checkPlanShape(parsed: ParsedPlan): void {
+  if (parsed.tasks.some((t) => t.idSource === "explicit" || t.idSource === "dogfood")) return;
+  const hashed = parsed.tasks.filter((t) => t.idSource === "hash").length;
+  if (hashed <= HASH_ONLY_MAX) return;
+  throw new ExecutorError(
+    "E_INVALID_INPUT",
+    `the plan has ${hashed} list items and no task ids; every item would become a task (at most ${HASH_ONLY_MAX} without ids). ` +
+      `Write it in the plan grammar: ${PLAN_GRAMMAR_HINT}`,
+    { code: "plan-without-ids", hashTasks: hashed, max: HASH_ONLY_MAX },
+  );
+}
+
+function isNotFound(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "ENOENT";
+}
+
+/** The plan text; a missing file is an input error that names the path compile looked at. */
+async function readPlan(deps: CompilerDeps, planPath: string): Promise<string> {
+  try {
+    return await deps.fs.readText(planPath);
+  } catch (e) {
+    if (!isNotFound(e)) throw e;
+    throw new ExecutorError(
+      "E_INVALID_INPUT",
+      `plan file not found: ${planPath} (a relative path is resolved against the project directory)`,
+      { planPath },
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -693,10 +773,15 @@ export function createPlanCompiler(deps: CompilerDeps): PlanCompiler {
 
   async function compile(
     planPath: string,
-    opts: { phases?: string[]; doneBefore?: string; config: ExecutorConfig; orchestratorSessionID: string; now: string },
+    opts: {
+      phases?: string[]; doneBefore?: string; config: ExecutorConfig; orchestratorSessionID: string; now: string;
+      structured?: readonly StructuredTask[];
+    },
   ): Promise<{ draft: LedgerV1; residueRequest?: { prompt: string; schema: JsonValue; taskIds: TaskId[] }; summary: CompileSummary }> {
     const config = checkInputs(planPath, opts);
-    const text = await deps.fs.readText(planPath);
+    // A structured plan still needs its plan file: it anchors the repository, planPath, the plan id and planDigest
+    // (sha256 of the file text, read only by the residue digest, which a structured plan never requests); its text is not parsed.
+    const text = await readPlan(deps, planPath);
     const planDigest = sha256Hex(text);
     const cwd = dirOf(planPath);
     const view = await loadRepoView(deps.git, cwd);
@@ -704,16 +789,30 @@ export function createPlanCompiler(deps: CompilerDeps): PlanCompiler {
     await deps.durations.load();
 
     const issues: CompileIssue[] = [];
-    const parsed = await annotateUnrouted(parsePlan(text), deps.annotate);
+    // P1b: structured tasks replace the parse, the grammar guard and the criteria-line scan. The structured warnings
+    // (those of structuredPlan, structured-no-files, structured-unordered-mention) share one cap: they collect here and
+    // join `issues` as one list, with one `structured-warnings-capped` for the rest, after the residue step.
+    const structuredWarnings = new Capped<CompileIssue>();
+    const structured = opts.structured === undefined ? null : structuredPlan(opts.structured, ci, structuredWarnings);
+    let raw: ParsedPlan;
+    if (structured !== null) {
+      raw = structured.plan;
+    } else {
+      raw = parsePlan(text);
+      checkPlanShape(raw);
+    }
+    const parsed = await annotateUnrouted(raw, deps.annotate);
     issues.push(...parsed.warnings);
-    text.split(/\r\n|\n|\r/).forEach((line, i) => {
-      const criteria = /^[ \t]*criteria[ \t]*:(.*)$/i.exec(line)?.[1];
-      if (criteria === undefined) return;
-      const clauses = criteria.split(";").map((clause) => clause.trim()).filter((clause) => clause !== "");
-      if (clauses.some((clause) => ORCHESTRATOR_SHELL_RE.test(clause)) && clauses.some((clause) => !ORCHESTRATOR_SHELL_RE.test(clause))) {
-        issues.push({ code: "orchestrator-shell-mixed", line: i + 1, message: "only the marked clause is skipped" });
-      }
-    });
+    if (structured === null) {
+      text.split(/\r\n|\n|\r/).forEach((line, i) => {
+        const criteria = /^[ \t]*criteria[ \t]*:(.*)$/i.exec(line)?.[1];
+        if (criteria === undefined) return;
+        const clauses = criteria.split(";").map((clause) => clause.trim()).filter((clause) => clause !== "");
+        if (clauses.some((clause) => ORCHESTRATOR_SHELL_RE.test(clause)) && clauses.some((clause) => !ORCHESTRATOR_SHELL_RE.test(clause))) {
+          issues.push({ code: "orchestrator-shell-mixed", line: i + 1, message: "only the marked clause is skipped" });
+        }
+      });
+    }
 
     const sel = selectPhases(parsed, opts, issues);
     const includedIds = new Set(sel.included.map((p) => p.id));
@@ -735,6 +834,10 @@ export function createPlanCompiler(deps: CompilerDeps): PlanCompiler {
       fps.set(t.id, fp);
       footprintWarnings(t, fp, issues);
       const top = fp.editing && fp.footprint.confidence === "unknown";
+      // A structured task without `files` has no Writes: line (writesLine null): its write set is unknown unless the title names one.
+      if (structured !== null && t.writesLine === null && top) {
+        structuredWarnings.push({ code: "structured-no-files", line: 0, message: `${t.id}: no files: serialized against every editing task` });
+      }
       edgeTasks.push({
         id: t.id,
         phase: t.phase,
@@ -814,7 +917,7 @@ export function createPlanCompiler(deps: CompilerDeps): PlanCompiler {
       if (!waves.some((w) => w.id === p.wave)) waves.push({ id: p.wave, phases: phases.filter((q) => q.wave === p.wave).map((q) => q.id) });
     }
 
-    const planId = planIdOf(planPath, opts.phases, opts.doneBefore);
+    const planId = planIdOf(planPath, opts.phases, opts.doneBefore, structured?.digest);
     const repo = await readRepo(deps, view.toplevel);
     // QA-2.3-13 / QA-2.3-3: remember the case flag and the tracked files of this repository for the later calls.
     ciByRepo.set(repo.key, ci);
@@ -849,12 +952,24 @@ export function createPlanCompiler(deps: CompilerDeps): PlanCompiler {
       throw draftInvalid(errors, lv.map((v) => `${v.code} at ${v.at}`));
     }
 
-    // residue
-    const overflow = residueOverflow(draft);
-    if (overflow > 0) issues.push({ code: "residue-capped", line: 0, message: `${overflow} editing task(s) over the residue cap keep their write set unrefined (unknown ones stay top; ownership-assumed ones keep the paths their phase owns)` });
-    const candidates = residueCandidates({ parsedTasks: parsedById, nodes, edges, phases, issues, parsed: pp, repo: view });
-    const residueRequest = residueRequestOf(draft, candidates);
-    if (residueRequest !== undefined) draft.status = "awaiting-residue";
+    // residue: never for a structured plan (its dependencies are explicit; a task without files stays top)
+    let residueRequest: ReturnType<typeof residueRequestOf> = undefined;
+    if (structured === null) {
+      const overflow = residueOverflow(draft);
+      if (overflow > 0) issues.push({ code: "residue-capped", line: 0, message: `${overflow} editing task(s) over the residue cap keep their write set unrefined (unknown ones stay top; ownership-assumed ones keep the paths their phase owns)` });
+      const candidates = residueCandidates({ parsedTasks: parsedById, nodes, edges, phases, issues, parsed: pp, repo: view });
+      residueRequest = residueRequestOf(draft, candidates);
+      if (residueRequest !== undefined) draft.status = "awaiting-residue";
+    } else {
+      // Residue check 4 as a warning: the title of a pending task names a concurrent task of its phase (or a file it
+      // creates) that it does not depend on. Done tasks (earlier than doneBefore) cannot wait any more.
+      for (const m of unorderedMentions({ parsedTasks: parsedById, nodes, edges, phases, repo: view })) {
+        if (tasks[m.to]?.state !== "pending") continue;
+        const what = m.mentionsId ? `${m.from} but does not depend on it` : `a file ${m.from} creates but does not depend on ${m.from}`;
+        structuredWarnings.push({ code: "structured-unordered-mention", line: 0, message: `${m.to} mentions ${what}; add dependsOn if it must wait` });
+      }
+      issues.push(...cappedWarnings(structuredWarnings));
+    }
 
     if (nodes.length > 0 && countPrior(nodes) * 2 > nodes.filter((n) => n.kind !== "manual" && n.kind !== "preflight").length) {
       issues.push({ code: "estimate-prior", line: 0, message: "most estimates come from the 8-minute prior (no timing history)" });

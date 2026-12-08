@@ -891,6 +891,18 @@ const TESTS_TITLE_RE = /^(?:New tests|Tests)\b/i;
 const META_LEAD_RE = /^(?:\*\*|__)?(Depends on|Worktree|Goal)\b/i;
 const QA_LEAD_RE = /^(?:\*\*|__)?QA\b(?![-\w])/;
 
+/**
+ * The kind `parsePlan` gives a task that is not forced to a kind by its block: `.FIX` and `.QA` ids, dogfood items and
+ * unrouted `Orchestrator …` titles first, then tests by title or by test-only `Writes:`, else `task`.
+ */
+export function taskKindOf(a: { id: string; title: string; routed: boolean; writesLine: LabeledList | null; dogfood: boolean }): TaskKind {
+  if (a.id.endsWith(".FIX")) return "fix";
+  if (a.id.endsWith(".QA")) return "qa";
+  if (a.dogfood || (!a.routed && MANUAL_TITLE_RE.test(a.title))) return "manual";
+  if (TESTS_TITLE_RE.test(a.title) || onlyTestWrites(a.writesLine)) return "tests";
+  return "task";
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // parsePlan (memo §2)
 
@@ -1190,13 +1202,8 @@ export function parsePlan(text: string): ParsedPlan {
     const anno = annotateText(a.text, a.line, a.hashItems ? null : a.id, a.hashItems, warnings);
     const first = splitStepLines(a.text)[0] ?? "";
     const title = a.title ?? titleOf(first, a.idToken === null ? null : a.idToken.replace(/\*\*|__/g, ""));
-    let kind: TaskKind;
-    if (a.forceKind !== undefined) kind = a.forceKind;
-    else if (a.id.endsWith(".FIX")) kind = "fix";
-    else if (a.id.endsWith(".QA")) kind = "qa";
-    else if (a.dogfood || (anno.route === null && MANUAL_TITLE_RE.test(title))) kind = "manual";
-    else if (TESTS_TITLE_RE.test(title) || onlyTestWrites(anno.writesLine)) kind = "tests";
-    else kind = "task";
+    const kind: TaskKind = a.forceKind
+      ?? taskKindOf({ id: a.id, title, routed: anno.route !== null, writesLine: anno.writesLine, dogfood: a.dogfood });
     return {
       id: a.id, idSource: a.idSource, phase: a.phase, kind, title, text: a.text, body: anno.body,
       span: { line: a.line, endLine: a.endLine }, subtasks: anno.subtasks, tierTag: anno.tierTag, route: anno.route,

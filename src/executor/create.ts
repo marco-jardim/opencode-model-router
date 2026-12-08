@@ -231,14 +231,35 @@ function checkSlotsDir(slotsDir: string, toplevel: string): void {
   if (!result.ok) throw new ExecutorError("E_INVALID_INPUT", result.reason);
 }
 
-/** Approval must still target the branch tip captured by compile, before any integration worktree is created. */
+/** Most changed paths an E_STALE_BASE message names. */
+const STALE_BASE_PATHS = 10;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+/**
+ * Approval must still target the branch tip captured by compile, before any integration worktree is created. A moved
+ * base names what changed (best effort: a failing `git diff` leaves the list out); the usual cause is a plan file
+ * committed after compile. The base is never moved for the user.
+ */
 async function checkBase(git: RuntimeDeps["git"], repo: LedgerV1["repo"]): Promise<void> {
   const result = await git.run(["rev-parse", "--verify", `refs/heads/${repo.baseBranch}^{commit}`], { cwd: repo.toplevel, timeoutMs: 5_000 });
   if (result.code !== 0) throw new ExecutorError("E_GIT", `could not read base branch ${repo.baseBranch}`);
   const head = result.stdout.trim();
   if (head !== repo.baseCommit) {
-    throw new ExecutorError("E_STALE_BASE", `base branch ${repo.baseBranch} moved ${repo.baseCommit}→${head} since compile; recompile`,
-      { baseBranch: repo.baseBranch, old: repo.baseCommit, new: head });
+    let changed: string[] = [];
+    if (COMMIT_SHA_RE.test(repo.baseCommit) && COMMIT_SHA_RE.test(head)) {
+      try {
+        const diff = await git.run(["diff", "--name-only", repo.baseCommit, head], { cwd: repo.toplevel, timeoutMs: 5_000 });
+        if (diff.code === 0) changed = diff.stdout.split(/\r?\n/).filter((line) => line !== "");
+      } catch {
+        changed = []; // best effort: a git that cannot run leaves the list out, never replaces E_STALE_BASE
+      }
+    }
+    const shown = changed.slice(0, STALE_BASE_PATHS);
+    const more = changed.length - shown.length;
+    const list = shown.length === 0 ? "" : `; changed: ${shown.join(", ")}${more > 0 ? ` (+${more} more)` : ""}`;
+    throw new ExecutorError("E_STALE_BASE",
+      `base branch ${repo.baseBranch} moved ${repo.baseCommit}→${head} since compile${list}; commit the plan file before compile, then recompile`,
+      { baseBranch: repo.baseBranch, old: repo.baseCommit, new: head, changed: shown });
   }
 }
 
@@ -456,7 +477,7 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
     };
     const innerCompiler = createPlanCompiler({
       fs,
-      git: { async run(args, cwd) { const r = await git.run(args, { cwd, timeoutMs: 5_000 }); return { code: r.code ?? -1, stdout: r.stdout }; } },
+      git: { async run(args, cwd) { const r = await git.run(args, { cwd, timeoutMs: 5_000 }); return { code: r.code ?? -1, stdout: r.stdout, stderr: r.stderr }; } },
       durations: host.durations ?? staticTierDurations(cfg),
       annotate: options.annotate ?? (async (steps) => {
         const current = loadConfig(directory), routing = resolveRouting(current, "v2");
@@ -577,6 +598,8 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
       holder, capacity: createCapacityController, collaborators: realCollaborators({ queue: buildQueue, clock, log }),
       pinOrchestrator: host.pinOrchestrator, log,
       config: () => ({ ...resolveRouting(loadConfig(directory), "v2").executor, slotsDir: null }), toplevel,
+      // #288 D15: the board names the limit a running phase-suite command is killed at (the spawner's own timeout above).
+      runTimeoutMs: () => resolveRolesRouting(loadConfig(directory), "v2").run.timeoutMs,
       async checkSlotsDir(slotsDir, repoToplevel, planId?: PlanId) {
         checkSlotsDir(slotsDir, repoToplevel);
         if (planId === undefined) throw new ExecutorError("E_PLAN_STATE", "approval validation requires the plan id");

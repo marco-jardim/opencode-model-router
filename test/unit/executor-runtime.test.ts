@@ -7,7 +7,7 @@
 // runtime.settled() while a child is alive; `settled()` is used once every handle is done.
 // Ledger invariants the Q/P doubles respect: git ids are 40 hex, parked/done/integrated hold no slot, verified+ hold
 // slot and branch, an open attempt exists only in dispatched/running (types.ts taskInvariantViolations).
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +15,9 @@ import { checkV2ObservationStream, createV2Observations, type ObservationRecord,
 import { createCapacityController } from "../../src/executor/capacity.js";
 import { phaseIntegrated } from "../../src/executor/integrate/queue.js";
 import { taskBranchName, type GitOps, type StatusEntry } from "../../src/executor/git.js";
-import { createLedgerStore, createNodeFileSystem } from "../../src/executor/ledger.js";
+import { ADOPT_TAKEOVER_REASON, createLedgerStore, createNodeFileSystem } from "../../src/executor/ledger.js";
+import { planDir } from "../../src/executor/paths.js";
+import { RECOVER_TAKEOVER_REASON } from "../../src/executor/recovery.js";
 import {
   commitTaskInSlot,
   createExecutorRuntime,
@@ -28,6 +30,7 @@ import {
 } from "../../src/executor/runtime.js";
 import { createScheduler } from "../../src/executor/schedule.js";
 import { createSlotPool, defaultSlotsDir, UNKNOWN_PLAN_GC_AGE_MS } from "../../src/executor/slots/pool.js";
+import { executeRouterPlan } from "../../src/executor/tool.js";
 import { detectManagers, type Provisioner } from "../../src/executor/slots/provision.js";
 import {
   ExecutorError,
@@ -87,6 +90,7 @@ import {
 } from "../../src/executor/types.js";
 import { PLAN_ID, T0, buildDraft, holderOf, taskNode } from "../fixtures/cpx/ledger/builders.js";
 import { FakeProc } from "../fixtures/cpx/ledger/fakes.js";
+import { makeHarness as makeCompilerHarness, planPathOf } from "../fixtures/cpx/plans/harness.js";
 import { removeDirWhenReleased } from "../helpers/remove-dir.js";
 import { ownerCheckQueue, type OwnerCheckQueue } from "../helpers/owner-check-queue.js";
 
@@ -4200,6 +4204,61 @@ describe("residue, approval, completion and recovery wiring", () => {
   });
 });
 
+// P1b track B2: router_plan compile `tasks` -> runtime.compile `tasks` -> compiler `structured`.
+describe("P1b: structured compile through router_plan", () => {
+  const STRUCTURED = [
+    { id: "1.1", title: "Add the widget", files: ["src/widget.ts"], phase: "1" },
+    { id: "1.2", title: "Wire the widget once 1.1 is reviewed", phase: "1", dependsOn: ["1.1"] },
+  ];
+
+  it("the tool's tasks reach the compiler as `structured`; a compile without tasks passes none", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const out = await executeRouterPlan(h.runtime, { action: "compile", path: `${REPO}/PLAN.md`, tasks: STRUCTURED }, { sessionID: ORCH });
+    expect(out).toContain(`plan ${PLAN_ID}: 1 tasks`);
+    expect(h.compiler.compiled).toEqual([`${REPO}/PLAN.md`]);
+    expect(h.compiler.compileOpts[0]).toMatchObject({ structured: STRUCTURED, orchestratorSessionID: ORCH });
+
+    const plain = await mk(planOf([task("T1")]));
+    await executeRouterPlan(plain.runtime, { action: "compile", path: `${REPO}/PLAN.md` }, { sessionID: ORCH });
+    expect(plain.compiler.compileOpts).toHaveLength(1);
+    expect("structured" in (plain.compiler.compileOpts[0] ?? {})).toBe(false);
+  });
+
+  it("end to end with the real compiler: the summary and no residue prompt, where the same file alone asks for one", async () => {
+    // Task 1.2 names no file: the markdown compile asks the architect for its write set; the structured one serializes it.
+    const md = [
+      "# Plan", "", "## Phase 1", "",
+      "- **1.1** Add the widget", "  Writes: `src/widget.ts`",
+      "- **1.2** Wire the widget once 1.1 is reviewed",
+      "- **1.3** Add the docs", "  Writes: `docs/widget.md`", "",
+    ].join("\n");
+    const tasks = [
+      { id: "1.1", title: "Add the widget", files: ["src/widget.ts"], phase: "1" },
+      { id: "1.2", title: "Wire the widget once 1.1 is reviewed", phase: "1", dependsOn: ["1.1"] },
+      { id: "1.3", title: "Add the docs", files: ["docs/widget.md"], phase: "1" },
+    ];
+    const cpx = makeCompilerHarness({ inline: { "widget.md": md } });
+    const h = await mk(planOf([task("T1")]));
+    await h.runtime.dispose(); // never started: the runtime below compiles with the real compiler in the fixture repository
+    h.runtime = createExecutorRuntime({ ...h.deps, compiler: cpx.compiler, toplevel: cpx.view.toplevel });
+    const path = planPathOf("widget.md");
+
+    const fromFile = await executeRouterPlan(h.runtime, { action: "compile", path }, { sessionID: ORCH });
+    expect(fromFile).toContain("status: awaiting-residue.");
+    expect(fromFile).toContain("--- residue prompt ---");
+
+    const out = await executeRouterPlan(h.runtime, { action: "compile", path, tasks }, { sessionID: ORCH });
+    const planId = /^plan (\S+): 3 tasks, 1 phases, /.exec(out)?.[1];
+    expect(planId, out).toMatch(/-s-[0-9a-f]{8}$/);
+    expect(out).toContain("1.2: no files: serialized against every editing task");
+    expect(out).toContain("status: awaiting-approval. Stop here.");
+    expect(out).not.toContain("awaiting-residue");
+    expect(out).not.toContain("residue prompt");
+    expect(out).not.toContain("[router_plan]");
+    expect((await h.runtime.status(planId ?? "", ORCH)).split("\n", 1)[0]).toMatch(/^Plan \S+ \[awaiting-approval\]/);
+  });
+});
+
 describe("Q results that touch live children and the integration listener's edge paths", () => {
   it("a conflict whose slot reset fails is logged and the task is still retried", async () => {
     const h = await mk(planOf([task("T1")]));
@@ -5875,6 +5934,987 @@ describe("branch top-up: board, manual kinds, abort leftovers, restart, host fee
 
     const capacity = (await h.metrics()).filter((m) => m.name === "capacity");
     expect(capacity.map((m) => (m.name === "capacity" ? m.change : ""))).toEqual(["decrease"]);
+  });
+});
+
+// #288 D10: a plan whose writer lock is still held (by an orphan writer of this very process, a dead process, or a live
+// foreign one) must stay reachable by `abort` (and by every action that goes through `planFor`).
+describe("#288 D10: abort over a held writer lock", () => {
+  const manualOnly = (id: TaskId): TaskNode =>
+    task(id, { kind: "manual", verify: "none", footprint: { writes: [], reads: [], confidence: "explicit", sources: ["path"] } });
+  const homeOf = (h: Harness): string => join(h.root, "omr-executor");
+  const lockExists = async (h: Harness): Promise<boolean> =>
+    stat(join(planDir(homeOf(h), PLAN_ID), "writer.lock")).then(
+      () => true,
+      (e: unknown) => {
+        if ((e as { code?: unknown }).code === "ENOENT") return false;
+        throw e;
+      },
+    );
+  /** A store over the harness's home as another process `pid` on `host` (same clock; the harness's process knows only pid 100). */
+  const storeAs = (h: Harness, pid: number, host: string): LedgerStore =>
+    createLedgerStore({
+      home: homeOf(h), clock: h.clock, proc: new FakeProc(pid, host), heartbeatMs: 3_600_000, staleMs: 7_200_000, snapshotEvery: 200,
+    });
+  /** The plan is compiled and attached, then released: its lock is free for whoever takes it before the next runtime starts. */
+  async function released(h: Harness): Promise<void> {
+    await h.begin();
+    await h.runtime.dispose();
+  }
+  /** The next runtime of the same process over the same store; recovery is off, so startup attaches nothing it cannot open. */
+  async function nextRuntime(h: Harness): Promise<void> {
+    h.runtime = createExecutorRuntime(h.deps);
+    await h.runtime.start();
+  }
+  const LATE: ExecutorEventInput = { type: "integration-head", head: SHA2 };
+
+  it("abort reaches a plan whose live lock is held by an orphan writer of this process", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await released(h);
+    // The orphan: a writer of this process (pid 100) that no runtime registered, its heartbeat alive.
+    const orphan = await h.store.open(PLAN_ID, h.deps.holder(ORCH));
+    await nextRuntime(h);
+    expect(h.runtime.planLine(ORCH)).toBeNull(); // startup could not attach it (recovery off)
+
+    await h.runtime.abort(PLAN_ID, ORCH);
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    // The takeover bumped the writer epoch: the orphan is fenced out.
+    await expect(orphan.append([LATE])).rejects.toMatchObject({ code: "E_LOCK_LOST" });
+    const events = (await h.store.exportPlan(PLAN_ID)).events;
+    expect(events.find((e) => e.type === "lock-takeover")).toMatchObject({ reason: ADOPT_TAKEOVER_REASON });
+    await orphan.close();
+  });
+
+  it("abort takes over a stale lock (dead pid)", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await released(h);
+    const dead = await storeAs(h, 999, "host-a").open(PLAN_ID, holderOf(ORCH, 999, "host-a", h.clock.iso())); // pid 999 is dead for pid 100
+    // A stale lock is recovered only where recovery is wired (as at startup).
+    h.deps.recovery = { async recover() { return []; }, async adopt() { return undefined; } };
+    await nextRuntime(h);
+
+    await h.runtime.abort(PLAN_ID, ORCH);
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    await expect(dead.append([LATE])).rejects.toMatchObject({ code: "E_LOCK_LOST" });
+    const events = (await h.store.exportPlan(PLAN_ID)).events;
+    expect(events.find((e) => e.type === "lock-takeover")).toMatchObject({ reason: RECOVER_TAKEOVER_REASON });
+    await dead.close();
+  });
+
+  it("without recovery wired a stale lock is not taken over by abort (as at startup)", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await released(h);
+    const dead = await storeAs(h, 999, "host-a").open(PLAN_ID, holderOf(ORCH, 999, "host-a", h.clock.iso()));
+    await nextRuntime(h); // recovery: null
+
+    await expect(h.runtime.abort(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_LOCK_HELD" });
+    expect((await h.store.exportPlan(PLAN_ID)).events.some((e) => e.type === "lock-takeover")).toBe(false);
+    await dead.close();
+  });
+
+  it("abort with a live lock of another process asks that process (P1a) instead of taking over, and names it", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await released(h);
+    // Another host: no pid check, only the heartbeat counts, and it is fresh.
+    const foreign = await storeAs(h, 100, "host-b").open(PLAN_ID, holderOf(ORCH, 100, "host-b", h.clock.iso()));
+    await nextRuntime(h);
+
+    const out = await h.runtime.abort(PLAN_ID, ORCH);
+    expect(out).toMatchObject({ kind: "requested", already: false, holder: { pid: 100, hostname: "host-b", sessionID: ORCH } });
+    expect((await h.store.read(PLAN_ID)).status).toBe("running");
+    expect((await h.store.readAbortRequest(PLAN_ID))?.by).toBe(ORCH);
+    await foreign.append([LATE]); // untouched: still the holder
+    await foreign.close();
+  });
+
+  it("closePlan releases the writer lock even when the queue dispose throws", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await h.begin();
+    h.parts().queue.dispose = async () => {
+      throw new Error("queue boom");
+    };
+    await h.runtime.dispose();
+    expect(await lockExists(h)).toBe(false);
+  });
+
+  it("closePlan releases the writer lock even when a step after the queue dispose throws", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await h.begin();
+    const queue = h.parts().queue;
+    const dispose = queue.dispose.bind(queue);
+    const clearTimer = h.clock.clearTimer.bind(h.clock);
+    queue.dispose = async () => {
+      await dispose();
+      // The next clearTimer is disposeQueue's own `finally`: it throws once, so closePlan rejects before its writer closes.
+      h.clock.clearTimer = (handle: Parameters<Clock["clearTimer"]>[0]) => {
+        h.clock.clearTimer = clearTimer;
+        clearTimer(handle);
+        throw new Error("clear boom");
+      };
+    };
+    await h.runtime.dispose();
+    expect(h.logs.some((l) => l.startsWith("warn: plan close failed") && l.includes("clear boom"))).toBe(true);
+    expect(await lockExists(h)).toBe(false);
+  });
+
+  it("abort does not hang when the orphan holds the repo lock", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    // The queue's abort waits for a repo lock an orphan queue of this process never gives back.
+    const stuck = deferred<void>();
+    const collaborators = h.deps.collaborators;
+    h.deps.collaborators = (i) => {
+      const c = collaborators(i);
+      c.queue.abort = () => stuck.promise;
+      return c;
+    };
+    await h.begin();
+
+    let done = false;
+    const aborting = h.runtime.abort(PLAN_ID, ORCH).then(() => {
+      done = true;
+    });
+    for (let i = 0; i < 100 && !done; i++) {
+      h.clock.advance(10_000); // past the bound on the injected clock
+      await pause(5);
+    }
+    expect(done).toBe(true);
+    await aborting;
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(h.logs.some((l) => l.startsWith("warn: integration queue abort of") && l.includes("did not finish"))).toBe(true);
+    expect(h.parts().queue.disposed).toBeGreaterThan(0); // the stuck wait was cut so it cannot touch the aborted plan later
+    stuck.resolve();
+  });
+
+  it("planFor during closePlan of the same plan does not fence the closing writer", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    const closing = h.parts().writer;
+    const stuck = deferred<void>();
+    let disposing = false;
+    h.parts().queue.dispose = () => {
+      disposing = true; // closePlan left `plans` and waits here, before its writer closes
+      return stuck.promise;
+    };
+    const purged = h.runtime.purge(PLAN_ID, ORCH).then(() => null, (e: unknown) => e);
+    await until(() => disposing, "closePlan reached the queue dispose");
+
+    const probe = await h.runtime.residue(PLAN_ID, "{}", ORCH).then(() => null, (e: unknown) => e);
+    expect(probe).toMatchObject({ code: "E_LOCK_HELD" });
+    // Nothing took the closing writer's lock: no takeover is journaled and it can still write and close.
+    expect((await h.store.exportPlan(PLAN_ID)).events.filter((e) => e.type === "lock-takeover")).toEqual([]);
+    await closing.snapshot();
+
+    stuck.resolve();
+    expect(await purged).toBeNull();
+    await expect(h.store.read(PLAN_ID)).rejects.toMatchObject({ code: "E_LEDGER_NOT_FOUND" });
+  });
+
+  it("gc and a concurrent planFor of the same terminal plan attach once", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.settled();
+    await h.runtime.dispose();
+    await nextRuntime(h); // the next process: the terminal plan is not attached
+
+    const opened: LedgerWriter[] = [];
+    const gate = deferred<void>();
+    const open = h.store.open.bind(h.store);
+    vi.spyOn(h.store, "open").mockImplementation(async (id, holder) => {
+      const w = await open(id, holder);
+      opened.push(w);
+      if (opened.length === 1) await gate.promise; // gc's writer is open but not attached yet
+      return w;
+    });
+    const gcing = h.runtime.gc().then(() => null, (e: unknown) => e);
+    await until(() => opened.length === 1, "gc opened the plan");
+    const probe = h.runtime.residue(PLAN_ID, "{}", ORCH).then(() => null, (e: unknown) => e);
+    await pause(50); // as far as the concurrent open gets while gc's writer is not attached
+    gate.resolve();
+    expect(await gcing).toBeNull();
+    expect(await probe).toMatchObject({ code: "E_PLAN_STATE" }); // the plan is aborted: reached through its one attachment
+
+    expect(opened).toHaveLength(1);
+    expect((await h.store.exportPlan(PLAN_ID)).events.filter((e) => e.type === "lock-takeover")).toEqual([]);
+    await opened[0]?.snapshot(); // the one writer still holds the lock
+    await h.runtime.dispose();
+    expect(await lockExists(h)).toBe(false); // and nothing else leaked a writer
+  });
+
+  it("a remove-held lock is never adopted", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await released(h);
+    // `store.remove` takes the lock as this process with the session "remove" while it deletes the plan.
+    const removing = await h.store.open(PLAN_ID, { ...h.deps.holder(ORCH), sessionID: "remove" });
+    await nextRuntime(h);
+
+    const err: unknown = await h.runtime.abort(PLAN_ID, ORCH).then(() => null, (e: unknown) => e);
+    expect(err).toMatchObject({ code: "E_LOCK_HELD" });
+    expect((await h.store.exportPlan(PLAN_ID)).events.filter((e) => e.type === "lock-takeover")).toEqual([]);
+    await removing.snapshot(); // still the holder
+    await removing.close();
+  });
+});
+
+// P1a: `abort` of the owning session against a plan whose writer lock a live process of another pid holds writes
+// `abort.request` instead of failing with E_LOCK_HELD; the holder aborts on its next beat, a takeover honours it first.
+describe("P1a: abort request over a live foreign writer lock", () => {
+  const homeOf = (h: Harness): string => join(h.root, "omr-executor");
+  const requestPath = (h: Harness): string => join(planDir(homeOf(h), PLAN_ID), "abort.request");
+  const exists = (path: string): Promise<boolean> =>
+    stat(path).then(
+      () => true,
+      (e: unknown) => {
+        if ((e as { code?: unknown }).code === "ENOENT") return false;
+        throw e;
+      },
+    );
+  const storeOf = (h: Harness, proc: FakeProc, heartbeatMs = 10_000): LedgerStore =>
+    createLedgerStore({ home: homeOf(h), clock: h.clock, proc, heartbeatMs, staleMs: 60_000, snapshotEvery: 200 });
+  /**
+   * The harness runtime becomes process A (pid 100 on host-a) with the production heartbeat (10 s) and staleness (60 s);
+   * `heartbeatMs` shorter than the queue-abort bound (10 s) lets a test fire a beat inside a running abort.
+   */
+  function asHolder(h: Harness, heartbeatMs = 10_000): void {
+    const store = storeOf(h, new FakeProc(100, "host-a"), heartbeatMs);
+    h.deps.store = store;
+    h.store = store;
+    h.runtime = createExecutorRuntime(h.deps);
+  }
+  /** Another process (`pid` on `host`; `alive` are the other pids its process table knows) over the same plan home. */
+  function requester(h: Harness, pid: number, host: string, alive: number[] = []): { runtime: ExecutorRuntimeHandle; store: LedgerStore } {
+    const proc = new FakeProc(pid, host);
+    for (const a of alive) proc.alive.add(a);
+    const store = storeOf(h, proc);
+    const deps: RuntimeDeps = { ...h.deps, store, holder: (s) => holderOf(s, pid, host, h.clock.iso()), recovery: null };
+    return { runtime: createExecutorRuntime(deps), store };
+  }
+  const atOf = (o: { kind: string; at?: string }): string => (o.kind === "requested" && o.at !== undefined ? o.at : "");
+
+  it("B's abort writes abort.request and journals nothing; A aborts on its next beat, cuts the launch and clears the file", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    const run = await h.running("T1", 1, "ses-c1");
+    const b = requester(h, 200, "host-b");
+    const before = await h.events();
+
+    const out = await b.runtime.abort(PLAN_ID, ORCH);
+    expect(out).toMatchObject({ kind: "requested", already: false, holder: { pid: 100, hostname: "host-a", sessionID: ORCH } });
+    expect(await exists(requestPath(h))).toBe(true);
+    expect(await h.events()).toEqual(before); // B journaled nothing, and took no lock
+    expect(h.ledger().status).toBe("running");
+
+    // A second request names the first one: same `at`, nothing rewritten.
+    h.clock.advance(3_000);
+    const again = await b.runtime.abort(PLAN_ID, ORCH);
+    expect(again).toMatchObject({ kind: "requested", already: true });
+    expect(atOf(again)).toBe(atOf(out));
+
+    expect(h.ledger().status).toBe("running"); // the holder has not beaten yet
+    h.clock.advance(10_000);
+    await until(() => h.ledger().status === "aborted", "A aborted on its beat");
+    const events = await h.events();
+    expect(events.filter((e) => e.type === "status-changed" && e.to === "aborted")).toMatchObject([{ reason: "user-abort", from: "running" }]);
+    expect(events.some((e) => e.type === "lock-takeover")).toBe(false);
+    await until(() => run.cancelReasons.length > 0, "the in-flight launch was cut");
+    expect(run.cancelReasons).toEqual(["abort"]);
+    await until(async () => !(await exists(requestPath(h))), "abort.request cleared");
+    expect(h.task("T1").state).toBe("cancelled");
+  });
+
+  it("a session that does not own the plan is refused as before and no file is written", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    const b = requester(h, 200, "host-b");
+
+    await expect(b.runtime.abort(PLAN_ID, "ses-other")).rejects.toMatchObject({ code: "E_NOT_OWNER" });
+    expect(await exists(requestPath(h))).toBe(false);
+    h.clock.advance(10_000);
+    await h.quiet();
+    expect(h.ledger().status).toBe("running");
+  });
+
+  it("a request on a terminal plan is E_PLAN_STATE and no file is written", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    asHolder(h);
+    await h.begin();
+    const b = requester(h, 200, "host-b");
+
+    await expect(b.runtime.abort(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE" });
+    expect(await exists(requestPath(h))).toBe(false);
+  });
+
+  it("a lock that store.remove holds is never asked: E_LOCK_HELD and no file", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const removing = await h.store.open(PLAN_ID, { ...h.deps.holder(ORCH), sessionID: "remove" });
+    const b = requester(h, 200, "host-b");
+
+    await expect(b.runtime.abort(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_LOCK_HELD" });
+    expect(await exists(requestPath(h))).toBe(false);
+    await removing.close();
+  });
+
+  it("the holder dies after the request: the process that takes the lock over aborts the plan before it launches anything", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const launches = h.launcher.runs.length;
+    // The holder: pid 999 on this host, alive for the requester only; it never beats.
+    const dead = await createLedgerStore({
+      home: homeOf(h), clock: h.clock, proc: new FakeProc(999, "host-a"), heartbeatMs: 3_600_000, staleMs: 7_200_000, snapshotEvery: 200,
+    }).open(PLAN_ID, holderOf(ORCH, 999, "host-a", h.clock.iso()));
+    const b = requester(h, 200, "host-a", [999]);
+
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested", already: false, holder: { pid: 999 } });
+    expect(await exists(requestPath(h))).toBe(true);
+
+    // The next process (pid 100 knows no pid 999: the lock is stale, and recovery is wired) takes the lock over at start.
+    h.deps.recovery = { async recover() { return []; }, async adopt() { return undefined; } };
+    h.runtime = createExecutorRuntime(h.deps);
+    await h.runtime.start();
+
+    const events = (await h.store.exportPlan(PLAN_ID)).events;
+    const takeover = events.findIndex((e) => e.type === "lock-takeover");
+    const aborted = events.findIndex((e) => e.type === "status-changed" && e.to === "aborted");
+    expect(takeover).toBeGreaterThanOrEqual(0);
+    expect(aborted).toBeGreaterThan(takeover);
+    expect(events[aborted]).toMatchObject({ reason: "user-abort" });
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(h.launcher.runs).toHaveLength(launches); // not one launch by the taker
+    expect(await exists(requestPath(h))).toBe(false);
+    await dead.close();
+  });
+
+  it("a request on a plan another session has adopted since is voided and removed; the plan keeps running", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const b = requester(h, 200, "host-b");
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested" });
+
+    await h.parts().writer.append([{ type: "orchestrator-bound", sessionID: "ses-new", reason: "adopt" }]);
+    h.clock.advance(10_000);
+    await until(async () => !(await exists(requestPath(h))), "the stale request was removed");
+    await h.quiet();
+    expect(h.ledger().status).toBe("running");
+    expect(h.ledger().orchestrator.sessionID).toBe("ses-new");
+    expect((await h.events()).some((e) => e.type === "status-changed" && e.to === "aborted")).toBe(false);
+    expect(h.logs.some((l) => l.startsWith("warn:") && l.includes("abort request") && l.includes("voided"))).toBe(true);
+  });
+
+  it("an open that finds the plan terminal removes a leftover request", async () => {
+    const draft = planOf([]);
+    draft.status = "aborted";
+    const h = await mk(draft);
+    await h.begin();
+    await h.runtime.dispose();
+    const req = { by: ORCH, boundAt: draft.orchestrator.boundAt, pid: 200, hostname: "host-b", at: h.clock.iso(), reason: "user-abort" };
+    await writeFile(requestPath(h), JSON.stringify(req), "utf8");
+
+    h.runtime = createExecutorRuntime(h.deps);
+    await expect(h.runtime.residue(PLAN_ID, "{}", ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE" }); // opens (attaches) the plan
+    expect(await exists(requestPath(h))).toBe(false);
+  });
+
+  /** `queue.abort` of every plan attached from now on waits for `release()`; `calls()` counts the abort runs that reached it. */
+  function gateQueueAbort(h: Harness): { calls(): number; release(): void } {
+    const gate = deferred<void>();
+    let calls = 0;
+    const collaborators = h.deps.collaborators;
+    h.deps.collaborators = (i) => {
+      const c = collaborators(i);
+      const abort = c.queue.abort.bind(c.queue);
+      c.queue.abort = async () => {
+        calls += 1;
+        await gate.promise;
+        await abort();
+      };
+      return c;
+    };
+    return { calls: () => calls, release: () => gate.resolve() };
+  }
+  const abortedEvents = (events: ExecutorEvent[]): ExecutorEvent[] => events.filter((e) => e.type === "status-changed" && e.to === "aborted");
+  const illegalTransitions = (h: Harness): string[] => h.logs.filter((l) => l.includes("E_ILLEGAL_TRANSITION"));
+  /** The holder (pid 999 on this host) of the plan is dead: its lock is stale for every other process of this host. */
+  async function deadHolder(h: Harness): Promise<{ close(): Promise<void> }> {
+    return createLedgerStore({
+      home: homeOf(h), clock: h.clock, proc: new FakeProc(999, "host-a"), heartbeatMs: 3_600_000, staleMs: 7_200_000, snapshotEvery: 200,
+    }).open(PLAN_ID, holderOf(ORCH, 999, "host-a", h.clock.iso()));
+  }
+  const withRecovery = (h: Harness): void => {
+    h.deps.recovery = { async recover() { return []; }, async adopt() { return undefined; } };
+  };
+
+  it("M1: a beat that fires during the attach-time abort does not start a second abort", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const dead = await deadHolder(h);
+    const b = requester(h, 200, "host-a", [999]);
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested", already: false });
+
+    // The next process (pid 100, heartbeat 5 s) takes the lock over; its attach honours the request, held at the queue abort.
+    const store = storeOf(h, new FakeProc(100, "host-a"), 5_000);
+    h.deps.store = store;
+    h.store = store;
+    withRecovery(h);
+    const gate = gateQueueAbort(h);
+    h.runtime = createExecutorRuntime(h.deps);
+    const starting = h.runtime.start();
+    await until(() => gate.calls() === 1, "the attach-time abort reached the queue");
+
+    h.clock.advance(5_000); // a beat of the new writer, while the abort still waits
+    await pause(150);
+    expect(gate.calls()).toBe(1); // the beat found the abort running and started none
+    gate.release();
+    await starting;
+    await h.quiet();
+
+    expect(gate.calls()).toBe(1);
+    expect(abortedEvents(await h.events())).toHaveLength(1);
+    expect(illegalTransitions(h)).toEqual([]);
+    expect(h.logs.filter((l) => l.startsWith("error:"))).toEqual([]);
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(await exists(requestPath(h))).toBe(false);
+    await dead.close();
+  });
+
+  it("M1: a direct abort that races the holder's beat returns aborted and journals once", async () => {
+    const h = await mk(planOf([task("T1")]));
+    const gate = gateQueueAbort(h);
+    asHolder(h, 5_000);
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const b = requester(h, 200, "host-b");
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested" });
+
+    const aborting = h.runtime.abort(PLAN_ID, ORCH); // the holder's own process: a direct abort, held at the queue abort
+    await until(() => gate.calls() === 1, "the direct abort reached the queue");
+    h.clock.advance(5_000); // the beat finds the request while the direct abort runs
+    await pause(150);
+    expect(gate.calls()).toBe(1);
+    gate.release();
+
+    expect(await aborting).toEqual({ kind: "aborted" });
+    await h.quiet();
+    expect(gate.calls()).toBe(1);
+    expect(abortedEvents(await h.events())).toHaveLength(1);
+    expect(illegalTransitions(h)).toEqual([]);
+    expect(h.ledger().status).toBe("aborted");
+    await until(async () => !(await exists(requestPath(h))), "abort.request cleared");
+  });
+
+  it("M2: the repeated abort after the holder died returns aborted, not E_PLAN_STATE; a further one is refused as before", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const dead = await deadHolder(h);
+    const b = requester(h, 200, "host-a", [999]);
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested", already: false });
+    expect(await exists(requestPath(h))).toBe(true);
+
+    withRecovery(h); // the owner's process (pid 100) can take the stale lock over
+    h.runtime = createExecutorRuntime(h.deps);
+    expect(await h.runtime.abort(PLAN_ID, ORCH)).toEqual({ kind: "aborted" }); // the attach honoured the request
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(abortedEvents(await h.events())).toHaveLength(1);
+    expect(await exists(requestPath(h))).toBe(false);
+
+    await expect(h.runtime.abort(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE" }); // the answer is given once
+    await dead.close();
+  });
+
+  it("M2: an orphan writer of this process with a pending request is aborted by the repeated abort and answers aborted", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const orphan = await h.store.open(PLAN_ID, h.deps.holder(ORCH)); // a writer no attachment of the next runtime owns
+    const req = { by: ORCH, boundAt: h.ledger().orchestrator.boundAt, pid: 200, hostname: "host-b", at: h.clock.iso(), reason: "user-abort" };
+    await writeFile(requestPath(h), JSON.stringify(req), "utf8");
+
+    h.runtime = createExecutorRuntime(h.deps);
+    expect(await h.runtime.abort(PLAN_ID, ORCH)).toEqual({ kind: "aborted" });
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(abortedEvents(await h.events())).toHaveLength(1);
+    expect(await exists(requestPath(h))).toBe(false);
+    await orphan.close();
+  });
+
+  it("m3: a new owner's abort replaces the request of the previous one, and the holder honours it", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const b = requester(h, 200, "host-b");
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested", already: false }); // the old owner asks
+
+    await h.parts().writer.append([{ type: "orchestrator-bound", sessionID: "ses-new", reason: "adopt" }]); // adopted by another session
+    const c = requester(h, 300, "host-c");
+    expect(await c.runtime.abort(PLAN_ID, "ses-new")).toMatchObject({ kind: "requested", already: false });
+    expect((await h.store.readAbortRequest(PLAN_ID))?.by).toBe("ses-new");
+
+    h.clock.advance(10_000);
+    await until(() => h.ledger().status === "aborted", "the holder honoured the new owner's request");
+    expect(abortedEvents(await h.events())).toHaveLength(1);
+    expect(h.logs.some((l) => l.includes("voided"))).toBe(false);
+    await until(async () => !(await exists(requestPath(h))), "abort.request cleared");
+  });
+
+  it("m4: a lock released between E_LOCK_HELD and the request ends with the plan aborted directly and no file left", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const b = requester(h, 200, "host-b");
+    const request = b.store.requestAbort.bind(b.store);
+    const spy = vi.spyOn(b.store, "requestAbort").mockImplementation(async (planId, req) => {
+      await h.runtime.dispose(); // the holder lets go of the plan after b saw it held
+      return request(planId, req);
+    });
+
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toEqual({ kind: "aborted" });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(await exists(requestPath(h))).toBe(false);
+    await b.runtime.dispose();
+  });
+
+  it("m5: a request made against another incarnation of the plan (same id, same owner) is voided and removed", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    // As left by a plan of this id that was removed and made again: same session, another binding.
+    const stale = { by: ORCH, boundAt: "2020-01-01T00:00:00.000Z", pid: 200, hostname: "host-b", at: h.clock.iso(), reason: "user-abort" };
+    await writeFile(requestPath(h), JSON.stringify(stale), "utf8");
+
+    h.clock.advance(10_000);
+    await until(async () => !(await exists(requestPath(h))), "the stale request was removed");
+    await h.quiet();
+    expect(h.ledger().status).toBe("running");
+    expect((await h.events()).some((e) => e.type === "status-changed" && e.to === "aborted")).toBe(false);
+    expect(h.logs.some((l) => l.startsWith("warn:") && l.includes("abort request") && l.includes("voided"))).toBe(true);
+  });
+
+  /** What `recovery.adopt` does to the ledger: takes the lock over and journals `orchestrator-bound(adopt)`, which sets a new `boundAt`. */
+  function bindingRecovery(h: Harness, adopted: string[]): void {
+    h.deps.recovery = {
+      async recover() {
+        return [];
+      },
+      async adopt(planId, sessionID) {
+        adopted.push(sessionID);
+        h.clock.advance(1_000);
+        const holder = h.deps.holder(sessionID);
+        const writer = await h.store.open(planId, holder).catch(() => h.store.takeover(planId, holder, "adopt"));
+        try {
+          await writer.append([{ type: "orchestrator-bound", sessionID, reason: "adopt" }]);
+        } finally {
+          await writer.close();
+        }
+      },
+    };
+  }
+
+  /** What the activation of every plan attached from now on does: its lease rebuilds and integration resumes. */
+  function countActivation(h: Harness): { rebuilds(): number; resumes(): number } {
+    let rebuilds = 0;
+    let resumes = 0;
+    const collaborators = h.deps.collaborators;
+    h.deps.collaborators = (i) => {
+      const c = collaborators(i);
+      const rebuild = i.leases.rebuild.bind(i.leases);
+      i.leases.rebuild = (rows) => {
+        rebuilds += 1;
+        return rebuild(rows);
+      };
+      const resume = c.queue.resume.bind(c.queue);
+      c.queue.resume = async () => {
+        resumes += 1;
+        return resume();
+      };
+      return c;
+    };
+    return { rebuilds: () => rebuilds, resumes: () => resumes };
+  }
+
+  /** The first read of the request file (the attach's) waits for `release()`; every later read is the real one. */
+  function holdFirstRequestRead(h: Harness, answer: "file" | "none"): { reads(): number; release(): void } {
+    const gate = deferred<void>();
+    let reads = 0;
+    const read = h.store.readAbortRequest.bind(h.store);
+    vi.spyOn(h.store, "readAbortRequest").mockImplementation(async (planId) => {
+      reads += 1;
+      if (reads > 1) return read(planId);
+      await gate.promise;
+      return answer === "file" ? read(planId) : null;
+    });
+    return { reads: () => reads, release: () => gate.resolve() };
+  }
+
+  /** An action that only opens (attaches) the plan: `residue` is refused for a plan that is running or finished. */
+  const opening = (h: Harness): Promise<unknown> => h.runtime.residue(PLAN_ID, "{}", ORCH).then(() => null, (e: unknown) => e);
+
+  it("M-adopt: the owner's adopt honours its own pending request: the plan ends aborted, nothing launches, the file is cleared", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const launches = h.launcher.runs.length;
+    const dead = await deadHolder(h);
+    const b = requester(h, 200, "host-a", [999]);
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested", already: false });
+    expect(await exists(requestPath(h))).toBe(true);
+
+    const adopted: string[] = [];
+    bindingRecovery(h, adopted);
+    h.runtime = createExecutorRuntime(h.deps);
+    expect(await h.runtime.adopt(PLAN_ID, ORCH)).toEqual({ kind: "aborted" });
+    await h.quiet();
+
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(abortedEvents(await h.events())).toMatchObject([{ reason: "user-abort", from: "running" }]);
+    expect(adopted).toEqual([]); // the plan was not rebound: it was aborted instead
+    expect(h.launcher.runs).toHaveLength(launches);
+    expect(await exists(requestPath(h))).toBe(false);
+    expect(illegalTransitions(h)).toEqual([]);
+    // The answer was the adopt's: a later abort finds a finished plan.
+    await expect(h.runtime.abort(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE" });
+    await dead.close();
+  });
+
+  it("M-adopt: another session's adopt still voids the request and adopts the plan", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const dead = await deadHolder(h);
+    const b = requester(h, 200, "host-a", [999]);
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested" });
+
+    const adopted: string[] = [];
+    bindingRecovery(h, adopted);
+    h.runtime = createExecutorRuntime(h.deps);
+    expect(await h.runtime.adopt(PLAN_ID, "ses-new")).toEqual({ kind: "adopted" });
+    await h.quiet();
+
+    expect(adopted).toEqual(["ses-new"]);
+    expect((await h.store.read(PLAN_ID)).status).toBe("running");
+    expect(abortedEvents(await h.events())).toEqual([]);
+    expect(await exists(requestPath(h))).toBe(false);
+    expect(h.logs.some((l) => l.startsWith("warn:") && l.includes("abort request") && l.includes("voided"))).toBe(true);
+    await dead.close();
+  });
+
+  it("M-adopt: the owner's adopt voids a request made against another binding of the plan", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const stale = { by: ORCH, boundAt: "2020-01-01T00:00:00.000Z", pid: 200, hostname: "host-b", at: h.clock.iso(), reason: "user-abort" };
+    await writeFile(requestPath(h), JSON.stringify(stale), "utf8");
+
+    const adopted: string[] = [];
+    bindingRecovery(h, adopted);
+    h.runtime = createExecutorRuntime(h.deps);
+    expect(await h.runtime.adopt(PLAN_ID, ORCH)).toEqual({ kind: "adopted" });
+    await h.quiet();
+
+    expect(adopted).toEqual([ORCH]);
+    expect((await h.store.read(PLAN_ID)).status).toBe("running");
+    expect(abortedEvents(await h.events())).toEqual([]);
+    expect(await exists(requestPath(h))).toBe(false);
+  });
+
+  it("M3: a direct abort that starts while the attach reads the request file: the attach never activates the plan", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const gate = gateQueueAbort(h);
+    const seen = countActivation(h);
+    const hold = holdFirstRequestRead(h, "none");
+    h.runtime = createExecutorRuntime(h.deps);
+
+    const attaching = opening(h); // opens the plan; its attach waits at the request file
+    await until(() => hold.reads() === 1, "the attach reads the request file");
+    const aborting = h.runtime.abort(PLAN_ID, ORCH); // the plan is registered: a direct abort starts meanwhile
+    await until(() => gate.calls() === 1, "the direct abort reached the queue");
+    hold.release();
+    await pause(150);
+    expect(seen.rebuilds()).toBe(0); // the attach did not activate beside the abort
+    expect(seen.resumes()).toBe(0);
+
+    gate.release();
+    expect(await aborting).toEqual({ kind: "aborted" });
+    await attaching;
+    await h.quiet();
+    expect(seen.rebuilds()).toBe(0);
+    expect(seen.resumes()).toBe(0);
+    const events = await h.events();
+    const terminal = events.findIndex((e) => e.type === "status-changed" && e.to === "aborted");
+    expect(terminal).toBeGreaterThanOrEqual(0);
+    expect(events.slice(terminal + 1)).toEqual([]); // nothing after the terminal batch
+    expect(abortedEvents(events)).toHaveLength(1);
+    expect(illegalTransitions(h)).toEqual([]);
+    expect(h.logs.filter((l) => l.startsWith("error:"))).toEqual([]);
+    expect(h.ledger().status).toBe("aborted");
+  });
+
+  it("M3: the holder's beat wins the race against the attach reading the request file: the attach never activates the plan", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const planBoundAt = (await h.store.read(PLAN_ID)).orchestrator.boundAt;
+    const store = storeOf(h, new FakeProc(100, "host-a"), 5_000);
+    h.deps.store = store;
+    h.store = store;
+    const gate = gateQueueAbort(h);
+    const seen = countActivation(h);
+    const hold = holdFirstRequestRead(h, "none"); // the attach read the file before the request was written
+    h.runtime = createExecutorRuntime(h.deps);
+
+    const attaching = opening(h);
+    await until(() => hold.reads() === 1, "the attach reads the request file");
+    const req = { by: ORCH, boundAt: planBoundAt, pid: 200, hostname: "host-b", at: h.clock.iso(), reason: "user-abort" };
+    await writeFile(requestPath(h), JSON.stringify(req), "utf8");
+    h.clock.advance(5_000); // the writer's beat finds the request and starts the abort
+    await until(() => gate.calls() === 1, "the beat's abort reached the queue");
+    hold.release();
+    await pause(150);
+    expect(seen.rebuilds()).toBe(0);
+    expect(seen.resumes()).toBe(0);
+
+    gate.release();
+    await attaching;
+    await h.quiet();
+    expect(seen.rebuilds()).toBe(0);
+    expect(seen.resumes()).toBe(0);
+    const events = await h.events();
+    const terminal = events.findIndex((e) => e.type === "status-changed" && e.to === "aborted");
+    expect(terminal).toBeGreaterThanOrEqual(0);
+    expect(events.slice(terminal + 1)).toEqual([]);
+    expect(abortedEvents(events)).toHaveLength(1);
+    expect(illegalTransitions(h)).toEqual([]);
+    expect(h.logs.filter((l) => l.startsWith("error:"))).toEqual([]);
+    expect(h.ledger().status).toBe("aborted");
+    await until(async () => !(await exists(requestPath(h))), "abort.request cleared");
+  });
+
+  it("M3: an attach-time abort made by another action's open is not the answer of a later, unrelated abort", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    const dead = await deadHolder(h);
+    const b = requester(h, 200, "host-a", [999]);
+    expect(await b.runtime.abort(PLAN_ID, ORCH)).toMatchObject({ kind: "requested", already: false });
+
+    withRecovery(h);
+    h.runtime = createExecutorRuntime(h.deps);
+    await opening(h); // the attach of this call honours the request
+    expect((await h.store.read(PLAN_ID)).status).toBe("aborted");
+    expect(abortedEvents(await h.events())).toHaveLength(1);
+
+    await expect(h.runtime.abort(PLAN_ID, ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE" });
+    await dead.close();
+  });
+
+  it("an abort that fails leaves the file; the next beat retries it", async () => {
+    const h = await mk(planOf([task("T1")]));
+    asHolder(h);
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const b = requester(h, 200, "host-b");
+    await b.runtime.abort(PLAN_ID, ORCH);
+    await h.quiet();
+
+    const writer = h.parts().writer;
+    const append = writer.append.bind(writer);
+    let failures = 0;
+    vi.spyOn(writer, "append").mockImplementation((batch) => {
+      if (failures === 0) {
+        failures += 1;
+        return Promise.reject(new Error("disk full"));
+      }
+      return append(batch);
+    });
+    h.clock.advance(10_000);
+    await until(() => failures === 1, "the first abort attempt failed");
+    await h.quiet();
+    expect(await exists(requestPath(h))).toBe(true);
+    expect(h.ledger().status).toBe("running");
+
+    h.clock.advance(10_000);
+    await until(() => h.ledger().status === "aborted", "the next beat aborted the plan");
+    await until(async () => !(await exists(requestPath(h))), "abort.request cleared");
+  });
+});
+
+// #288 status honesty (D9, D11, D15 display, D3 message): the board and `ready` say what is really going on, and an adopt
+// and a concurrent open of the same plan never fence each other.
+describe("#288 status honesty", () => {
+  const manualOnly = (id: TaskId): TaskNode =>
+    task(id, { kind: "manual", verify: "none", footprint: { writes: [], reads: [], confidence: "explicit", sources: ["path"] } });
+  /** A store over the harness's home as another process `pid` on `host` (same clock). */
+  const storeAs = (h: Harness, pid: number, host: string): LedgerStore =>
+    createLedgerStore({
+      home: join(h.root, "omr-executor"), clock: h.clock, proc: new FakeProc(pid, host), heartbeatMs: 3_600_000, staleMs: 7_200_000, snapshotEvery: 200,
+    });
+  /** The opening step of a phase-suite entry of phase p1, as the integration queue journals it (queue.ts runSuite). */
+  const suiteOpened = (l: Readonly<LedgerV1>, labels: string[]): ExecutorEventInput[] => [{
+    type: "integration-step",
+    edge: "start",
+    entry: { id: `i-${l.seq + 1}`, kind: "phase-suite", phaseId: "p1", taskIds: [], slot: "ci", baseHead: SHA, candidate: SHA },
+    step: "phase-suite",
+    result: null,
+    detail: JSON.stringify({ v: 1, commit: SHA, base: null, commands: labels.map((label) => ({ label, ref: null })) }),
+    failingIds: [],
+    closes: false,
+  }];
+
+  it("status without planId prefers the session's running plan over an older aborted one", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await h.begin();
+    // An older plan of the same session, aborted: its id sorts first in the store.
+    const old = planOf([task("T9", { state: "cancelled" })]);
+    old.planId = "2026-11-30-old";
+    old.status = "aborted";
+    await (await h.store.create(old, h.deps.holder(ORCH))).close();
+    // Neither plan is attached (as after a restart that could not attach the running one): the boards come from the store.
+    await h.runtime.dispose();
+
+    const board = await h.runtime.status(null, ORCH);
+    expect(board.split("\n")[0]).toContain(`Plan ${PLAN_ID} [running]`);
+    expect(board).toContain("\nOther plans of this session: 2026-11-30-old (aborted)");
+  });
+
+  it("board says the suite is not running when the plan is paused at gate suite-running", async () => {
+    const draft = planOf([task("T1", { state: "done" })], { gate: "suite-running" });
+    draft.status = "paused";
+    const h = await mk(draft);
+    await h.begin();
+
+    const board = await h.runtime.status(PLAN_ID, ORCH);
+    expect(board).toContain("\nPhase p1: gate suite-running - Phase 1\n  suite: NOT running (plan paused); resume/unpause continues it");
+  });
+
+  it("board names the reason of a paused phase parked at gate suite-running", async () => {
+    const h = await mk(planOf([task("T1", { state: "done" })], { gate: "suite-running" }));
+    await h.begin();
+    await h.parts().writer.append([{ type: "phase-paused", phaseId: "p1", paused: true, reason: "the suite resolves to none" }]);
+
+    const board = await h.runtime.status(PLAN_ID, ORCH);
+    expect(board).toContain(
+      "\nPhase p1: gate suite-running PAUSED - Phase 1\n  suite: NOT running (phase paused: the suite resolves to none); resume/unpause continues it",
+    );
+  });
+
+  it("board shows the running suite command, commit and elapsed time when a phase-suite entry is open", async () => {
+    const h = await mk(planOf([task("T1", { state: "done" })], { gate: "suite-running" }));
+    h.deps.runTimeoutMs = () => 600_000;
+    await h.begin();
+    const startedAt = h.clock.iso();
+    await h.parts().writer.append((l) => suiteOpened(l, ["unit", "e2e"]));
+    h.clock.advance(65_000);
+
+    const board = await h.runtime.status(PLAN_ID, ORCH);
+    expect(board).toContain(
+      `\nPhase p1: gate suite-running - Phase 1\n  suite: running unit, e2e at ${SHA.slice(0, 7)} since ${startedAt} (1m 5s; timeout 10m)`,
+    );
+    // The same from the store, once the plan is no longer attached here.
+    await h.runtime.dispose();
+    expect(await h.runtime.status(PLAN_ID, ORCH)).toContain(`  suite: running unit, e2e at ${SHA.slice(0, 7)} since ${startedAt} (1m 5s; timeout 10m)`);
+  });
+
+  it("status of a plan with an open phase-suite entry reads the journal once, not on every call", async () => {
+    const h = await mk(planOf([task("T1", { state: "done" })], { gate: "suite-running" }));
+    h.deps.runTimeoutMs = () => 600_000;
+    await h.begin();
+    const startedAt = h.clock.iso();
+    await h.parts().writer.append((l) => suiteOpened(l, ["unit"]));
+    const exported = vi.spyOn(h.store, "exportPlan");
+
+    const first = await h.runtime.status(PLAN_ID, ORCH);
+    h.clock.advance(5_000);
+    const second = await h.runtime.status(PLAN_ID, ORCH);
+    expect(first).toContain(`running unit at ${SHA.slice(0, 7)} since ${startedAt}`);
+    expect(second).toContain(`running unit at ${SHA.slice(0, 7)} since ${startedAt} (5s;`);
+    expect(exported).toHaveBeenCalledTimes(1);
+  });
+
+  it("board of a plan this process could not attach says why, and Ready (board and ready tool) is not computed", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    // Another host holds the plan's live lock: startup cannot attach it.
+    const other = await storeAs(h, 100, "host-b").open(PLAN_ID, holderOf(ORCH, 100, "host-b", h.clock.iso()));
+    h.runtime = createExecutorRuntime(h.deps);
+    await h.runtime.start();
+    expect(h.logs.some((l) => l.startsWith(`warn: plan ${PLAN_ID} not attached`))).toBe(true);
+
+    const board = await h.runtime.status(PLAN_ID, ORCH);
+    expect(board).toMatch(/\nNot attached in this process: [^\n]*host-b/);
+    expect(board).toContain("\nReady: (not computed: plan not attached here)");
+    expect(board).not.toContain("\nReady:\n");
+    expect(await h.runtime.ready(PLAN_ID)).toMatchObject({ launchable: [] }); // the result shape is kept
+
+    const out = await executeRouterPlan(h.runtime, { action: "ready", planId: PLAN_ID }, { sessionID: ORCH });
+    expect(out).toContain("launchable not computed");
+    expect(out).toContain("host-b");
+    expect(out).not.toContain("launchable 0");
+    await other.close();
+  });
+
+  it("compile of a plan of another repository names its toplevel", async () => {
+    const draft = planOf([manualOnly("M1")]);
+    draft.repo = { ...draft.repo, toplevel: "C:/other-repo" };
+    const h = await mk(draft);
+    const err: unknown = await h.begin().then(() => null, (e: unknown) => e);
+    expect(err).toMatchObject({ code: "E_INVALID_INPUT" });
+    expect((err as Error).message).toContain("compile and run it from a session in C:/other-repo");
+  });
+
+  it("adopt and a concurrent planFor of the same detached plan do not fence each other", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await h.begin();
+    await h.runtime.dispose();
+    h.runtime = createExecutorRuntime(h.deps); // the next process, not started: nothing is attached
+    const entered = deferred<void>();
+    const held = deferred<void>();
+    h.deps.recovery = {
+      async recover() {
+        return [];
+      },
+      async adopt() {
+        entered.resolve();
+        await held.promise;
+      },
+    };
+    const adopting = h.runtime.adopt(PLAN_ID, ORCH);
+    await entered.promise;
+    // An action of the plan's session opens the plan meanwhile (mine -> planFor); residue then refuses the running plan.
+    let probed = false;
+    const probe = h.runtime.residue(PLAN_ID, "{}", ORCH).then(() => null, (e: unknown) => e);
+    void probe.then(() => {
+      probed = true;
+    });
+    for (let i = 0; i < 200 && !probed; i++) await pause(5); // as far as the probe gets while recovery.adopt is held
+    held.resolve();
+    await adopting;
+    expect(await probe).toMatchObject({ code: "E_PLAN_STATE" });
+
+    // Neither open took the other's lock over: one attachment, whose writer still holds the lock.
+    const takeovers = (await h.store.exportPlan(PLAN_ID)).events.filter((e) => e.type === "lock-takeover");
+    expect(takeovers).toEqual([]);
+    await h.runtime.pause(PLAN_ID, ORCH);
+    expect((await h.store.read(PLAN_ID)).status).toBe("paused");
   });
 });
 

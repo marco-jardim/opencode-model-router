@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, stat, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -783,20 +783,42 @@ describe("createExecutor assembly seams", () => {
     const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
-    expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output" });
+    expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
     expect(run).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     run.mockResolvedValue({ code: null, signal: "SIGTERM", stdout: "", stderr: "", truncated: false, durationMs: 0 });
-    expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: -1, stdout: "" });
+    expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: -1, stdout: "", stderr: "" });
+  }, 15_000);
+
+  it("#288: the compiler git seam forwards stderr, so git's ownership refusal fails compile with the safe.directory advice", async () => {
+    const refusal = "fatal: detected dubious ownership in repository at 'D:/x'\nTo add an exception for this directory, call:\n\n"
+      + "\tgit config --global --add safe.directory D:/x\n";
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 128, signal: null, stdout: "", stderr: refusal, truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    expect(await h.compiler.git.run(["rev-parse", "--show-toplevel"], prepared.toplevel)).toEqual({ code: 128, stdout: "", stderr: refusal });
+    const dir = realpathSync.native(await mkdtemp(join(tmpdir(), "omr-compile-ownership-"))); roots.push(dir);
+    const plan = join(dir, "PLAN.md");
+    await writeFile(plan, "# Plan\n\n## Phase 1\n\n- Implement src/a.ts\n");
+    const options = { orchestratorSessionID: "root", config: buildDraft(0, "plan-a").config, now: h.deps.clock.iso() };
+    const failure = h.deps.compiler.compile(plan, options);
+    await expect(failure).rejects.toBeInstanceOf(ExecutorError);
+    await expect(failure).rejects.toMatchObject({ code: "E_INVALID_INPUT",
+      message: expect.stringContaining("dubious ownership") });
+    await expect(failure).rejects.toThrow("`git config --global --add safe.directory \"D:/x\"`");
+    await expect(failure).rejects.not.toThrow("is not inside a git repository");
   }, 15_000);
 
   it("approval validation re-reads the base branch tip before any integration worktree is created", async () => {
     const h = await queueRig();
     const validate = h.deps.checkSlotsDir as (slotsDir: string, toplevel: string, planId: string) => Promise<void>;
     const old = h.value.repo.baseCommit, moved = "d".repeat(40);
-    h.raw.mockResolvedValue({ code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 });
+    // The changed-path list is best effort: a failing `git diff` leaves it out.
+    h.raw.mockImplementation(async args => args.includes("diff")
+      ? { code: 128, signal: null, stdout: "", stderr: "bad object", truncated: false, durationMs: 0 }
+      : { code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 });
     await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({
       code: "E_STALE_BASE",
-      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; recompile`,
+      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; commit the plan file before compile, then recompile`,
     });
     expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "--verify", `refs/heads/${h.value.repo.baseBranch}^{commit}`],
       { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
@@ -807,6 +829,41 @@ describe("createExecutor assembly seams", () => {
     await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).resolves.toBeUndefined();
     h.raw.mockResolvedValue({ code: 1, signal: null, stdout: "", stderr: "missing branch", truncated: false, durationMs: 0 });
     await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({ code: "E_GIT" });
+  }, 15_000);
+
+  it("E_STALE_BASE survives a `git diff` that throws: the list is left out", async () => {
+    const h = await queueRig();
+    const validate = h.deps.checkSlotsDir as (slotsDir: string, toplevel: string, planId: string) => Promise<void>;
+    const old = h.value.repo.baseCommit, moved = "d".repeat(40);
+    h.raw.mockImplementation(async args => {
+      if (args.includes("diff")) throw new Error("spawn EAGAIN");
+      return { code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 };
+    });
+    await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({
+      code: "E_STALE_BASE",
+      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; commit the plan file before compile, then recompile`,
+      detail: { baseBranch: h.value.repo.baseBranch, old, new: moved, changed: [] },
+    });
+  }, 15_000);
+
+  it("E_STALE_BASE lists the changed paths", async () => {
+    const h = await queueRig();
+    const validate = h.deps.checkSlotsDir as (slotsDir: string, toplevel: string, planId: string) => Promise<void>;
+    const old = h.value.repo.baseCommit, moved = "d".repeat(40);
+    const paths = Array.from({ length: 12 }, (_, i) => `docs/plans/p${i}.md`);
+    h.raw.mockImplementation(async args => args.includes("diff")
+      ? { code: 0, signal: null, stdout: `${paths.join("\n")}\n`, stderr: "", truncated: false, durationMs: 0 }
+      : { code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 });
+    await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({
+      code: "E_STALE_BASE",
+      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; changed: ${paths.slice(0, 10).join(", ")} (+2 more); ` +
+        "commit the plan file before compile, then recompile",
+      detail: { baseBranch: h.value.repo.baseBranch, old, new: moved, changed: paths.slice(0, 10) },
+    });
+    expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "diff", "--name-only", old, moved],
+      { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
+    expect(h.raw.mock.calls.some(([args]) => args.includes("update-ref"))).toBe(false);
+    expect(h.poolFactory).not.toHaveBeenCalled();
   }, 15_000);
 
   it("QA-PDF21-10: approval uses the plan id, never the slots directory basename", async () => {
