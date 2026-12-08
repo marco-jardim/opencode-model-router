@@ -51,7 +51,7 @@ export interface RuntimeDeps {
   readonly listAgents: () => Promise<readonly unknown[]>;
   /** `ctx.model.list({ location }).data`. */
   readonly listModels: () => Promise<readonly RawCatalogModel[]>;
-  /** `ctx.generate` for the `host` classifier backend (A4). */
+  /** `ctx.experimental.generate` for the `host` classifier backend (A4). */
   readonly generate?: HostGenerate;
   readonly logger: WireLogger;
   readonly now?: () => number;

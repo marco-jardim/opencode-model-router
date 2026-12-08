@@ -1221,6 +1221,7 @@ Full field notes are in [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md).
 - `docs/TUI_STATUS.md` — the OpenCode v2 TUI status: what it shows, `cli.json` options, the effort channel, limitations
 - `docs/EXECUTOR.md` — the plan executor: `/plan`, `router_plan`, configuration, safety model, recovery, platform notes, troubleshooting
 - `docs/adr/0007-critical-path-execution.md` — the decisions behind the plan executor
+- `docs/GOAL.md` — the router goal (`/router-goal`, OpenCode v2): commands, rounds (hard gate, then grader), caps, restart, exclusivity with the built-in `/goal`
 
 > These files are not included in the npm tarball. This section is the self-contained summary; the docs are available in the repository for contributors and advanced users.
 
@@ -1391,6 +1392,7 @@ Turn it off with `"options": { "enabled": false }`, or with the selector `"-open
 | `/plan pause\|resume\|abort <planId>` | Pause, resume or abort a plan (integrated work stays) |
 | `/plan land <planId>` | Land a finished plan (fast-forward, clean checkout only) |
 | `/plan adopt <planId>` | Adopt a running or paused plan whose owning session is gone |
+| `/router-goal <objective>\|status\|pause\|resume\|clear` | OpenCode v2 (≥ 2.2.1): work toward an objective until the router's `testsPass` hard gate on the changed files and a grader on another model both pass; 30 rounds / 3 stalls / 2 h caps ([Router goal](docs/GOAL.md)) |
 | `/bypass [on\|off]` | Toggle the router off/on for the session |
 
 **Work roots and cross-repo (OpenCode v2, roles mode).** A role dispatch works in one work root: the session

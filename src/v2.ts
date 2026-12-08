@@ -7,6 +7,7 @@ import type { Ingest } from "./routing/outcomes/ingest";
 import type { BudgetSnapshot } from "./guard/enforce";
 import type { PlanTaskVerifier } from "./executor/runtime";
 import type { ExecutorChildGuardPort } from "./executor/types";
+import type { GoalHardGate } from "./goal/verify-port";
 import { createExecutor, createExecutorAccess, prepareExecutor, type CreateExecutorOptions, type PreparedExecutor } from "./executor/create";
 import { EXECUTOR_PLATFORM_REASON, executorPlatformSupported } from "./executor/platform";
 import { loadConfig, resolveRolesRouting, resolveRouting, setConfigBuildHost } from "./router/config";
@@ -51,7 +52,10 @@ export default {
       let recordRefusal: ((sessionID: string, agent: string | undefined, tool: string, args: unknown) => string | undefined) | undefined;
       // Phase 5.1 D8: the plan-task verifier built over this plugin instance's dispatch verification engine.
       let slotVerifier: PlanTaskVerifier | undefined;
+      // P2 router goal: the hard gate over this plugin instance's verification engine (src/goal/verify-port.ts).
+      let goalVerify: GoalHardGate | undefined;
       let annotate: CreateExecutorOptions["annotate"];
+      const hostGenerate = ctx.experimental?.generate ?? ctx.generate;
       // Publishes executor child rounds/caps process-wide; the slot-location plugin consumes each new round locally.
       let executorChildGuard: ExecutorChildGuardPort | undefined;
       const input = {
@@ -68,7 +72,9 @@ export default {
         routerCatalog: async () => (await ctx.model.list({ location: { directory: ctx.location.directory } })).data,
         // The agents of THIS plugin instance's location (QA-2.4-16): the host lists agents per location.
         routerAgents: async () => (await ctx.agent.list({ location: { directory: ctx.location.directory } })).data,
-        ...(ctx.generate === undefined ? {} : { routerGenerate: ctx.generate }),
+        // `experimental.generate` (OpenCode ≥ 2.2.0) replaces the deprecated `ctx.generate` (same `text(input, { signal })` → `{ text }`);
+        // on 2.0.20–2.1.x `ctx.experimental` has only `terminal`, so `ctx.generate` is the only one there.
+        ...(hostGenerate === undefined ? {} : { routerGenerate: hostGenerate }),
         // The same host call the adapter uses for the config-reload and narration notices (src/compat/v2-hooks.ts): a transcript entry that
         // does not resume the session (QA-2.4-R2-1).
         routerSynthetic: async (notice: { sessionID: string; text: string; description: string }) => {
@@ -84,6 +90,7 @@ export default {
         routerOnVerifyEnabled: (read: () => boolean) => { verifyEnabled = read; },
         routerOnRefusal: (record: NonNullable<typeof recordRefusal>) => { recordRefusal = record; },
         routerOnSlotVerifier: (verifier: PlanTaskVerifier) => { slotVerifier = verifier; },
+        routerOnGoalVerify: (gate: GoalHardGate) => { goalVerify = gate; },
         routerOnExecutorChildGuard: (port: ExecutorChildGuardPort) => { executorChildGuard = port; },
       };
       const hooks = await ModelRouterPlugin(input as unknown as PluginInput);
@@ -97,6 +104,7 @@ export default {
         ...(verifyEnabled ? { routerVerifyEnabled: verifyEnabled } : {}),
         ...(recordRefusal ? { recordRefusal } : {}),
         ...(slotVerifier ? { slotVerifier } : {}),
+        ...(goalVerify ? { goalVerify } : {}),
         ...(executorChildGuard ? { executorChildGuard } : {}),
         onHostBudget: (observe) => { observeHostBudget = observe; },
         onRoleLive: (isLive) => { roleLive = isLive; },
