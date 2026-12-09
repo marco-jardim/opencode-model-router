@@ -2328,8 +2328,12 @@ describe("slot environment", () => {
     expect(env?.set).toEqual({ VIRTUAL_ENV: venv });
     expect(env?.prependPath).toEqual([join(venv, WIN ? "Scripts" : "bin"), join(real(slotA), "node_modules", ".bin")]);
     expect(slotEnvFor(join(slotA, "sub", "deep"), P)?.root).toBe(real(slotA));
-    // executor is Windows-only (G-16): the missing nested path's null depends on the Windows temp-path canonical form.
-    if (WIN) expect(slotEnvFor(join(slotA, "sub", "deep", "missing"), P)).toBeNull();
+    // A missing path has no real form and is matched in its resolved form, so these are built on the real paths the
+    // slot key uses: built on tmpdir() as given, a Windows TEMP in 8.3 short form never matches the long real key.
+    expect(slotEnvFor(join(real(slotA), "sub", "deep", "missing"), P)?.root).toBe(real(slotA));
+    expect(slotEnvFor(join(real(slotB), "missing"), P)).toBeNull();
+    expect(slotEnvFor(join(real(base), "slot-1-missing", "sub"), P)).toBeNull();
+    expect(slotEnvFor(join(real(outside), "missing"), P)).toBeNull();
     expect(slotEnvFor(slotB, P)).toBeNull();
     expect(slotEnvFor(outside, P)).toBeNull();
     expect(slotEnvFor(base, P)).toBeNull();

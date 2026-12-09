@@ -713,8 +713,9 @@ a plan awaiting approval. Recovery and adoption do not turn a compile/run reques
 
 CI exercises the Windows executor in `test + coverage (node 22, windows-latest)`: typecheck and the full
 default suite with coverage, without Windows e2e, on master pushes, manual runs and every pull request that
-changes code: any file under `src/`, `test/` or `scripts/`, a top-level code file, or the gate's own definition
-(the full list is in [CONTRIBUTING.md](../CONTRIBUTING.md#setup)). With that input, all coverage gates block, so
+changes code: any file under `src/`, `test/` or `scripts/` except the opt-in smoke files
+(`test/smoke/**/*.smoke.test.ts`), a top-level code file, or the gate's own definition (the full list is in
+[CONTRIBUTING.md](../CONTRIBUTING.md#setup)). With that input, all coverage gates block, so
 such a pull request blocks before the merge, a test-only one included. Pull requests without code changes (docs and
 other non-code files) are Linux-only; there the `src/executor/` prefix and `src/verify/exec.ts` are warn-only in the
 coverage gate.

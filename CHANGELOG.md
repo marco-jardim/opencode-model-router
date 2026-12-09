@@ -104,11 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the whole pull request with its base (`scripts/coverage-gated-changes.ts`). It reads the gated files and prefixes
   from `vitest.config.ts`, and adds the files that define the gate or the run (this workflow among them), every file
   under `src/`, `test/` and `scripts/`, and the top-level code files `server.ts`, `tui.ts`, `tiers.json`,
-  `tsconfig.json` and `.gitattributes`, so a test-only pull request is covered as well. On a match the Windows job
-  runs, and the coverage gate merges its input and blocks on every gate before the merge, as on master. Without the
-  Windows input such a pull request fails the gate. Pull requests without code changes (docs, Markdown outside those
-  directories, other workflows) keep the Linux-only run, where `src/verify/exec.ts` and `src/executor/` stay
-  warn-only. A new push to a pull request cancels its run in progress. Master pushes and manual runs are unchanged.
+  `tsconfig.json` and `.gitattributes`, so a test-only pull request is covered as well. The opt-in smoke files
+  (`test/smoke/**/*.smoke.test.ts`), which the Windows job never runs, do not count; the smoke helpers under
+  `test/smoke/helpers/` do. On a match the Windows job runs, and the coverage gate merges its input and blocks on
+  every gate before the merge, as on master. Without the Windows input such a pull request fails the gate. Pull
+  requests without code changes (docs, Markdown outside those directories, other workflows, smoke files only) keep
+  the Linux-only run, where `src/verify/exec.ts` and `src/executor/` stay warn-only. A new push to a pull request
+  cancels its run in progress. Master pushes and manual runs are unchanged.
 
 ### Fixed
 

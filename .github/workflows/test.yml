@@ -19,9 +19,10 @@ concurrency:
 jobs:
   # Pull requests only: does the pull request change code (scripts/coverage-gated-changes.ts: MERGED_PER_FILE_GATED,
   # MERGED_PREFIX_GATED of vitest.config.ts, the files that define the gate, among them this workflow, and any file
-  # under src/, test/ or scripts/ or a top-level code file)? Then the Windows job runs on it, and the coverage gate
-  # merges the Windows input and blocks on every gate before the merge. Docs-only and other non-code pull requests keep
-  # the Linux-only run. Skipped on master pushes and manual runs.
+  # under src/, test/ or scripts/ or a top-level code file, except the opt-in smoke files test/smoke/**/*.smoke.test.ts
+  # outside test/smoke/helpers/, which the Windows job never runs)? Then the Windows job runs on it, and the coverage
+  # gate merges the Windows input and blocks on every gate before the merge. Docs-only and other non-code pull requests
+  # keep the Linux-only run. Skipped on master pushes and manual runs.
   changes:
     name: changes (coverage-gated paths)
     if: github.event_name == 'pull_request'
@@ -240,7 +241,7 @@ jobs:
             echo "::error::this pull request changes code (listed by the changes job), but the Windows unit coverage input is missing (Windows job: $WINDOWS); the merged Windows + Linux coverage gate cannot be enforced without it"
             exit 1
           else
-            echo "::warning::Windows unit coverage input missing: this pull request changes no code, none of the paths that run the Windows job (src/, test/, scripts/, server.ts, tui.ts, tiers.json, tsconfig.json, .gitattributes, vitest.config.ts, package.json, package-lock.json, .github/workflows/test.yml), so the job was skipped. src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block; master pushes check them with Windows coverage"
+            echo "::warning::Windows unit coverage input missing: this pull request changes no code, none of the paths that run the Windows job (src/, test/ except the opt-in smokes test/smoke/**/*.smoke.test.ts outside test/smoke/helpers/, scripts/, server.ts, tui.ts, tiers.json, tsconfig.json, .gitattributes, vitest.config.ts, package.json, package-lock.json, .github/workflows/test.yml), so the job was skipped. src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block; master pushes check them with Windows coverage"
             soft=(--warn-only src/verify/exec.ts --warn-only-prefix src/executor/)
           fi
           printf '%s\n' "${inputs[@]}"

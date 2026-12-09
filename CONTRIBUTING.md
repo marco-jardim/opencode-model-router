@@ -21,8 +21,11 @@ fixtures included), a top-level code file (`server.ts`, `tui.ts`, `tiers.json`,
 (`vitest.config.ts`, `scripts/coverage-merge.mjs`, `scripts/coverage-gate.ts`,
 `scripts/coverage-gated-changes.ts`, `package.json`, `package-lock.json`,
 `.github/workflows/test.yml`). The gated files and prefixes of `vitest.config.ts` count
-too. Docs-only and other non-code pull requests (`docs/`, Markdown outside those
-directories, `.github/` other than `test.yml`, `vitest.smoke.config.ts`) stay Linux-only.
+too. The opt-in smoke files (`test/smoke/**/*.smoke.test.ts`) do not count: the Windows
+job's default suite excludes them. Everything else under `test/smoke/`, the helpers under
+`test/smoke/helpers/` included, still counts. Docs-only and other non-code pull requests
+(`docs/`, Markdown outside those directories, `.github/` other than `test.yml`,
+`vitest.smoke.config.ts`, smoke files only) stay Linux-only.
 The `changes` job (`scripts/coverage-gated-changes.ts`) decides it from the whole pull
 request against its base. The coverage gate requires Linux unit and e2e inputs and merges
 Windows unit coverage. With the Windows input, all gates block. Without it, a pull request
