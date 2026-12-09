@@ -171,9 +171,9 @@ export interface EnforcementConfig {
     testBaseline?: boolean;
     /** Bounds the whole git-only reference capture, in ms. Default 15000. */
     baselineTimeoutMs?: number;
-    /** Override tier ceilings: fast 60000 / medium 180000 / heavy 600000 ms. */
+    /** Override tier ceilings: fast 60000 / medium 180000 / heavy 600000 ms. The bundled tiers.json sets 120000. */
     graderTimeoutMs?: number;
-    /** Deadline for every synchronous verification, in ms. Default 90000. */
+    /** Deadline for every synchronous verification, in ms. Default 300000. */
     gateBudgetMs?: number;
     /** Which tests a verification runs. Default "affected". */
     testScope?: "affected" | "full";
@@ -3866,7 +3866,7 @@ export function resolveVerifyBudget(
     failureRecheck,
     recheckTimeoutMs: own<number>("recheckTimeoutMs") ?? 60_000,
     baselineTimeoutMs,
-    gateBudgetMs: own<number>("gateBudgetMs") ?? 90_000,
+    gateBudgetMs: own<number>("gateBudgetMs") ?? 300_000,
   };
 }
 

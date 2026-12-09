@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`graderTimeoutMs` 60→120 s, `gateBudgetMs` 90→300 s: a timed-out grader's retry gets a usable share of the budget.**
 - **Plan executor: a phase gate runs only the tests its changes affect (`routing.executor.phaseSuite: "auto"`).** The
   suite takes the phase's changed files (`git diff --name-status` from the phase base to the head, the union of its
   tasks' integrated ranges) through the affected-test selection delegation verification already uses (vitest
