@@ -12,8 +12,9 @@
 // `::warning::` instead of failing the gate. The path must be one of MERGED_PER_FILE_GATED.
 // --warn-only-prefix <prefix>: the same for every file under a MERGED_PREFIX_GATED prefix,
 // including when that prefix matches no file. CI softens src/verify/exec.ts and src/executor/
-// when Windows unit coverage is missing (PRs are Linux-only). Every other gate stays blocking;
-// with the Windows input from a master push or manual run, all gates block.
+// when Windows unit coverage is missing (a pull request without gated changes is Linux-only; one
+// with them fails instead, see scripts/coverage-gated-changes.ts). Every other gate stays blocking;
+// with the Windows input (master pushes, manual runs, pull requests with gated changes), all gates block.
 //
 // Why not `vitest --merge-reports`: blob reports store absolute source paths
 // (e.g. D:\a\...\src\verify\exec.ts vs /home/runner/work/.../src/verify/exec.ts),

@@ -99,6 +99,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `E_STALE_BASE`, which now lists the changed paths and says to commit the plan file before compile. A repository git
   refuses because of its ownership (`dubious ownership`) is no longer reported as "not inside a git repository": the
   error names it and says how to trust it (`git config --global --add safe.directory <path>`).
+- **CI: a pull request that changes code of the merged coverage gate runs the Windows test + coverage job too.** A
+  new `changes` job compares the whole pull request with its base (`scripts/coverage-gated-changes.ts`). It reads
+  the gated files and prefixes from `vitest.config.ts`, and adds the files that define the gate or the run, this
+  workflow among them. On a match the Windows job runs, and the coverage gate merges its input and blocks on every
+  gate before the merge, as on master. Without the Windows input such a pull request fails the gate. Other pull
+  requests keep the Linux-only run, where `src/verify/exec.ts` and `src/executor/` stay warn-only. A new push to
+  a pull request cancels its run in progress. Master pushes and manual runs are unchanged.
 
 ### Fixed
 

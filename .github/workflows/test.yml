@@ -9,7 +9,49 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels that pull request's run in progress: its results are for a commit nobody merges,
+# and a gated pull request's Windows job takes about 25 min. Master pushes and manual runs each get a group of their
+# own (the run id), so they never wait for or cancel another run, as before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Pull requests only: does the pull request change code that the merged Windows + Linux coverage gate enforces
+  # (scripts/coverage-gated-changes.ts: MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED of vitest.config.ts, and the files
+  # that define the gate, among them this workflow)? Then the Windows job runs on it, and the coverage gate merges the
+  # Windows input and blocks on every gate before the merge. Skipped on master pushes and manual runs.
+  changes:
+    name: changes (coverage-gated paths)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      gated: ${{ steps.gated.outputs.gated }}
+    steps:
+      # The checkout is the pull request's merge commit; depth 2 brings its first parent, the base it was merged onto.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci
+      # The whole pull request against its base, not only the last push. --no-renames lists both sides of a rename
+      # (a file moved out of a gated path counts); -z keeps every name unquoted.
+      - name: Gated paths changed against the base
+        id: gated
+        shell: bash
+        run: |
+          if ! git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            echo "::error::HEAD is not the pull request's merge commit; cannot list the pull request's changes"
+            exit 1
+          fi
+          git diff --name-only --no-renames -z 'HEAD^1' HEAD > "$RUNNER_TEMP/changed-paths"
+          node scripts/coverage-gated-changes.ts < "$RUNNER_TEMP/changed-paths"
+
   test:
     name: test (node ${{ matrix.node }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -31,7 +73,11 @@ jobs:
   windows:
     name: test + coverage (node 22, windows-latest)
     runs-on: windows-latest
-    if: github.event_name != 'pull_request'
+    needs: [changes]
+    # Master pushes and manual runs: always, as before (`changes` is skipped there, hence the status function).
+    # Pull requests: only when `changes` found a gated path; a failed `changes` leaves `gated` empty, skips this job,
+    # and the coverage gate then fails.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.gated == 'true') }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -137,10 +183,11 @@ jobs:
           retention-days: 7
 
   coverage-merge:
-    name: coverage gate (Linux; merged with Windows outside PRs)
-    needs: [coverage, windows]
-    # PRs skip Windows; Linux coverage must pass, and a cancelled Windows job stops the merge.
-    if: ${{ always() && needs.coverage.result == 'success' && needs.windows.result != 'cancelled' }}
+    name: coverage gate (Linux; merged with Windows when it runs)
+    needs: [changes, coverage, windows]
+    # Linux coverage must pass, and a cancelled Windows job stops the merge, except on a pull request with gated
+    # changes whose run goes on: there the gate runs and fails without the Windows input, so it never passes unenforced.
+    if: ${{ always() && needs.coverage.result == 'success' && (needs.windows.result != 'cancelled' || (!cancelled() && needs.changes.outputs.gated == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -150,8 +197,8 @@ jobs:
           node-version: 22
           package-manager-cache: false
       - run: npm ci
-      # One download per artifact, each into its own directory: with a single match (a PR, Linux only) a
-      # pattern download extracts straight into `path`, without the artifact-name subdirectory.
+      # One download per artifact, each into its own directory: with a single match (a PR without gated changes,
+      # Linux only) a pattern download extracts straight into `path`, without the artifact-name subdirectory.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: coverage-linux
@@ -165,19 +212,35 @@ jobs:
           path: coverage-artifacts/coverage-windows
       - name: Merge and enforce the per-file gate
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          GATED: ${{ needs.changes.outputs.gated }}
+          WINDOWS: ${{ needs.windows.result }}
         run: |
           inputs=(coverage-artifacts/coverage-linux/linux-unit/coverage-final.json coverage-artifacts/coverage-linux/linux-e2e/coverage-final.json)
           for f in "${inputs[@]}"; do
             if [ ! -f "$f" ]; then echo "::error::required Linux coverage input missing: $f"; exit 1; fi
           done
-          # Windows runs only on master pushes and manual runs, not on pull requests.
-          # Without its input, only the Windows-dependent exec/executor gates are warn-only.
+          # Windows runs on master pushes, manual runs and pull requests with gated changes (job `changes`).
+          # With its input every gate blocks. Without it, a pull request with gated changes (or of unknown changes)
+          # fails; otherwise only the Windows-dependent exec/executor gates are warn-only.
+          win=coverage-artifacts/coverage-windows/win-unit/coverage-final.json
           soft=()
-          if [ ! -f coverage-artifacts/coverage-windows/win-unit/coverage-final.json ]; then
-            echo "::warning::Windows unit coverage input missing; on pull requests the Windows job does not run. Windows-only executor/exec coverage is checked on master pushes; src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block"
+          if [ -f "$win" ]; then
+            inputs+=("$win")
+          elif [ "$EVENT" != pull_request ]; then
+            echo "::warning::Windows unit coverage input missing (Windows job: $WINDOWS); src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block"
             soft=(--warn-only src/verify/exec.ts --warn-only-prefix src/executor/)
+          elif [ "$CHANGES" != success ]; then
+            echo "::error::the changes job did not succeed ($CHANGES), so it is unknown whether this pull request changes code of the merged Windows + Linux coverage gate; re-run the workflow"
+            exit 1
+          elif [ "$GATED" = true ]; then
+            echo "::error::this pull request changes code of the merged Windows + Linux coverage gate (listed by the changes job), but the Windows unit coverage input is missing (Windows job: $WINDOWS); the gate cannot be enforced without it"
+            exit 1
           else
-            inputs+=(coverage-artifacts/coverage-windows/win-unit/coverage-final.json)
+            echo "::warning::Windows unit coverage input missing: this pull request changes none of the paths that run the Windows job (src/executor/, the per-file gated files of vitest.config.ts, the coverage gate's config and scripts, package.json, package-lock.json, .github/workflows/test.yml), so the job was skipped. src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block; master pushes check them with Windows coverage"
+            soft=(--warn-only src/verify/exec.ts --warn-only-prefix src/executor/)
           fi
           printf '%s\n' "${inputs[@]}"
           if [ "${#inputs[@]}" -lt 2 ] || [ "${#inputs[@]}" -gt 3 ]; then echo "::error::expected 2-3 coverage inputs, got ${#inputs[@]}"; exit 1; fi
