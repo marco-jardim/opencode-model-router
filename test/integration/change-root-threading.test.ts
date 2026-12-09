@@ -36,6 +36,11 @@ vi.mock("../../src/verify/tree", async importOriginal => {
   };
 });
 
+// The deferred finish's own 2 s bound is a wall clock over real git processes (head state, commit diff), which the tree pin
+// above does not cover: pinned larger so the load of the suite cannot decide the verdict.
+vi.mock("../../src/verify/wiring", async importOriginal =>
+  (await import("../helpers/deferred-finish")).withDeferredFinishBound(await importOriginal<typeof import("../../src/verify/wiring")>()));
+
 const SYNC_DOD = "[acceptance]\ncheck: fileExists path=index.ts\n[/acceptance]";
 const DEFERRED_DOD = `VERIFY:deferred\n[acceptance]\ncheck: testsPass command="npm test"\ncheck: fileExists path=index.ts\n[/acceptance]`;
 const MIXED_REASON = /also changed files outside (\S+): /;

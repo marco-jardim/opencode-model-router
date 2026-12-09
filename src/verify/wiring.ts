@@ -1299,6 +1299,12 @@ export function createVerificationWiring(deps: {
   leaseGateScope?: () => "held" | undefined;
   /** Test seams of the 2.4.5 background queue; used only when `background` is true. */
   background?: Pick<BackgroundQueueOptions, "now" | "timers" | "settleMs" | "retryBaseMs" | "maxAttempts" | "platform">;
+  /**
+   * Test seam: the bound on one deferred finish (`finishDeferred`), in ms. Default: DEFERRED_FINISH_MS. A test that runs
+   * real git processes while the whole suite runs in parallel passes a larger bound, so that a slow spawn cannot turn the
+   * change set "unavailable" and change the verdict under test. Production never sets it.
+   */
+  deferredFinishMs?: number;
 }): VerificationWiring {
   const { client, directory, getConfig } = deps;
   const logger: WiringLogger = deps.logger ?? { warn: (message, extra) => console.warn(message, extra ?? "") };
@@ -2757,7 +2763,7 @@ export function createVerificationWiring(deps: {
     // is the R10 `reference` input; a capture still in flight counts as absent.
     const reference = store.reference(input.dispatchID);
     const referenceCaptured = settledReferences.get(reference)?.kind === "captured";
-    const deadline = createDeadline(DEFERRED_FINISH_MS);
+    const deadline = createDeadline(deps.deferredFinishMs ?? DEFERRED_FINISH_MS);
     let risk: RiskAssessment = unattributedRisk();
     let deferred = false;
     try {
