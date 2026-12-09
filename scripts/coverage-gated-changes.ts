@@ -12,8 +12,9 @@
 // (MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED), the same lists scripts/coverage-merge.mjs enforces, so the trigger and
 // the gate cannot drift apart; GATE_DEFINITION_FILES, the files that define the gate, the Windows run or this decision;
 // and CODE_PREFIXES and CODE_FILES, the rest of the code the Windows job runs (a test-only pull request can break a
-// win32 test or drop a Windows-only branch below the gate as well). Like coverage-merge.mjs it needs Node's type
-// stripping (Node 22.18 or newer by default) and an installed vitest (vitest.config.ts imports vitest/config).
+// win32 test or drop a Windows-only branch below the gate as well), except the opt-in smoke files (isOptInSmoke), which
+// the Windows job never runs. Like coverage-merge.mjs it needs Node's type stripping (Node 22.18 or newer by default)
+// and an installed vitest (vitest.config.ts imports vitest/config).
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED } from "../vitest.config.ts";
@@ -33,7 +34,8 @@ export const GATE_DEFINITION_FILES = [
  * Code directories: a change to any file under one runs the Windows job too.
  * - `src/`: the product and the coverage source (`coverage.include` of vitest.config.ts); it holds every gated path.
  * - `test/`: the suite the Windows job runs, with its helpers, setup files and fixtures (the unit tests also import
- *   `test/smoke/helpers/`, and parse the plan fixtures under `test/fixtures/`, `.md` files included).
+ *   `test/smoke/helpers/`, and parse the plan fixtures under `test/fixtures/`, `.md` files included), except the
+ *   opt-in smoke files (OPT_IN_SMOKE_GLOB).
  * - `scripts/`: repository tools that the default suite imports or spawns (soak-analyze, routing-stats,
  *   smoke-v1-preflight, the coverage gate), so a change there can fail a test on Windows only.
  */
@@ -50,26 +52,51 @@ export const CODE_PREFIXES = ["src/", "test/", "scripts/"] as const;
  */
 export const CODE_FILES = ["server.ts", "tui.ts", "tiers.json", "tsconfig.json", ".gitattributes"] as const;
 
-/** Repo-relative paths as git prints them ("/"-separated): exact files and directory prefixes ending in "/". */
+/** The opt-in real-OpenCode smoke files, as the docs and the workflow name them. */
+export const OPT_IN_SMOKE_GLOB = "test/smoke/**/*.smoke.test.ts";
+/** The smoke helpers: the unit tests import them, so every file under it stays code, `*.smoke.test.ts` included. */
+export const SMOKE_HELPERS_PREFIX = "test/smoke/helpers/";
+
+/**
+ * Is `path` an opt-in smoke file (OPT_IN_SMOKE_GLOB outside SMOKE_HELPERS_PREFIX)? Its change does not run the Windows
+ * job: the job runs only the default suite, which excludes `test/smoke/**` (vitest.config.ts), and no test it runs
+ * imports one. The Linux `test` jobs still typecheck it. Every other file under `test/smoke/` (the helpers, the Bun smoke
+ * script, the probes) stays code.
+ */
+export function isOptInSmoke(path: string): boolean {
+  return path.startsWith("test/smoke/") && path.endsWith(".smoke.test.ts") && !path.startsWith(SMOKE_HELPERS_PREFIX);
+}
+
+/**
+ * Repo-relative paths as git prints them ("/"-separated): exact files and directory prefixes ending in "/", and the
+ * paths under a prefix that do not count after all (an exact file always counts).
+ */
 export interface GatedPaths {
   readonly exact: readonly string[];
   readonly prefixes: readonly string[];
+  readonly excluded?: (path: string) => boolean;
 }
 
 /**
  * What runs the Windows job on a pull request and makes its merged gate block: the merged gate's exact files and
- * prefixes, GATE_DEFINITION_FILES, CODE_FILES and CODE_PREFIXES. Everything else (docs/, *.md outside the code
- * directories, .github/ other than test.yml, vitest.smoke.config.ts, ...) keeps the Linux-only run.
+ * prefixes, GATE_DEFINITION_FILES, CODE_FILES and CODE_PREFIXES, less the opt-in smoke files. Everything else (docs/,
+ * *.md outside the code directories, .github/ other than test.yml, vitest.smoke.config.ts, the opt-in smoke files, ...)
+ * keeps the Linux-only run.
  */
 export const MERGED_GATE_PATHS: GatedPaths = {
   exact: [...MERGED_PER_FILE_GATED, ...GATE_DEFINITION_FILES, ...CODE_FILES],
   prefixes: [...MERGED_PREFIX_GATED.map((entry) => entry.prefix), ...CODE_PREFIXES],
+  excluded: isOptInSmoke,
 };
 
 /** The changed paths that `gated` covers, in input order. */
 export function gatedChanges(changed: readonly string[], gated: GatedPaths = MERGED_GATE_PATHS): string[] {
   const exact = new Set(gated.exact);
-  return changed.filter((path) => exact.has(path) || gated.prefixes.some((prefix) => path.startsWith(prefix)));
+  return changed.filter(
+    (path) =>
+      exact.has(path) ||
+      (gated.prefixes.some((prefix) => path.startsWith(prefix)) && !(gated.excluded?.(path) ?? false)),
+  );
 }
 
 /** `git diff --name-only` output as paths: NUL-separated with `-z` (unquoted, any name), else one path per line. */

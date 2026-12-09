@@ -1,17 +1,19 @@
 // scripts/coverage-gated-changes.ts: which pull requests run the CI Windows test + coverage job, so that their coverage
 // gate merges Windows and Linux coverage and blocks before the merge (the gap of PR #289: a pull request changed
 // gated code, its Linux-only gate passed warn-only, and master's merged gate then failed; a test-only or other code
-// change outside the gated paths could do the same, so every code change runs it).
+// change outside the gated paths could do the same, so every code change runs it). The opt-in smoke files are not
+// code here: the Windows job never runs them.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  CODE_FILES, CODE_PREFIXES, GATE_DEFINITION_FILES, gatedChanges, MERGED_GATE_PATHS, parseNameList,
+  CODE_FILES, CODE_PREFIXES, GATE_DEFINITION_FILES, gatedChanges, isOptInSmoke, MERGED_GATE_PATHS, OPT_IN_SMOKE_GLOB,
+  parseNameList, SMOKE_HELPERS_PREFIX,
 } from "../../scripts/coverage-gated-changes.ts";
-import { MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED } from "../../vitest.config.ts";
+import config, { MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED } from "../../vitest.config.ts";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -22,11 +24,19 @@ const LISTED_TRIGGERS = [
   ...CODE_FILES,
   ...GATE_DEFINITION_FILES.filter((rel) => !CODE_PREFIXES.some((prefix) => rel.startsWith(prefix))),
 ];
+/** The exception to CODE_PREFIXES the docs and the workflow must name: the opt-in smoke files, less the helpers. */
+const LISTED_EXCEPTION = [OPT_IN_SMOKE_GLOB, SMOKE_HELPERS_PREFIX];
+
+/** Every file under test/smoke/ on disk, repo-relative and "/"-separated as git prints it. */
+const SMOKE_FILES = readdirSync(join(ROOT, "test/smoke"), { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile())
+  .map((entry) => relative(ROOT, join(entry.parentPath, entry.name)).replace(/\\/g, "/"));
 
 describe("the paths that run the Windows job on a pull request", () => {
   it("are the merged gate of vitest.config.ts, read from it (the trigger cannot drift from the gate), and the code", () => {
     expect(MERGED_GATE_PATHS.exact).toEqual([...MERGED_PER_FILE_GATED, ...GATE_DEFINITION_FILES, ...CODE_FILES]);
     expect(MERGED_GATE_PATHS.prefixes).toEqual([...MERGED_PREFIX_GATED.map((entry) => entry.prefix), ...CODE_PREFIXES]);
+    expect(MERGED_GATE_PATHS.excluded).toBe(isOptInSmoke);
     for (const rel of MERGED_PER_FILE_GATED) expect(gatedChanges([rel]), rel).toEqual([rel]);
     for (const { prefix } of MERGED_PREFIX_GATED) {
       expect(gatedChanges([`${prefix}a-new-module.ts`])).toEqual([`${prefix}a-new-module.ts`]);
@@ -51,7 +61,7 @@ describe("the paths that run the Windows job on a pull request", () => {
     for (const rel of MERGED_PER_FILE_GATED) expect(existsSync(join(ROOT, rel)), rel).toBe(true);
   });
 
-  it("include every file under src/, test/ and scripts/, and the top-level code files, which all exist", () => {
+  it("include every file under src/, test/ and scripts/ but the opt-in smoke files, and the top-level code files, which all exist", () => {
     expect(CODE_PREFIXES).toEqual(["src/", "test/", "scripts/"]);
     expect(CODE_FILES).toEqual(["server.ts", "tui.ts", "tiers.json", "tsconfig.json", ".gitattributes"]);
     for (const prefix of CODE_PREFIXES) expect(statSync(join(ROOT, prefix)).isDirectory(), prefix).toBe(true);
@@ -67,6 +77,12 @@ describe("the paths that run the Windows job on a pull request", () => {
       "test/unit/exec.test.ts", "test/unit/executor-runtime.test.ts", "test/helpers/owned-process.ts", "test/setup/home-guard.ts",
       "test/smoke/helpers/cpx-idle-oracle.ts", "test/fixtures/cpx/plans/critical-path-execution-plan.md",
       "test/unit/__fixtures__/ladder-v2.0.0-golden.json", "test/golden/__snapshots__/banners.golden.test.ts.snap",
+      // test/smoke/: everything but an opt-in smoke file: helpers (a smoke-named one too), the Bun script, probes, and
+      // near misses of the smoke glob (outside test/smoke/, another suffix, the bare suffix's directory).
+      "test/smoke/helpers/scripted-provider.test.ts", "test/smoke/helpers/x.smoke.test.ts", "test/smoke/helpers/a/b.smoke.test.ts",
+      "test/smoke/bun-runtime.smoke.ts", "test/smoke/probe/probe-plugin.js", "test/smoke/a.smoke.test.tsx",
+      "test/smoke/a.smoke.test.ts.snap", "test/smoke/a.test.ts", "test/smoke/.smoke.test.ts/a.ts", "test/unit/a.smoke.test.ts",
+      "test/smoke.smoke.test.ts", "test/smoke-helpers/a.smoke.test.ts",
       // scripts/: tools the suite imports or spawns, and any other file there.
       "scripts/soak-analyze.mjs", "scripts/routing-stats.ts", "scripts/coverage-merge.mjs.bak",
     ];
@@ -86,16 +102,48 @@ describe("the paths that run the Windows job on a pull request", () => {
       // .github/ other than test.yml, other config.
       ".github/workflows/smoke-keyless.yml", ".github/workflows/smoke.yml", ".github/workflows/test.yml.bak", ".github/dependabot.yml",
       ".github/PULL_REQUEST_TEMPLATE.md", ".github/ISSUE_TEMPLATE/bug-report.yml", ".gitignore", "vitest.smoke.config.ts",
+      // The opt-in smoke files, at any depth below test/smoke/ outside its helpers.
+      "test/smoke/registration.smoke.test.ts", "test/smoke/cpx-e2e.smoke.test.ts", "test/smoke/probe/x.smoke.test.ts",
+      "test/smoke/a/helpers/b.smoke.test.ts",
     ];
     expect(gatedChanges(other)).toEqual([]);
     expect(gatedChanges([...other, "test/unit/exec.test.ts", "package-lock.json"])).toEqual(["test/unit/exec.test.ts", "package-lock.json"]);
     expect(gatedChanges([])).toEqual([]);
   });
 
+  it("leave out the opt-in smoke files on disk, which the Windows job's default suite excludes, and keep the rest of test/smoke/", () => {
+    expect(OPT_IN_SMOKE_GLOB).toBe("test/smoke/**/*.smoke.test.ts");
+    expect(SMOKE_HELPERS_PREFIX).toBe("test/smoke/helpers/");
+    // The Windows job runs `npx vitest run` with vitest.config.ts: both of its projects exclude test/smoke/**.
+    const projects = (config.test?.projects ?? []) as { test?: { name?: string; exclude?: string[] } }[];
+    expect(projects.map((project) => project.test?.name)).toEqual(["default", "exec-serial"]);
+    for (const project of projects) expect(project.test?.exclude, project.test?.name).toContain("test/smoke/**");
+    const smokes = SMOKE_FILES.filter((rel) => rel.endsWith(".smoke.test.ts") && !rel.startsWith(SMOKE_HELPERS_PREFIX));
+    const rest = SMOKE_FILES.filter((rel) => !smokes.includes(rel));
+    expect(smokes.length).toBeGreaterThan(10);
+    expect(rest).toEqual(expect.arrayContaining(["test/smoke/helpers/routing-host.ts", "test/smoke/bun-runtime.smoke.ts"]));
+    for (const rel of smokes) expect(isOptInSmoke(rel), rel).toBe(true);
+    for (const rel of rest) expect(isOptInSmoke(rel), rel).toBe(false);
+    expect(gatedChanges(smokes)).toEqual([]);
+    expect(gatedChanges(rest)).toEqual(rest);
+    // An exact gated path always counts; an exclusion applies to the prefixes only.
+    expect(gatedChanges(["test/smoke/x.smoke.test.ts"], { exact: ["test/smoke/x.smoke.test.ts"], prefixes: [], excluded: isOptInSmoke }))
+      .toEqual(["test/smoke/x.smoke.test.ts"]);
+    expect(gatedChanges(["test/smoke/x.smoke.test.ts"], { exact: [], prefixes: ["test/"] })).toEqual(["test/smoke/x.smoke.test.ts"]);
+    // No other file under test/ imports an opt-in smoke file, so a change to one cannot reach the Windows run.
+    const importers = readdirSync(join(ROOT, "test"), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.[cm]?[jt]sx?$/.test(entry.name))
+      .map((entry) => relative(ROOT, join(entry.parentPath, entry.name)).replace(/\\/g, "/"))
+      .filter((rel) => !rel.includes("/node_modules/") && !isOptInSmoke(rel) && /(?:from|import\()\s*["'][^"']*\.smoke\.test(?:\.[cm]?[jt]s)?["']/.test(read(rel)));
+    expect(importers).toEqual([]);
+  });
+
   it("are listed in CONTRIBUTING.md and docs/EXECUTOR.md points there", () => {
     const contributing = read("CONTRIBUTING.md").replace(/\s+/g, " ");
-    for (const rel of LISTED_TRIGGERS) expect(contributing, rel).toContain(`\`${rel}\``);
-    expect(read("docs/EXECUTOR.md")).toContain("[CONTRIBUTING.md](../CONTRIBUTING.md#setup)");
+    for (const rel of [...LISTED_TRIGGERS, ...LISTED_EXCEPTION]) expect(contributing, rel).toContain(`\`${rel}\``);
+    const executor = read("docs/EXECUTOR.md");
+    expect(executor).toContain("[CONTRIBUTING.md](../CONTRIBUTING.md#setup)");
+    expect(executor.replace(/\s+/g, " ")).toContain(`except the opt-in smoke files (\`${OPT_IN_SMOKE_GLOB}\`)`);
   });
 
   it("parse git's NUL-separated -z list (names unquoted) and a line list", () => {
@@ -130,7 +178,7 @@ describe(".github/workflows/test.yml wiring", () => {
   it("lists every trigger in the warning of a pull request without code changes", () => {
     const warning = workflow.split("\n").find((line) => line.includes("::warning::") && line.includes("changes no code"));
     expect(warning).toBeDefined();
-    for (const rel of LISTED_TRIGGERS) expect(warning, rel).toContain(rel);
+    for (const rel of [...LISTED_TRIGGERS, ...LISTED_EXCEPTION]) expect(warning, rel).toContain(rel);
   });
 });
 
@@ -175,5 +223,18 @@ describe.skipIf(!canStrip)("scripts/coverage-gated-changes.ts on stdin", () => {
     const empty = runScript("empty", "");
     expect(empty.status).toBe(0);
     expect(empty.output).toBe("gated=false\n");
+  });
+
+  it("answers gated=false for a pull request that changes only opt-in smoke files, and gated=true with a smoke helper", () => {
+    const smokes = runScript("smokes", "test/smoke/roles.smoke.test.ts\0test/smoke/cpx-e2e.smoke.test.ts\0docs/ROLES.md\0");
+    expect(smokes.status).toBe(0);
+    expect(smokes.out).toContain("3 changed paths, 0 of them code");
+    expect(smokes.output).toBe("gated=false\n");
+    const helper = runScript("helper", "test/smoke/roles.smoke.test.ts\0test/smoke/helpers/routing-host.ts\0");
+    expect(helper.status).toBe(0);
+    expect(helper.out).toContain("2 changed paths, 1 of them code");
+    expect(helper.out).toContain("  test/smoke/helpers/routing-host.ts");
+    expect(helper.out).not.toContain("  test/smoke/roles.smoke.test.ts");
+    expect(helper.output).toBe("gated=true\n");
   });
 });
