@@ -19,6 +19,8 @@ import { ADOPT_TAKEOVER_REASON, createLedgerStore, createNodeFileSystem } from "
 import { planDir } from "../../src/executor/paths.js";
 import { RECOVER_TAKEOVER_REASON } from "../../src/executor/recovery.js";
 import {
+  COLLECT_RETRY_BASE_MS,
+  COLLECT_RETRY_MAX_MS,
   commitTaskInSlot,
   createExecutorRuntime,
   createLeaseService,
@@ -1352,6 +1354,25 @@ describe("runtime liveness and purge guards", () => {
     get.mockRestore();
     await h.runtime.gc();
     expect(h.slots.released).toEqual(["slot-1"]);
+  });
+
+  it("the finished plan's collection runs again after a gc that left a slot of the plan behind (EBUSY), then stops", async () => {
+    const h = await mk(planOf([task("M1", { kind: "manual", verify: "none", footprint: { writes: [], reads: [], confidence: "explicit", sources: ["path"] } })]));
+    await h.begin();
+    const dir = need(h.ledger().config.slotsDir, "the plan's slotsDir");
+    const gc = vi.spyOn(h.slots, "gc")
+      .mockResolvedValueOnce({ removed: [], reported: [`${dir}/slot-1: EBUSY: resource busy or locked, rmdir`] })
+      .mockResolvedValue({ removed: [`${dir}/slot-1`], reported: [] });
+    await h.runtime.abort(PLAN_ID, ORCH);
+    await h.settled();
+    expect(gc).toHaveBeenCalledTimes(1);
+    h.clock.advance(COLLECT_RETRY_BASE_MS);
+    await until(() => gc.mock.calls.length === 2, "the retry of the collection");
+    expect(h.logs.some((l) => l.startsWith(`warn: plan ${PLAN_ID}: 1 slot(s) not collected yet; trying again`))).toBe(true);
+    await h.settled();
+    h.clock.advance(COLLECT_RETRY_MAX_MS);
+    await h.settled();
+    expect(gc).toHaveBeenCalledTimes(2); // a clean gc ends it
   });
 
   it("#187: a gc does not try to save a slot the pool's gc already began deleting (its marker says `removing`)", async () => {
@@ -5367,6 +5388,33 @@ describe("capacity, metric, dispose and restart failure paths", () => {
     expect(h.parts()).toBe(parts); // the aborted plan was not attached again
     expect(h.runtime.planLine(ORCH)).toBeNull();
     expect(h.runtime.manualReady(ORCH)).toEqual([]);
+  });
+
+  it("start collects a finished plan whose pool still lists a slot, though no action opens it again", async () => {
+    const h = await mk(planOf([manualOnly("M1")]));
+    await h.begin();
+    await h.runtime.abort(PLAN_ID, ORCH);
+    await h.settled();
+    await h.runtime.dispose();
+    // What the abort's collection could not remove (the process ended, or Windows held the folder): slot-1 is still there.
+    h.slots.records.set("slot-1", {
+      schema: 1, slot: "slot-1", path: slotPathOf("slot-1"), kind: "task", planId: PLAN_ID, repoKey: "repo-key", state: "retired",
+      owner: null, commit: SHA, managers: [], manifests: {}, createdAt: T0, updatedAt: T0, removing: true,
+    });
+    const parts = h.parts();
+    const gc = vi.spyOn(h.slots, "gc");
+    h.runtime = createExecutorRuntime(h.deps);
+    await h.runtime.start();
+    await until(() => gc.mock.calls.length > 0, "the finished plan's collection");
+    await h.settled();
+    expect(gc).toHaveBeenCalledTimes(1);
+    const isDone = need(gc.mock.calls[0]?.[0], "the collection's predicate");
+    expect(await isDone(PLAN_ID)).toBe(true);
+    expect(await isDone("plan-other")).toBe(false);
+    expect(h.parts()).not.toBe(parts); // attached (as the manual gc attaches it), never activated
+    expect(h.ledger().status).toBe("aborted");
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    expect(h.logs.filter((l) => l.includes("not collected at start"))).toEqual([]);
   });
 
   it("manualReady lists only the plans of the asking session", async () => {

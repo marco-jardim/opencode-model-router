@@ -1961,6 +1961,102 @@ describe("SlotPool gc", () => {
     expect(h.marker("slot-1").state).toBe("retired");
   });
 
+  it("a folder still there after a successful rm (Windows delete-pending) is removed by the retried rm and check", async () => {
+    const h = harness();
+    const path = await leased(h);
+    const realRm = h.fs.rm;
+    let pending = 2;
+    h.fs.rm = async (p, o) => {
+      if (key(p) === key(path) && pending > 0) {
+        // The files go, the folder stays until the last handle on it closes.
+        pending -= 1;
+        for (const k of [...h.fs.nodes.keys()]) if (k.startsWith(`${key(path)}/`)) h.fs.nodes.delete(k);
+        return;
+      }
+      await realRm(p, o);
+    };
+    const out = await h.pool.gc(async () => true);
+    expect(out).toEqual({ removed: [path], reported: [] });
+    expect(pending).toBe(0);
+    expect(await h.fs.lstat(path)).toBeNull();
+    expect(h.git.worktrees.has(key(path))).toBe(false);
+    expect(await h.fs.lstat(markerPath(MARKERS, PLAN, "slot-1"))).toBeNull();
+  });
+
+  describe("an empty slot folder (its files and .git gone)", () => {
+    /** slot-1 of a finished plan, emptied by a removal that stopped short: no files, no `.git`, its marker `state`. */
+    async function emptied(h: Harness, over: Partial<SlotRecord> = {}): Promise<string> {
+      const path = await leased(h);
+      for (const k of [...h.fs.nodes.keys()]) if (k.startsWith(`${key(path)}/`)) h.fs.nodes.delete(k);
+      h.git.badPointers.add(key(path));
+      if (Object.keys(over).length > 0) h.fs.put(markerPath(MARKERS, PLAN, "slot-1"), JSON.stringify({ ...h.marker("slot-1"), ...over }));
+      return path;
+    }
+
+    it("is removed with a non-recursive rmdir and its worktree entry dropped, without the unsaved-work check", async () => {
+      const h = harness();
+      const path = await emptied(h);
+      const out = await h.pool.gc(async () => true);
+      expect(out).toEqual({ removed: [path], reported: [] });
+      expect(h.fs.removed).toContainEqual({ path, recursive: false });
+      expect(h.fs.removed.some((r) => key(r.path) === key(path) && r.recursive)).toBe(false);
+      expect(h.git.worktrees.has(key(path))).toBe(false);
+      expect(await h.fs.lstat(markerPath(MARKERS, PLAN, "slot-1"))).toBeNull();
+    });
+
+    it("is removed when git no longer lists it, and kept when git lists it locked by someone else", async () => {
+      const h = harness();
+      const path = await emptied(h);
+      h.git.worktrees.set(key(path), "somebody else's lock");
+      const refused = await h.pool.gc(async () => true);
+      expect(refused.removed).toEqual([]);
+      expect(refused.reported.join("\n")).toContain("nothing was deleted");
+      expect(await h.fs.lstat(path)).not.toBeNull();
+      h.git.worktrees.delete(key(path));
+      expect(await h.pool.gc(async () => true)).toEqual({ removed: [path], reported: [] });
+      expect(await h.fs.lstat(path)).toBeNull();
+    });
+
+    it("of a plan whose ledger is gone, with its removal begun, is finished at once (no seven-day wait)", async () => {
+      const h = harness();
+      const path = await emptied(h, { state: "retired", owner: null, removing: true });
+      expect(await h.pool.gc(async () => null)).toEqual({ removed: [path], reported: [] });
+      expect(h.git.worktrees.has(key(path))).toBe(false);
+      // A slot of an unknown plan whose removal did not begin still waits.
+      const g = harness();
+      const kept = await leased(g);
+      expect((await g.pool.gc(async () => null)).removed).toEqual([]);
+      expect(await g.fs.lstat(kept)).not.toBeNull();
+    });
+
+    it("without a marker is removed for a finished plan only; anything else stays unmarked and untouched", async () => {
+      const h = harness();
+      await h.pool.open();
+      const lone = slotPath("slot-3");
+      h.fs.dir(lone);
+      h.git.worktrees.set(key(lone), slotLockReason(PLAN, "slot-3"));
+      h.fs.dir(slotPath("slot-4"));
+      h.fs.put(win32.join(slotPath("slot-4"), "keep.txt"), "x");
+      h.fs.dir(win32.join(SLOTS, "stray"));
+      h.fs.dir(slotPath("slot-5"));
+      h.git.worktrees.set(key(slotPath("slot-5")), "somebody else's lock");
+      const running = await h.pool.gc(async () => false);
+      expect(running.removed).toEqual([]);
+      expect(await h.fs.lstat(lone)).not.toBeNull();
+      const out = await h.pool.gc(async () => true);
+      expect(out.removed).toEqual([lone]);
+      expect([...out.reported].sort()).toEqual([
+        `${slotPath("slot-4")}: unmarked`, `${slotPath("slot-5")}: unmarked`, `${win32.join(SLOTS, "stray")}: unmarked`,
+      ]);
+      expect(await h.fs.lstat(lone)).toBeNull();
+      expect(h.git.worktrees.has(key(lone))).toBe(false);
+      expect(h.git.worktrees.get(key(slotPath("slot-5")))).toBe("somebody else's lock");
+      expect(h.fs.text(win32.join(slotPath("slot-4"), "keep.txt"))).toBe("x");
+      expect(await h.fs.lstat(win32.join(SLOTS, "stray"))).not.toBeNull();
+      expect(h.fs.removed.every((r) => key(r.path) === key(lone) || !key(r.path).startsWith(key(SLOTS)))).toBe(true);
+    });
+  });
+
   // QA-2.4-3: the entry is dropped by path + lock reason even when the pointers were invalid.
   it("invalid git pointers: gc preserves unknown work unless the caller explicitly saved it", async () => {
     const h = harness();

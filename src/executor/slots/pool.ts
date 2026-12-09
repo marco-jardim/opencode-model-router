@@ -571,11 +571,42 @@ async function assertRealSlotDir(fs: FileSystem, path: string, platform: NodeJS.
   }
 }
 
+/**
+ * True when `path` is a real directory (no link anywhere in its last segment) with nothing in it: no work and no git
+ * pointers to lose. False for a missing path, a link, a file, a folder with any entry or one that cannot be read as such.
+ */
+async function isEmptyRealDir(fs: FileSystem, path: string, platform: NodeJS.Platform): Promise<boolean> {
+  const st = await fs.lstat(path);
+  if (st === null || st.kind !== "dir") return false;
+  try {
+    await assertRealSlotDir(fs, path, platform);
+    return (await fs.readdir(path)).length === 0;
+  } catch (error) {
+    // A folder whose real path or entries cannot be read is not known to be empty: the caller takes the checked path.
+    if (errorCode(error) === "ENOENT") return false;
+    if (error instanceof ExecutorError && error.code === "E_SLOT_BROKEN") return false;
+    throw error;
+  }
+}
+
+/**
+ * Removes the slot folder `path` (recursive for a slot, never for an empty folder) and confirms it is gone. On Windows a
+ * folder whose last handle is still open (an indexer, an editor, a child that just exited) survives a successful `rm` as an
+ * empty, delete-pending folder: the check after the `rm` is retried with the same backoff as the `rm` itself.
+ */
+async function removeSlotDir(x: { fs: FileSystem; clock: Clock }, path: string, recursive: boolean, deadline: number): Promise<void> {
+  await withRetry(x.clock, async () => {
+    await x.fs.rm(path, { recursive });
+    if (await x.fs.lstat(path) !== null) throw Object.assign(new Error("directory still present after removal"), { code: "ENOTEMPTY" });
+  }, deadline);
+}
+
 interface RetireCtx extends FileCtx { git: GitOps; toplevel: string }
 
 /**
- * The per-slot GC pipeline (memo 4.5, DV2): marker to `retired`, pointers, guard, link sweep, `fs.rm`, ENOENT check,
- * `git worktree remove` only once the directory is gone, marker deleted. Any failure leaves the marker `retired` and throws.
+ * The per-slot GC pipeline (memo 4.5, DV2): marker to `retired`, pointers, guard, link sweep, `fs.rm`, ENOENT check (both
+ * retried), `git worktree remove` only once the directory is gone, marker deleted. An empty real folder skips the work and
+ * pointer checks and goes with a non-recursive rmdir. Any failure leaves the marker `retired` and throws.
  * Returns a note when the worktree entry had to be left for manual removal.
  */
 async function retireSlot(x: RetireCtx, rec: SlotRecord, deadline: number, trustedParent: string, saved?: boolean): Promise<string | null> {
@@ -598,9 +629,12 @@ async function retireSlot(x: RetireCtx, rec: SlotRecord, deadline: number, trust
   // #187: an earlier gc passed the check below and began deleting this slot (`removing`); what is left of it (its `.git`
   // link and part of its files already gone) is finished without the check, which it could never pass again.
   const removing = cur.state === "retired" && cur.removing === true;
+  // An empty real folder (what a removal that the OS cut short leaves on Windows: its files and `.git` gone, the folder
+  // still there) holds no work and no git pointers: it skips the unsaved-work and pointer checks it could never pass.
+  const empty = await isEmptyRealDir(x.fs, cur.path, x.platform);
   // GC is not permission to discard work. Check before retiring the marker too: a refusal must keep its owner so
   // a restarted runtime can reconstruct the hold and save it. Invalid metadata is likewise not a clean tree.
-  if (saved === false && !removing && await x.fs.lstat(cur.path) !== null) {
+  if (saved === false && !removing && !empty && await x.fs.lstat(cur.path) !== null) {
     try {
       await assertRealSlotDir(x.fs, cur.path, x.platform);
       await x.git.verifySlotPointers(cur.path);
@@ -611,9 +645,21 @@ async function retireSlot(x: RetireCtx, rec: SlotRecord, deadline: number, trust
   }
   await writeMarkerFile(x, { ...cur, state: "retired", owner: null, updatedAt: x.clock.iso() });
 
-  let st = await x.fs.lstat(cur.path);
+  const st = await x.fs.lstat(cur.path);
   let note: string | null = null;
-  if (st !== null) {
+  const limit = (): number => Math.min(x.clock.now() + SLOT_RM_BUDGET_MS, deadline);
+  if (st !== null && empty) {
+    // An empty folder is removed with a non-recursive rmdir, which can delete nothing else. Its worktree entry, when git
+    // still lists one, must carry this slot's lock reason (it is dropped below); git may list none (`.git` was the first
+    // thing deleted, or the entry was removed by hand).
+    const entry = (await x.git.worktreeList()).find((w) => comparable(w.path, x.platform) === comparable(cur.path, x.platform));
+    if (entry !== undefined && entry.locked !== reason) {
+      throw new Error("git does not list the folder as a worktree locked by the executor for this slot; nothing was deleted");
+    }
+    assertSafeSlotDir(cur.path, cur.slot, trustedParent, x.platform);
+    if (!removing) await writeMarkerFile(x, { ...cur, state: "retired", owner: null, removing: true, updatedAt: x.clock.iso() });
+    await removeSlotDir(x, cur.path, false, limit());
+  } else if (st !== null) {
     if (st.kind !== "dir") throw new Error(`not a real directory (${st.kind})`);
     // Only a folder git itself lists as locked by this executor for this slot is ever deleted.
     const entry = (await x.git.worktreeList()).find((w) => comparable(w.path, x.platform) === comparable(cur.path, x.platform));
@@ -632,10 +678,7 @@ async function retireSlot(x: RetireCtx, rec: SlotRecord, deadline: number, trust
     if (!removing) await writeMarkerFile(x, { ...cur, state: "retired", owner: null, removing: true, updatedAt: x.clock.iso() });
     const sweep = await sweepLinks(x, cur.path, { skipDependencyDirs: false, tracked: null, removeRootGitLink: true });
     if (sweep.truncated) throw new Error(`more than ${SLOT_SWEEP_MAX_ENTRIES} entries; link sweep stopped`);
-    const limit = Math.min(x.clock.now() + SLOT_RM_BUDGET_MS, deadline);
-    await withRetry(x.clock, () => x.fs.rm(cur.path, { recursive: true }), limit);
-    st = await x.fs.lstat(cur.path);
-    if (st !== null) throw new Error("directory still present after removal");
+    await removeSlotDir(x, cur.path, true, limit());
   }
   // The folder is gone: drop the admin entry keyed by path and lock reason (a no-op when git no longer lists it).
   await x.git.worktreeRemove(cur.path, reason);
@@ -704,7 +747,10 @@ export async function gcSlots(
       continue;
     }
     if (finished === false) continue;
-    if (finished === null && d.clock.now() - timeOf(rec.updatedAt) < UNKNOWN_PLAN_GC_AGE_MS) continue;
+    // A slot whose removal already began (`removing`, #187) is finished at once: an earlier gc decided it, and its leftover
+    // (an empty folder, a worktree entry) must not wait the unknown-plan age once the plan's ledger is gone.
+    const begun = rec.state === "retired" && rec.removing === true;
+    if (finished === null && !begun && d.clock.now() - timeOf(rec.updatedAt) < UNKNOWN_PLAN_GC_AGE_MS) continue;
     if (d.clock.now() >= deadline) {
       reported.push(`${rec.path}: gc deadline reached`);
       continue;
@@ -1548,6 +1594,40 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     }
   }
 
+  /**
+   * A finished plan's slot folder (`slot-N`, `integration`, `ci`) in its slotsDir that has no marker (gc's `unmarked` note)
+   * and is an empty real directory is removed with a non-recursive rmdir, which can delete nothing else; the worktree entry
+   * git may still list for it is dropped when it carries this slot's lock reason (never `git worktree prune`, D5). A folder
+   * with anything in it, a link, a marker file of any kind or an entry locked otherwise keeps its note and is left alone.
+   */
+  async function removeEmptyUnmarked(out: { removed: string[]; reported: string[] }): Promise<{ removed: string[]; reported: string[] }> {
+    const removed = [...out.removed];
+    let reported = [...out.reported];
+    const st = await d.fs.lstat(d.slotsDir);
+    if (st === null || st.kind !== "dir" || comparable(await d.fs.realpath(d.slotsDir), platform) !== comparable(d.slotsDir, platform)) return out;
+    for (const name of await readdirOrEmpty(d.fs, d.slotsDir)) {
+      const path = api.join(d.slotsDir, name);
+      const note = `${path}: unmarked`;
+      if (!SLOT_NAME_PATTERN.test(name) || !reported.includes(note)) continue;
+      try {
+        assertSafeSlotDir(path, name, d.slotsDir, platform);
+        if (isInsideOrEqual(path, d.toplevel, platform)) continue;
+        if (await d.fs.lstat(markerPath(d.markersDir, d.planId, name)) !== null) continue;
+        if (!await isEmptyRealDir(d.fs, path, platform)) continue;
+        const reason = slotLockReason(d.planId, name);
+        const entry = (await d.git.worktreeList()).find((w) => comparable(w.path, platform) === comparable(path, platform));
+        if (entry !== undefined && entry.locked !== reason) continue;
+        await removeSlotDir(d, path, false, d.clock.now() + SLOT_RM_BUDGET_MS);
+        await d.git.worktreeRemove(path, reason);
+        reported = reported.filter((n) => n !== note);
+        removed.push(path);
+      } catch (error) {
+        reported = reported.map((n) => (n === note ? `${path}: an empty folder without a slot marker could not be removed: ${messageOf(error)}` : n));
+      }
+    }
+    return { removed, reported };
+  }
+
   // ---- reads and gc -----------------------------------------------------------------------------------------
 
   async function list(planId?: PlanId): Promise<SlotRecord[]> {
@@ -1595,7 +1675,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
             binsOf.delete(rec.slot);
           }
         }
-        return out;
+        return ownAnswer === true ? removeEmptyUnmarked(out) : out;
       };
       const nest = (n: number): Promise<{ removed: string[]; reported: string[] }> => {
         const slot = mine[n];

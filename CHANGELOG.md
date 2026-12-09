@@ -115,6 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Executor: a plan whose activation throws is paused with a critical item; `resume` retries it.**
+- **Executor: finished plans no longer leave empty slot folders or stale git worktree entries behind.**
+- **Executor: a plan that cannot be re-attached after a failed adopt is paused, and its board says why.**
+- **Executor: compile caps `unverified-task` and `path-ignored` warnings at 50 each, then `… and N more`.**
 - **Repository tools: the soak's idle oracle accepts one capacity re-init per plan (#275).** The plan executor
   replaces a plan's capacity controller at most once after attaching it, at approval, but the idle oracle that
   `npm run soak:analyze` and the throughput smoke use accepted any number of re-inits before the first launch. A
