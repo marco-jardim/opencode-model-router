@@ -129,14 +129,24 @@ export class PlanSlotPools {
         if (entry.closed) {
           // QA-5.1-22: the gc-only handle creates no directory.
           const pool = this.deps.makePool(await this.deps.store.read(planId));
-          try { await pool.open({ create: false }); return await pool.gc(finished, opts); }
-          finally { pool.close(); }
+          try {
+            await pool.open({ create: false });
+            const result = await pool.gc(finished, opts);
+            // A complete collection of a finished plan also removes its empty `<root>\<planId>` (as purge does).
+            if (result.reported.length === 0 && await finished(planId)) await this.removePlanDir(planId, pool);
+            return result;
+          } finally { pool.close(); }
         }
         const pool = await get();
         const result = await pool.gc(finished, opts);
         // A partial collection must keep its markers readable for the next save preflight, even though the pool
-        // itself already fences writes. A successful collection has nothing left to inspect.
-        if (await finished(planId) && result.reported.length === 0) { entry.closed = true; pool.close(); }
+        // itself already fences writes. A successful collection has nothing left to inspect, and its empty
+        // `<root>\<planId>` goes with it (as purge does), so an aborted plan that is never purged leaves no folder.
+        if (await finished(planId) && result.reported.length === 0) {
+          entry.closed = true;
+          pool.close();
+          await this.removePlanDir(planId, pool);
+        }
         return result;
       },
     };
@@ -144,6 +154,15 @@ export class PlanSlotPools {
     // Keep the memoized promise and closed flag in the same cell as the facade.
     this.entries.set(planId, Object.assign(entry, { view }));
     return view;
+  }
+
+  /** The empty plan directory after a complete gc; a failure to read it is logged, never the gc's failure. */
+  private async removePlanDir(planId: PlanId, pool: OpenPool): Promise<void> {
+    try {
+      await pool.removeEmptyDir?.();
+    } catch (error) {
+      this.deps.log?.("warn", "the empty plan slots directory could not be removed", { planId, error: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   /** A newly created plan may reuse an id; old views retain their own closed entry and stay fenced. */

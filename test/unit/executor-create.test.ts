@@ -380,6 +380,36 @@ describe("PlanSlotPools lazy facades", () => {
     await expect(pool.of("finished").acquire("finished", "plan:finished:T1", "c".repeat(40))).rejects.toMatchObject({ code: "E_PLAN_STATE" });
   }, 15_000);
 
+  it("a complete gc of a finished plan removes its empty plan directory, through the live pool and a gc-only handle", async () => {
+    const { pool, factory, made, log } = await rig();
+    const removeEmptyDir = vi.fn(async () => true);
+    const make = factory.getMockImplementation()!;
+    factory.mockImplementation(ledger => Object.assign(make(ledger), { removeEmptyDir }));
+    const view = pool.of("finished");
+    await view.list();
+    const live = made.get("finished")!;
+    // A partial collection (a slot left behind) keeps the directory and the live pool.
+    live.gc.mockResolvedValueOnce({ removed: [], reported: ["C:/slots/finished/slot-1: EBUSY: resource busy or locked, rmdir"] });
+    await view.gc(async () => true);
+    expect(removeEmptyDir).not.toHaveBeenCalled();
+    expect(live.close).not.toHaveBeenCalled();
+    // A plan that is not finished keeps it too.
+    expect(await view.gc(async () => false)).toEqual({ removed: [], reported: [] });
+    expect(removeEmptyDir).not.toHaveBeenCalled();
+    // The complete collection: the pool closes, then the empty directory goes.
+    expect(await view.gc(async () => true)).toEqual({ removed: ["finished"], reported: [] });
+    expect(live.close).toHaveBeenCalledOnce();
+    expect(removeEmptyDir).toHaveBeenCalledOnce();
+    // A later gc of the closed view runs through a gc-only handle and removes the directory as well.
+    expect(await view.gc(async () => true)).toEqual({ removed: ["finished"], reported: [] });
+    expect(made.get("finished")).not.toBe(live);
+    expect(removeEmptyDir).toHaveBeenCalledTimes(2);
+    // A directory that cannot be read is logged, never the gc's failure.
+    removeEmptyDir.mockRejectedValueOnce(new Error("EACCES: permission denied"));
+    expect(await view.gc(async () => true)).toEqual({ removed: ["finished"], reported: [] });
+    expect(log).toHaveBeenCalledWith("warn", "the empty plan slots directory could not be removed", { planId: "finished", error: "EACCES: permission denied" });
+  }, 15_000);
+
   it("recreating a purged plan gets fresh slots while old views stay fenced", async () => {
     const { pool, store, made } = await rig();
     const old = pool.of("finished");

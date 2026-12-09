@@ -48,7 +48,7 @@ import {
   validateResidue,
   type ResidueCandidate,
 } from "./residue";
-import { Capped, cappedWarnings, structuredPlan, type StructuredTask } from "./structured";
+import { Capped, STRUCTURED_ISSUES_MAX, cappedWarnings, structuredPlan, type StructuredTask } from "./structured";
 import { isTopNode, validateLedger } from "./validate";
 
 export { formatSummary };
@@ -255,6 +255,29 @@ function isContractTask(title: string, writes: readonly string[]): boolean {
 
 function formatIssue(i: CompileIssue): string {
   return i.line > 0 ? `${i.code} L${i.line}: ${i.message}` : `${i.code}: ${i.message}`;
+}
+
+/** The warning kinds that grow with the task count: each keeps its first `KIND_WARNING_MAX`, then one `… and N more`. */
+const CAPPED_KINDS: ReadonlySet<string> = new Set(["unverified-task", "path-ignored"]);
+const KIND_WARNING_MAX = STRUCTURED_ISSUES_MAX;
+
+/** Caps each kind of `CAPPED_KINDS` in place of its first dropped warning (order kept); every other warning passes unchanged. */
+function capKindWarnings(issues: readonly CompileIssue[]): CompileIssue[] {
+  const total = new Map<string, number>();
+  for (const i of issues) if (CAPPED_KINDS.has(i.code)) total.set(i.code, (total.get(i.code) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  const out: CompileIssue[] = [];
+  for (const i of issues) {
+    if (!CAPPED_KINDS.has(i.code)) {
+      out.push(i);
+      continue;
+    }
+    const n = (seen.get(i.code) ?? 0) + 1;
+    seen.set(i.code, n);
+    if (n <= KIND_WARNING_MAX) out.push(i);
+    else if (n === KIND_WARNING_MAX + 1) out.push({ code: i.code, line: 0, message: `… and ${(total.get(i.code) ?? n) - KIND_WARNING_MAX} more` });
+  }
+  return out;
 }
 
 function edgeTaskOf(t: TaskNode, planIndex: number): EdgeTask {
@@ -974,7 +997,7 @@ export function createPlanCompiler(deps: CompilerDeps): PlanCompiler {
     if (nodes.length > 0 && countPrior(nodes) * 2 > nodes.filter((n) => n.kind !== "manual" && n.kind !== "preflight").length) {
       issues.push({ code: "estimate-prior", line: 0, message: "most estimates come from the 8-minute prior (no timing history)" });
     }
-    const summary = summaryOf(draft, issues.map(formatIssue));
+    const summary = summaryOf(draft, capKindWarnings(issues).map(formatIssue));
     return residueRequest === undefined ? { draft, summary } : { draft, residueRequest, summary };
   }
 

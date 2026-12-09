@@ -672,6 +672,52 @@ describe("structured compile: second review (bounded output, path normalization)
   });
 });
 
+describe("compile warnings that grow with the task count are capped per kind", () => {
+  const ofKind = (warnings: readonly string[], code: string): string[] => warnings.filter((w) => w.startsWith(`${code}:`) || w.startsWith(`${code} L`));
+  const mdTasks = (n: number, body: (i: number) => string[]): string => {
+    const lines = ["# Plan", "", "## Phase 1", ""];
+    for (let i = 1; i <= n; i++) lines.push(`- **1.${i}** Edit item ${i}`, ...body(i));
+    return `${lines.join("\n")}\n`;
+  };
+
+  it("unverified-task: 50 kept, then one exact remainder entry (markdown and structured)", async () => {
+    const h = makeHarness({ inline: { "cap.md": mdTasks(60, (i) => [`  Writes: \`src/f${i}.ts\``]) } });
+    const md = await h.compiler.compile(planPathOf("cap.md"), compileOpts(h));
+    const shown = ofKind(md.summary.warnings, "unverified-task");
+    expect(shown).toHaveLength(51);
+    expect(shown[0]).toBe("unverified-task L5: task 1.1 has no acceptance block or detection; it will not be verified");
+    expect(shown.slice(0, 50).every((w) => w.includes("has no acceptance block"))).toBe(true);
+    expect(shown[50]).toBe("unverified-task: … and 10 more");
+
+    const st = await compileStructured(h, "cap.md", Array.from({ length: 51 }, (_, i) => ({ id: `s${i + 1}`, title: `Edit item ${i + 1}`, files: [`src/s${i + 1}.ts`] })));
+    const one = ofKind(st.summary.warnings, "unverified-task");
+    expect(one).toHaveLength(51);
+    expect(one[50]).toBe("unverified-task: … and 1 more");
+  });
+
+  it("exactly 50 of a kind get no remainder entry", async () => {
+    const h = makeHarness({ inline: { "cap.md": mdTasks(50, (i) => [`  Writes: \`src/f${i}.ts\``]) } });
+    const md = await h.compiler.compile(planPathOf("cap.md"), compileOpts(h));
+    const shown = ofKind(md.summary.warnings, "unverified-task");
+    expect(shown).toHaveLength(50);
+    expect(shown.some((w) => w.includes("more"))).toBe(false);
+  });
+
+  it("path-ignored: 50 kept, then one exact remainder entry; other warnings stay as they were", async () => {
+    const h = makeHarness({ inline: { "cap.md": mdTasks(60, (i) => [`  Writes: \`src/f${i}.ts\`, \`../outside/o${i}.ts\``, "  [acceptance]", "  check: testsPass", "  [/acceptance]"]) } });
+    const md = await h.compiler.compile(planPathOf("cap.md"), compileOpts(h));
+    const shown = ofKind(md.summary.warnings, "path-ignored");
+    expect(shown).toHaveLength(51);
+    expect(shown[50]).toBe("path-ignored: … and 10 more");
+    expect(ofKind(md.summary.warnings, "unverified-task")).toEqual([]);
+    const rest = md.summary.warnings.filter((w) => !w.startsWith("path-ignored"));
+    const uncapped = makeHarness({ inline: { "cap.md": mdTasks(3, (i) => [`  Writes: \`src/f${i}.ts\`, \`../outside/o${i}.ts\``, "  [acceptance]", "  check: testsPass", "  [/acceptance]"]) } });
+    const small = await uncapped.compiler.compile(planPathOf("cap.md"), compileOpts(uncapped));
+    expect(ofKind(small.summary.warnings, "path-ignored")).toHaveLength(3);
+    expect(rest.every((w) => !w.includes("… and"))).toBe(true);
+  });
+});
+
 describe("structured compile: one warning cap for the whole structured list", () => {
   const structuredOnly = (warnings: readonly string[]): string[] => warnings.filter((w) => w.startsWith("structured-"));
   const ids = Array.from({ length: 60 }, (_, i) => `t${String(i + 1).padStart(2, "0")}`);

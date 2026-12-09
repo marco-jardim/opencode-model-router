@@ -1007,6 +1007,8 @@ export const CLOSE_WAIT_WARN_MS = 5_000;
 export const COLLECT_RETRY_BASE_MS = 100;
 /** QA-5.1-7: the cap of the finished-plan collection backoff. */
 export const COLLECT_RETRY_MAX_MS = 30_000;
+/** How often a finished plan's collection runs again after its gc left a slot of the plan behind. */
+export const COLLECT_GC_ATTEMPTS = 5;
 /** QA-5.1-19: what a manual gc reports for a completed plan whose phase tag is still pending (its slots are kept). */
 export const GC_TAG_PENDING = "a phase tag is still pending; retry later";
 
@@ -1273,6 +1275,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   const collectionTimers = new Map<PlanId, { readonly id: number }>();
   /** QA-5.1-7: the next re-check delay of a finished plan that is not quiescent yet. */
   const collectionDelays = new Map<PlanId, number>();
+  /** How many collections of a finished plan left one of its slots behind; `COLLECT_GC_ATTEMPTS` ends the retries. */
+  const collectFailures = new Map<PlanId, number>();
   /** The process-level activation reservation (QA-3.1-18): the plan whose activation is under way, and its holds. */
   let activating: { planId: PlanId; holds: number } | null = null;
   /** Unsubscribes `onHostEvent` from `hosts.onEvent` (subscribed in `start`, QA-3.1-1). */
@@ -1441,17 +1445,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     if (disposed || p.disposed || foreignPlans.has(p.planId) || collected.has(p.planId) || collecting.has(p.planId)
       || (status !== "completed" && status !== "aborted")) return;
     if (!quiescent(p)) {
-      if (!collectionTimers.has(p.planId)) {
-        // QA-5.1-7: the re-check backs off (doubling from COLLECT_RETRY_BASE_MS, capped at COLLECT_RETRY_MAX_MS); it stops
-        // once the plan is collected or the runtime (or the plan) is disposed (the early return above, dispose's clear).
-        const delay = collectionDelays.get(p.planId) ?? COLLECT_RETRY_BASE_MS;
-        collectionDelays.set(p.planId, nextCollectDelay(delay));
-        const timer = d.clock.setTimer(delay, () => {
-          collectionTimers.delete(p.planId);
-          bg("finished slot collection", () => collectFinished(p));
-        });
-        collectionTimers.set(p.planId, timer);
-      }
+      armCollectRetry(p);
       return;
     }
     collecting.add(p.planId);
@@ -1465,10 +1459,37 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         d.log("warn", `plan ${p.planId}: a slot holds unsaved work; its slots are not collected`);
         return;
       }
-      await slotsFor(p.planId).gc(async (id) => id === p.planId);
+      const report = await slotsFor(p.planId).gc(async (id) => id === p.planId);
+      // A slot of this plan the gc could not remove (EBUSY on Windows, a held handle) is not collected: it is tried again
+      // (bounded), never left behind for good as an empty directory. Notes about other plans' slots do not count.
+      const left = slotsLeftBehind(planSlotsDirOf(p), report);
+      const failed = (collectFailures.get(p.planId) ?? 0) + 1;
+      if (left.length > 0 && failed < COLLECT_GC_ATTEMPTS) {
+        collectFailures.set(p.planId, failed);
+        d.log("warn", `plan ${p.planId}: ${left.length} slot(s) not collected yet; trying again`, left.slice(0, 3).join("; "));
+        armCollectRetry(p);
+        return;
+      }
+      if (left.length > 0) d.log("warn", `plan ${p.planId}: ${left.length} slot(s) could not be collected; the next gc or purge retries`, left.slice(0, 3).join("; "));
+      collectFailures.delete(p.planId);
       collected.add(p.planId);
       collectionDelays.delete(p.planId);
     } finally { collecting.delete(p.planId); }
+  }
+
+  /**
+   * QA-5.1-7: the re-check backs off (doubling from COLLECT_RETRY_BASE_MS, capped at COLLECT_RETRY_MAX_MS); it stops
+   * once the plan is collected or the runtime (or the plan) is disposed (`collectFinished`'s early return, dispose's clear).
+   */
+  function armCollectRetry(p: PlanRt): void {
+    if (collectionTimers.has(p.planId)) return;
+    const delay = collectionDelays.get(p.planId) ?? COLLECT_RETRY_BASE_MS;
+    collectionDelays.set(p.planId, nextCollectDelay(delay));
+    const timer = d.clock.setTimer(delay, () => {
+      collectionTimers.delete(p.planId);
+      bg("finished slot collection", () => collectFinished(p));
+    });
+    collectionTimers.set(p.planId, timer);
   }
 
   function arm(p: PlanRt, ms: number): void {
@@ -6277,7 +6298,9 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
   /**
    * QA-4.2-25: after an adopt that failed once the old attachment was closed, the plan is opened again for its previous
    * orchestrator and attached (recovered as any existing ledger; the carried launches stay tracked). Never throws: a
-   * plan that cannot be opened (a live holder took it) is logged and left to that holder.
+   * plan that cannot be opened (a live holder took it) is left to that holder. A plan this process could not attach again is
+   * visible: the board says why (`notAttached`) and, when the ledger can still be written, the running plan is paused (as
+   * `activationFailed` does), so nothing waits for a process that never runs it.
    */
   async function reattachAfterFailedAdopt(planId: PlanId, orchestrator: string, onRegistered: () => void): Promise<void> {
     try {
@@ -6291,6 +6314,41 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       d.log("warn", `adopt of ${planId} failed; the plan is attached again for ${orchestrator}`);
     } catch (e) {
       d.log("error", `plan ${planId} could not be attached again after a failed adopt`, errorText(e));
+      if (plans.has(planId)) return;
+      const cause = `it could not be attached again after a failed adopt (${errorText(e).slice(0, 500)})`;
+      let why = `${cause}; the ledger could not be paused either`;
+      try {
+        const paused = await pauseDetached(planId, orchestrator);
+        why = paused ? `${cause}; the plan is paused, adopt or resume it again` : cause;
+      } catch (e2) {
+        why = `${cause}; the ledger refused to pause it (${errorText(e2).slice(0, 500)})`;
+        d.log("warn", `plan ${planId} could not be paused after a failed re-attach`, errorText(e2));
+      }
+      if (!plans.has(planId)) notAttached.set(planId, notAttached.get(planId) ?? why);
+    }
+  }
+
+  /**
+   * Pauses a running plan this process holds no attachment of: opens its ledger for `orchestrator`, appends the pause and
+   * closes the writer. False when the plan was not running; throws when the ledger cannot be opened or written (a live holder
+   * owns it, a lost lock, I/O).
+   */
+  async function pauseDetached(planId: PlanId, orchestrator: string): Promise<boolean> {
+    const writer = await openWriter(planId, d.holder(orchestrator));
+    try {
+      let paused = false;
+      await writer.append((cur) => {
+        const ev: ExecutorEventInput[] = cur.status === "running" ? [{ type: "status-changed", from: "running", to: "paused", reason: "reattach-failed" }] : [];
+        paused = ev.length > 0;
+        return ev;
+      });
+      return paused;
+    } finally {
+      try {
+        await writer.close();
+      } catch (e) {
+        d.log("warn", `ledger of ${planId} could not be closed`, errorText(e));
+      }
     }
   }
 
@@ -6758,6 +6816,34 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     }
     // A report no activation consumed (a refused or failed attach) is stale for any later activation.
     recoverReports.clear();
+    await collectFinishedAtStart();
+  }
+
+  /**
+   * A finished (completed or aborted) plan of this repository whose slots were not all collected (the process that finished
+   * it ended first, or a removal failed): it is attached as the manual gc attaches it and collected now, so a plan that no
+   * action opens again does not keep its slot folders and worktree entries. Only a plan whose pool still lists a slot.
+   */
+  async function collectFinishedAtStart(): Promise<void> {
+    const finished = disposed ? [] : (await d.store.list()).filter((e) => (e.status === "completed" || e.status === "aborted") && !isForeign(e.toplevel));
+    for (const e of finished) {
+      if (disposed) break;
+      if (plans.has(e.planId)) continue;
+      try {
+        if ((await d.slots.list(e.planId)).length === 0) continue;
+        // #288 D10: under the plan's open turn, as the manual gc opens it; a plan attached meanwhile is the one collected.
+        const p = await serialOpen(e.planId, async (): Promise<PlanRt | null> => {
+          const have = plans.get(e.planId);
+          if (have !== undefined) return have;
+          const ledger = await d.store.read(e.planId);
+          if (disposed || isForeign(ledger.repo.toplevel) || (ledger.status !== "completed" && ledger.status !== "aborted")) return null;
+          return attachOpened(await openWriter(e.planId, d.holder(ledger.orchestrator.sessionID)));
+        });
+        if (p !== null) bg("finished slot collection", () => collectFinished(p));
+      } catch (err) {
+        d.log("warn", `finished plan ${e.planId}: its slots are not collected at start; a gc or purge collects them`, errorText(err));
+      }
+    }
   }
 
   // ---------- abort
