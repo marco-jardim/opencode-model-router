@@ -67,6 +67,7 @@ import {
   leaseTaskRef,
   qaUnparsableCount,
   type AbortOutcome,
+  type ActivationFailure,
   type AbortRequest,
   type AdoptOutcome,
   type Attempt,
@@ -910,6 +911,12 @@ interface PlanRt {
    */
   unreconciled: boolean;
   /**
+   * The last activation threw before its end (a ledger append in `recoverPlan`, the pin, the lease rebuild): the plan was paused
+   * with one critical item and nothing ticks it, because its recovery may be half done. `existing` is the activation's own mode;
+   * the user's `resume` runs the same activation again and clears this once it completes.
+   */
+  activationFailed: { existing: boolean; cause: string } | null;
+  /**
    * #189 R2-pre-2: the slots (by name; VERIFY_TREES_ANY when the journal could not be read) whose dead server's
    * verification trees the last sweep could not prove gone. Their recovered work stays parked (`verify-tree-alive`)
    * until a resume (or the next activation) sweeps again.
@@ -1548,7 +1555,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * left its held states (or its slot) leaves the hold without one.
    */
   async function retryHeldLeases(p: PlanRt): Promise<void> {
-    if (p.leaseHeld.size === 0 || p.disposed || p.passive || p.unreconciled) return;
+    if (p.leaseHeld.size === 0 || p.disposed || p.passive || p.unreconciled || p.activationFailed !== null) return;
     const l = p.writer.ledger;
     const tasks: Array<{ id: TaskId; slot: string | null; tree: string | null; footprint: Footprint }> = [];
     for (const id of [...p.leaseHeld].sort()) {
@@ -1728,7 +1735,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
 
   /** The launcher's live context gate is also the admission gate for recovered verification (D14). */
   function admitRecoveredWork(p: PlanRt): void {
-    if (p.recovering || p.disposed || disposed || p.passive) return;
+    if (p.recovering || p.activationFailed !== null || p.disposed || disposed || p.passive) return;
     for (const w of p.recoveredWork.values()) {
       // Leases held elsewhere, or (#189 R2-pre-2) a dead server's verification tree that may still run in its slot.
       const held = (): string | null => recoveredWorkParkReason(p, w);
@@ -2543,7 +2550,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     // A passively attached (refused) plan never ticks (QA-3.1-19); an activation under way neither (4.2.5: recovery and
     // the integration resume come before the first tick, which `recoverPlan`/`activate` schedule themselves). #189: nor
     // a plan whose recovery could not classify it, until a resume recovers it (even if its pause could not be journaled).
-    if (p.disposed || disposed || p.passive || p.recovering || p.unreconciled) return;
+    if (p.disposed || disposed || p.passive || p.recovering || p.unreconciled || p.activationFailed !== null) return;
     if (p.ticking) {
       p.again = true;
       return;
@@ -3344,7 +3351,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     const t = own(p.writer.ledger, taskId);
     if (t !== null && openAttempt(t, n) !== null) {
       const recoveredWithoutContext = p.adoptedByRecovery.has(tokenKey(taskId, n)) && !d.launcher.gate(p.writer.ledger.orchestrator.sessionID).ok;
-      if (p.recovering || p.recoveredWork.has(taskId) || recoveredWithoutContext) {
+      if (p.recovering || p.activationFailed !== null || p.recoveredWork.has(taskId) || recoveredWithoutContext) {
         registerRecoveredWork(p, t, { kind: "end", end });
         const w = p.recoveredWork.get(taskId);
         if (w !== undefined && w.work.kind === "end" && w.n === n) return Promise.resolve();
@@ -4664,6 +4671,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       attachment: new AbortController(),
       integrationResumed: false,
       unreconciled: false,
+      activationFailed: null,
       treesAlive: new Map(),
       probation: new Map(),
       probationTimer: null,
@@ -4703,11 +4711,13 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
    * Activation of a running or paused plan: pins the orchestrator, rebuilds the leases (A3; `recoverPlan` step 1), then
    * either resumes the integration queue (a fresh ledger: approve, compile; §9) or runs `recoverPlan` (an existing
    * ledger: start, adopt, promotion of a passive plan). `p.recovering` holds every tick until the first one, scheduled
-   * last (step 11).
+   * last (step 11). A step that throws never reaches that tick (the recovery may be half done): `activationFailed` pauses the
+   * plan and raises one critical item, and the user's `resume` runs the activation again.
    */
   async function activate(p: PlanRt, existing: boolean): Promise<void> {
     p.recovering = true;
     observe(p, "activation");
+    let failure: { error: unknown } | null = null;
     try {
       p.offSlotRelease ??= slotsFor(p.planId).onTaskSlotReleased?.(() => taskSlotReleased(p)) ?? null;
       const l = p.writer.ledger;
@@ -4716,11 +4726,59 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       await rebuildLeases(p);
       if (existing) await recoverPlan(p);
       else await resumeIntegration(p);
+    } catch (error) {
+      // Set in the same synchronous step that ends `recovering`: no tick, admission or child end sees the gap between them.
+      p.activationFailed = { existing, cause: errorText(error).slice(0, 500) };
+      failure = { error };
     } finally {
       p.recovering = false;
       observe(p, "activation-end");
     }
+    if (failure !== null) {
+      await activationFailed(p, failure.error);
+      return;
+    }
+    p.activationFailed = null;
     schedule(p);
+  }
+
+  /**
+   * An activation that threw: the plan is paused and ONE critical item names the error (as `integrationResumeFailed` does for
+   * the queue); `resume` retries the activation and nothing ticks before. A ledger that refuses the pause too leaves no
+   * attachment to keep: the plan is closed, the board says why (`notAttached`) and the error reaches the caller.
+   */
+  async function activationFailed(p: PlanRt, e: unknown): Promise<void> {
+    const cause = errorText(e);
+    if (p.disposed || disposed) {
+      d.log("warn", `activation of plan ${p.planId} failed while the attachment was closing`, cause);
+      return;
+    }
+    d.log("error", `activation of plan ${p.planId} failed; the plan is paused and resume retries it`, cause);
+    let paused = false;
+    try {
+      paused = await appendIf(p, (cur) =>
+        cur.status === "running" ? [{ type: "status-changed", from: "running", to: "paused", reason: "activation-failed" }] : [],
+      );
+    } catch (e2) {
+      const why = `its activation failed (${cause.slice(0, 500)}) and the ledger refused to pause it (${errorText(e2).slice(0, 500)})`;
+      d.log("error", `plan ${p.planId} could not be paused after its activation failed; it is detached`, errorText(e2));
+      try {
+        await closePlan(p);
+      } catch (e3) {
+        d.log("warn", `plan ${p.planId} could not be closed after its activation failed`, errorText(e3));
+      }
+      notAttached.set(p.planId, why);
+      throw new ExecutorError("E_PLAN_STATE", why, { planId: p.planId });
+    }
+    if (paused) closeIdle(p);
+    counter(p, "activation-failed");
+    await raiseSafe(p, {
+      kind: "failure",
+      severity: "critical",
+      taskId: null,
+      text: `the activation of plan ${p.planId} failed (${cause.slice(0, 500)}); the plan is paused and nothing runs, resume it once the cause is fixed (the resume activates it again)`,
+      options: [],
+    });
   }
 
   /**
@@ -4927,6 +4985,11 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       await raiseSafe(p, { kind: "failure", severity: "blocking", taskId: key === VERIFY_TREES_ANY ? null : a.taskId, text: verifyTreeItemText(p, key, a), options: [] });
     }
     await closeClearedTreeItems(p);
+  }
+
+  /** The report `approve` and `resume` return when `activate` left the plan paused (see `ActivationFailure`); nothing otherwise. */
+  function activationReport(p: PlanRt): ActivationFailure | undefined {
+    return p.activationFailed === null ? undefined : { activationFailed: p.activationFailed.cause };
   }
 
   /** The `treesAlive` key of an unconfirmed journal: its slot, else its attempt's task, else the whole plan. */
@@ -5944,6 +6007,9 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     return /not[-_ ]?found|not[-_ ]?busy|no such session/i.test(`${errorCode(e) ?? ""} ${errorText(e)}`);
   }
 
+  /** Writers `closePlan` has closed (or is closing): the callers that opened them close them only when this has not. */
+  const closedWriters = new WeakSet<LedgerWriter>();
+
   async function closePlan(p: PlanRt): Promise<void> {
     p.disposed = true;
     p.latch = true;
@@ -5988,6 +6054,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       try {
         detachSlotObservations(d.clock, p.writer);
       } finally {
+        closedWriters.add(p.writer);
         await p.writer.close();
       }
     }
@@ -6195,7 +6262,8 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       }
       return p;
     } catch (err) {
-      if (plans.get(writer.planId)?.writer !== writer) {
+      // A writer `closePlan` already closed (an activation that failed and could not even pause its plan) is not closed again.
+      if (plans.get(writer.planId)?.writer !== writer && !closedWriters.has(writer)) {
         try {
           await writer.close();
         } catch (e) {
@@ -7003,6 +7071,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         p.capacity = makeCapacity(p, p.writer, planId, null);
         // §9: `queue.resume()` once, after the approval batch and before the first tick (activate's fresh path).
         await activate(p, false);
+        return activationReport(p);
       } finally {
         unreserve(planId);
       }
@@ -7189,10 +7258,12 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
           p.passive = false;
           observe(p, "promote");
           await activate(p, true);
-        } else if (p.unreconciled) {
-          // #189: the activation whose `reconcile` threw runs again (leases, recovery, integration resume).
-          await activate(p, true);
-          if (p.unreconciled) return;
+          if (p.activationFailed !== null) return activationReport(p);
+        } else if (p.unreconciled || p.activationFailed !== null) {
+          // #189: the activation whose `reconcile` threw runs again (leases, recovery, integration resume); so does one that
+          // threw (`activationFailed`), in its own mode.
+          await activate(p, p.activationFailed?.existing ?? true);
+          if (p.unreconciled || p.activationFailed !== null) return activationReport(p);
         } else {
           // §9: a halted (or failed) integration resume is retried by the user's resume.
           if (!p.integrationResumed) await resumeIntegration(p);

@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Executor: a plan whose activation throws is paused with a critical item; `resume` retries it.**
 - **Repository tools: the soak's idle oracle accepts one capacity re-init per plan (#275).** The plan executor
   replaces a plan's capacity controller at most once after attaching it, at approval, but the idle oracle that
   `npm run soak:analyze` and the throughput smoke use accepted any number of re-inits before the first launch. A
