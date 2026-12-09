@@ -45,6 +45,8 @@ import { createLedgerStore } from "../../src/executor/ledger.js";
 import {
   PREEMPT_LIMIT,
   createIntegrationQueue,
+  type LandCheckRequest,
+  type LandCheckVerdict,
   type LandInspection,
   type LandOutcome,
   type LandRefusal,
@@ -91,6 +93,7 @@ import type {
   LeaseService,
   LedgerV1,
   LedgerWriter,
+  PhaseId,
   RunCommandRef,
   SlotLease,
   SlotPool,
@@ -1512,7 +1515,19 @@ class SuiteDouble implements PhaseSuiteRunner {
   readonly runs: SuiteRunRequest[] = [];
   readonly reverts: RevertRequest[] = [];
   constructor(private readonly w: World) {}
-  async resolve(): Promise<SuiteResolution> { return this.resolution; }
+  /** The `base` argument of every resolve (undefined: no scoping decision asked for). */
+  readonly resolveBases: Array<string | null | undefined> = [];
+  async resolve(_l: Readonly<LedgerV1>, _p: PhaseId, _commit: string, base?: string | null): Promise<SuiteResolution> {
+    this.resolveBases.push(base);
+    return this.resolution;
+  }
+  /** The verdicts of the full suite before landing, in order (default: passed). */
+  landScript: LandCheckVerdict[] = [];
+  readonly landChecks: LandCheckRequest[] = [];
+  async landCheck(req: LandCheckRequest): Promise<LandCheckVerdict> {
+    this.landChecks.push(req);
+    return this.landScript.shift() ?? { kind: "passed" };
+  }
   /** When set, every run waits for it before returning its verdict. */
   runGate: Promise<void> | null = null;
   async run(req: SuiteRunRequest, _j: StepJournal): Promise<SuiteVerdict> {
@@ -3105,6 +3120,132 @@ describe("land (4.7)", () => {
     expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
     expect(env.ledger.inbox).toHaveLength(before);
     expect(env.listener.inbox).toHaveLength(0);
+    await env.queue.dispose();
+  });
+});
+
+describe("phase suites scoped to the affected tests, and the full suite once before land", () => {
+  const A_TS: NameStatus = { status: "M", path: "src/a.ts" };
+  const npmTest: ResolvedCommand = { label: "npm test", file: "npm", args: ["test"], source: "package-script", ref: { script: "test", args: [] } };
+  const completed = (l: LedgerV1): void => { l.status = "completed"; l.config.land = "ff-when-clean"; };
+
+  /** A completed plan whose history holds one closed phase suite that opened with `scope` (null: no suite ran). */
+  async function landEnv(scope: "affected" | "full" | null, mutate: (l: LedgerV1) => void = completed): Promise<Env> {
+    const env = await setup({ tasks: 0, mutate, resume: false });
+    if (scope !== null) {
+      const e = entry({ id: "i-1", kind: "phase-suite", phaseId: "p1", taskIds: [], slot: "ci", baseHead: env.w.base, candidate: env.w.base });
+      env.historyExtra = [
+        stepEvent(e, { step: "phase-suite", detail: JSON.stringify({ v: 1, commit: env.w.base, base: env.w.base, commands: [], scope }) }),
+        stepEvent(e, { edge: "end", step: "phase-suite", result: "ok", detail: "{}", closes: true }),
+      ];
+    }
+    await env.queue.resume();
+    return env;
+  }
+
+  async function landDetails(env: Env): Promise<Array<Record<string, unknown> | null>> {
+    return (await env.events()).filter(isStep).filter(e => e.entry.kind === "land").map(e => parseDetail(e.detail));
+  }
+
+  it("the gate resolves the suite against the phase base and journals how it is scoped", async () => {
+    const env = await setup({ tasks: 1 });
+    env.suite.resolution = { kind: "runs", commands: [npmTest], scope: { kind: "affected", changes: [A_TS] } };
+    // The planner found no test mapping for a command at run time: it ran in full.
+    env.suite.onRun = () => ({ kind: "passed", scope: "full" });
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase("p1").gate === "awaiting-qa" && env.quiet(), "suite passed");
+    expect(env.suite.resolveBases).toContain(env.w.base);
+    expect(env.suite.runs.map(r => r.scope)).toEqual([{ kind: "affected", changes: [A_TS] }]);
+    const steps = (await env.events()).filter(isStep).filter(e => e.entry.kind === "phase-suite");
+    expect(parseDetail(steps[0]?.detail)).toMatchObject({ scope: "affected", changed: 1 });
+    expect(parseDetail(steps[steps.length - 1]?.detail)).toMatchObject({ scope: "full", scopeNote: "no test mapping" });
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("a suite that falls back to the full suite names the reason in its opening detail", async () => {
+    const env = await setup({ tasks: 1 });
+    env.suite.resolution = { kind: "runs", commands: [npmTest], scope: { kind: "full", reason: "package.json changed (test or build configuration)" } };
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase("p1").gate === "awaiting-qa" && env.quiet(), "suite passed");
+    const opening = (await env.events()).filter(isStep).find(e => e.entry.kind === "phase-suite");
+    expect(parseDetail(opening?.detail)).toMatchObject({ scope: "full", scopeNote: "package.json changed (test or build configuration)" });
+    await env.queue.dispose();
+  });
+
+  it("after an affected phase suite, land runs the whole suite once at the head, then fast-forwards", async () => {
+    const env = await landEnv("affected");
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks.map(r => ({ commit: r.commit, slot: r.slot.slot }))).toEqual([{ commit: env.ledger.integration.head, slot: "ci" }]);
+    expect(env.lander.landCalls).toHaveLength(1);
+    expect(await env.steps("land")).toEqual(["land:land:start", "land:land:end/ok"]);
+    // The head is landed: a second land() runs nothing.
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks).toHaveLength(1);
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("a failing full suite stops the landing with a blocking item; nothing moves and land() can be retried", async () => {
+    const env = await landEnv("affected");
+    env.suite.landScript.push({ kind: "failed", ids: ["t/b.test.ts > b"], output: "red" });
+    const mainBefore = env.w.branches.get(MAIN_REF);
+    const r = await env.queue.land();
+    expect(r.landed).toBe(false);
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "blocking" });
+    expect(r.inbox?.text).toContain("t/b.test.ts > b");
+    expect(r.inbox?.text).toContain("Nothing was landed");
+    expect(env.lander.landCalls).toHaveLength(0);
+    expect(env.w.branches.get(MAIN_REF)).toBe(mainBefore);
+    expect(await env.steps("land")).toEqual(["land:land:start", "land:land:end/refused"]);
+    expect((await landDetails(env))[1]).toMatchObject({ reason: "land-suite-failed" });
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks).toHaveLength(2);
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("a timed-out full suite refuses the landing after one run (#288: a timeout is an error)", async () => {
+    const env = await landEnv("affected");
+    const message = "npm test exceeded routing.run.timeoutMs (1800000 ms) and was killed; raise run.timeoutMs or narrow the phase suite";
+    env.suite.landScript.push({ kind: "error", reason: "timeout", message });
+    const r = await env.queue.land();
+    expect(r.landed).toBe(false);
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "blocking" });
+    expect(r.inbox?.text).toContain(`timeout: ${message}`);
+    expect(r.inbox?.text).toContain("the suite is not run again");
+    expect(env.suite.landChecks).toHaveLength(1);
+    expect(env.lander.landCalls).toHaveLength(0);
+    expect((await landDetails(env))[1]).toMatchObject({ reason: "land-suite-error" });
+    await env.queue.dispose();
+  });
+
+  it.each([
+    { name: "the explicit full option", scope: "affected" as const, phaseSuite: "full" as const },
+    { name: "phases that ran the full suite", scope: "full" as const, phaseSuite: "auto" as const },
+    { name: "no phase suite", scope: null, phaseSuite: "auto" as const },
+  ])("$name: land runs no suite of its own", async ({ scope, phaseSuite }) => {
+    const env = await landEnv(scope, l => { completed(l); l.config.phaseSuite = phaseSuite; });
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks).toEqual([]);
+    await env.queue.dispose();
+  });
+
+  it("a base branch already at the head lands as a no-op without a suite", async () => {
+    const env = await landEnv("affected");
+    env.lander.inspectResult = { ok: true, baseTip: env.w.base, noop: true };
+    expect((await env.queue.land()).landed).toBe(true);
+    expect(env.suite.landChecks).toEqual([]);
+    await env.queue.dispose();
+  });
+
+  it("manual mode runs nothing but tells the owner to run the full suite before landing", async () => {
+    const env = await landEnv("affected", l => { l.status = "completed"; l.config.land = "manual"; });
+    const r = await env.queue.land();
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "info" });
+    expect(r.inbox?.text).toContain("run the full suite before you land");
+    expect(r.inbox?.text).toContain("merge --ff-only");
+    expect(env.suite.landChecks).toEqual([]);
     await env.queue.dispose();
   });
 });
@@ -7102,7 +7243,7 @@ function errRes(reason: "spawn" | "preempted" | "interrupted" | "prepare"): Comm
   return { verdict: "error", ids: [], files: [], idsUnparsed: false, scope: "full", output: "", durationMs: 1, error: { reason, message: `${reason} (scripted)` } };
 }
 
-type Mode = "full" | string[];
+type Mode = "full" | string[] | { affected: string[] };
 class RunnerChecks extends ChecksDouble {
   journal: JournalSpy | null = null;
   script: (commit: string, mode: Mode, n: number) => CommandRunResult = () => passRes;
@@ -7117,7 +7258,7 @@ class RunnerChecks extends ChecksDouble {
   }
   override async runCommands(req: CommandRunRequest): Promise<CommandRunResult> {
     if (this.journal !== null && this.journal.open === null) this.world.violations.push("I4: runCommands outside a journaled step");
-    const mode: Mode = req.mode === "full" ? "full" : [...req.mode.rerun];
+    const mode: Mode = req.mode === "full" ? "full" : "rerun" in req.mode ? [...req.mode.rerun] : { affected: req.mode.affected.map(n => n.path) };
     this.calls.push({ commit: req.commit, mode, prepare: req.prepare, priority: req.priority, slot: req.slot.slot });
     const result = this.script(req.commit, mode, this.calls.length);
     return req.mode === "full" ? { ...result, scope: "full" } : result;
@@ -7282,7 +7423,7 @@ describe("phase-suite runner: run (M21-M24)", () => {
     e.checks.script = (commit, mode) => {
       const ids = [oldId];
       if (e.w.tasksAt(commit).includes("T3")) ids.push(newId);
-      const ran = mode === "full" ? ids : ids.filter(i => mode.includes(fileOf(i)));
+      const ran = mode === "full" || !Array.isArray(mode) ? ids : ids.filter(i => mode.includes(fileOf(i)));
       return ran.length === 0 ? passRes : failRes(ran, ran.map(fileOf));
     };
     const j = new JournalSpy("phase-suite");

@@ -43,7 +43,25 @@ letting a half-finished task touch your checkout. This page describes what it do
   branch. After each integration the integration checks run (`routing.executor.integrationChecks`), so the integration
   branch stays **always green**: a change that breaks the checks is not kept.
 - **Phase suites with culprit bisection.** When a phase ends, its suite runs (`routing.executor.phaseSuite`). If the
-  suite fails, the executor bisects the integrated tasks to find the culprit instead of blaming the whole phase. A
+  suite fails, the executor bisects the integrated tasks to find the culprit instead of blaming the whole phase. By
+  default (`auto`) the suite runs only the tests affected by what the phase changed: the files of
+  `git diff --name-status <phase base>..<head>` (the union of its tasks' integrated ranges) go through the same
+  affected-test selection as delegation verification (vitest `related`, the pytest test mapping). The full suite runs
+  instead, and the status board says why (`suite: running npm test [full suite: package.json changed (test or build
+  configuration)] …`), when the phase changed a dependency, runner or build configuration file (`package.json`, a
+  lockfile, `tsconfig*.json`, `vitest.config.*`/`jest.config.*`, `pyproject.toml`, `setup.cfg`, `pytest.ini`,
+  `tox.ini`, `conftest.py`, `requirements*.txt` and the like), changed more than 100 files, or has no recorded base.
+  A test command the planner cannot scope (one that is not the `test` script or pytest, or that it cannot map) runs in
+  full too; the board shows the scope chosen when the suite started, and the closing detail of the `phase-suite` step
+  records `scope: "full"`, `scopeNote: "no test mapping"` (the board cannot show this fallback while the run is in
+  progress: the planner decides only once the `ci` slot is checked out). The failing ids of a scoped run drive the reruns,
+  the run at the phase base (only the failing files) and the bisect probes; a failure without ids reruns and probes the
+  same affected tests, never the whole suite. `phaseSuite: "full"` always runs the whole suite at the gate. Because a
+  scoped gate cannot see a regression outside the tests it selected, `land` runs the whole suite once in the `ci` slot
+  before it fast-forwards, when at least one phase suite of the plan ran scoped (and `phaseSuite` is `auto`): a failure
+  or an error (a timeout after that one run, as at a gate) stops the landing with a blocking inbox item, nothing moves,
+  and `land` can be retried. With `land: manual` the queue runs nothing and the landing item tells you to run the full
+  suite before you land. A
   phase whose own tasks integrated no change (QA-only phases, read-only tasks, commits that became empty on the head)
   skips the suite and goes to its QA gate; on resume, a phase parked at `suite-running` or `suite-failed` with no change
   leaves the gate the same way, without a run. A suite command killed at `routing.run.timeoutMs` is an infrastructure
@@ -456,7 +474,7 @@ or not in the listed values logs one warning, and the default applies.
 | `routing.executor.maxAttempts` | `3` | Counted attempts per task before exhausted work is parked. |
 | `routing.executor.qaMaxRounds` | `3` | Automatic QA-round cap of a phase gate; further fixes need an inbox answer. |
 | `routing.executor.integrationChecks` | `"auto"` | Extra checks run after each integration. The auto-detected checks always run (the `typecheck` and `test` scripts of `package.json`, and pytest when the project configures it); a list of commands is added to them, it never replaces them. `"auto"` adds nothing. Global override only. |
-| `routing.executor.phaseSuite` | `"auto"` | Suite run at a phase gate (`off` skips it). Global override only. |
+| `routing.executor.phaseSuite` | `"auto"` | Suite run at a phase gate. `auto`: the repository's tests affected by the phase's changed files (the full suite on a configuration change, more than 100 changed files or no phase base), and the full suite once before `land`; `full`: always the whole suite; `off` skips it; a list of `{ script, args }` runs those commands as given. Global override only. |
 | `routing.executor.provision` | `"auto"` | How a slot worktree is provisioned. Global override only. |
 | `routing.executor.python` | `"auto"` | The Python interpreter the executor's helpers use. Global override only. |
 | `routing.executor.sharedContextChars` | `12000` | Characters of shared plan context given to each task. |

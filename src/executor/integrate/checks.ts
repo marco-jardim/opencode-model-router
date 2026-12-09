@@ -10,7 +10,7 @@ import { resolveCommandExecutable, resolveSystemShell, runEnvironment, slotToolE
 import { applySlotEnv, slotEnvFor } from "../slots/env";
 import {
   detectRunner, isNoAffected, isScopedSpec, isUnverifiable, planRerun, planScopedRun, readResult,
-  type ChangedPath, type RunnerFs, type TestSearchSeam,
+  type ChangedPath, type RunnerFs, type ScopingPlan, type TestSearchSeam,
 } from "../../verify/runner";
 import { observeTests } from "../../verify/baseline";
 import { acquireSlot, type SlotHandle } from "../../verify/slot";
@@ -78,7 +78,13 @@ export interface CheckRequest {
 export interface CommandRunRequest {
   observation?: ServiceObservation;
   slot: SlotLease; commit: string; commands: readonly ResolvedCommand[];
-  mode: "full" | { rerun: readonly string[] }; priority: "foreground" | "background"; signal: AbortSignal; prepare: boolean;
+  /**
+   * `full`: each command as resolved. `{ rerun }`: the files of failing ids. `{ affected }`: only the tests the changed files
+   * affect (`planScopedRun`, as for delegation checks); a command that cannot be scoped runs in full, and no affected test
+   * is a pass without a run. Paths are relative to the slot.
+   */
+  mode: "full" | { rerun: readonly string[] } | { affected: readonly NameStatus[] };
+  priority: "foreground" | "background"; signal: AbortSignal; prepare: boolean;
   /** M38: the preemption budget of the suite entry, shared by all of its runs (default: a fresh PREEMPT_BUDGET per run). */
   preempt?: PreemptBudget;
   /**
@@ -90,7 +96,7 @@ export interface CommandRunRequest {
 export interface CommandRunResult {
   verdict: "pass" | "fail" | "error"; ids: string[]; files: string[]; idsUnparsed: boolean;
   /** Effective scope, not the requested mode: any full-command execution (including a mixed run) makes this full. */
-  scope: "full" | "rerun";
+  scope: "full" | "rerun" | "affected";
   output: string; durationMs: number; error: { reason: CheckErrorReason; message: string } | null;
 }
 export interface IntegrationChecks {
@@ -1077,16 +1083,27 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
       let output = "";
       let unparsed = false;
       let failed = false;
-      let scope: CommandRunResult["scope"] = req.mode === "full" ? "full" : "rerun";
+      const mode = req.mode;
+      let scope: CommandRunResult["scope"] = mode === "full" ? "full" : "affected" in mode ? "affected" : "rerun";
       for (const c of commands) {
         const command = scopedCommand(c);
-        if (typeof req.mode !== "string" && command !== null) {
-          const wanted = [...new Set(req.mode.rerun.map(fileOfId))].map(f => nodePath.resolve(cwd, f));
-          const runner = await detectRunner(command, cwd, nodeFs);
-          const plan = isUnverifiable(runner) ? runner : await planRerun(runner, wanted, cwd, { maxWorkers: MAX_WORKERS }, { fs: nodeFs });
+        if (mode !== "full" && command !== null) {
+          // A rerun plans the failing files; an affected run plans the phase's changed files, as a delegation check does.
+          let plan: ScopingPlan;
+          const wanted = "rerun" in mode ? [...new Set(mode.rerun.map(fileOfId))].map(f => nodePath.resolve(cwd, f)) : [];
+          if ("rerun" in mode) {
+            const runner = await detectRunner(command, cwd, nodeFs);
+            plan = isUnverifiable(runner) ? runner : await planRerun(runner, wanted, cwd, { maxWorkers: MAX_WORKERS }, { fs: nodeFs });
+          } else {
+            plan = await planScopedRun({
+              command, cwd, changedFiles: mode.affected.map(n => ({ path: nodePath.join(cwd, n.path), status: n.status })),
+              budget: { maxWorkers: MAX_WORKERS }, fs: nodeFs, search: search(cwd, signal),
+            });
+          }
           if (isNoAffected(plan)) {
             // QA-3.2-22: where the failure was observed, a rerun that maps to no test ran nothing: a failure, never a pass.
-            if (req.requireRun === true) {
+            // No affected test of a scoped phase run is a pass: nothing the phase changed reaches a test.
+            if (req.requireRun === true && "rerun" in mode) {
               failed = true;
               unparsed = true;
               output = `the rerun ran no test: ${wanted.length} failing file(s) map to no test file`;

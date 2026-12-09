@@ -375,9 +375,12 @@ function humanMs(ms: number): string {
   return m % 60 === 0 ? `${h}h` : `${h}h ${m % 60}m`;
 }
 
-/** #288 D15: the command labels and commit of a phase-suite entry's opening step detail (queue.ts `runSuite`); empty when unreadable. */
-function suiteDetailOf(detail: string | null): { labels: string[]; commit: string | null } {
-  const none = { labels: [], commit: null };
+/**
+ * The command labels, commit and scope of a phase-suite entry's opening step detail (queue.ts `runSuite`); empty when
+ * unreadable. `scope` says what the suite covers: the tests the changed files affect, or the full suite and why.
+ */
+function suiteDetailOf(detail: string | null): { labels: string[]; commit: string | null; scope: string | null } {
+  const none = { labels: [], commit: null, scope: null };
   if (detail === null) return none;
   let v: unknown;
   try {
@@ -386,7 +389,10 @@ function suiteDetailOf(detail: string | null): { labels: string[]; commit: strin
     return none;
   }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return none;
-  const o = v as { commands?: unknown; commit?: unknown };
+  const o = v as { commands?: unknown; commit?: unknown; scope?: unknown; changed?: unknown; scopeNote?: unknown };
+  const scope = o.scope === "affected"
+    ? `affected tests of ${typeof o.changed === "number" ? o.changed : "the"} changed file(s)`
+    : o.scope === "full" ? `full suite${typeof o.scopeNote === "string" ? `: ${o.scopeNote}` : ""}` : null;
   const labels: string[] = [];
   if (Array.isArray(o.commands)) {
     for (const c of o.commands as unknown[]) {
@@ -394,13 +400,15 @@ function suiteDetailOf(detail: string | null): { labels: string[]; commit: strin
       if (typeof label === "string") labels.push(label);
     }
   }
-  return { labels, commit: typeof o.commit === "string" ? o.commit : null };
+  return { labels, commit: typeof o.commit === "string" ? o.commit : null, scope };
 }
 
 /** #288 D15: an open phase-suite entry of a phase at gate `suite-running`, as the board shows it. */
 interface SuiteRun {
   labels: string[];
   commit: string;
+  /** What the suite covers (`suiteDetailOf`); null for an entry journaled before suites were scoped. */
+  scope: string | null;
   step: IntegrationStep;
   /** Journal time of the entry's opening step; null when the journal could not be read. */
   startedAt: IsoTime | null;
@@ -6645,6 +6653,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
       suites.set(o.entry.phaseId, {
         labels: detail.labels,
         commit: detail.commit ?? o.entry.candidate ?? o.entry.baseHead,
+        scope: detail.scope,
         step: o.step,
         startedAt: first?.at ?? null,
       });
@@ -6671,7 +6680,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         ? (limit === "" ? "" : ` (${limit})`)
         : ` since ${run.startedAt} (${humanMs(d.clock.now() - Date.parse(run.startedAt))}${limit === "" ? "" : `; ${limit}`})`;
       const what = run.labels.length > 0 ? run.labels.join(", ") : "the phase suite";
-      return `  suite: running ${what} at ${run.commit.slice(0, 7)}${since}${run.step === "phase-suite" ? "" : `; step ${run.step}`}`;
+      return `  suite: running ${what}${run.scope === null ? "" : ` [${run.scope}]`} at ${run.commit.slice(0, 7)}${since}${run.step === "phase-suite" ? "" : `; step ${run.step}`}`;
     }
     if (l.status === "completed" || l.status === "aborted") return `  suite: NOT running (plan ${l.status})`;
     const why: string[] = [];
