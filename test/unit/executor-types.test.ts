@@ -1075,6 +1075,9 @@ describe("ledger guards", () => {
     const l = clone(buildLedger());
     l.config.integrationChecks = [{ script: "typecheck", args: [] }, { script: "test-files", args: ["a.test.ts"] }];
     l.config.phaseSuite = "off";
+    expect(isLedgerV1(l)).toBe(true);
+    l.config.phaseSuite = "full";
+    expect(isLedgerV1(l)).toBe(true);
     l.config.provision = { npm: [["install"], ["run", "build"]] };
     l.config.python = "python3";
     expect(isLedgerV1(l)).toBe(true);

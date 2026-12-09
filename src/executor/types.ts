@@ -289,7 +289,8 @@ export interface ExecutorConfig {
   maxAttempts: number;
   qaMaxRounds: number;
   integrationChecks: "auto" | RunCommandRef[];
-  phaseSuite: "auto" | "off" | RunCommandRef[];
+  /** `auto` runs the tests the phase's changed files affect (full when it cannot scope); `full` always runs the whole suite. */
+  phaseSuite: "auto" | "full" | "off" | RunCommandRef[];
   provision: "auto" | Record<string, string[][]>;
   python: "auto" | string;
   sharedContextChars: number;
@@ -785,7 +786,7 @@ function isConfigShape(v: unknown): v is ExecutorConfig {
   if (v.crossPhase !== "gate" && v.crossPhase !== "inferred") return false;
   if (v.land !== "ff-when-clean" && v.land !== "manual") return false;
   if (!(v.integrationChecks === "auto" || isRunCommandRefs(v.integrationChecks))) return false;
-  if (!(v.phaseSuite === "auto" || v.phaseSuite === "off" || isRunCommandRefs(v.phaseSuite))) return false;
+  if (!(v.phaseSuite === "auto" || v.phaseSuite === "full" || v.phaseSuite === "off" || isRunCommandRefs(v.phaseSuite))) return false;
   if (!(v.provision === "auto" ||
     (isRec(v.provision) && Object.values(v.provision).every((m) => Array.isArray(m) && m.every(isStrArr))))) return false;
   if (!isStr(v.python)) return false;

@@ -1,8 +1,9 @@
 // #288 (D8): runCommands reports a command killed at routing.run.timeoutMs as an infrastructure error (reason timeout),
 // never as a failure whose ids are unparsed: a rerun would take as long again.
+import * as nodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BackgroundRuns, createIntegrationChecks, type CommandOutput } from "../../src/executor/integrate/checks";
-import type { CommandRunRequest, IntegrateGit, ResolvedCommand, RunResolver } from "../../src/executor/integrate/checks";
+import type { CommandRunRequest, IntegrateGit, NameStatus, ResolvedCommand, RunResolver } from "../../src/executor/integrate/checks";
 import { createRunResolver } from "../../src/executor/integrate/run-resolver";
 import type { GitOps } from "../../src/executor/git";
 import type { Clock, LedgerV1, SlotLease, SlotPool } from "../../src/executor/types";
@@ -15,6 +16,7 @@ const runnerHooks = vi.hoisted(() => ({
   detectRunner: null as RunnerModule["detectRunner"] | null,
   planRerun: null as RunnerModule["planRerun"] | null,
   readResult: null as RunnerModule["readResult"] | null,
+  planScopedRun: null as RunnerModule["planScopedRun"] | null,
 }));
 vi.mock("../../src/verify/runner", async importOriginal => {
   const actual = await importOriginal<RunnerModule>();
@@ -23,12 +25,14 @@ vi.mock("../../src/verify/runner", async importOriginal => {
     detectRunner: (...a: Parameters<RunnerModule["detectRunner"]>) => (runnerHooks.detectRunner ?? actual.detectRunner)(...a),
     planRerun: (...a: Parameters<RunnerModule["planRerun"]>) => (runnerHooks.planRerun ?? actual.planRerun)(...a),
     readResult: (...a: Parameters<RunnerModule["readResult"]>) => (runnerHooks.readResult ?? actual.readResult)(...a),
+    planScopedRun: (...a: Parameters<RunnerModule["planScopedRun"]>) => (runnerHooks.planScopedRun ?? actual.planScopedRun)(...a),
   };
 });
 afterEach(() => {
   runnerHooks.detectRunner = null;
   runnerHooks.planRerun = null;
   runnerHooks.readResult = null;
+  runnerHooks.planScopedRun = null;
 });
 
 /** A typed partial double: unset members are absent (calling one is a test bug and throws a TypeError). */
@@ -174,6 +178,73 @@ describe("runCommands: a timed-out command (#288 D8)", () => {
   it("a run that exits without the deadline is still a failure (the timeout path is the kill only)", async () => {
     const env = checksEnv(() => out(1, { stdout: "red" }));
     expect(await env.checks.runCommands(cmdReq())).toMatchObject({ verdict: "fail", idsUnparsed: true, output: "red", error: null });
+  });
+});
+
+describe("runCommands: a phase suite scoped to the affected tests", () => {
+  const changes: NameStatus[] = [{ status: "M", path: "src/a.ts" }];
+  const spec = (): ScopedSpec => stub<ScopedSpec>({
+    runner: "vitest", mode: "related", file: "node", args: ["vitest", "related", "--run", "/slot/src/a.ts"], cwd: "/slot", env: {},
+    reportPath: "/tmp/r.json", gitRoot: "/slot", entry: "/slot/node_modules/vitest/vitest.mjs", inputs: ["/slot/src/a.ts"],
+    inputsAreTests: false, workers: 2, notes: [],
+  });
+  const complete = (failingIds: string[] = []): VerifyResult => ({
+    failingIds, failingFiles: failingIds.map(id => `/slot/${id.split(" > ")[0] ?? id}`), collectionError: false, total: 3, complete: true, source: "report",
+  });
+
+  it("plans the changed files with the delegation planner and runs only its spec", async () => {
+    const planned: Array<{ command: string; cwd: string; changed: unknown }> = [];
+    runnerHooks.planScopedRun = async input => {
+      planned.push({ command: input.command, cwd: input.cwd, changed: input.changedFiles });
+      return spec();
+    };
+    runnerHooks.readResult = async () => complete();
+    const env = checksEnv(() => out(0));
+    const r = await env.checks.runCommands(cmdReq({ mode: { affected: changes } }));
+    expect(r).toMatchObject({ verdict: "pass", scope: "affected", error: null });
+    expect(planned).toEqual([{ command: "npm test", cwd: "/slot", changed: [{ path: nodePath.join("/slot", "src/a.ts"), status: "M" }] }]);
+    expect(env.spawned.map(c => c.args)).toEqual([["vitest", "related", "--run", "/slot/src/a.ts"]]);
+  });
+
+  it("a failing affected run names the ids and files of the scoped run", async () => {
+    runnerHooks.planScopedRun = async () => spec();
+    runnerHooks.readResult = async () => complete(["t/a.test.ts > a"]);
+    const env = checksEnv(() => out(1, { stdout: "red" }));
+    expect(await env.checks.runCommands(cmdReq({ mode: { affected: changes } }))).toMatchObject({
+      verdict: "fail", scope: "affected", ids: ["t/a.test.ts > a"], files: ["/slot/t/a.test.ts"], idsUnparsed: false,
+    });
+    expect(env.spawned).toHaveLength(1);
+  });
+
+  it("no affected test passes without a run, even where a rerun would require one", async () => {
+    runnerHooks.planScopedRun = async () => ({ noAffected: true, note: "no test imports the changed files" });
+    const env = checksEnv(() => out(1));
+    expect(await env.checks.runCommands(cmdReq({ mode: { affected: changes }, requireRun: true }))).toMatchObject({ verdict: "pass", scope: "affected" });
+    expect(env.spawned).toEqual([]);
+  });
+
+  it("a command the planner cannot scope (no test mapping) runs in full, and the result says so", async () => {
+    runnerHooks.planScopedRun = async () => ({ unverifiable: true, reason: "the test script is composite", code: "composite" });
+    const env = checksEnv(() => out(0));
+    expect(await env.checks.runCommands(cmdReq({ mode: { affected: changes } }))).toMatchObject({ verdict: "pass", scope: "full" });
+    expect(env.spawned.map(c => c.args)).toEqual([["test"]]);
+  });
+
+  it("a command that is not a known test invocation runs in full without planning", async () => {
+    runnerHooks.planScopedRun = async () => { throw new Error("must not plan"); };
+    const env = checksEnv(() => out(0));
+    expect(await env.checks.runCommands(cmdReq({ commands: [lintCmd], mode: { affected: changes } }))).toMatchObject({ verdict: "pass", scope: "full" });
+    expect(env.spawned.map(c => c.label)).toEqual(["lint"]);
+  });
+
+  it("a timed-out affected run is an error (reason timeout) after one run, with no fallback to the full command", async () => {
+    runnerHooks.planScopedRun = async () => spec();
+    runnerHooks.readResult = async () => complete(["t/a.test.ts > a"]);
+    const env = checksEnv(() => timedOut());
+    expect(await env.checks.runCommands(cmdReq({ mode: { affected: changes } }))).toMatchObject({
+      verdict: "error", ids: [], error: { reason: "timeout", message: message("npm test") },
+    });
+    expect(env.spawned).toHaveLength(1);
   });
 });
 

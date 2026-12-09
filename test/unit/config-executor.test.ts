@@ -436,8 +436,9 @@ describe("routing.executor — run references, provision and python", () => {
     expect(executorOf({ integrationChecks: bad }).integrationChecks).toBe("auto");
   });
 
-  it("accepts auto, off and a list for phaseSuite, and falls back to auto otherwise", () => {
+  it("accepts auto, full, off and a list for phaseSuite, and falls back to auto otherwise", () => {
     expect(executorOf({ phaseSuite: "auto" }).phaseSuite).toBe("auto");
+    expect(executorOf({ phaseSuite: "full" }).phaseSuite).toBe("full");
     expect(executorOf({ phaseSuite: "off" }).phaseSuite).toBe("off");
     expect(executorOf({ phaseSuite: [{ script: "test:all", args: [] }] }).phaseSuite).toEqual([{ script: "test:all", args: [] }]);
     for (const bad of ["on", 1, [{ script: 1 }], [{}]]) {

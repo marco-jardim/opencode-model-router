@@ -5,14 +5,15 @@ import * as nodePath from "node:path";
 import {
   CHECK_TRIES, PREEMPT_BUDGET,
   type BackgroundRuns, type CheckErrorReason, type PreemptBudget, type CheckResult, type CommandRunRequest, type CommandRunResult, type IntegrateGit,
-  type IntegrationChecks, type Logger, type ResolvedCommand, type RunResolver,
+  type IntegrationChecks, type Logger, type NameStatus, type ResolvedCommand, type RunResolver,
 } from "./checks";
 import {
   bisectRanges, orderRanges,
   type ProbeVerdict, type RangeBisectResult, type TaskRange,
 } from "./bisect";
 import type {
-  PhaseSuiteRunner, RevertRequest, RevertVerdict, StepDetail, StepJournal, SuiteResolution, SuiteRunRequest, SuiteVerdict,
+  LandCheckRequest, LandCheckVerdict, PhaseSuiteRunner, RevertRequest, RevertVerdict, StepDetail, StepJournal, SuiteResolution,
+  SuiteRunRequest, SuiteScope, SuiteVerdict,
 } from "./queue";
 import { COMMIT_SUBJECT_PATTERN, formatCommitMessage, type GitOps } from "../git";
 import { executorServiceObservation } from "../observations";
@@ -159,7 +160,12 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
   const observation = executorServiceObservation(d.clock, req.planId, () => ({ planId: req.planId,
     phaseId: req.phaseId, entryId: j.entry.id, taskId: null, attempt: null, taskIds: j.entry.taskIds,
     component: "phase-suite", candidate: req.commit }));
-  const startDetail: StepDetail = { v: 1, commit: req.commit, base: req.base, commands: req.commands.map(c => ({ label: c.label, ref: c.ref })) };
+  const scope = req.scope;
+  const startDetail: StepDetail = { v: 1, commit: req.commit, base: req.base, commands: req.commands.map(c => ({ label: c.label, ref: c.ref })),
+    ...(scope === undefined ? {} : suiteScopeDetail(scope)) };
+  // The suite's own mode: the tests the phase's changes affect, or all of them. Reruns and probes narrow it to failing files
+  // where they can; the runs that cannot (no ids to name files by) repeat this mode, never a wider one.
+  const suiteMode: CommandRunRequest["mode"] = scope?.kind === "affected" ? { affected: scope.changes } : "full";
   // QA-3.2-8 (M38): one preemption budget for the whole suite entry, shared by every run below. Once spent, the
   // entry's runs register with nothing left, so a foreground check waits instead of preempting again.
   const preempt: PreemptBudget = { left: PREEMPT_BUDGET };
@@ -177,19 +183,22 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
     await j.start("bisect", { v: 1, base: req.base ?? req.commit, candidate: req.commit, tasks: [...tasks], probe: "memo" });
   };
 
-  // 1. The full run; the phase-suite step is already open (the queue journaled it with the entry).
-  const first = await stepped(j, "phase-suite", startDetail, () => exec(req.commit, "full"), backoff);
+  // 1. The first run (the whole suite, or the affected tests); the phase-suite step is already open (the queue journaled it
+  // with the entry).
+  const first = await stepped(j, "phase-suite", startDetail, () => exec(req.commit, suiteMode), backoff);
   if (first.kind !== "ok") return first;
   const full = first.value;
-  if (full.verdict === "pass") return { kind: "passed" };
+  // An affected run that could not scope a command (no test mapping) ran it in full: its closing detail says so.
+  const ran = scope?.kind === "affected" ? ranScopeDetail(full) : {};
+  if (full.verdict === "pass") return { kind: "passed", ...(ran.scope === undefined ? {} : { scope: ran.scope }) };
   // The full run names its failing ids from the output (QA-3.2-1). ids = [] only when the failure cannot be
   // attributed to ids (collection error, an incomplete inventory): then reruns and probes run the full
   // commands (M22), and a base that fails too pauses the phase (unattributed, fail closed).
   const attributable = !full.idsUnparsed && full.ids.length > 0 && full.files.length > 0;
   const ids = attributable ? full.ids : [];
   const files = attributable ? full.files : [];
-  const mode: CommandRunRequest["mode"] = attributable ? { rerun: files } : "full";
-  await j.end("failed", { v: 1, files: full.files, idsUnparsed: full.idsUnparsed, durationMs: full.durationMs, output: full.output }, ids);
+  const mode: CommandRunRequest["mode"] = attributable ? { rerun: files } : suiteMode;
+  await j.end("failed", { v: 1, files: full.files, idsUnparsed: full.idsUnparsed, durationMs: full.durationMs, output: full.output, ...ran }, ids);
 
   // 2. Two reruns at the suite commit. QA-3.2-22: they must run the failing files there; a rerun that ran nothing
   // is a failure (unparsed), never a pass.
@@ -222,7 +231,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
       // QA-3.2-23, NEW-2: reruns of the failing files never clear an id alone. Whenever they cleared any, one run of
       // the full commands (in the same open step) checks them: an id it fails with is reproduced (by the full run
       // only, so it never seeds a file-scoped bisect), all of them when it fails naming none; the rest are flaky.
-      const whole = await stepped(j, "suite-rerun", detail, () => exec(req.commit, "full"), backoff);
+      const whole = await stepped(j, "suite-rerun", detail, () => exec(req.commit, suiteMode), backoff);
       if (whole.kind !== "ok") return whole;
       last = whole.value;
       const again = new Set(failedIdsOf(last, ids));
@@ -245,7 +254,10 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
   const base = req.base;
   const baseDetail: StepDetail = { v: 1, at: "base", commit: base, files };
   await j.start("suite-rerun", baseDetail);
-  const atBase = await stepped(j, "suite-rerun", baseDetail, () => exec(base, "full"), backoff);
+  // A scoped suite never runs the whole suite at the base: the failing ids came from the scoped run, so the files that name them
+  // answer whether they fail there (a file the base does not have maps to no test and passes). Without ids, the suite's own mode.
+  const baseMode: CommandRunRequest["mode"] = scope?.kind === "affected" && attributable ? { rerun: files } : suiteMode;
+  const atBase = await stepped(j, "suite-rerun", baseDetail, () => exec(base, baseMode), backoff);
   if (atBase.kind !== "ok") return atBase;
   const baseRun = atBase.value;
   // QA-3.2-1 (2): fail closed. When the base failure cannot be split by ids (the suite's failure has none, or the base
@@ -277,7 +289,7 @@ async function runSuite(d: PhaseSuiteDeps, req: SuiteRunRequest, j: StepJournal)
     await memoStep(req.ranges.map(r => r.taskId));
     return { kind: "unattributed", ids: regression, reason: "base-overlap" };
   }
-  const probeMode: CommandRunRequest["mode"] = fileScoped ? { rerun: probeFiles } : "full";
+  const probeMode: CommandRunRequest["mode"] = fileScoped ? { rerun: probeFiles } : suiteMode;
 
   // 4. Bisect over the phase's ranges, running only the regression.
   let ordered: TaskRange[];
@@ -390,19 +402,80 @@ async function runRevert(d: PhaseSuiteDeps, req: RevertRequest, j: StepJournal):
   return { kind: "ok", revertHead, reverted };
 }
 
-/** M21: discovery reads `commit` through git; inherited router plans are re-resolved by checks after slot preparation. */
-async function resolveSuite(d: PhaseSuiteDeps, ledger: Readonly<LedgerV1>, phaseId: PhaseId, commit: string): Promise<SuiteResolution> {
+/** More changed files than this and the phase suite runs in full: the planner's search over them costs more than it saves. */
+export const AFFECTED_MAX_FILES = 100;
+
+/**
+ * Files whose change reaches every test (dependencies, runner, compiler and fixture configuration): a phase that touched one
+ * runs the full suite. Matched on the basename of a changed path.
+ */
+const SCOPE_BREAKERS = new RegExp("^(?:"
+  + "package(?:-lock)?\\.json|npm-shrinkwrap\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|yarn\\.lock|bun\\.lockb?|\\.npmrc"
+  + "|(?:ts|js)config(?:\\..+)?\\.json"
+  + "|(?:vitest|vite|jest|babel|tsup|webpack|rollup)\\.(?:config|workspace|setup)\\..+|\\.babelrc(?:\\..+)?"
+  + "|pyproject\\.toml|setup\\.(?:cfg|py)|tox\\.ini|pytest\\.ini|conftest\\.py|noxfile\\.py"
+  + "|requirements[^/]*\\.txt|Pipfile(?:\\.lock)?|poetry\\.lock|uv\\.lock"
+  + ")$", "i");
+
+/** The scope of a phase whose changed files are `changes` (`git diff --name-status` of its base..candidate). */
+export function scopeOfChanges(changes: readonly NameStatus[]): SuiteScope {
+  if (changes.length === 0) return { kind: "full", reason: "the phase changed no file to scope the tests by" };
+  if (changes.length > AFFECTED_MAX_FILES) return { kind: "full", reason: `${changes.length} files changed (more than ${AFFECTED_MAX_FILES})` };
+  const config = changes.find(c => SCOPE_BREAKERS.test(c.path.slice(c.path.lastIndexOf("/") + 1)));
+  if (config !== undefined) return { kind: "full", reason: `${config.path} changed (test or build configuration)` };
+  return { kind: "affected", changes: [...changes] };
+}
+
+/** The fields of a phase-suite step detail that say how the suite is scoped (the board reads them). */
+export function suiteScopeDetail(scope: SuiteScope): { scope: "affected" | "full"; changed?: number; scopeNote?: string } {
+  return scope.kind === "affected" ? { scope: "affected", changed: scope.changes.length }
+    : { scope: "full", ...(scope.reason === null ? {} : { scopeNote: clip(scope.reason, 300) }) };
+}
+
+/** The note of an affected run that ran a command in full at run time (its planner found no test mapping for it). */
+export const NO_TEST_MAPPING = "no test mapping";
+
+/** How an affected run really ran: `affected`, or `full` with the note when a command fell back to its full run. */
+export function ranScopeDetail(r: Pick<CommandRunResult, "scope">): { scope?: "affected" | "full"; scopeNote?: string } {
+  return r.scope === "affected" ? { scope: "affected" } : { scope: "full", scopeNote: NO_TEST_MAPPING };
+}
+
+async function scopeOf(d: PhaseSuiteDeps, cwd: string, base: string | null, commit: string): Promise<SuiteScope> {
+  if (base === null) return { kind: "full", reason: "the phase has no recorded base to diff against" };
+  try {
+    return scopeOfChanges(await d.igit.diffNameStatus(cwd, base, commit));
+  } catch (e) {
+    return { kind: "full", reason: `the phase's changed files could not be read: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/** The repository's own test commands at `commit` (M21); a selection that throws is refused. */
+async function selectTests(d: PhaseSuiteDeps, cwd: string, label: string, commit: string):
+  Promise<{ kind: "none" } | { kind: "runs"; commands: ResolvedCommand[] } | { kind: "refused"; reason: string; ref: null }> {
+  try {
+    const selection = await d.checks.select(cwd, commit);
+    const commands = selection.tests.map(t => t.full);
+    return commands.length === 0 ? { kind: "none" } : { kind: "runs", commands };
+  } catch (e) {
+    return { kind: "refused", reason: `${label} suite selection failed: ${e instanceof Error ? e.message : String(e)}`, ref: null };
+  }
+}
+
+/**
+ * M21: discovery reads `commit` through git; inherited router plans are re-resolved by checks after slot preparation.
+ * `auto` and `full` select the repository's tests; with `base` (the phase base, or null) a `runs` result carries the scope:
+ * `auto` runs the tests the phase's changed files affect, `full` and an unscopable phase run the whole suite.
+ * A configured list is the user's own command and always runs as given.
+ */
+async function resolveSuite(d: PhaseSuiteDeps, ledger: Readonly<LedgerV1>, phaseId: PhaseId, commit: string,
+  base?: string | null): Promise<SuiteResolution> {
   const setting = ledger.config.phaseSuite;
   if (setting === "off") return { kind: "off" };
   const cwd = ledger.integration.worktree;
-  if (setting === "auto") {
-    try {
-      const selection = await d.checks.select(cwd, commit);
-      const commands = selection.tests.map(t => t.full);
-      return commands.length === 0 ? { kind: "none" } : { kind: "runs", commands };
-    } catch (e) {
-      return { kind: "refused", reason: `phase ${phaseId} suite selection failed: ${e instanceof Error ? e.message : String(e)}`, ref: null };
-    }
+  if (setting === "auto" || setting === "full") {
+    const selected = await selectTests(d, cwd, `phase ${phaseId}`, commit);
+    if (selected.kind !== "runs" || base === undefined) return selected;
+    return { ...selected, scope: setting === "full" ? { kind: "full", reason: null } : await scopeOf(d, cwd, base, commit) };
   }
   if (setting.length === 0) return { kind: "none" };
   const commands: ResolvedCommand[] = [];
@@ -419,10 +492,35 @@ async function resolveSuite(d: PhaseSuiteDeps, ledger: Readonly<LedgerV1>, phase
   return { kind: "runs", commands };
 }
 
+/**
+ * The whole suite once at `req.commit`, before the plan's final integration lands: the phase gates ran only the tests their
+ * changes affect. One run: a failure is reported with its ids, a timeout (or any other error) ends it at once, as for a phase
+ * suite (#288); only a preemption by a foreground check runs again (the shared budget bounds it).
+ */
+async function landCheck(d: PhaseSuiteDeps, req: LandCheckRequest): Promise<LandCheckVerdict> {
+  const selected = await selectTests(d, req.ledger.integration.worktree, "land", req.commit);
+  if (selected.kind === "none") return { kind: "passed" };
+  if (selected.kind === "refused") return { kind: "error", reason: "resolve", message: selected.reason };
+  const preempt: PreemptBudget = { left: PREEMPT_BUDGET };
+  for (;;) {
+    if (req.signal.aborted) return { kind: "interrupted", by: interruptedBy(req) };
+    const r = await d.checks.runCommands({
+      slot: req.slot, commit: req.commit, commands: selected.commands, mode: "full", priority: "background", signal: req.signal,
+      prepare: true, preempt,
+    });
+    if (r.verdict === "pass") return { kind: "passed" };
+    if (r.verdict === "fail") return { kind: "failed", ids: r.ids, output: r.output };
+    const e = r.error ?? { reason: "spawn" as const, message: "the run failed without a reason" };
+    if (req.signal.aborted || e.reason === "interrupted") return { kind: "interrupted", by: interruptedBy(req) };
+    if (e.reason !== "preempted") return { kind: "error", reason: e.reason, message: e.message };
+  }
+}
+
 export function createPhaseSuiteRunner(d: PhaseSuiteDeps): PhaseSuiteRunner {
   return {
-    resolve: (ledger, phaseId, commit) => resolveSuite(d, ledger, phaseId, commit),
+    resolve: (ledger, phaseId, commit, base) => resolveSuite(d, ledger, phaseId, commit, base),
     run: (req, j) => runSuite(d, req, j),
+    landCheck: req => landCheck(d, req),
     revert: (req, j) => runRevert(d, req, j),
     preemptBackground: () => d.background.preemptOne(),
   };

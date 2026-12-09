@@ -1040,6 +1040,12 @@ function suiteEnv(over: {
   return { runner, requests, background, sleeps };
 }
 
+/** A run mode as text: `full`, the rerun files joined by commas, or `affected:<changed paths>`. */
+function modeText(mode: CommandRunRequest["mode"]): string {
+  if (mode === "full") return mode;
+  return "rerun" in mode ? mode.rerun.join(",") : `affected:${mode.affected.map(n => n.path).join(",")}`;
+}
+
 function suiteReq(o: Partial<SuiteRunRequest> = {}): SuiteRunRequest {
   return { planId: "plan", phaseId: "p1", commit: "c3", base: "c0", ranges: rangesOf(3), commands: [cmd], slot, ...o };
 }
@@ -2607,7 +2613,7 @@ describe("phase suite runner: run", () => {
     expect(await runner.run(suiteReq(), j)).toEqual({ kind: "culprit", range: { taskId: "T2", from: "c1", to: "c2" }, ids: [X], files: [TF] });
     expect(log.ends[0]).toMatchObject({ result: "failed", ids: [X], detail: { idsUnparsed: false } });
     // Reruns and probes run the failing file; the base runs the full commands (QA-3.2-23).
-    expect(requests.map(r => `${r.commit}:${typeof r.mode === "string" ? r.mode : r.mode.rerun.join(",")}`)).toEqual([
+    expect(requests.map(r => `${r.commit}:${modeText(r.mode)}`)).toEqual([
       "c3:full", `c3:${TF}`, `c3:${TF}`, "c0:full", ...requests.slice(4).map(r => `${r.commit}:${TF}`),
     ]);
     expect(requests.length).toBeGreaterThan(4);
@@ -2684,7 +2690,7 @@ describe("phase suite runner: run", () => {
     const { j, log } = journalOf();
     expect(await runner.run(suiteReq(), j)).toEqual({ kind: "culprit", range: { taskId: "T1", from: "c0", to: "c1" }, ids: [X], files: [F] });
     expect(log.ends.filter(e => e.result === "failed" && "probes" in e.detail).length).toBeGreaterThan(0);
-    expect(requests.slice(4).every(q => typeof q.mode !== "string" && q.mode.rerun.join() === F)).toBe(true);
+    expect(requests.slice(4).every(q => modeText(q.mode) === F)).toBe(true);
   });
 
   it("bisects to the culprit range, probing only the regression ids and never the known base", async () => {
@@ -2696,7 +2702,7 @@ describe("phase suite runner: run", () => {
     const { j, log } = journalOf();
     const verdict = await runner.run(suiteReq(), j);
     expect(verdict).toEqual({ kind: "culprit", range: { taskId: "T2", from: "c1", to: "c2" }, ids: [X], files: [F] });
-    expect(requests.slice(4).every(q => typeof q.mode !== "string" && q.mode.rerun.join() === F)).toBe(true);
+    expect(requests.slice(4).every(q => modeText(q.mode) === F)).toBe(true);
     const probed = requests.slice(4).map(r => r.commit);
     expect(probed).not.toContain("c0");
     expect(probed).not.toContain("c3");

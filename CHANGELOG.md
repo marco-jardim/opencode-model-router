@@ -75,6 +75,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Plan executor: a phase gate runs only the tests its changes affect (`routing.executor.phaseSuite: "auto"`).** The
+  suite takes the phase's changed files (`git diff --name-status` from the phase base to the head, the union of its
+  tasks' integrated ranges) through the affected-test selection delegation verification already uses (vitest
+  `related`, the pytest mapping), instead of running the repository's whole suite; reruns, the run at the phase base
+  and the bisect probes start from the failing ids of that scoped run. The full suite runs instead, with the reason on
+  the status board and in the step detail, when the phase changed a dependency, runner or build configuration file
+  (`package.json`, lockfiles, `tsconfig*.json`, `vitest.config.*`, `pyproject.toml`, `conftest.py`, …), more than 100
+  files, or has no recorded base; a command the planner cannot scope runs in full (`scopeNote: "no test mapping"`).
+  `land` now runs the whole suite once before it fast-forwards when a phase suite of the plan ran scoped: a failure or
+  an error (a timeout after one run) stops the landing with a blocking item. The new value `phaseSuite: "full"` keeps
+  the whole suite at every gate; `"off"` and command lists are unchanged.
 - **Plan executor: a phase-suite command killed at `routing.run.timeoutMs` fails after one run (#288).** The timeout
   is an infrastructure error (`timeout`): no full rerun and no run at the phase base follow it. The plan pauses with
   `integration-infrastructure`, and the item names the limit: `<command> exceeded routing.run.timeoutMs (<n> ms) and

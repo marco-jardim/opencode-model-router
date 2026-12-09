@@ -129,8 +129,8 @@ function configProblem(c: ExecutorConfig): string | null {
   if (!(c.integrationChecks === "auto" || isRunCommandRefs(c.integrationChecks))) {
     return "config.integrationChecks must be \"auto\" or a list of {script, args}";
   }
-  if (!(c.phaseSuite === "auto" || c.phaseSuite === "off" || isRunCommandRefs(c.phaseSuite))) {
-    return "config.phaseSuite must be \"auto\", \"off\" or a list of {script, args}";
+  if (!(c.phaseSuite === "auto" || c.phaseSuite === "full" || c.phaseSuite === "off" || isRunCommandRefs(c.phaseSuite))) {
+    return "config.phaseSuite must be \"auto\", \"full\", \"off\" or a list of {script, args}";
   }
   const prov: unknown = c.provision;
   const provOk = prov === "auto" || (typeof prov === "object" && prov !== null && !Array.isArray(prov)

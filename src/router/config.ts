@@ -2146,9 +2146,9 @@ function sanitizeExecutor(value: unknown): TolerantBlock<ExecutorOverrides> {
   }
   const suite = value.phaseSuite;
   if (suite !== undefined) {
-    const refs = suite === "auto" || suite === "off" ? suite : parseRunRefs(suite);
+    const refs = suite === "auto" || suite === "full" || suite === "off" ? suite : parseRunRefs(suite);
     if (refs !== undefined) out.phaseSuite = refs;
-    else issues.push(`${p}.phaseSuite must be "auto", "off" or an array of {script, args} (got ${showTolerant(suite)}); using ${d.phaseSuite}`);
+    else issues.push(`${p}.phaseSuite must be "auto", "full", "off" or an array of {script, args} (got ${showTolerant(suite)}); using ${d.phaseSuite}`);
   }
   const provision = value.provision;
   if (provision !== undefined) {
@@ -4032,7 +4032,7 @@ function resolveExecutor(
     maxAttempts: e.maxAttempts ?? d.maxAttempts,
     qaMaxRounds: e.qaMaxRounds ?? d.qaMaxRounds,
     integrationChecks: freezeRunRefs(e.integrationChecks ?? d.integrationChecks),
-    phaseSuite: phaseSuite === "off" ? phaseSuite : freezeRunRefs(phaseSuite),
+    phaseSuite: phaseSuite === "off" || phaseSuite === "full" ? phaseSuite : freezeRunRefs(phaseSuite),
     provision:
       provision === "auto"
         ? provision

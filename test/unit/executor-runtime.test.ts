@@ -7378,6 +7378,21 @@ describe("#288 status honesty", () => {
     expect(board).not.toContain("PAUSED");
   });
 
+  it.each([
+    [{ scope: "affected", changed: 3 }, "unit [affected tests of 3 changed file(s)]"],
+    [{ scope: "full", scopeNote: "package.json changed (test or build configuration)" }, "unit [full suite: package.json changed (test or build configuration)]"],
+    [{ scope: "full" }, "unit [full suite]"],
+  ])("board names the scope the phase suite opened with (%j)", async (scope, shown) => {
+    const h = await mk(suiteDraft());
+    h.deps.runTimeoutMs = () => 600_000;
+    await h.begin();
+    const startedAt = h.clock.iso();
+    await openSuite(h, { detail: JSON.stringify({ ...JSON.parse(suiteDetail(["unit"], SHA)) as object, ...scope }) });
+    await h.runtime.dispose();
+    h.clock.advance(5_000);
+    expect(await h.runtime.status(PLAN_ID, ORCH)).toContain(`\n  suite: running ${shown} at ${SHA7} since ${startedAt} (5s; timeout 10m)\n`);
+  });
+
   it("board names the latest pause reason of the journal once no suite entry is open: an earlier, lifted pause is forgotten", async () => {
     const h = await mk(suiteDraft());
     await h.begin();
