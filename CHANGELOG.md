@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`/router-goal`: 2M-token cap from `session.step.ended`; status shows tokens, cost; built-in `/goal` read by RPC.**
 - **`router_run` (roles mode): `cwd` may be another linked worktree of the same repo; other repos stay refused.**
 - **Plan executor: the owner's `router_plan abort` reaches a plan that another process runs (#288).** When another
   live OpenCode process holds the plan's ledger writer lock, the owning session's abort no longer fails with

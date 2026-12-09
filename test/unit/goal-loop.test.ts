@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { createGoalLoop, type GoalLoopPorts, type GoalVerifyResult } from "../../src/goal/loop";
 import { createGoalStore, type GoalStorage } from "../../src/goal/store";
 import { pickGrader, type GraderCandidate } from "../../src/goal/grader";
-import { MAX_ACTIVE_MS, MAX_ROUNDS, MAX_STALLS, start, type GoalState } from "../../src/goal/state";
+import { MAX_ACTIVE_MS, MAX_GOAL_TOKENS, MAX_ROUNDS, MAX_STALLS, start, type GoalState } from "../../src/goal/state";
 import { sameModel } from "../../src/routing/outcomes/signals";
 
 const BASE = "0123456789abcdef0123456789abcdef01234567";
@@ -552,5 +552,96 @@ describe("goal loop: command", () => {
   it("status without a goal says how to start one", async () => {
     const { loop } = harness();
     expect((await loop.command(SID, "status")).text).toMatch(/no router goal/i);
+  });
+});
+
+describe("goal loop: token budget (session.step.ended usage)", () => {
+  let seq = 0;
+  const eventID = (): string => `evt-usage-${(seq += 1)}`;
+
+  it("onUsage sums tokens and cost of the active goal into the stored state", async () => {
+    const { h, loop, state } = await started();
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 1_000, cost: 0.01 });
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 500, cost: 0.02 });
+    expect(await state()).toMatchObject({ tokens: 1_500, cost: 0.03 });
+    expect(JSON.parse(h.data.get(KEY) as string)).toMatchObject({ tokens: 1_500 });
+  });
+
+  it("the same event id counts once, however many plugin instances deliver it", async () => {
+    const { loop, state } = await started();
+    const id = eventID();
+    await loop.onUsage({ sessionID: SID, eventID: id, tokens: 700, cost: 0.1 });
+    await loop.onUsage({ sessionID: SID, eventID: id, tokens: 700, cost: 0.1 });
+    expect(await state()).toMatchObject({ tokens: 700, cost: 0.1 });
+  });
+
+  it("no goal, or a goal that is not active: nothing is written", async () => {
+    const none = harness();
+    await none.loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 10, cost: 1 });
+    expect(none.h.writes).toEqual([]);
+    const { h, loop, state } = await started();
+    await loop.command(SID, "pause");
+    h.writes.length = 0;
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 10, cost: 1 });
+    expect(h.writes).toEqual([]);
+    expect(await state()).toMatchObject({ status: "paused", tokens: 0, cost: 0 });
+  });
+
+  it("a goal that reached the token cap is blocked by the next round, with the reason, and the gate does not run", async () => {
+    const { h, loop, idle, state } = await started();
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: MAX_GOAL_TOKENS, cost: 3.5 });
+    expect(await state()).toMatchObject({ status: "active" });
+    await idle();
+    expect(h.verifyCalls).toEqual([]);
+    const blocked = await state();
+    expect(blocked).toMatchObject({ status: "blocked", tokens: MAX_GOAL_TOKENS, cost: 3.5 });
+    expect(blocked?.reason).toMatch(/token cap reached/);
+    expect(h.posts).toHaveLength(1);
+    expect(h.posts[0]).toMatchObject({ resume: false, text: expect.stringContaining("token cap reached") });
+  });
+
+  it("status shows the tokens used and the cost", async () => {
+    const { loop } = await started();
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 12_345, cost: 0.0123 });
+    const lines = (await loop.command(SID, "status")).text.split("\n");
+    expect(lines).toContain("Usage: 12.3k/2000k tokens · $0.0123");
+  });
+
+  it("resume of a goal blocked at the token cap starts a new budget: tokens and cost back to zero", async () => {
+    const { h, loop, idle, state } = await started();
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: MAX_GOAL_TOKENS, cost: 3.5 });
+    await idle();
+    expect((await state())?.status).toBe("blocked");
+    h.verify = async () => FAIL;
+    await loop.command(SID, "resume");
+    expect(await state()).toMatchObject({ status: "active", tokens: 0, cost: 0 });
+    await idle();
+    expect(h.verifyCalls).toHaveLength(1);
+  });
+
+  it("a usage step racing a pause does not undo the pause, and the pause keeps the usage", async () => {
+    const { loop, state } = await started();
+    await Promise.all([
+      loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 500, cost: 0.05 }),
+      loop.command(SID, "pause"),
+    ]);
+    expect(await state()).toMatchObject({ status: "paused", tokens: 500, cost: 0.05 });
+  });
+
+  it("usage counted while a round runs survives the round's own save", async () => {
+    const { h, loop, idle, state } = await started();
+    h.verify = async () => {
+      await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 700, cost: 0.07 });
+      return FAIL;
+    };
+    await idle();
+    expect(await state()).toMatchObject({ rounds: 1, tokens: 700, cost: 0.07 });
+  });
+
+  it("a disposed loop counts nothing", async () => {
+    const { h, loop } = await started();
+    loop.dispose();
+    await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 10, cost: 1 });
+    expect(h.writes).toEqual([]);
   });
 });

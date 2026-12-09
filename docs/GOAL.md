@@ -14,9 +14,9 @@ The feature is **OpenCode v2 only**. On OpenCode v1 the command is not registere
 | Command | What it does |
 |---|---|
 | `/router-goal <objective>` | Starts a goal in this session (it replaces a previous one) and submits the objective to the session |
-| `/router-goal` or `/router-goal status` | Shows the goal: status, round, stalls, active time, the last hard gate and grader results, and what to do next |
+| `/router-goal` or `/router-goal status` | Shows the goal: status, round, stalls, active time, tokens and cost used, the last hard gate and grader results, and what to do next |
 | `/router-goal pause` | Pauses the goal; the session stops being resumed |
-| `/router-goal resume` | Makes a paused or blocked goal active again and submits the objective; a blocked or complete goal starts a new budget |
+| `/router-goal resume` | Makes a paused or blocked goal active again and submits the objective; a blocked or complete goal starts a new budget (rounds, stalls, time, tokens, cost) |
 | `/router-goal clear` | Removes the goal |
 
 Answers are transcript notices (`Model router goal`) that do not resume the session. Only a start and a resume submit a prompt.
@@ -110,10 +110,26 @@ Fixed constants, not configuration:
 | Rounds | 30 | blocked |
 | Stalls in a row | 3 | blocked |
 | Active time | 2 h | blocked |
+| Tokens | 2 000 000 | blocked |
 
 A round is a **stall** when its failure signature equals the previous round's, or when its changed-file digest is unchanged. A
 progressing round resets the count. Paused time does not count as active time. `/router-goal resume` on a blocked or complete goal
-starts a new budget (rounds, stalls and time back to zero): resuming is the consent to go on.
+starts a new budget (rounds, stalls, time, tokens and cost back to zero): resuming is the consent to go on.
+
+### Token budget
+
+The router sums the usage of the goal's own (root) session from the host's `session.step.ended` events: **input + output +
+reasoning tokens** (cache reads and writes are not counted) and the **cost** the host reports for each step. A child session's
+steps (a subagent) are not the goal's and do not count. Only an active goal counts: tokens used while it is paused, blocked or
+complete are not added. The totals are part of the goal's stored state, so they survive a restart, and the status shows them
+(`Usage: 12.3k/2000k tokens · $0.0123`).
+
+The cap is checked at the start of each round, with the other caps: a goal at 2 000 000 tokens is blocked with the reason
+`token cap reached (<used>/2000000 tokens)` and does not run the hard gate. The session is never interrupted in the middle of a
+turn, so the last turn before the check can go past the cap. The same event reaches the plugin once per live OpenCode location;
+the router counts an event id once. The cost is the host's figure: a model with no catalog price reports `0`, and a subscription
+provider's catalog prices are not what is billed, so treat it as an estimate. A goal stored by an older router loads with zero
+usage.
 
 ## Restart, pause and clear
 
@@ -131,18 +147,28 @@ starts a new budget (rounds, stalls and time back to zero): resuming is the cons
 
 ## Exclusivity with the built-in `/goal`
 
-OpenCode has its own `/goal` (plugin `opencode.goal`). The two must not drive the same session. The built-in goal's state is
-private to its plugin (plugin storage is namespaced), so the router cannot read it. It sees only the built-in goal's messages: its
-kickoff and continuation synthetics carry `metadata.source: "goal"`. Once the router has seen one in a session, the next round
-blocks the router goal with `built-in /goal is active; /goal clear, then /router-goal resume`.
+OpenCode has its own `/goal` (plugin `opencode.goal`). The two must not drive the same session. Before each round the router asks
+the host through the built-in goal's own RPC, `opencode.goal` method `get({ sessionID })`, which answers the session's goal or
+`null`. An **active** built-in goal blocks the router goal's next round with
+`built-in /goal is active; /goal clear, then /router-goal resume`. No goal, a paused one and a complete one do not block: the
+built-in goal does not drive the session then, and `/goal clear` is seen at once.
 
-The limits of this detection:
+The router calls the RPC with a dependency-free copy of the definition's wire shape (the same id, method and JSON shapes; a test
+pins them to the host's own definition), not with the host's own definition object. The call has a 2 s limit. If the host has no
+`ctx.rpc`, refuses the copy, fails, times out or answers something that is not a goal state, the router logs one warning and falls
+back to the **message flag**: the built-in goal's kickoff and continuation synthetics carry `metadata.source: "goal"`, and once
+the router has seen one in a session, the next round blocks the router goal the same way.
+
+The limits of the fallback (they do not apply while the RPC answers):
 
 - a built-in goal that has posted nothing since the router started is not detected;
-- `/goal clear` is not visible to the router either: the block is lifted only by an explicit `/router-goal resume` or a new
-  `/router-goal <objective>`. Run `/goal clear` first, as the notice says; resuming without it lets both goals drive the session.
+- `/goal clear` is not visible: the block is lifted only by an explicit `/router-goal resume` or a new `/router-goal <objective>`.
+  Run `/goal clear` first, as the notice says; resuming without it lets both goals drive the session.
+
+The RPC answers for the plugin instance of the session's own location. A host that has not loaded `opencode.goal` answers an error,
+which is the same fallback.
 
 ## Not in this release
 
-- **Token budget.** A goal has no token cap yet. Per-request usage reaches plugins as `session.step.ended` events
-  (`session.usage.recorded` is not visible to them); a budget on top of it is deferred.
+- **A budget in money.** The token cap is the only usage cap. The cost is shown but not capped: the host reports `0` for a model
+  with no catalog price, and a subscription provider's prices are not what is billed.

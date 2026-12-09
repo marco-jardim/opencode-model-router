@@ -103,6 +103,7 @@ import { NEEDS, UNKNOWN_FACTS, type Need } from "../routing/classify/types";
 import { observeV2, timingWriteObserver, type V2Observations } from "./v2-observations";
 import { createGoalLoop, type GoalCommandResult } from "../goal/loop";
 import { createGoalStore } from "../goal/store";
+import { createBuiltinGoalProbe } from "../goal/builtin-goal";
 import { pickGrader, type GraderCandidate } from "../goal/grader";
 import { readGoalBaseRef, type GoalHardGate } from "../goal/verify-port";
 import { graderTierFor, planTaskGit } from "../verify/plan-task";
@@ -1059,8 +1060,16 @@ export const GOAL_UNSUPPORTED = "router goal needs OpenCode ≥ 2.2.1 (experimen
 const GOAL_VERIFY_DISABLED =
   "Router goal refused: it needs router verification (router_verify), which this configuration disables " +
   "(enforcement.verify.require is never, or delegation is off without the delegate tool).";
-/** The host events the goal loop and its foreign-goal flag follow. */
-const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set(["session.execution.interrupted", "session.deleted", "session.synthetic"]);
+/** The host events the goal loop, its token budget and its foreign-goal flag follow. */
+const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set(["session.execution.interrupted", "session.deleted", "session.synthetic", "session.step.ended"]);
+/** The tokens a step counts against a goal's budget: input + output + reasoning (cache reads and writes excluded). */
+function stepTokens(tokens: unknown): number {
+  if (tokens === null || typeof tokens !== "object") return 0;
+  return ["input", "output", "reasoning"].reduce((sum, key) => {
+    const value: unknown = Reflect.get(tokens, key);
+    return sum + (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+  }, 0);
+}
 /** What the goal loop receives as an idle event's background work: the idle session and the work still running. */
 interface GoalIdleBackground {
   readonly sessionID: string;
@@ -3218,6 +3227,11 @@ export async function registerV2Hooks(
       foreignGoals.add(sessionID);
       while (foreignGoals.size > MAX_SESSION_DIRS) foreignGoals.delete(foreignGoals.values().next().value!);
     };
+    /**
+     * Whether the built-in /goal drives a session, asked of the host through its rpc (`opencode.goal`, dependency-free copy of
+     * its definition). `null`: the host could not tell; the flag above (the built-in goal's own messages) decides then.
+     */
+    const builtinGoalProbe = createBuiltinGoalProbe(ctx.rpc, ingestLogger);
     const goalEnabled = (): boolean => options.routerVerifyEnabled?.() === true && options.goalVerify !== undefined;
     type GoalSyntheticMetadata = NonNullable<Parameters<typeof ctx.session.synthetic>[0]["metadata"]>;
     const goalLoop = createGoalLoop<GoalIdleBackground>({
@@ -3244,7 +3258,7 @@ export async function registerV2Hooks(
       graderModel: async (sessionID) => pickGrader(goalGraderCandidates(loadConfig(ctx.location.directory)), sessionModelOf(await sessionOf(sessionID))),
       baseRef: async (sessionID) => (options.goalBaseRef ?? ((directory: string) => readGoalBaseRef(planTaskGit(), directory)))(await sessionDirectoryOf(sessionID)),
       isRoot: async (sessionID) => (await sessionKindOf(sessionID)) === "root",
-      foreignGoal: (sessionID) => foreignGoals.has(sessionID),
+      foreignGoal: async (sessionID) => (await builtinGoalProbe(sessionID)) ?? foreignGoals.has(sessionID),
       hasOwnBackground: ({ sessionID, items }) => items.some((item) => item.sessionID === sessionID),
       hasLivePlan: (sessionID) => {
         const line = executor?.runtime.planLine(sessionID);
@@ -3273,7 +3287,16 @@ export async function registerV2Hooks(
       }
     }
     /** The event loop's goal path: the foreign-goal flag, then the loop (interrupt pauses, delete removes). Never awaited. */
-    const routeGoalEvent = (type: string, sessionID: string, data: Record<string, unknown>): void => {
+    const routeGoalEvent = (type: string, sessionID: string, data: Record<string, unknown>, eventID: string): void => {
+      if (type === "session.step.ended") {
+        // The token budget: a child's steps are not the goal's (it runs in a root session only; a child has no stored goal).
+        if (sessionKinds.get(sessionID) === "child") return;
+        const cost: unknown = data.cost;
+        trackBackground(goalLoop.onUsage({
+          sessionID, eventID, tokens: stepTokens(data.tokens), cost: typeof cost === "number" && Number.isFinite(cost) ? cost : 0,
+        }));
+        return;
+      }
       if (type === "session.synthetic") {
         const metadata: unknown = data.metadata;
         if (metadata !== null && typeof metadata === "object" && Reflect.get(metadata, "source") === "goal") noteForeignGoal(sessionID);
@@ -4983,7 +5006,7 @@ export async function registerV2Hooks(
             // 3.1.7 W4/W6 (M46): the executor's one host-event path; a no-op without an executor.
             forwardHostEvent(event.type, sid, data, (event as { created?: unknown }).created);
             // P2 router goal: interrupt, delete and the built-in /goal's synthetics (a no-op where the goal is unsupported).
-            if (goalSupported && GOAL_EVENT_TYPES.has(event.type)) routeGoalEvent(event.type, sid, data);
+            if (goalSupported && GOAL_EVENT_TYPES.has(event.type)) routeGoalEvent(event.type, sid, data, String(event.id));
             if (event.type === "session.created") {
               noteSessionKind(sid, data.parentID ? "child" : "root");
               if (!data.parentID) timings?.markRootSession(sid);

@@ -9,6 +9,8 @@ export const MAX_ROUNDS = 30;
 export const MAX_STALLS = 3;
 /** Active time (paused time does not count) before a goal is blocked: 2 h. A constant, not config. */
 export const MAX_ACTIVE_MS = 2 * 60 * 60 * 1000;
+/** Tokens (input + output + reasoning, cache excluded) the goal's root session may use before the goal is blocked. A constant, not config. */
+export const MAX_GOAL_TOKENS = 2_000_000;
 
 /** The most characters a failure signature keeps (it is also the status line's text). */
 const SIG_CHARS = 300;
@@ -42,6 +44,10 @@ export interface GoalState {
   readonly rounds: number;
   /** Consecutive stalled rounds. */
   readonly stalls: number;
+  /** Tokens (input + output + reasoning) the root session used while the goal was active: the sum of its `session.step.ended` events. */
+  readonly tokens: number;
+  /** The cost in USD of those steps, as the host reports it (a model with no catalog price reports 0). */
+  readonly cost: number;
   /** The boot (process) that owns an active goal; another boot's active goal loads paused (store.ts). */
   readonly boot: string;
   readonly startedAt: number;
@@ -84,7 +90,19 @@ export function capReason(state: GoalState, now: number): string | null {
   }
   const elapsed = activeElapsed(state, now);
   if (elapsed >= MAX_ACTIVE_MS) return `time cap reached (${minutes(elapsed)}m/${minutes(MAX_ACTIVE_MS)}m active)`;
+  if (state.tokens >= MAX_GOAL_TOKENS) return `token cap reached (${state.tokens}/${MAX_GOAL_TOKENS} tokens)`;
   return null;
+}
+
+const isAmount = (value: number): boolean => Number.isFinite(value) && value >= 0;
+
+/**
+ * Adds one step's usage to an active goal (any other state is returned as it is: a paused goal's session is not working on
+ * the goal). A negative or non-finite amount counts as 0. The cap is checked by {@link capReason}, at the next round.
+ */
+export function addUsage(state: GoalState, tokens: number, cost: number): GoalState {
+  if (state.status !== "active") return state;
+  return { ...state, tokens: state.tokens + (isAmount(tokens) ? Math.floor(tokens) : 0), cost: state.cost + (isAmount(cost) ? cost : 0) };
 }
 
 /** Closes the open active interval (counted only when `now` is known) and drops `activeSince`. */
@@ -95,7 +113,7 @@ function stopClock(state: GoalState, now?: number): GoalState {
 }
 
 export function start(objective: string, baseRef: string, boot: string, now: number): GoalState {
-  return { v: 1, objective, status: "active", rounds: 0, stalls: 0, boot, startedAt: now, activeSince: now, activeMs: 0, baseRef };
+  return { v: 1, objective, status: "active", rounds: 0, stalls: 0, tokens: 0, cost: 0, boot, startedAt: now, activeSince: now, activeMs: 0, baseRef };
 }
 
 /**
@@ -112,13 +130,13 @@ export function block(state: GoalState, reason: string, now: number): GoalState 
 }
 
 /**
- * Makes the goal active again from `now`. A blocked or complete goal starts a new budget (rounds, stalls and time back to
- * zero): resuming is the user's consent to go on, and a goal resumed at its cap would only block again.
+ * Makes the goal active again from `now`. A blocked or complete goal starts a new budget (rounds, stalls, time, tokens and
+ * cost back to zero): resuming is the user's consent to go on, and a goal resumed at its cap would only block again.
  */
 export function resume(state: GoalState, now: number): GoalState {
   const { reason: _reason, ...rest } = stopClock(state, now);
   const fresh = state.status === "blocked" || state.status === "complete";
-  return { ...rest, status: "active", activeSince: now, ...(fresh ? { rounds: 0, stalls: 0, activeMs: 0 } : {}) };
+  return { ...rest, status: "active", activeSince: now, ...(fresh ? { rounds: 0, stalls: 0, activeMs: 0, tokens: 0, cost: 0 } : {}) };
 }
 
 /** Clears the goal: there is no state afterwards. */
@@ -200,10 +218,12 @@ function parseGrader(value: unknown): GoalGrader | null {
 /** A stored value as a {@link GoalState}, or null when it is not one (only known fields are kept). */
 export function parseGoalState(value: unknown): GoalState | null {
   if (!isRecord(value)) return null;
-  const { v, objective, status, reason, rounds, stalls, boot, startedAt, activeSince, activeMs, baseRef, lastGate, lastGrader, lastDigest } = value;
+  const { v, objective, status, reason, rounds, stalls, tokens = 0, cost = 0, boot, startedAt, activeSince, activeMs, baseRef, lastGate, lastGrader, lastDigest } = value;
   if (v !== 1 || typeof objective !== "string" || !isStatus(status)) return null;
   if (typeof boot !== "string" || typeof baseRef !== "string" || !BASE_REF_RE.test(baseRef) || !isOptionalString(reason) || !isOptionalString(lastDigest)) return null;
   if (!isCount(rounds) || !isCount(stalls) || !isTime(startedAt) || !isTime(activeMs)) return null;
+  // A state stored before the token budget existed has no totals: they start at zero.
+  if (!isCount(tokens) || !isTime(cost)) return null;
   if (activeSince !== undefined && !isTime(activeSince)) return null;
   const gate = lastGate === undefined ? undefined : parseGate(lastGate);
   const grader = lastGrader === undefined ? undefined : parseGrader(lastGrader);
@@ -215,6 +235,8 @@ export function parseGoalState(value: unknown): GoalState | null {
     ...(reason !== undefined ? { reason } : {}),
     rounds,
     stalls,
+    tokens,
+    cost,
     boot,
     startedAt,
     ...(activeSince !== undefined ? { activeSince } : {}),

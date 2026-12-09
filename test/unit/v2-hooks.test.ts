@@ -1440,6 +1440,8 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
     userCommand?: Record<string, unknown>;
     /** The plugin storage, shared with another copy of the plugin in this process (a hot reload). */
     stored?: Map<string, unknown>;
+    /** The host's `ctx.rpc` (the built-in /goal's `opencode.goal` rpc is asked through it). Absent: the host has none. */
+    rpc?: unknown;
   } = {}) {
     const home = mkdtempSync(join(tmpdir(), "router-goal-"));
     vi.stubEnv("HOME", home); vi.stubEnv("USERPROFILE", home);
@@ -1461,6 +1463,7 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
       },
       experimental: { generate: { text: generate } },
     });
+    if (options.rpc !== undefined) Object.assign(f.ctx, { rpc: options.rpc });
     // A root session (no parent) on a model no tier uses, located in the test's home.
     Object.assign(f.ctx.session, {
       get: vi.fn(async ({ sessionID }: { sessionID: string }) => ({
@@ -1599,6 +1602,91 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
       expect(g.f.commands["router-goal"]).toBe(userGoal);
       expect(g.added).not.toContain("router-goal");
       expect(warn.mock.calls.filter(([message]) => String(message).includes("/router-goal command conflict"))).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  const stepEnded = (id: string, sessionID: string, tokens: Record<string, unknown>, cost: number) => ({
+    id, type: "session.step.ended", data: { sessionID, assistantMessageID: `msg_${id}`, finish: "stop", cost, tokens },
+  });
+
+  it("session.step.ended of the goal's session feeds the token budget; status shows tokens and cost (cache excluded, one event counts once)", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit(stepEnded("u1", "root", { input: 100, output: 50, reasoning: 25, cache: { read: 9_999, write: 9_999 } }, 0.01));
+    g.f.emit(stepEnded("u1", "root", { input: 100, output: 50, reasoning: 25, cache: { read: 9_999, write: 9_999 } }, 0.01));
+    g.f.emit(stepEnded("u2", "root", { input: 1_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, 0.0123));
+    await settle();
+    const status = await g.run("status");
+    expect(status).toContain("Usage: 1.2k/2000k tokens · $0.0223");
+    expect(JSON.parse(String(g.stored.get("omr.goal.root")))).toMatchObject({ tokens: 1_175 });
+  });
+
+  it("a child session's steps do not count against the root session's goal", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit({ id: "c0", type: "session.created", data: { sessionID: "child_1", parentID: "root" } });
+    g.f.emit(stepEnded("c1", "child_1", { input: 5_000, output: 5_000, reasoning: 0 }, 1));
+    await settle();
+    expect(await g.run("status")).toContain("Usage: 0/2000k tokens · $0.0000");
+  });
+
+  it("a goal that used the token cap is blocked by its next round, with that reason, and the gate does not run", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit(stepEnded("cap1", "root", { input: 1_500_000, output: 400_000, reasoning: 100_000 }, 12.5));
+    await settle();
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    expect(g.verify).not.toHaveBeenCalled();
+    expect(g.posted()).toEqual([expect.objectContaining({ resume: false, text: expect.stringContaining("token cap reached (2000000/2000000 tokens)") })]);
+    const status = await g.run("status");
+    expect(status).toContain("Router goal [blocked]");
+    expect(status).toContain("$12.5000");
+    // `/router-goal resume` starts a new budget.
+    expect(await g.run("resume")).toContain("Usage: 0/2000k tokens · $0.0000");
+  });
+
+  it("the built-in /goal's rpc decides: an active one blocks the round without any message of it; none (after /goal clear) does not", async () => {
+    let answer: unknown = { id: "goal_1", objective: "o", status: "active", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 1 };
+    const get = vi.fn(async (_input: { sessionID: string }) => answer);
+    const g = await goalHost({ rpc: (_definition: unknown) => ({ get }) });
+    await g.run("ship the feature");
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    expect(get).toHaveBeenCalledWith({ sessionID: "root" }, expect.anything());
+    expect(g.verify).not.toHaveBeenCalled();
+    expect(g.posted()).toEqual([expect.objectContaining({ text: expect.stringContaining("built-in /goal is active") })]);
+    // `/goal clear` is visible through the rpc: after the user's resume the round runs, with no flag to clear first.
+    answer = null;
+    await g.run("resume");
+    await g.idle();
+    expect(g.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("with the rpc answering none, the built-in goal's old messages (the flag) do not block", async () => {
+    const g = await goalHost({ rpc: () => ({ get: async () => null }) });
+    await g.run("ship the feature");
+    g.f.emit({ id: "evt_goal2", type: "session.synthetic", data: { sessionID: "root", text: "Keep going", metadata: { source: "goal" } } });
+    await settle();
+    await g.idle();
+    expect(g.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("a host that refuses the copied rpc definition: one warning, and the messages the built-in goal posts (the flag) decide", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const get = vi.fn(async () => { throw new Error("unknown rpc definition: opencode.goal"); });
+      const g = await goalHost({ rpc: () => ({ get }) });
+      await g.run("ship the feature");
+      await g.idle();
+      expect(g.verify).toHaveBeenCalledTimes(1);
+      g.f.emit({ id: "evt_goal3", type: "session.synthetic", data: { sessionID: "root", text: "Keep going", metadata: { source: "goal" } } });
+      await settle();
+      g.f.ctx.session.synthetic.mockClear();
+      await g.idle();
+      expect(g.verify).toHaveBeenCalledTimes(1);
+      expect(g.posted()).toEqual([expect.objectContaining({ text: expect.stringContaining("built-in /goal is active") })]);
+      expect(warn.mock.calls.filter((args) => String(args[0]).includes("built-in /goal could not be read through its rpc"))).toHaveLength(1);
     } finally { warn.mockRestore(); }
   });
 

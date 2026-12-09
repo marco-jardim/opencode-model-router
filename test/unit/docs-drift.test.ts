@@ -3645,7 +3645,7 @@ describe("docs drift: README in step with the code (2.13.2)", () => {
     const intended = [
       "docs/ENFORCEMENT.md", "docs/VERIFICATION.md", "docs/ESCALATION.md", "docs/CONFIG_REFERENCE.md",
       "docs/ENFORCEMENT_PRESETS.md", "docs/ROUTING_ENGINE.md", "docs/ROLES.md", "docs/TUI_STATUS.md", "docs/EXECUTOR.md",
-      "docs/adr/0005-cost-aware-routing-engine.md", "docs/adr/0006-role-tier-assurance-delegation.md",
+      "docs/GOAL.md", "docs/adr/0005-cost-aware-routing-engine.md", "docs/adr/0006-role-tier-assurance-delegation.md",
       "docs/adr/0007-critical-path-execution.md",
     ];
     const listedIn = (text: string): string[] =>

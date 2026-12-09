@@ -1392,7 +1392,7 @@ Turn it off with `"options": { "enabled": false }`, or with the selector `"-open
 | `/plan pause\|resume\|abort <planId>` | Pause, resume or abort a plan (integrated work stays) |
 | `/plan land <planId>` | Land a finished plan (fast-forward, clean checkout only) |
 | `/plan adopt <planId>` | Adopt a running or paused plan whose owning session is gone |
-| `/router-goal <objective>\|status\|pause\|resume\|clear` | OpenCode v2 (≥ 2.2.1): work toward an objective until the router's `testsPass` hard gate on the changed files and a grader on another model both pass; 30 rounds / 3 stalls / 2 h caps ([Router goal](docs/GOAL.md)) |
+| `/router-goal <objective>\|status\|pause\|resume\|clear` | OpenCode v2 (≥ 2.2.1): work toward an objective until the router's `testsPass` hard gate on the changed files and a grader on another model both pass; 30 rounds / 3 stalls / 2 h / 2M tokens caps ([Router goal](docs/GOAL.md)) |
 | `/bypass [on\|off]` | Toggle the router off/on for the session |
 
 **Work roots and cross-repo (OpenCode v2, roles mode).** A role dispatch works in one work root: the session

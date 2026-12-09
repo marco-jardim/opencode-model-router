@@ -1,9 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
   MAX_ACTIVE_MS,
+  MAX_GOAL_TOKENS,
   MAX_ROUNDS,
   MAX_STALLS,
   activeElapsed,
+  addUsage,
   block,
   capReason,
   clear,
@@ -33,6 +35,49 @@ describe("goal state: constants", () => {
     expect(MAX_STALLS).toBe(3);
     expect(MAX_ACTIVE_MS).toBe(2 * 60 * MIN);
   });
+
+  it("the token cap is a constant: 2 000 000 tokens", () => {
+    expect(MAX_GOAL_TOKENS).toBe(2_000_000);
+  });
+});
+
+describe("goal state: token budget", () => {
+  it("addUsage sums tokens and cost of an active goal", () => {
+    const s = addUsage(addUsage(start("o", REF, "b", T0), 1_000, 0.25), 500, 0.5);
+    expect(s).toMatchObject({ status: "active", tokens: 1_500, cost: 0.75 });
+  });
+
+  it("addUsage leaves a goal that is not active unchanged (paused, blocked and complete goals count nothing)", () => {
+    const s = start("o", REF, "b", T0);
+    for (const other of [pause(s, "user", T0), block(s, "cap", T0)]) expect(addUsage(other, 10, 1)).toBe(other);
+  });
+
+  it("addUsage ignores a negative or non-finite amount", () => {
+    const s = { ...start("o", REF, "b", T0), tokens: 10, cost: 1 };
+    expect(addUsage(s, -5, -1)).toMatchObject({ tokens: 10, cost: 1 });
+    expect(addUsage(s, Number.NaN, Number.POSITIVE_INFINITY)).toMatchObject({ tokens: 10, cost: 1 });
+  });
+
+  it("capReason names the token cap when it is reached, not before", () => {
+    const s = start("o", REF, "b", T0);
+    expect(capReason({ ...s, tokens: MAX_GOAL_TOKENS - 1 }, T0)).toBeNull();
+    expect(capReason({ ...s, tokens: MAX_GOAL_TOKENS }, T0)).toMatch(/token cap reached \(2000000\/2000000 tokens\)/);
+  });
+
+  it("a round that ends with the token cap reached blocks the goal", () => {
+    const s = { ...start("o", REF, "b", T0), tokens: MAX_GOAL_TOKENS };
+    const r = roundResult(s, fail("x"), undefined, "d1", T0 + MIN);
+    expect(r).toMatchObject({ status: "blocked", tokens: MAX_GOAL_TOKENS });
+    expect(r.reason).toMatch(/token cap/);
+  });
+
+  it("resume of a blocked goal resets tokens and cost; resume of a paused goal keeps them", () => {
+    const used = { ...start("o", REF, "b", T0), tokens: MAX_GOAL_TOKENS, cost: 4.2 };
+    const blocked = block(used, capReason(used, T0) ?? "cap", T0 + MIN);
+    expect(resume(blocked, T0 + 2 * MIN)).toMatchObject({ status: "active", tokens: 0, cost: 0 });
+    const paused = pause({ ...used, tokens: 900, cost: 0.9 }, "user", T0 + MIN);
+    expect(resume(paused, T0 + 2 * MIN)).toMatchObject({ status: "active", tokens: 900, cost: 0.9 });
+  });
 });
 
 describe("goal state: transitions", () => {
@@ -44,6 +89,8 @@ describe("goal state: transitions", () => {
       status: "active",
       rounds: 0,
       stalls: 0,
+      tokens: 0,
+      cost: 0,
       boot: "boot-1",
       startedAt: T0,
       activeSince: T0,
@@ -210,6 +257,19 @@ describe("goal state: parseGoalState", () => {
     for (const baseRef of ["", "ref", "--upload-pack=x", "a".repeat(39), "a".repeat(41), "a".repeat(63), "a".repeat(65), `${"a".repeat(39)}g`, `${REF}\n`, 7]) {
       expect(parseGoalState({ ...s, baseRef }), String(baseRef)).toBeNull();
     }
+  });
+
+  it("round-trips tokens and cost; a state stored before the budget existed loads with zero usage", () => {
+    const s = { ...start("o", REF, "b", T0), tokens: 1234, cost: 0.5 };
+    expect(parseGoalState(JSON.parse(JSON.stringify(s)))).toEqual(s);
+    const { tokens: _tokens, cost: _cost, ...old } = s;
+    expect(parseGoalState(JSON.parse(JSON.stringify(old)))).toMatchObject({ tokens: 0, cost: 0 });
+  });
+
+  it("rejects a malformed token or cost total", () => {
+    const s = start("o", REF, "b", T0);
+    for (const tokens of [-1, 1.5, "7", null]) expect(parseGoalState({ ...s, tokens }), String(tokens)).toBeNull();
+    for (const cost of [-0.1, "1", null, Number.POSITIVE_INFINITY]) expect(parseGoalState({ ...s, cost }), String(cost)).toBeNull();
   });
 
   it("rejects malformed shapes", () => {

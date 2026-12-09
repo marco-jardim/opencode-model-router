@@ -10,9 +10,11 @@ import { oneLineReason } from "../routing/roles/authority";
 import { buildGraderPrompt, parseGraderReply, type GraderPick } from "./grader";
 import {
   MAX_ACTIVE_MS,
+  MAX_GOAL_TOKENS,
   MAX_ROUNDS,
   MAX_STALLS,
   activeElapsed,
+  addUsage,
   block,
   capReason,
   failureSig,
@@ -73,9 +75,25 @@ export interface GoalCommandResult {
   readonly prompt?: string;
 }
 
+/** One finished step of a session (`session.step.ended`): what it used. */
+export interface GoalUsage {
+  readonly sessionID: string;
+  /** The host event's id: the same event reaches every live location's plugin instance, and counts once. */
+  readonly eventID?: string;
+  /** input + output + reasoning tokens (cache excluded). */
+  readonly tokens: number;
+  /** USD, as the host reports it. */
+  readonly cost: number;
+}
+
 export interface GoalLoop<B = unknown> {
   onIdle(input: { readonly sessionID: string; readonly background: B }): Promise<void>;
   onEvent(event: { readonly type: string; readonly sessionID: string }): Promise<void>;
+  /**
+   * Adds a step's usage to the session's active goal (any other state, or no goal, counts nothing). The cap is not
+   * enforced here: the next round blocks the goal and says why.
+   */
+  onUsage(usage: GoalUsage): Promise<void>;
   command(sessionID: string, args: string): Promise<GoalCommandResult>;
   /**
    * The plugin is unloading: aborts every round in flight and turns the loop off for good (idle, events and commands do
@@ -103,12 +121,26 @@ const NEXT: Readonly<Record<GoalStatus, string>> = {
 
 const minutes = (ms: number): number => Math.floor(ms / 60_000);
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+/** `950`, `12.3k`, `2000k`. */
+const tokenText = (tokens: number): string => (tokens < 1000 ? String(tokens) : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
+
+/** The most usage event ids remembered for the de-duplication (process scope, like the outcome ingest's). */
+const USAGE_SEEN_CAP = 2000;
+const countedUsage = new Set<string>();
+/** True the first time an event id is seen in this process. */
+function firstUsage(eventID: string): boolean {
+  if (countedUsage.has(eventID)) return false;
+  countedUsage.add(eventID);
+  while (countedUsage.size > USAGE_SEEN_CAP) countedUsage.delete(countedUsage.values().next().value!);
+  return true;
+}
 
 export function goalStatusText(state: GoalState | null, now: number): string {
   if (state === null) return NO_GOAL;
   const lines = [
     `Router goal [${state.status}] round ${state.rounds}/${MAX_ROUNDS} · stalls ${state.stalls}/${MAX_STALLS} · ` +
       `${minutes(activeElapsed(state, now))}m/${minutes(MAX_ACTIVE_MS)}m`,
+    `Usage: ${tokenText(state.tokens)}/${tokenText(MAX_GOAL_TOKENS)} tokens · $${state.cost.toFixed(4)}`,
     `Objective: ${oneLine(state.objective)}`,
   ];
   if (state.reason !== undefined) lines.push(`Reason: ${state.reason}`);
@@ -199,6 +231,21 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
   };
   const live = (round: Round): boolean => !disposed && !round.signal.aborted && epochOf(round.sessionID) === round.epoch;
 
+  /**
+   * Every read-modify-write of a session's stored goal (a usage step, a round's save, a command, an interrupt) runs one at a
+   * time, in call order: a usage write must never overwrite a pause that landed between its read and its write.
+   */
+  const tails = new Map<string, Promise<void>>();
+  function exclusive<T>(sessionID: string, work: () => Promise<T>): Promise<T> {
+    const result = (tails.get(sessionID) ?? Promise.resolve()).then(work);
+    const tail = result.then(() => undefined, () => undefined);
+    tails.set(sessionID, tail);
+    void tail.then(() => {
+      if (tails.get(sessionID) === tail) tails.delete(sessionID);
+    });
+    return result;
+  }
+
   function abortRound(sessionID: string, why: string): void {
     const round = inFlight.get(sessionID);
     if (round === undefined) return;
@@ -216,7 +263,7 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
   }
 
   /** The stored goal is still the one the round started from: active, same goal, no round recorded since. */
-  const unchanged = (current: GoalState | null, from: GoalState): boolean =>
+  const unchanged = (current: GoalState | null, from: GoalState): current is GoalState =>
     current !== null && current.status === "active" && current.startedAt === from.startedAt && current.objective === from.objective &&
     current.rounds === from.rounds;
 
@@ -226,14 +273,19 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
    */
   async function settle(round: Round, next: GoalState, text: string, resumeSession: boolean): Promise<void> {
     if (!live(round)) return;
-    const current = await store.load(round.sessionID);
-    if (!live(round) || !unchanged(current, round.from)) return;
-    await store.save(round.sessionID, next);
-    const saved = await store.load(round.sessionID);
-    if (!live(round) || saved === null || saved.status !== next.status || saved.rounds !== next.rounds || saved.startedAt !== next.startedAt) {
-      return;
-    }
-    await post(round.sessionID, text, next, resumeSession);
+    const written = await exclusive(round.sessionID, async (): Promise<GoalState | null> => {
+      const current = await store.load(round.sessionID);
+      if (!live(round) || !unchanged(current, round.from)) return null;
+      // The usage counted while the round ran is the stored one, not the one the round started from.
+      const merged: GoalState = { ...next, tokens: current.tokens, cost: current.cost };
+      await store.save(round.sessionID, merged);
+      const saved = await store.load(round.sessionID);
+      if (!live(round) || saved === null || saved.status !== merged.status || saved.rounds !== merged.rounds || saved.startedAt !== merged.startedAt) {
+        return null;
+      }
+      return merged;
+    });
+    if (written !== null) await post(round.sessionID, text, written, resumeSession);
   }
 
   async function stop(round: Round, next: GoalState): Promise<void> {
@@ -320,9 +372,12 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     abortRound(sessionID, "a new goal started");
     supersede(sessionID);
     const now = ports.clock();
-    const previous = await store.load(sessionID);
     const next = start(objective, baseRef, store.bootId, now);
-    await store.save(sessionID, next);
+    const previous = await exclusive(sessionID, async () => {
+      const loaded = await store.load(sessionID);
+      await store.save(sessionID, next);
+      return loaded;
+    });
     const replaced = previous === null ? "" : " (it replaces the previous goal)";
     const below = grader.belowTop ? "; below the top tier, which runs this session's own model" : "";
     return {
@@ -335,29 +390,33 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     // The round in flight is over: left running, it would make the next idle (after a resume) skip its round.
     abortRound(sessionID, "paused");
     supersede(sessionID);
-    const state = await store.load(sessionID);
-    const now = ports.clock();
-    if (state === null) return { text: NO_GOAL };
-    if (state.status !== "active") return { text: `Router goal is not active; nothing to pause.\n${goalStatusText(state, now)}` };
-    const next = pause(state, "paused by /router-goal pause", now);
-    await store.save(sessionID, next);
-    return { text: `Router goal paused.\n${goalStatusText(next, now)}` };
+    return exclusive(sessionID, async () => {
+      const state = await store.load(sessionID);
+      const now = ports.clock();
+      if (state === null) return { text: NO_GOAL };
+      if (state.status !== "active") return { text: `Router goal is not active; nothing to pause.\n${goalStatusText(state, now)}` };
+      const next = pause(state, "paused by /router-goal pause", now);
+      await store.save(sessionID, next);
+      return { text: `Router goal paused.\n${goalStatusText(next, now)}` };
+    });
   }
 
   async function clearGoal(sessionID: string): Promise<GoalCommandResult> {
     abortRound(sessionID, "cleared");
     supersede(sessionID);
-    await store.remove(sessionID);
+    await exclusive(sessionID, () => store.remove(sessionID));
     return { text: "Router goal cleared." };
   }
 
   async function resumeGoal(sessionID: string): Promise<GoalCommandResult> {
-    const state = await store.load(sessionID);
-    if (state === null) return { text: NO_GOAL };
-    const now = ports.clock();
-    const next = resume(state, now);
-    await store.save(sessionID, next);
-    return { text: `Router goal resumed.\n${goalStatusText(next, now)}`, prompt: resumePrompt(next) };
+    return exclusive(sessionID, async () => {
+      const state = await store.load(sessionID);
+      if (state === null) return { text: NO_GOAL };
+      const now = ports.clock();
+      const next = resume(state, now);
+      await store.save(sessionID, next);
+      return { text: `Router goal resumed.\n${goalStatusText(next, now)}`, prompt: resumePrompt(next) };
+    });
   }
 
   return {
@@ -388,16 +447,33 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
         if (type === "session.execution.interrupted") {
           abortRound(sessionID, "interrupted");
           supersede(sessionID);
-          const state = await store.load(sessionID);
-          if (state !== null && state.status === "active") await store.save(sessionID, pause(state, "interrupted", ports.clock()));
+          await exclusive(sessionID, async () => {
+            const state = await store.load(sessionID);
+            if (state !== null && state.status === "active") await store.save(sessionID, pause(state, "interrupted", ports.clock()));
+          });
         } else if (type === "session.deleted") {
           abortRound(sessionID, "session deleted");
           supersede(sessionID);
-          await store.remove(sessionID);
+          await exclusive(sessionID, () => store.remove(sessionID));
           epochs.delete(sessionID);
         }
       } catch (error) {
         logger.warn(`router goal: handling ${type} for session ${sessionID} failed: ${errorText(error)}`);
+      }
+    },
+
+    async onUsage({ sessionID, eventID, tokens, cost }) {
+      if (disposed) return;
+      if (eventID !== undefined && !firstUsage(eventID)) return;
+      try {
+        await exclusive(sessionID, async () => {
+          if (disposed) return;
+          const state = await store.load(sessionID);
+          if (state === null || state.status !== "active") return;
+          await store.save(sessionID, addUsage(state, tokens, cost));
+        });
+      } catch (error) {
+        logger.warn(`router goal: counting usage for session ${sessionID} failed: ${errorText(error)}`);
       }
     },
 
