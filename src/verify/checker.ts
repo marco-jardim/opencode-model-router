@@ -12,6 +12,7 @@ import { captureBudget } from "../guard/enforce";
 import type { BudgetSnapshot } from "../guard/enforce";
 import { parseReturnPrefix } from "../routing/outcomes/signals";
 import { oneLineReason } from "../routing/roles/authority";
+import { RouterTimeoutError } from "./timeout";
 
 // ---------------------------------------------------------------------------
 // Incomplete returns (§2.9 E8, I7)
@@ -207,6 +208,11 @@ export interface GraderRequest {
    * are checked against the producer's cwd, not the grader's own session cwd.
    */
   cwd?: string;
+  /**
+   * A bound for this grader turn, in ms, set only on the retry after a timed-out turn (what is left of the gate budget, less
+   * {@link GRADER_RETRY_MARGIN_MS}). The dispatcher applies the smaller of it and its own ceiling for the tier.
+   */
+  timeoutMs?: number;
 }
 
 export interface GraderResult {
@@ -230,6 +236,19 @@ export interface CheckerDeps {
   minGraderTier?: string | null; // optional floor
   /** The guard's budget state of a producer session when no snapshot was captured. Default: the live guard (captureBudget). */
   budgetSnapshot?: (sessionID: string) => BudgetSnapshot;
+  /** What is left of the gate's budget, in ms (the gate deadline); absent: the retry of a timed-out grader is not bounded by it. */
+  remainingMs?: () => number;
+}
+
+/** Kept free below the retry's bound, so the retry's own timeout (and its reason) lands before the gate's. */
+export const GRADER_RETRY_MARGIN_MS = 2_000;
+/** A retry with less than this left of the gate budget is not started: it could not answer, and the reason says so. */
+export const GRADER_RETRY_MIN_MS = 10_000;
+
+/** The tier one rung above `tier` on the ladder; the top tier (or a tier off the ladder) retries on itself. */
+function nextGraderTier(tier: string, ladder: readonly string[]): string {
+  const i = ladder.indexOf(tier);
+  return i < 0 ? tier : ladder[Math.min(i + 1, ladder.length - 1)] ?? tier;
 }
 
 export interface CheckerInput {
@@ -447,7 +466,7 @@ export async function runChecker(input: CheckerInput, deps: CheckerDeps): Promis
   }
 
   // 2. Determine grader tier
-  const graderTier = atLeastProducerTier(input.producerTier, {
+  let graderTier = atLeastProducerTier(input.producerTier, {
     ladder: deps.ladder,
     minGraderTier: deps.minGraderTier,
   });
@@ -455,30 +474,51 @@ export async function runChecker(input: CheckerInput, deps: CheckerDeps): Promis
   // 3. Build prompt
   const { system, prompt } = buildGradingPrompt(input);
 
-  // 4. Dispatch grader
+  // 4. Dispatch grader. A turn that timed out is retried ONCE on the next tier up (whose ceiling is longer, unless
+  // graderTimeoutMs sets one bound for every tier), bounded by what is left of the gate budget; the verdict says so.
+  const request = (tier: string, timeoutMs?: number): GraderRequest => ({
+    tier,
+    system,
+    prompt,
+    ...(input.workingDir ? { cwd: input.workingDir } : {}),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  });
+  const unverifiable = (reason: string): Verdict => ({
+    pass: false,
+    outcome: "unverifiable",
+    method: "checker",
+    reasons: [scrubText("grader dispatch failed: " + reason)],
+  });
   let res: GraderResult;
+  let retryNotice: string | undefined;
   try {
-    res = await deps.dispatchGrader({
-      tier: graderTier,
-      system,
-      prompt,
-      ...(input.workingDir ? { cwd: input.workingDir } : {}),
-    });
+    res = await deps.dispatchGrader(request(graderTier));
   } catch (err) {
-    return {
-      pass: false,
-      outcome: "unverifiable",
-      method: "checker",
-      reasons: [scrubText("grader dispatch failed: " + String(err))],
-    };
+    if (!(err instanceof RouterTimeoutError)) return unverifiable(String(err));
+    const retryTier = nextGraderTier(graderTier, deps.ladder ?? ["fast", "medium", "heavy"]);
+    const left = deps.remainingMs?.();
+    const bound = left === undefined ? undefined : Math.floor(left) - GRADER_RETRY_MARGIN_MS;
+    if (left !== undefined && bound !== undefined && bound < GRADER_RETRY_MIN_MS) {
+      return unverifiable(`${String(err)}; not retried on ${retryTier}: the verification gate had ${Math.max(0, Math.floor(left))}ms left`);
+    }
+    try {
+      res = await deps.dispatchGrader(request(retryTier, bound));
+    } catch (retryErr) {
+      return unverifiable(`on ${graderTier}: ${String(err)}; retry on ${retryTier}: ${String(retryErr)}`);
+    }
+    retryNotice = scrubText(`grader on ${graderTier} timed out (${err.message}); retried once on ${retryTier}`);
+    graderTier = retryTier;
   }
+  /** The retry's notice, as a reason and a note (a pass renders its notes, a failure its reasons). */
+  const withRetryNotice = (v: Verdict): Verdict => retryNotice === undefined ? v
+    : { ...v, reasons: [...v.reasons, retryNotice], notes: [...(v.notes ?? []), retryNotice] };
 
   // #84 P3.3 fix 2 (plan §2.6, I6): who judged — the outcome signals weigh it as a grader verdict, never a deterministic one.
   const grader = { tier: graderTier, model: typeof res.model === "string" && res.model.trim() !== "" ? res.model : null };
 
   // 5. Independence check (fail-closed)
   if (res.sessionID === input.producerSessionID || !res.sessionID) {
-    return {
+    return withRetryNotice({
       pass: false,
       method: "checker",
       reasons: [
@@ -486,13 +526,13 @@ export async function runChecker(input: CheckerInput, deps: CheckerDeps): Promis
       ],
       // The producer judged itself: its model is the producer's, so the outcome signals give this verdict no mass.
       grader: { tier: graderTier, model: null },
-    };
+    });
   }
 
   // 6. Parse verdict
   const parsed = parseGraderVerdict(res.text);
   if (parsed === null) {
-    return {
+    return withRetryNotice({
       pass: false,
       method: "checker",
       reasons: [
@@ -500,13 +540,13 @@ export async function runChecker(input: CheckerInput, deps: CheckerDeps): Promis
         graderText(res.text.slice(0, 300)),
       ],
       grader,
-    };
+    });
   }
 
   // 7. Return verdict. Criteria omitted from grading (§2.9 E8) make a pass
   // unverifiable with a caveat: what was not graded is not verified.
   const partial = omitted > 0;
-  return {
+  return withRetryNotice({
     pass: parsed.pass === true && !partial,
     outcome: parsed.pass ? (partial ? "unverifiable" : "pass") : "fail",
     method: "checker",
@@ -514,5 +554,5 @@ export async function runChecker(input: CheckerInput, deps: CheckerDeps): Promis
     evidence: scrubText("grader=" + graderTier),
     ...(partial ? { caveats: [omittedNote(omitted)] } : {}),
     grader,
-  };
+  });
 }

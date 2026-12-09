@@ -963,6 +963,36 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   };
   /** Handoff 13 (P1.4 `run` signal): router-observed runs and edit times of role children, bounded per child and overall. */
   const roleRuns = new Map<string, RunRecord[]>();
+  /**
+   * I4 and sibling worktrees: per role child, the distinct directories its `router_run` calls ran in (never evicted by count, unlike
+   * `roleRuns`); `null` once past MAX_RUN_CWDS (unknown: the gate keeps every perimeter caveat). Forgotten with the session.
+   */
+  const roleRunCwds = new Map<string, Set<string> | null>();
+  const MAX_RUN_CWDS = 64;
+  const MAX_RUN_CWD_SESSIONS = 1000;
+  function noteRunCwd(sessionID: string, cwd: string | undefined): void {
+    const known = roleRunCwds.get(sessionID);
+    if (known === null) return;
+    // A run whose directory was not recorded makes the session's directories unknown (fail closed).
+    if (cwd === undefined) { roleRunCwds.set(sessionID, null); return; }
+    const set = known ?? new Set<string>();
+    set.add(cwd);
+    roleRunCwds.delete(sessionID);
+    roleRunCwds.set(sessionID, set.size > MAX_RUN_CWDS ? null : set);
+    while (roleRunCwds.size > MAX_RUN_CWD_SESSIONS) {
+      const oldest = roleRunCwds.keys().next().value!;
+      roleRunCwds.delete(oldest);
+      // An evicted session's directories are unknown from now on, never "ran nothing" (bounded too, oldest first out).
+      runCwdsEvicted.add(oldest);
+      while (runCwdsEvicted.size > 10 * MAX_RUN_CWD_SESSIONS) runCwdsEvicted.delete(runCwdsEvicted.values().next().value!);
+    }
+  }
+  const runCwdsEvicted = new Set<string>();
+  /** The run directories of a role child for the gate: `[]` when it ran nothing, absent when unknown (past a cap, or evicted). */
+  function runCwdsOf(sessionID: string): { runCwds: string[] } | Record<string, never> {
+    const known = roleRunCwds.get(sessionID);
+    return known === null || (known === undefined && runCwdsEvicted.has(sessionID)) ? {} : { runCwds: [...(known ?? [])] };
+  }
   const roleEdits = new Map<string, number[]>();
   /** QA-P21-1-7: role children that made a tool call while the router was bypassed (their edits were not recorded). */
   const roleBypassedCalls = new Set<string>();
@@ -2097,6 +2127,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   const forgetRoleSession = (sessionID: string): void => {
     roleSessions.delete(sessionID);
     roleRuns.delete(sessionID);
+    roleRunCwds.delete(sessionID);
+    runCwdsEvicted.delete(sessionID);
     roleEdits.delete(sessionID);
     roleBypassedCalls.delete(sessionID);
     roleChildGuards.delete(sessionID);
@@ -2155,7 +2187,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         router_run: routerRunTool({
           config: () => resolveRolesRouting(cfg, "v2").run,
           resolveWorkRoot: resolveWorkRootFor("router_run"),
-          recordRun: (run) => pushBounded(roleRuns, run.sessionID, run),
+          recordRun: (run) => { pushBounded(roleRuns, run.sessionID, run); noteRunCwd(run.sessionID, run.cwd); },
           dedupe: true,
           // Roles mode at start implies OpenCode v2: `cwd` may also be a sibling linked worktree of the work root's repository that no
           // other dispatch holds (the binding registry), that is not this directory's checkout, and that a `root=` could bind.
@@ -4194,6 +4226,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
             ...(verification.unattributedWriters !== undefined && verification.unattributedWriters.length > 0
               ? { unattributedWriters: verification.unattributedWriters } : {}),
             ...(verification.perimeter !== undefined ? { perimeter: verification.perimeter } : {}),
+            // I4: where the producer's router_run calls ran, so a sibling worktree other dispatches edit is not attributed to it.
+            ...(verification.perimeter !== undefined && childSessionID ? runCwdsOf(childSessionID) : {}),
             finalReturnText,
             declaredOutputs: dod.deliverable ? [dod.deliverable] : [],
             producerSessionID: childSessionID ?? "",

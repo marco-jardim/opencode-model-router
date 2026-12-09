@@ -895,6 +895,29 @@ describe("QA-DF1-21: an adopted dispatch of this very process whose child is sti
     expect(tail).not.toContain("lost in");
   });
 
+  it.each(["required", "deferred"] as const)(
+    "an evicted location's %s dispatch ended by its end event is verified with its journaled inputs, never `dispatch inputs were lost`",
+    async (mode) => {
+      // The dispatch of the journal (prompt, description, tier) is what a new instance of the location has; its own call arguments
+      // are gone with the evicted instance, so the end event's finish must be given the journaled dispatch (`restored`).
+      const callID = `call-qa21-inputs-${mode}`;
+      process.env.MODEL_ROUTER_ENFORCE = "1";
+      const prompt = mode === "required"
+        ? "Create the file.\n[acceptance]\ncheck: fileExists path=never-created.txt\n[/acceptance]"
+        : "Make it pass.\n[acceptance]\ncheck: testsPass\n[/acceptance]";
+      const h = await boot([{ ...record(processToken(), callID), verificationMode: mode, dispatch: { prompt, description: "write the file", subagentType: "fast" } }]);
+      midStep(h);
+      await parentRequest(h);
+      adoptOrchestrator(h);
+      await h.settled();
+      h.childContext.set(CHILD, [{ role: "assistant", content: [{ type: "text", text: "DONE: finished" }], finish: "stop", time: { created: 1, completed: 2 } }]);
+      h.emit({ type: "session.execution.succeeded", id: `ev-end-qa21-inputs-${mode}`, created: 3, data: { sessionID: CHILD } });
+      await h.settled();
+      const seen = `${await parentRequest(h)}\n${h.synthetic.map((s) => s.text).join("\n")}`;
+      expect(seen).not.toContain("dispatch inputs were lost");
+      expect(seen).toContain("Completed since your last turn");
+    }, 30_000);
+
   it("QA-DF1-21 (guard) the same unfinished child journaled by another process is still lost in restart", async () => {
     const h = await boot([record("another-process", "call-qa21-other")]);
     midStep(h);

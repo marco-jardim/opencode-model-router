@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { Plugin } from "@opencode/plugin";
 import type { ToolContext } from "@opencode/plugin/promise/tool";
 import type { SessionContext } from "@opencode/plugin/promise/session";
-import { createV2Runtime, MAX_RUNNER_CHILDREN, RUNNER_CHILD_TTL_MS, STRAY_CLEANUP_TIMEOUT_MS, V2_GRADER_AGENT } from "../../src/compat/v2-client";
+import {
+  createV2Runtime, MAX_RUNNER_CHILDREN, ROUTER_DISPOSED_REASON, ROUTER_DISPOSED_TOOL_TEXT, RouterDisposedError, RUNNER_CHILD_TTL_MS, STRAY_CLEANUP_TIMEOUT_MS,
+  V2_GRADER_AGENT,
+} from "../../src/compat/v2-client";
 import { createVerificationWiring, type PreparedVerification } from "../../src/verify/wiring";
 import { createDeadline } from "../../src/verify/deterministic";
 import type { RouterConfig } from "../../src/router/config";
@@ -44,6 +47,33 @@ function fixture() {
   } as unknown as ToolContext;
   return { context, runtime, toolContext, execute };
 }
+
+// `router_run` (and every router tool) runs through `withToolContext`. The adapter's cleanup disposes the runtime before it disposes
+// the tool registrations (v2-hooks.ts `cleanup`), so a call the host routes to this instance in between met an anonymous abort:
+// the host showed "The operation was aborted." with no output, and the retry reached the new instance.
+describe("v2 runner: a call after dispose names the disposal, never a bare abort", () => {
+  it("withToolContext after dispose refuses with the cause and that nothing ran; the operation never starts", async () => {
+    const { runtime, toolContext } = fixture();
+    await runtime.dispose();
+    const operation = vi.fn(async () => "ran");
+    const error: unknown = await runtime.withToolContext(toolContext, operation).then(() => undefined, (e: unknown) => e);
+    expect(operation).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(RouterDisposedError);
+    expect((error as Error).message).toBe(ROUTER_DISPOSED_TOOL_TEXT);
+    expect((error as Error).message).toContain("nothing ran");
+    expect((error as Error).message).not.toMatch(/operation was aborted/i);
+  });
+
+  it("a child run after dispose names the disposal too", async () => {
+    const { runtime, toolContext } = fixture();
+    await runtime.withToolContext(toolContext, async () => undefined);
+    await runtime.dispose();
+    const error: unknown = await runtime.childRunner.run({ parentSessionID: "parent", prompt: "grade", onCreated: vi.fn(async () => {}) })
+      .then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(RouterDisposedError);
+    expect((error as Error).message).toContain(ROUTER_DISPOSED_REASON);
+  });
+});
 
 describe("v2 runner: retained context identity and detached runs (3.1.5)", () => {
   const withCall = (runtime: ReturnType<typeof createV2Runtime>, base: ToolContext, over: Record<string, unknown> = {}) =>

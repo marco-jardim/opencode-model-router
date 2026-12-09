@@ -1605,6 +1605,11 @@ export function createVerificationWiring(deps: {
     // verdict's `grader`), so the outcome signals can check its independence (plan §2.6). Null: the host's default model.
     const modelRef = (model: { providerID: string; modelID: string } | null): string | null =>
       model === null ? null : `${model.providerID}/${model.modelID}`;
+    // The tier's ceiling (or the configured graderTimeoutMs); the checker's retry may lower it to what is left of the gate budget.
+    const turnBoundMs = (cfg: RouterConfig): number => {
+      const ceiling = graderTimeoutMs(req.tier, cfg.enforcement?.verify?.graderTimeoutMs);
+      return req.timeoutMs !== undefined && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0 ? Math.min(ceiling, req.timeoutMs) : ceiling;
+    };
     if (deps.childRunner) {
       cancel?.throwIfAborted();
       const cfg = getConfig();
@@ -1627,7 +1632,7 @@ export function createVerificationWiring(deps: {
             inFlight?.add(sessionID);
             notifyChildCreated(sessionID, creatorSessionID);
           },
-        }), graderTimeoutMs(req.tier, cfg.enforcement?.verify?.graderTimeoutMs), "grader prompt");
+        }), turnBoundMs(cfg), "grader prompt");
         return { sessionID: answer.sessionID, text: answer.text, model: modelRef(model) };
       } catch (error) {
         // Service results stay low-cardinality; the schema has no free-text reason field.
@@ -1686,7 +1691,7 @@ export function createVerificationWiring(deps: {
             parts: [{ type: "text", text: req.prompt }],
           },
         }),
-        graderTimeoutMs(req.tier, cfg.enforcement?.verify?.graderTimeoutMs),
+        turnBoundMs(cfg),
         "grader prompt",
       );
       const responseError = graderPromptResponseError(res);
@@ -1871,6 +1876,8 @@ export function createVerificationWiring(deps: {
             prepared?.cancelGradersWithDeadline === true ? deadline?.signal : undefined),
         ladder: ["fast", "medium", "heavy"],
         minGraderTier: cfg.enforcement?.verify?.minGraderTier ?? null,
+        // A timed-out grader's one retry (checker.ts) is bounded by what is left of this gate's deadline.
+        ...(deadline !== undefined ? { remainingMs: () => deadline.remaining() } : {}),
       },
       require: cfg.enforcement?.verify?.require,
       strictUnverifiable: cfg.enforcement?.verify?.strictUnverifiable,

@@ -114,6 +114,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenCode v2: an adopted background dispatch ended by its end event keeps its journaled inputs for verification.**
+- **Roles: a sibling worktree changed by another dispatch is no longer unattributable unless `router_run` ran there.**
+- **Verification: a timed-out grader is retried once on the next tier; a second failure names both attempts.**
+- **OpenCode v2: router tool calls after plugin dispose say so and that nothing ran, not "The operation was aborted."**
+- **`router_run`: an aborted call says OpenCode aborted it and whether the command had started.**
 - **Executor: a plan whose activation throws is paused with a critical item; `resume` retries it.**
 - **Executor: finished plans no longer leave empty slot folders or stale git worktree entries behind.**
 - **Executor: a plan that cannot be re-attached after a failed adopt is paused, and its board says why.**

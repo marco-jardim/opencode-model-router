@@ -11,7 +11,7 @@ import {
   argAllowed, authorizeCwd, capRendered, dropLeadingPartial, escapesWorkRoot, isCredentialEnv, isFullPath, loadNpmIni, npmConfigPins, npmEnvReplace,
   npmHardeningFlags, optionLead, type WorkRootAnswer,
   planRun, readBoundedRegularFile, renderRunOutput, resolveCommandExecutable, resolveNodeExecutable, resolveNpmCli, resolveSystemShell, routerRunTool,
-  runEnvironment, RUN_HEAD_BYTES, RUN_OUTPUT_BYTES, RUN_RENDERED_MAX_BYTES, RUN_STDERR_TAIL_BYTES, RUN_TAIL_BYTES, scriptAllowed, validateRunArgs,
+  runEnvironment, RUN_ABORTED_BEFORE_START, RUN_HEAD_BYTES, RUN_OUTPUT_BYTES, RUN_RENDERED_MAX_BYTES, RUN_STDERR_TAIL_BYTES, RUN_TAIL_BYTES, scriptAllowed, validateRunArgs,
   type RunRecord, type RunToolDeps,
 } from "../../src/router/run-tools";
 import type { SlotBin } from "../../src/executor/slots/env";
@@ -334,7 +334,7 @@ describe("router_run execution", () => {
     expect(options.shell).toBe(false);
     expect(String(options.cwd)).toBe(root);
     expect(options.env?.CI).toBe("1");
-    expect(records).toEqual([{ sessionID: "child", script: "test", exitCode: 0, at: expect.any(Number) }]);
+    expect(records).toEqual([{ sessionID: "child", script: "test", exitCode: 0, at: expect.any(Number), cwd: expect.any(String) }]);
   }, SPAWN_TIMEOUT);
   it("propagates a non-zero exit code as a normal result and to recordRun", async () => {
     project(root);
@@ -609,8 +609,11 @@ describe("router_run timeout, abort and signals", () => {
     expect(await waitUntil(() => existsSync(join(root, "grand.pid")))).toBe(true);
     controller.abort();
     const out = await pending;
-    expect(out).toMatch(/^\[router_run\] command "tree": aborted, process tree killed; exit code: none/);
+    // Who aborted it (the host, through the call's abort signal) and that the command had started.
+    expect(out).toMatch(/^\[router_run\] command "tree": aborted by OpenCode after the command started \(the tool call's abort signal: the turn was interrupted or the call cancelled\), process tree killed; exit code: none/);
     expect(records.map(r => r.exitCode)).toEqual([null]);
+    // Where it ran (the gate attributes a sibling worktree's change by it, I4): the work root here.
+    expect(records.map(r => (r.cwd === undefined ? undefined : realpathSync.native(r.cwd)))).toEqual([realpathSync.native(root)]);
     const pid = Number(readFileSync(join(root, "grand.pid"), "utf8"));
     expect(await waitUntil(() => !alive(pid))).toBe(true);
   }, SPAWN_TIMEOUT);
@@ -621,7 +624,8 @@ describe("router_run timeout, abort and signals", () => {
     const controller = new AbortController();
     controller.abort();
     const out = await makeTool({}, records)({ script: "test", cwd: root }, { ...context(), abort: controller.signal });
-    expect(out).toBe("[router_run] error: router_run aborted");
+    expect(out).toBe(`[router_run] error: ${RUN_ABORTED_BEFORE_START}`);
+    expect(out).toContain("before the command started; nothing ran");
     expect(childProcess.spawn).not.toHaveBeenCalled();
     expect(records).toEqual([]);
   }, SPAWN_TIMEOUT);
@@ -715,8 +719,8 @@ describe("router_run tool boundary", () => {
     expect(await run({ script: "ok", cwd: root })).toMatch(/exit code: 0/);
     expect(await run({ script: "bad", cwd: root })).toMatch(/exit code: 9/);
     expect(records).toEqual([
-      { sessionID: "child", script: "ok", exitCode: 0, at: expect.any(Number) },
-      { sessionID: "child", script: "bad", exitCode: 9, at: expect.any(Number) },
+      { sessionID: "child", script: "ok", exitCode: 0, at: expect.any(Number), cwd: expect.any(String) },
+      { sessionID: "child", script: "bad", exitCode: 9, at: expect.any(Number), cwd: expect.any(String) },
     ]);
     expect(records[0]!.at).toBeLessThanOrEqual(records[1]!.at);
   }, SPAWN_TIMEOUT);
