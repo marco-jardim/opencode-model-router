@@ -17,10 +17,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Pull requests only: does the pull request change code that the merged Windows + Linux coverage gate enforces
-  # (scripts/coverage-gated-changes.ts: MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED of vitest.config.ts, and the files
-  # that define the gate, among them this workflow)? Then the Windows job runs on it, and the coverage gate merges the
-  # Windows input and blocks on every gate before the merge. Skipped on master pushes and manual runs.
+  # Pull requests only: does the pull request change code (scripts/coverage-gated-changes.ts: MERGED_PER_FILE_GATED,
+  # MERGED_PREFIX_GATED of vitest.config.ts, the files that define the gate, among them this workflow, and any file
+  # under src/, test/ or scripts/ or a top-level code file)? Then the Windows job runs on it, and the coverage gate
+  # merges the Windows input and blocks on every gate before the merge. Docs-only and other non-code pull requests keep
+  # the Linux-only run. Skipped on master pushes and manual runs.
   changes:
     name: changes (coverage-gated paths)
     if: github.event_name == 'pull_request'
@@ -75,7 +76,7 @@ jobs:
     runs-on: windows-latest
     needs: [changes]
     # Master pushes and manual runs: always, as before (`changes` is skipped there, hence the status function).
-    # Pull requests: only when `changes` found a gated path; a failed `changes` leaves `gated` empty, skips this job,
+    # Pull requests: only when `changes` found a code change; a failed `changes` leaves `gated` empty, skips this job,
     # and the coverage gate then fails.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.gated == 'true') }}
     timeout-minutes: 40
@@ -222,9 +223,9 @@ jobs:
           for f in "${inputs[@]}"; do
             if [ ! -f "$f" ]; then echo "::error::required Linux coverage input missing: $f"; exit 1; fi
           done
-          # Windows runs on master pushes, manual runs and pull requests with gated changes (job `changes`).
-          # With its input every gate blocks. Without it, a pull request with gated changes (or of unknown changes)
-          # fails; otherwise only the Windows-dependent exec/executor gates are warn-only.
+          # Windows runs on master pushes, manual runs and pull requests that change code (job `changes`).
+          # With its input every gate blocks. Without it, a pull request that changes code (or of unknown changes)
+          # fails; otherwise (no code changed) only the Windows-dependent exec/executor gates are warn-only.
           win=coverage-artifacts/coverage-windows/win-unit/coverage-final.json
           soft=()
           if [ -f "$win" ]; then
@@ -233,13 +234,13 @@ jobs:
             echo "::warning::Windows unit coverage input missing (Windows job: $WINDOWS); src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block"
             soft=(--warn-only src/verify/exec.ts --warn-only-prefix src/executor/)
           elif [ "$CHANGES" != success ]; then
-            echo "::error::the changes job did not succeed ($CHANGES), so it is unknown whether this pull request changes code of the merged Windows + Linux coverage gate; re-run the workflow"
+            echo "::error::the changes job did not succeed ($CHANGES), so it is unknown whether this pull request changes code; re-run the workflow"
             exit 1
           elif [ "$GATED" = true ]; then
-            echo "::error::this pull request changes code of the merged Windows + Linux coverage gate (listed by the changes job), but the Windows unit coverage input is missing (Windows job: $WINDOWS); the gate cannot be enforced without it"
+            echo "::error::this pull request changes code (listed by the changes job), but the Windows unit coverage input is missing (Windows job: $WINDOWS); the merged Windows + Linux coverage gate cannot be enforced without it"
             exit 1
           else
-            echo "::warning::Windows unit coverage input missing: this pull request changes none of the paths that run the Windows job (src/executor/, the per-file gated files of vitest.config.ts, the coverage gate's config and scripts, package.json, package-lock.json, .github/workflows/test.yml), so the job was skipped. src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block; master pushes check them with Windows coverage"
+            echo "::warning::Windows unit coverage input missing: this pull request changes no code, none of the paths that run the Windows job (src/, test/, scripts/, server.ts, tui.ts, tiers.json, tsconfig.json, .gitattributes, vitest.config.ts, package.json, package-lock.json, .github/workflows/test.yml), so the job was skipped. src/verify/exec.ts and src/executor/ are warn-only for this run, all other gates still block; master pushes check them with Windows coverage"
             soft=(--warn-only src/verify/exec.ts --warn-only-prefix src/executor/)
           fi
           printf '%s\n' "${inputs[@]}"
