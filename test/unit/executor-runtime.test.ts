@@ -7488,6 +7488,73 @@ describe("#288 status honesty", () => {
   });
 });
 
+// A schedule request that arrives while a plan activates (`p.recovering`) is dropped by `schedule()` itself; `activate` calls
+// `schedule(p)` once when the activation ends, so the ready task must launch with no further external event.
+describe("a schedule request during activation is not lost", () => {
+  /** Wraps the queue `resume()` (activation step 4 of a recovery, the only await of a fresh approve) so the test can hold it open. */
+  function holdQueueResume(h: Harness): { entered: Promise<void>; release(): void } {
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    const collaborators = h.deps.collaborators;
+    h.deps.collaborators = (i) => {
+      const c = collaborators(i);
+      const resume = c.queue.resume.bind(c.queue);
+      c.queue.resume = async () => {
+        entered.resolve();
+        await gate.promise;
+        return resume();
+      };
+      return c;
+    };
+    return { entered: entered.promise, release: () => gate.resolve() };
+  }
+
+  it("approve: a router tool call while the activation waits for the queue resume still launches the ready task afterwards", async () => {
+    const draft = planOf([task("T1")]);
+    draft.status = "awaiting-approval";
+    const h = await mk(draft);
+    const hold = holdQueueResume(h);
+    await h.begin();
+    expect(h.launcher.runs).toHaveLength(0);
+
+    const approving = h.runtime.approve(PLAN_ID, ORCH);
+    await hold.entered;
+    h.runtime.onRouterToolCall(ORCH);
+    h.runtime.onRouterToolCall(ORCH);
+    await pause(50);
+    expect(h.launcher.runs).toHaveLength(0); // recovering: the request is not served yet
+
+    hold.release();
+    await approving;
+    // No onRouterToolCall, answer or timer from here: the end of the activation is the only wake.
+    await h.runOf("T1", 1);
+    expect(h.launcher.runs).toHaveLength(1);
+  });
+
+  it("restart: a request (and a gate that opens) while recovery is held launches the ready task when recovery ends", async () => {
+    const h = await mk(planOf([task("T1")]));
+    h.launcher.gateValue = staleGate("stale-context:boot:1"); // T1 is ready but nothing launches
+    await h.begin();
+    await until(() => h.hosts.delivered.length === 1, "stale-context wake");
+    await h.runtime.dispose();
+    expect(h.launcher.runs).toHaveLength(0);
+
+    const hold = holdQueueResume(h);
+    h.runtime = createExecutorRuntime(h.deps);
+    const starting = h.runtime.start();
+    await hold.entered;
+    h.launcher.gateValue = OK_GATE; // the root's context was captured during the recovery
+    h.runtime.onRouterToolCall(ORCH);
+    await pause(50);
+    expect(h.launcher.runs).toHaveLength(0);
+
+    hold.release();
+    await starting;
+    await h.runOf("T1", 1);
+    expect(h.launcher.runs).toHaveLength(1);
+  });
+});
+
 describe("helpers exported by runtime.ts", () => {
   it("createLeaseService maps the registry's answers and never passes [] to acquireWrite", () => {
     const reg = new RegistryDouble([]);
