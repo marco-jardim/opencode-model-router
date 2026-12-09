@@ -1875,6 +1875,14 @@ export interface Waker {
 }
 
 /**
+ * What `approve` and `resume` report when the plan's activation threw: the plan was paused (one critical inbox item names the
+ * error) and a later `resume` retries it. A success reports nothing (`undefined`).
+ */
+export interface ActivationFailure {
+  activationFailed: string;
+}
+
+/**
  * The executor's public surface, consumed by 4.1 (tool/command) and 5.1 (3.1.6).
  * Every action on a plan whose orchestrator is another live session -> E_NOT_OWNER. Wrong status -> E_PLAN_STATE.
  * Exemption (A1-8, QA-1.4-16): `status`, `ready`, `exportPlan` and `planLine` are read-only: never E_NOT_OWNER, any status
@@ -1885,8 +1893,8 @@ export interface ExecutorRuntime {
   compile(i: { path: string; phases?: PhaseId[]; doneBefore?: PhaseId; tasks?: readonly StructuredTaskInput[]; sessionID: string }):
     Promise<{ planId: PlanId; summary: CompileSummary; residuePrompt: string | null }>;
   residue(planId: PlanId, text: string, sessionID: string): Promise<CompileSummary>;
-  /** awaiting-approval -> running; config snapshot; slotsDir resolved. */
-  approve(planId: PlanId, sessionID: string): Promise<void>;
+  /** awaiting-approval -> running; config snapshot; slotsDir resolved. An activation that threw leaves it paused: reported. */
+  approve(planId: PlanId, sessionID: string): Promise<ActivationFailure | void>;
   /** The full board with Appendix D metrics. */
   status(planId: PlanId | null, sessionID: string): Promise<string>;
   ready(planId: PlanId): Promise<{ launchable: TaskId[]; manual: TaskId[] }>;
@@ -1895,7 +1903,7 @@ export interface ExecutorRuntime {
   /** manual/preflight in ready only; else E_INVALID_INPUT */
   done(planId: PlanId, taskId: TaskId, sessionID: string): Promise<void>;
   pause(planId: PlanId, sessionID: string): Promise<void>;
-  resume(planId: PlanId, sessionID: string): Promise<void>;
+  resume(planId: PlanId, sessionID: string): Promise<ActivationFailure | void>;
   /** Order (A1-8): (1) in-memory latch (no launch, enqueue or promotion); (2) `await queue.abort()` (on a throw: log and continue);
    *  (3) one Rt builder batch cancelling every task not in {done, cancelled, integrated, integrating}, then `status-changed -> aborted` last;
    *  (4) after the fsync `launcher.cancel(t, n, "abort")` for every launch in flight, including unsettled lost ones. Terminal states, gates and inbox untouched.

@@ -139,8 +139,15 @@ class FakeRuntime implements ExecutorRuntime {
     this.enter("approve");
     const p = this.owned(planId, sessionID);
     this.expect(p, "awaiting-approval");
+    if (this.activationFailure !== null) {
+      p.status = "paused";
+      return { activationFailed: this.activationFailure };
+    }
     p.status = "running";
   }
+
+  /** Set: `approve` and `resume` end with the plan paused because its activation threw this text (the runtime's report). */
+  activationFailure: string | null = null;
 
   async status(planId: PlanId | null, sessionID: string) {
     this.enter("status");
@@ -251,6 +258,7 @@ class FakeRuntime implements ExecutorRuntime {
     this.enter("resume");
     const p = this.owned(planId, sessionID);
     this.expect(p, "paused");
+    if (this.activationFailure !== null) return { activationFailed: this.activationFailure };
     p.status = "running";
   }
 
@@ -496,6 +504,35 @@ describe("router_plan: round trip compile -> residue -> approve", () => {
     expect(rt.plans.get("plan-1")?.status).toBe("awaiting-approval");
     expect(await call(rt, { action: "approve", planId: "plan-1" })).toContain("approved and running");
     expect(rt.plans.get("plan-1")?.status).toBe("running");
+  });
+});
+
+describe("router_plan: an activation that failed is reported, never as running", () => {
+  it("approve says the plan is paused, with the error and the next step", async () => {
+    const rt = new FakeRuntime();
+    await call(rt, { action: "compile", path: PLAN_FILE });
+    rt.activationFailure = "pin boom";
+    const out = await call(rt, { action: "approve", planId: "plan-1" });
+    expect(out).toBe("plan plan-1: approved, but activation failed and the plan is paused: pin boom; see the inbox, then resume");
+    expect(out).not.toContain("and running");
+    expect(rt.plans.get("plan-1")?.status).toBe("paused");
+  });
+
+  it("resume says the activation failed again and the plan stays paused", async () => {
+    const rt = new FakeRuntime();
+    rt.seed("p1", OWNER, "paused", {});
+    rt.activationFailure = "queue refuses enqueue";
+    const out = await call(rt, { action: "resume", planId: "p1" });
+    expect(out).toBe("plan p1: resume did not finish, activation failed and the plan is paused: queue refuses enqueue; see the inbox, then resume");
+    expect(out).not.toContain("resumed.");
+  });
+
+  it("approve: auto reports it too and never prints the running text", async () => {
+    const rt = new FakeRuntime();
+    rt.activationFailure = "pin boom";
+    const out = await call(rt, { action: "compile", path: PLAN_FILE }, OWNER, { approve: () => "auto" });
+    expect(out).toContain("status: approved, but activation failed and the plan is paused: pin boom; see the inbox, then resume");
+    expect(out).not.toContain("approved and running");
   });
 });
 

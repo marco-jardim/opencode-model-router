@@ -5,7 +5,7 @@
 import { posix, win32 } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 import { MAX_ID, validId } from "./compile/structured.js";
-import { ExecutorError, type CompileSummary, type ExecutorRuntime, type StructuredTaskInput } from "./types.js";
+import { ExecutorError, type ActivationFailure, type CompileSummary, type ExecutorRuntime, type StructuredTaskInput } from "./types.js";
 
 /** The `action` values of `router_plan`. */
 export const ROUTER_PLAN_ACTIONS = [
@@ -319,14 +319,22 @@ export function askApprovalText(planId: string): string {
     `Call action=approve only when the user approves plan ${planId} after seeing this summary, or types /plan approve ${planId}.`;
 }
 
+/** What approve and resume print when the runtime reports that the plan's activation failed and the plan is paused. */
+function activationFailedText(f: ActivationFailure, did: "approved" | "resume"): string {
+  const head = did === "approved" ? "approved, but activation failed" : "resume did not finish, activation failed";
+  return `${head} and the plan is paused: ${f.activationFailed}; see the inbox, then resume`;
+}
+
 /** After a draft is complete: `approve: auto` approves it at once (no stop), otherwise the user is asked to approve it. */
 async function approveStep(runtime: ExecutorRuntime, planId: string, sessionID: string, auto: boolean): Promise<string> {
   if (!auto) return askApprovalText(planId);
+  let report: Awaited<ReturnType<ExecutorRuntime["approve"]>>;
   try {
-    await runtime.approve(planId, sessionID);
+    report = await runtime.approve(planId, sessionID);
   } catch (error) {
     return `status: awaiting-approval. ${describeError("auto-approve", error)} Call router_plan action=approve planId=${planId} when fixed.`;
   }
+  if (typeof report === "object") return `status: ${activationFailedText(report, "approved")}`;
   return `status: approved and running (approve: auto). Next: router_plan action=status planId=${planId}; run manual tasks as they appear.`;
 }
 
@@ -435,7 +443,8 @@ async function run(runtime: ExecutorRuntime, a: RouterPlanArgs, rc: RunContext):
       return `${fmtSummary(planId, s)}\nresidue merged. ${await approveStep(runtime, planId, sessionID, auto)}`;
     }
     case "approve":
-      await runtime.approve(planId, sessionID);
+      const approved = await runtime.approve(planId, sessionID);
+      if (typeof approved === "object") return `plan ${planId}: ${activationFailedText(approved, "approved")}`;
       return `plan ${planId} approved and running. Next: router_plan action=status planId=${planId}; run manual tasks as they appear.`;
     case "status": {
       // Without planId: the session's running or paused plan; with none, the runtime's pick (a finished plan of the session).
@@ -481,7 +490,8 @@ async function run(runtime: ExecutorRuntime, a: RouterPlanArgs, rc: RunContext):
       await runtime.pause(planId, sessionID);
       return `plan ${planId} paused. No new task starts; running ones finish. Resume: router_plan action=resume planId=${planId}.`;
     case "resume":
-      await runtime.resume(planId, sessionID);
+      const resumed = await runtime.resume(planId, sessionID);
+      if (typeof resumed === "object") return `plan ${planId}: ${activationFailedText(resumed, "resume")}`;
       return `plan ${planId} resumed.`;
     case "abort": {
       const outcome = await runtime.abort(planId, sessionID);

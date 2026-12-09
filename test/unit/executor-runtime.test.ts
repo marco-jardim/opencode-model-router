@@ -6282,7 +6282,7 @@ describe("#288 D10: abort over a held writer lock", () => {
     await hold.opened[0]?.snapshot(); // the one writer still holds the lock
   });
 
-  it("a plan whose activation fails after it was registered stays attached: start logs it but notes no reason on the board", async () => {
+  it("a plan whose activation fails after it was registered stays attached and paused: the board shows one critical item with the cause", async () => {
     const h = await mk(planOf([manualOnly("M1")]));
     await released(h);
     h.deps.pinOrchestrator = () => {
@@ -6290,10 +6290,12 @@ describe("#288 D10: abort over a held writer lock", () => {
     };
     await nextRuntime(h);
 
-    expect(h.logs.some((l) => l.startsWith(`warn: plan ${PLAN_ID} not attached`) && l.includes("pin boom"))).toBe(true);
+    expect(h.logs.some((l) => l.startsWith("error: activation of plan") && l.includes("pin boom"))).toBe(true);
     const board = await h.runtime.status(PLAN_ID, ORCH);
     expect(board).not.toContain("Not attached in this process");
-    expect(board.split("\n")[0]).toContain(`Plan ${PLAN_ID} [running]`);
+    expect(board.split("\n")[0]).toContain(`Plan ${PLAN_ID} [paused]`);
+    expect(board).toContain("failure/critical");
+    expect(board).toContain("pin boom");
   });
 
   it("gc and an action that attaches the same finished plan meanwhile open one writer: gc uses the attachment that won", async () => {
@@ -7552,6 +7554,176 @@ describe("a schedule request during activation is not lost", () => {
     await starting;
     await h.runOf("T1", 1);
     expect(h.launcher.runs).toHaveLength(1);
+  });
+});
+
+// An activation that throws (a pin, the lease rebuild, a ledger append or the queue inside `recoverPlan`) never leaves a plan
+// `running` with nothing scheduled, and never ticks one whose recovery is half done: it is paused with one critical item and the
+// user's `resume` runs the activation again.
+describe("an activation that throws pauses the plan and resume retries it", () => {
+  const openItems = (h: Harness): InboxItem[] => h.ledger().inbox.filter((i) => i.answer === null);
+
+  /** Makes the first `times` pins throw `pin boom`; the later ones record as usual. */
+  function failPins(h: Harness, times: number): void {
+    const pin = h.deps.pinOrchestrator;
+    let left = times;
+    h.deps.pinOrchestrator = (sessionID) => {
+      if (left > 0) {
+        left -= 1;
+        throw new Error("pin boom");
+      }
+      return pin(sessionID);
+    };
+  }
+
+  /** Makes the plan's queue refuse `enqueue` (E_PLAN_STATE, as a disposing queue does) while `refuse.on`; `recoverPlan` step 9 does not catch it. */
+  function refuseEnqueue(h: Harness): { on: boolean } {
+    const refuse = { on: true };
+    const collaborators = h.deps.collaborators;
+    h.deps.collaborators = (i) => {
+      const c = collaborators(i);
+      const enqueue = c.queue.enqueue.bind(c.queue);
+      c.queue.enqueue = (ids) => {
+        if (refuse.on) throw new ExecutorError("E_PLAN_STATE", "queue refuses enqueue");
+        enqueue(ids);
+      };
+      return c;
+    };
+    return refuse;
+  }
+
+  /** Every writer the store hands out refuses `append` once `broken.on`; `closes` counts the `close()` calls the runtime made. */
+  function breakableLedger(h: Harness): { on: boolean; closes: number } {
+    const broken = { on: false, closes: 0 };
+    const guarded = (w: LedgerWriter): LedgerWriter =>
+      new Proxy(w, {
+        get(target, prop) {
+          if (prop === "append" && broken.on) {
+            return async (): Promise<never> => {
+              throw new Error("disk full");
+            };
+          }
+          const v: unknown = Reflect.get(target, prop);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+        // `holdWriter` replaces `close` on the writer it is given: count the calls of what it installs.
+        set(target, prop, value: unknown) {
+          if (prop === "close" && typeof value === "function") {
+            target.close = async (): Promise<void> => {
+              broken.closes += 1;
+              await value();
+            };
+            return true;
+          }
+          return Reflect.set(target, prop, value);
+        },
+      });
+    const real = h.deps.store;
+    h.deps.store = {
+      ...real,
+      create: async (draft, holder) => guarded(await real.create(draft, holder)),
+      open: async (planId, holder) => guarded(await real.open(planId, holder)),
+    };
+    return broken;
+  }
+
+  it("approve: the activation throws; the plan is paused with one critical item, nothing launches, and resume activates it and launches", async () => {
+    const draft = planOf([task("T1")]);
+    draft.status = "awaiting-approval";
+    const h = await mk(draft);
+    await h.begin();
+    failPins(h, 1);
+
+    // The caller is told: the tool prints "approved, but activation failed" from this report, never "approved and running".
+    expect(await h.runtime.approve(PLAN_ID, ORCH)).toEqual({ activationFailed: "pin boom" });
+    await h.quiet();
+
+    expect(h.ledger().status).toBe("paused");
+    const open = openItems(h);
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ kind: "failure", severity: "critical", taskId: null });
+    expect(open[0]?.text).toContain("pin boom");
+    expect(h.launcher.runs).toHaveLength(0);
+    expect(h.logs.some((l) => l.startsWith("error: activation of plan") && l.includes("pin boom"))).toBe(true);
+    expect(await h.runtime.status(PLAN_ID, ORCH)).toContain("pin boom");
+
+    expect(await h.runtime.resume(PLAN_ID, ORCH)).toBeUndefined(); // a resume that activates reports nothing
+    await h.runOf("T1", 1);
+    expect(h.ledger().status).toBe("running");
+    expect(h.pins).toEqual([ORCH]);
+  });
+
+  it("resume: an activation that fails again reports it, keeps the plan paused and launches nothing", async () => {
+    const draft = planOf([task("T1")]);
+    draft.status = "awaiting-approval";
+    const h = await mk(draft);
+    await h.begin();
+    failPins(h, 2);
+
+    expect(await h.runtime.approve(PLAN_ID, ORCH)).toEqual({ activationFailed: "pin boom" });
+    expect(await h.runtime.resume(PLAN_ID, ORCH)).toEqual({ activationFailed: "pin boom" });
+    await h.quiet();
+    expect(h.ledger().status).toBe("paused");
+    expect(h.launcher.runs).toHaveLength(0);
+
+    expect(await h.runtime.resume(PLAN_ID, ORCH)).toBeUndefined(); // the third activation succeeds
+    await h.runOf("T1", 1);
+    expect(h.ledger().status).toBe("running");
+  });
+
+  it("restart: recoverPlan throws; the plan is paused with one critical item, nothing is ticked, and resume recovers it again", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await toVerified(h, "T1");
+    expect(h.launcher.runs).toHaveLength(1);
+
+    const refuse = refuseEnqueue(h);
+    await h.restart();
+    await h.quiet();
+
+    expect(h.ledger().status).toBe("paused");
+    const open = openItems(h);
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ kind: "failure", severity: "critical" });
+    expect(open[0]?.text).toContain("queue refuses enqueue");
+    expect(h.launcher.runs).toHaveLength(1);
+    expect(h.parts().queue.queued()).toEqual([]);
+    expect(h.logs.some((l) => l.startsWith("error: activation of plan") && l.includes("queue refuses enqueue"))).toBe(true);
+
+    refuse.on = false;
+    await h.runtime.resume(PLAN_ID, ORCH);
+    expect(h.ledger().status).toBe("running");
+    expect(h.parts().queue.queued()).toContain("T1"); // the recovery ran again, to its end (step 9 enqueues the verified task)
+  });
+
+  it("the ledger refuses the pause too: the plan ends unattached, the board says why, and the error reaches the caller", async () => {
+    const draft = planOf([task("T1")]);
+    draft.status = "awaiting-approval";
+    const h = await mk(draft);
+    const broken = breakableLedger(h);
+    await h.begin();
+    h.deps.pinOrchestrator = () => {
+      broken.on = true; // the disk fails as the activation starts: its pause cannot be journaled either
+      throw new Error("pin boom");
+    };
+
+    await expect(h.runtime.approve(PLAN_ID, ORCH)).rejects.toMatchObject({
+      code: "E_PLAN_STATE",
+      message: expect.stringContaining("pin boom"),
+    });
+    await h.quiet();
+
+    expect(h.runtime.planLine(ORCH)).toBeNull();
+    expect(h.launcher.runs).toHaveLength(0);
+    expect(h.logs.some((l) => l.startsWith("error: plan") && l.includes("could not be paused") && l.includes("disk full"))).toBe(true);
+    // `closePlan` closed the writer: `attachOpened` does not close it a second time (no call, so no error to catch and log).
+    expect(broken.closes).toBe(1);
+    expect(h.logs.filter((l) => l.includes("could not be closed"))).toEqual([]);
+    broken.on = false;
+    const board = await h.runtime.status(PLAN_ID, ORCH);
+    expect(board).toContain("Not attached in this process");
+    expect(board).toContain("pin boom");
+    expect(board).toContain("disk full");
   });
 });
 
