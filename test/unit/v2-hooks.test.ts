@@ -1647,10 +1647,13 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
   });
 
   it("the built-in /goal's rpc decides: an active one blocks the round without any message of it; none (after /goal clear) does not", async () => {
-    let answer: unknown = { id: "goal_1", objective: "o", status: "active", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 1 };
+    const active = { id: "goal_1", objective: "o", status: "active", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 1 };
+    let answer: unknown = null;
     const get = vi.fn(async (_input: { sessionID: string }) => answer);
     const g = await goalHost({ rpc: (_definition: unknown) => ({ get }) });
     await g.run("ship the feature");
+    // The built-in goal starts after the router goal did (a start while it is active is refused, see the next test).
+    answer = active;
     g.f.ctx.session.synthetic.mockClear();
     await g.idle();
     expect(get).toHaveBeenCalledWith({ sessionID: "root" }, expect.anything());
@@ -1661,6 +1664,21 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
     await g.run("resume");
     await g.idle();
     expect(g.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("an active built-in /goal (rpc) refuses the start: the answer names the reason, no prompt is submitted, nothing is stored; after /goal clear it starts", async () => {
+    let answer: unknown = { id: "goal_1", objective: "o", status: "active", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 1 };
+    const get = vi.fn(async (_input: { sessionID: string }) => answer);
+    const g = await goalHost({ rpc: (_definition: unknown) => ({ get }) });
+    const refused = await g.run("ship the feature");
+    expect(refused).toBe("Router goal refused: built-in /goal is active; `/goal clear`, then `/router-goal resume`");
+    expect(g.posted()).toEqual([expect.objectContaining({ sessionID: "root", resume: false, description: "Model router goal" })]);
+    expect(g.f.ctx.session.prompt).not.toHaveBeenCalled();
+    expect(g.stored.size).toBe(0);
+    answer = { id: "goal_1", objective: "o", status: "paused", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 2 };
+    expect(await g.run("ship the feature")).toContain("Router goal started");
+    expect(g.f.ctx.session.prompt).toHaveBeenCalledTimes(1);
+    expect(g.stored.size).toBe(1);
   });
 
   it("with the rpc answering none, the built-in goal's old messages (the flag) do not block", async () => {

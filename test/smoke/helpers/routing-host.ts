@@ -199,6 +199,9 @@ export const inBandEfforts = (r: WireRequest): unknown[] => r.messages.map(m => 
 /** The effort the provider is actually told to use (Anthropic Messages): the last in-band effort, else the top-level output_config.effort. */
 export const effectiveEffort = (r: WireRequest): unknown => inBandEfforts(r).at(-1) ?? obj(r.payload.output_config).effort;
 
+/** A rule's answer: held until `hold` resolves, then `text`, or one call of `tool` with `input` (the request must advertise it). */
+export interface ReplyOverride { readonly text?: string; readonly tool?: string; readonly input?: Obj; readonly hold?: Promise<void> }
+
 /** Anthropic Messages (and OpenAI Responses) fixture.
  *  - `SPIKE_CALL={json}` in the last user message: one `subagent` tool call with that input.
  *  - `SPIKE_DELEGATE={json}`: one `delegate` tool call with that input.
@@ -222,6 +225,8 @@ export class RoutingProvider {
   hold?: { marker: string; ms: number };
   readonly holds: { seq: number; session?: string; arrivedAt: number; releasedAt?: number }[] = [];
   holdMarked(marker: string, ms: number): void { this.hold = { marker, ms }; }
+  /** Opt-in: the first rule that answers a request decides its reply (see {@link ReplyOverride}). Rules see the recorded request; none by default. */
+  readonly replyRules: Array<(request: WireRequest) => ReplyOverride | undefined> = [];
   private sequence = 0;
   private server = createServer((req, res) => { void this.handle(req, res); });
   async start(): Promise<string> { return `http://127.0.0.1:${await listenOnFetchSafePort(this.server)}/v1`; }
@@ -283,6 +288,11 @@ export class RoutingProvider {
         toolNames, toolDefs: arr(tools).map(obj), payload: fields, inputTokens, lastText, toolResult, reply: grader ? "grader" : toolName ? "tool" : "text",
       };
       this.requests.push(request);
+      // Opt-in (`replyRules`, empty by default): a rule may hold the reply, and answer with its own text or one tool call.
+      const override = toolName || grader ? undefined : this.replyRules.reduce<ReplyOverride | undefined>((found, rule) => found ?? rule(request), undefined);
+      if (override?.hold) await override.hold;
+      const callName = toolName ?? override?.tool;
+      const callInput = toolInput ?? (override?.tool !== undefined ? JSON.stringify(override.input ?? {}) : undefined);
       if (this.barrier && !toolResult && !grader && !multi && !subagentCall && lastText.includes(this.barrier.marker)) await this.holdAtBarrier(request.seq);
       if (this.hold && !toolResult && !grader && !multi && !subagentCall && !delegateCall && lastText.includes(this.hold.marker)) {
         const record: { seq: number; session?: string; arrivedAt: number; releasedAt?: number } = { seq: request.seq, session: request.session, arrivedAt: Date.now() };
@@ -290,17 +300,17 @@ export class RoutingProvider {
         await delay(this.hold.ms);
         record.releasedAt = Date.now();
       }
-      if (toolName && !probe && !toolNames.includes(toolName)) throw new Error(`Fixture requested ${toolName} but the request carries no such tool (${toolNames.join(",")})`);
-      let text = scripted && !scripted.step ? scripted.final : toolResult ? "ROOT_DONE" : lastText.includes("CHILD_DONE") ? "CHILD_DONE" : "CHILD_OK";
+      if (callName && !probe && !toolNames.includes(callName)) throw new Error(`Fixture requested ${callName} but the request carries no such tool (${toolNames.join(",")})`);
+      let text = override?.text ?? (scripted && !scripted.step ? scripted.final : toolResult ? "ROOT_DONE" : lastText.includes("CHILD_DONE") ? "CHILD_DONE" : "CHILD_OK");
       if (grader) {
         this.graders += 1;
         const pass = this.graderVerdicts.length > 0 ? this.graderVerdicts.shift()! : true;
         text = JSON.stringify({ pass, reasons: [pass ? "CHILD_DONE observed" : "scripted verification failure"] });
       }
-      const input = toolInput ? JSON.parse(toolInput) as Obj : undefined;
+      const input = callInput ? JSON.parse(callInput) as Obj : undefined;
       if (grader && this.graderDelayMs > 0) await delay(this.graderDelayMs);
-      if (responses) this.sendResponses(res, request, inputTokens, text, toolName, input);
-      else this.sendAnthropic(res, request, inputTokens, text, toolName, input, multi?.slice(1));
+      if (responses) this.sendResponses(res, request, inputTokens, text, callName, input);
+      else this.sendAnthropic(res, request, inputTokens, text, callName, input, multi?.slice(1));
     } catch (error) {
       this.errors.push(String(error));
       res.writeHead(400, { "content-type": "application/json" });

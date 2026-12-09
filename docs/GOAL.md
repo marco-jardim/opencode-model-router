@@ -24,6 +24,7 @@ Answers are transcript notices (`Model router goal`) that do not resume the sess
 A goal is refused when:
 
 - the session is a child session (subagent); goals run in root sessions only;
+- the host's built-in `/goal` is active in the session (see [Exclusivity](#exclusivity-with-the-built-in-goal));
 - no independent grader exists (see [The grader](#the-grader));
 - the session directory has no git commit to measure the changes against;
 - router verification is disabled: `enforcement.verify.require: "never"`, or `router_verify` is not registered;
@@ -158,6 +159,11 @@ pins them to the host's own definition), not with the host's own definition obje
 `ctx.rpc`, refuses the copy, fails, times out or answers something that is not a goal state, the router logs one warning and falls
 back to the **message flag**: the built-in goal's kickoff and continuation synthetics carry `metadata.source: "goal"`, and once
 the router has seen one in a session, the next round blocks the router goal the same way.
+
+The same check runs when a goal starts: `/router-goal <objective>` is **refused** (`Router goal refused: built-in /goal is active; ...`)
+while the built-in goal is active, so no router goal is stored and no prompt is submitted; a goal that is already running is left as
+it was. A paused or complete built-in goal, or none, does not refuse. Only the RPC refuses a start: the message flag below is
+cleared by a start, as the user was told to `/goal clear` first.
 
 The limits of the fallback (they do not apply while the RPC answers):
 
