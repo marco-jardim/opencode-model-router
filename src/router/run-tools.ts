@@ -115,6 +115,15 @@ export const DEFAULT_RUN_TIMEOUT_MS = 600_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024;
 const RUN_LABEL: BoundedLabel = { message: "router_run", tag: "router_run", program: "the run" };
+/** Who stops a run: the only abort `router_run` honours is the host's, through the tool call's signal (`context.abort`). */
+const RUN_ABORTED_BY_HOST = "aborted by OpenCode";
+const RUN_ABORT_SOURCE = "the tool call's abort signal: the turn was interrupted or the call cancelled";
+/** Whether the call's signal is aborted at this moment (read afresh: it can change across an await). */
+function abortedNow(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+/** The answer of a call whose signal was aborted before the spawn (spawnBounded refuses it): nothing ran. */
+export const RUN_ABORTED_BEFORE_START = `${RUN_ABORTED_BY_HOST} (${RUN_ABORT_SOURCE}) before the command started; nothing ran`;
 /** Bun's temporary node directory (`bun run` puts a node link to bun first on PATH; see verify/runner.ts F.1). */
 const BUN_NODE_DIR_RE = /^bun-node-[0-9a-f]+$/i;
 /** Command executables refused outright: a shell (or `env`) would make the fixed argv a script. */
@@ -150,6 +159,8 @@ export interface RunRecord {
   exitCode: number | null;
   /** When the run STARTED (ms since epoch): a run that started before an edit never counts as after it. */
   at: number;
+  /** Where it ran: the work root, or the sibling worktree it was admitted in (#291); the gate attributes perimeter changes by it. */
+  cwd?: string;
 }
 
 export interface RunToolDeps {
@@ -1248,7 +1259,7 @@ function statusLine(plan: RunPlan, result: BoundedResult, ms: number): string {
   const duration = `${(ms / 1000).toFixed(1)} s`;
   const what = `${plan.kind === "script" ? "package.json script" : "command"} "${plan.name}"`;
   if (result.failure?.endsWith("timed out")) return `[router_run] ${what}: timed out after ${plan.timeoutMs} ms, process tree killed; exit code: none; duration ${duration}`;
-  if (result.failure !== undefined) return `[router_run] ${what}: aborted, process tree killed; exit code: none; duration ${duration}`;
+  if (result.failure !== undefined) return `[router_run] ${what}: ${RUN_ABORTED_BY_HOST} after the command started (${RUN_ABORT_SOURCE}), process tree killed; exit code: none; duration ${duration}`;
   return `[router_run] ${what}: exit code: ${result.code ?? "none (killed by a signal)"}; duration ${duration}`;
 }
 
@@ -1406,9 +1417,11 @@ export function routerRunTool(deps: RunToolDeps) {
             ...(deps.nodeExecPath !== undefined ? { nodeExecPath: deps.nodeExecPath } : {}),
           }, { ...(report === undefined ? {} : { failuresReport: report.path }), ...(sibling === undefined ? {} : { dispatchRoot: root }) });
           const at = Date.now();
+          // Checked synchronously right before the spawn (spawnBounded checks it again at once): who aborted, and that nothing ran.
+          if (abortedNow(context.abort)) throw new Error(RUN_ABORTED_BEFORE_START);
           const run = await executeRunPlan(plan, context.abort);
           const exitCode = run.result.failure === undefined ? run.result.code : null;
-          try { deps.recordRun?.({ sessionID: context.sessionID, script: plan.name, exitCode, at }); } catch (error) {
+          try { deps.recordRun?.({ sessionID: context.sessionID, script: plan.name, exitCode, at, cwd: sibling ?? root }); } catch (error) {
             console.warn(`[model-router] router_run: could not record the run (${errorMessage(error)})`);
           }
           const body = report === undefined ? run.text : failuresAnswer(report, plan.cwd, run);
@@ -1418,7 +1431,7 @@ export function routerRunTool(deps: RunToolDeps) {
           return dedupKey === undefined ? text : dedupeAnswer(dedupKey, text, {
             force: "force" in parsed && parsed.force === true, compared: `${where}${withoutRunDuration(body)}`,
             stub: () => `${where}${run.status}\n${RUN_UNCHANGED_NOTE}\n`,
-            aborted: context.abort?.aborted === true,
+            aborted: abortedNow(context.abort),
           });
         } finally {
           if (report !== undefined && runReportPathAllowed(report.path, report.tmp)) {

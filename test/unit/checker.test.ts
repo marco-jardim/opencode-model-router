@@ -5,12 +5,15 @@ import {
   buildGradingPrompt,
   parseGraderVerdict,
   runChecker,
+  GRADER_RETRY_MARGIN_MS,
+  GRADER_RETRY_MIN_MS,
   type ArtefactView,
   type CheckerInput,
   type CheckerDeps,
   type GraderRequest,
   type GraderResult,
 } from "../../src/verify/checker";
+import { RouterTimeoutError } from "../../src/verify/timeout";
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -352,6 +355,107 @@ describe("runChecker", () => {
     expect(self.grader).toEqual({ tier: "fast", model: null });
     const failed = await runChecker(makeInput(["c1"]), { dispatchGrader: async () => { throw new Error("down"); } });
     expect(failed.grader).toBeUndefined();
+  });
+});
+
+// A grader turn that timed out is retried once on the next tier up (its ceiling is longer unless graderTimeoutMs is set); a retry
+// that fails too keeps the unverifiable result, with one reason naming both attempts.
+describe("runChecker: a timed-out grader is retried once on the next tier", () => {
+  function scripted(answers: Array<GraderResult | Error>, extra: Partial<CheckerDeps> = {}): { deps: CheckerDeps; requests: GraderRequest[] } {
+    const requests: GraderRequest[] = [];
+    return {
+      requests,
+      deps: {
+        ...extra,
+        dispatchGrader: async (req) => {
+          requests.push(req);
+          const next = answers.shift();
+          if (next === undefined) throw new Error("unexpected grader call");
+          if (next instanceof Error) throw next;
+          return next;
+        },
+      },
+    };
+  }
+  const NOTICE = "grader on fast timed out (grader prompt timed out after 60000ms); retried once on medium";
+
+  it("fast times out, medium answers: the medium verdict stands, with a notice naming the timeout and the retry tier", async () => {
+    const { deps, requests } = scripted([
+      new RouterTimeoutError("grader prompt", 60_000),
+      { sessionID: GRADER_SESSION, text: '{"pass":true,"reasons":["evidence present"]}', model: "p/medium-m" },
+    ]);
+    const v = await runChecker(makeInput(["c1"]), deps);
+    expect(requests.map((r) => r.tier)).toEqual(["fast", "medium"]);
+    expect(requests[1]?.timeoutMs).toBeUndefined(); // no gate budget known: the dispatcher's own ceiling for medium
+    expect(v).toMatchObject({ pass: true, outcome: "pass", method: "checker", grader: { tier: "medium", model: "p/medium-m" } });
+    expect(v.notes).toEqual([NOTICE]);
+    expect(v.reasons).toEqual(["evidence present", NOTICE]);
+    expect(v.evidence).toBe("grader=medium");
+  });
+
+  it("a failing verdict of the retry keeps its reasons and carries the notice", async () => {
+    const { deps } = scripted([
+      new RouterTimeoutError("grader prompt", 60_000),
+      { sessionID: GRADER_SESSION, text: '{"pass":false,"reasons":["criterion unmet"]}' },
+    ]);
+    const v = await runChecker(makeInput(["c1"]), deps);
+    expect(v).toMatchObject({ pass: false, outcome: "fail", grader: { tier: "medium", model: null } });
+    expect(v.reasons).toEqual(["criterion unmet", NOTICE]);
+    expect(v.notes).toEqual([NOTICE]);
+  });
+
+  it("both attempts time out: unverifiable, one reason naming both attempts, and no third call", async () => {
+    const { deps, requests } = scripted([new RouterTimeoutError("grader prompt", 60_000), new RouterTimeoutError("grader prompt", 180_000)]);
+    const v = await runChecker(makeInput(["c1"]), deps);
+    expect(requests.map((r) => r.tier)).toEqual(["fast", "medium"]);
+    expect(v).toEqual({
+      pass: false, outcome: "unverifiable", method: "checker",
+      reasons: ["grader dispatch failed: on fast: RouterTimeoutError: grader prompt timed out after 60000ms; retry on medium: RouterTimeoutError: grader prompt timed out after 180000ms"],
+    });
+  });
+
+  it("the retry that fails otherwise names its own error", async () => {
+    const { deps } = scripted([new RouterTimeoutError("grader prompt", 60_000), new Error("host down")]);
+    const v = await runChecker(makeInput(["c1"]), deps);
+    expect(v.reasons).toEqual(["grader dispatch failed: on fast: RouterTimeoutError: grader prompt timed out after 60000ms; retry on medium: Error: host down"]);
+  });
+
+  it("the top tier retries on itself", async () => {
+    const { deps, requests } = scripted([
+      new RouterTimeoutError("grader prompt", 600_000),
+      { sessionID: GRADER_SESSION, text: '{"pass":true,"reasons":[]}' },
+    ]);
+    const v = await runChecker(makeInput(["c1"], makeArtefact(), "heavy"), deps);
+    expect(requests.map((r) => r.tier)).toEqual(["heavy", "heavy"]);
+    expect(v.notes).toEqual(["grader on heavy timed out (grader prompt timed out after 600000ms); retried once on heavy"]);
+  });
+
+  it("a failure that is not a timeout is not retried (as before)", async () => {
+    const { deps, requests } = scripted([new Error("down")]);
+    const v = await runChecker(makeInput(["c1"]), deps);
+    expect(requests).toHaveLength(1);
+    expect(v.reasons).toEqual(["grader dispatch failed: Error: down"]);
+  });
+
+  it("the retry is bounded by what is left of the gate budget, less a margin", async () => {
+    const { deps, requests } = scripted([
+      new RouterTimeoutError("grader prompt", 60_000),
+      { sessionID: GRADER_SESSION, text: '{"pass":true,"reasons":[]}' },
+    ], { remainingMs: () => 30_000 });
+    await runChecker(makeInput(["c1"]), deps);
+    expect(requests[0]?.timeoutMs).toBeUndefined(); // the first attempt keeps its own ceiling
+    expect(requests[1]?.timeoutMs).toBe(30_000 - GRADER_RETRY_MARGIN_MS);
+  });
+
+  it("too little gate budget left: no retry, and the reason says why", async () => {
+    const left = GRADER_RETRY_MIN_MS + GRADER_RETRY_MARGIN_MS - 1;
+    const { deps, requests } = scripted([new RouterTimeoutError("grader prompt", 60_000)], { remainingMs: () => left });
+    const v = await runChecker(makeInput(["c1"]), deps);
+    expect(requests).toHaveLength(1);
+    expect(v).toMatchObject({ pass: false, outcome: "unverifiable" });
+    expect(v.reasons).toEqual([
+      `grader dispatch failed: RouterTimeoutError: grader prompt timed out after 60000ms; not retried on medium: the verification gate had ${left}ms left`,
+    ]);
   });
 });
 

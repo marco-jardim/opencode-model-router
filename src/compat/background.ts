@@ -1619,13 +1619,13 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     }
   }
 
-  /** QA-2.1-17: the dispatch data journaled with a recovered attempt's `inflight` record; empty when none. Never throws. */
-  function restoredDispatchSafe(a: Attempt): RestoredDispatch {
+  /** QA-2.1-17: the dispatch data journaled with an adopted attempt's `inflight` record; undefined when none. Never throws. */
+  function adoptedDispatchSafe(a: Attempt): RestoredDispatch | undefined {
     try {
-      return deps.restoredDispatch?.(a) ?? {};
+      return deps.restoredDispatch?.(a);
     } catch (error) {
       warnSafe(deps.logger, "[router] restored dispatch data unreadable", { callID: a.callID, error: errorText(error) });
-      return {};
+      return undefined;
     }
   }
 
@@ -1705,6 +1705,12 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     }
     const notices = await deps.roleCompletion(a, text);
     const holdForGate = status === "succeeded" ? handle : undefined;
+    // QA-2.1-17: a recovery runs after a restart: the plugin rebuilds the gate inputs from the journaled dispatch (`{}` when none).
+    // An adopted dispatch whose child kept running (QA-DF1-21: a location the host evicted) ends by its end event instead, and its
+    // call arguments went with the evicted instance: it too is finished with the journaled dispatch, when there is one. A live
+    // attempt of this instance has none (and a record journaled without a dispatch has an empty one), and keeps its own arguments.
+    const adopted = adoptedDispatchSafe(a);
+    const restored = trigger.kind === "recovery" ? (adopted ?? {}) : adopted !== undefined && Object.keys(adopted).length > 0 ? adopted : undefined;
     observeV2(deps.observations, () => ({ family: "completion-effect", effect: "finish-dispatch", source: "background",
       parentSessionID: a.parentSessionID, callID: a.callID, childSessionID: a.childSessionID }));
     const result = await deps.finish({
@@ -1717,8 +1723,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       ...(holdForGate === undefined ? {} : { heldHandle: holdForGate }),
       endedAt: end.at,
       ...(delta === undefined ? {} : { delta }),
-      // QA-2.1-17: a recovery runs after a restart: the plugin rebuilds the gate inputs from the journaled dispatch.
-      ...(trigger.kind === "recovery" ? { restored: restoredDispatchSafe(a) } : {}),
+      ...(restored === undefined ? {} : { restored }),
     }, {
       // QA-PDF12-9: the caller comes from the attempt itself, never from a capped call-id lookup a `forgetSession` may clear.
       ...(a.callerAgent === undefined ? {} : { callerAgent: a.callerAgent }),

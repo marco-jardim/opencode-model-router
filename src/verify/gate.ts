@@ -113,6 +113,11 @@ export interface Artefact {
    */
   unattributedWriters?: string[];
   /**
+   * The directories the producer lineage's `router_run` calls ran in (their `cwd`: the work root or, since #291, a sibling worktree),
+   * as recorded for the session. Absent: not known, and I4 treats every changed perimeter root as before (fail closed).
+   */
+  runCwds?: string[];
+  /**
    * Cross-repo P1.8 (I4, I8): the perimeter P the wiring observed (wiring.ts observeChange): W, then each extra root with its
    * change status since the dispatch. Absent: the dispatch has no perimeter (one repository), and nothing below changes.
    */
@@ -579,6 +584,17 @@ function unverifiedConsumerCaveats(
   return [...unchecked, ...incomplete];
 }
 
+/** A matcher of `path`'s spelling: resolved, without a trailing separator, case-folded on Windows. */
+function samePath(path: string): (other: string) => boolean {
+  const key = (value: string): string => {
+    const resolved = resolve(value);
+    const trimmed = resolved.length > 1 && /[\\/]$/.test(resolved) && !/^[A-Za-z]:[\\/]$/.test(resolved) ? resolved.slice(0, -1) : resolved;
+    return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+  };
+  const wanted = key(path);
+  return (other) => key(other) === wanted;
+}
+
 /** I5 (P0.3): the caveat for an empty change set when the producer ran tools whose writes the router cannot observe. */
 export function unattributedWritersCaveat(root: string, writers: readonly string[]): string {
   return `no change was observed in ${root} but the producer ran ${listedTools(writers)}; a write those tools made cannot be seen, so this is not a verified pass`;
@@ -595,11 +611,18 @@ function listedTools(writers: readonly string[]): string {
  * snapshot was unavailable at either end (fail closed), when the producer lineage ran an unattributable writer; [] otherwise.
  * `w` names where the checks run.
  */
-export function perimeterChangeReasons(artefact: Pick<Artefact, "perimeter" | "unattributedWriters">, w: string): string[] {
+export function perimeterChangeReasons(artefact: Pick<Artefact, "perimeter" | "unattributedWriters" | "runCwds">, w: string): string[] {
   const writers = artefact.unattributedWriters ?? [];
   if (artefact.perimeter === undefined || writers.length === 0) return [];
   const tools = listedTools(writers);
-  return artefact.perimeter.roots.filter(root => root.status === "changed" || root.status === "unobserved").map(root => {
+  const ownRoot = samePath(artefact.perimeter.w.root);
+  // A sibling worktree of W's repository that other dispatches edit in parallel is not this dispatch's to attribute, when its only
+  // unattributable writer is `router_run` (whose directories are recorded) and none of its runs used that worktree as `cwd`.
+  const runCwds = artefact.runCwds;
+  const notOurs = runCwds === undefined || !writers.every(tool => tool === "router_run")
+    ? (): boolean => false
+    : (root: PerimeterRoot): boolean => root.sameRepository === true && !ownRoot(root.root) && !runCwds.some(samePath(root.root));
+  return artefact.perimeter.roots.filter(root => (root.status === "changed" || root.status === "unobserved") && !notOurs(root)).map(root => {
     if (root.name === PERIMETER_UNPLANNED) {
       return `the verification ${PERIMETER_UNPLANNED} when the dispatch started, and the producer ran ${tools}; a write in another repository cannot be ruled out, so the checks in ${w} do not cover it. Re-dispatch, or verify it there.`;
     }

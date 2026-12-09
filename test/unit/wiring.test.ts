@@ -515,6 +515,31 @@ describe("dispatchGrader", () => {
     expect(await w.dispatchGrader({ tier: "medium", system: "s", prompt: "p" })).toEqual({ sessionID: "SID1", text: "graded", model: null });
   });
 
+  // The checker's retry after a timed-out grader turn passes what is left of the gate budget; the smaller bound applies.
+  it("a request's timeoutMs bounds the grader turn when it is below the tier ceiling, never above it", async () => {
+    const hang = (client: ReturnType<typeof fakeClient>): void => {
+      client.session.prompt = (args: any) => {
+        client.calls.push(["prompt", args]);
+        return new Promise<never>(() => undefined);
+      };
+    };
+    const below = fakeClient();
+    hang(below);
+    const w = createVerificationWiring({ client: below, directory: "/d", getConfig: () => cfg() });
+    await expect(w.dispatchGrader({ tier: "medium", system: "s", prompt: "p", timeoutMs: 25 }))
+      .rejects.toThrow("grader prompt timed out after 25ms");
+    expect(below.calls.map((c) => c[0])).toEqual(["create", "prompt", "abort", "delete"]);
+    // A configured graderTimeoutMs below the request's bound wins.
+    const above = fakeClient();
+    hang(above);
+    const set = createVerificationWiring({
+      client: above, directory: "/d",
+      getConfig: () => cfg({ enforcement: { verify: { graderTimeoutMs: 20 } } } as Partial<RouterConfig>),
+    });
+    await expect(set.dispatchGrader({ tier: "medium", system: "s", prompt: "p", timeoutMs: 60_000 }))
+      .rejects.toThrow("grader prompt timed out after 20ms");
+  });
+
   // The dispose lives in a finally; a failing prompt must not leak the session.
   it("still disposes when the prompt throws", async () => {
     const client = fakeClient();

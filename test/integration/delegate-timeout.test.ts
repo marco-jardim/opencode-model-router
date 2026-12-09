@@ -334,7 +334,7 @@ describe("delegate time-boxes (fake timers)", () => {
   // Grader
   // -------------------------------------------------------------------------
 
-  it("strict mode cuts off a grader without retrying or escalating", async () => {
+  it("strict mode cuts off a grader after its one retry, without retrying or escalating the producer", async () => {
     writeOverrides(dir, { strictUnverifiable: true });
     const rec = newRecorder();
     const hooks: any = await ModelRouterPlugin(
@@ -356,7 +356,8 @@ describe("delegate time-boxes (fake timers)", () => {
     // Not accepted, and NOT reported as an inconclusive skip.
     expect(result).not.toContain("[router ✓");
     expect(result).not.toContain("inconclusive");
-    expect(rec.graderPrompts).toBe(1);
+    // The timed-out grader turn is retried once on the next tier (checker.ts), never more.
+    expect(rec.graderPrompts).toBe(2);
     expect(rec.producerPrompts).toBe(1);
   });
 
@@ -408,8 +409,9 @@ describe("delegate time-boxes (fake timers)", () => {
     expect(result).not.toMatch(/\[router ✓|accepted:|verified:/);
     expect(result).toContain("Verification caveats");
     expect(rec.producerPrompts).toBe(1);
-    expect(rec.graderPrompts).toBe(1);
-    expect(result).toContain("grader prompt timed out after 1000ms");
+    // One retry on the next tier, with the same configured bound (a set graderTimeoutMs applies to every tier).
+    expect(rec.graderPrompts).toBe(2);
+    expect(result).toContain("on fast: RouterTimeoutError: grader prompt timed out after 1000ms; retry on medium: RouterTimeoutError: grader prompt timed out after 1000ms");
     expect(DEFAULT_GRADER_PROMPT_TIMEOUT_MS).toBeGreaterThan(1000);
   });
 
