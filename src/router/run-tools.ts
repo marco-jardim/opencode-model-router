@@ -183,13 +183,15 @@ export interface RunToolDeps {
    * rule): `cwd` must name the work root, and the schema and answers are those of that rule.
    * - `otherWorkRoots`: the work roots the router holds for the dispatches other than `sessionID`'s (bound or pending); a sibling that
    *   overlaps one is refused.
-   * - `admitWorkRoot`: why the sibling would not pass the work-root admission a dispatch's `root=` passes, or undefined when it would.
+   * - `admitWorkRoot`: why the sibling (`cwd`: its real top level; `listed`: its top level as git recorded it, which may be another
+   *   spelling) would not pass the work-root admission a dispatch's `root=` passes, or undefined when it would. The sibling checks run
+   *   again after it answers.
    * - `orchestratorDirectory`: the plugin's directory; the worktree that holds it is refused.
    * A throw of either callback refuses the run (fail closed). A run in the work root asks neither.
    */
   worktrees?: {
     otherWorkRoots: (sessionID: string) => readonly string[];
-    admitWorkRoot: (cwd: string, sessionID: string) => Promise<string | undefined>;
+    admitWorkRoot: (cwd: string, sessionID: string, listed: string) => Promise<string | undefined>;
     orchestratorDirectory?: string;
     /** Test seam of {@link authorizeRunCwd}. */
     fs?: WorktreeFs;
@@ -361,7 +363,10 @@ export interface WorktreeFs {
   realpath(path: string): string | undefined;
   /** The entry names of a directory; throws when it cannot be read. */
   readdir(path: string): string[];
-  /** A bounded regular file ({@link readBoundedRegularFile}); undefined when missing; throws on a link, a non-file or an oversized file. */
+  /**
+   * A bounded regular file ({@link readBoundedRegularFile}, which follows links: the file a link names is read); undefined when missing;
+   * throws when what it opens is not a regular file, is larger than `max` or cannot be read.
+   */
   readFile(path: string, max: number, label: string): string | undefined;
   /** {@link gitPointers}: throws on a `.git` link and on a network/device pointer. */
   pointers(checkout: string): GitPointers | undefined;
@@ -382,16 +387,21 @@ export const defaultWorktreeFs: WorktreeFs = {
   },
 };
 
-/** A linked worktree of the work root's repository: its top level as listed (or as resolved), its real path, its real admin directory. */
-interface LinkedWorktree { path: string; real: string; admin: string }
+/**
+ * A linked worktree of the work root's repository: its top level as the cwd matched it (git's spelling, or the cwd's real path), its
+ * real path, its real admin directory, and its top level as git recorded it (the admin entry's `gitdir`, which `git worktree list`
+ * prints; not always the real path: a symlinked parent, an 8.3 name or a `subst` drive stay as written).
+ */
+interface LinkedWorktree { path: string; real: string; admin: string; listed: string }
 
 /**
  * `path` is the top level of a LINKED worktree of the repository whose real common git directory is `common`: its `.git` is a file
- * naming an admin directory `<common>/worktrees/<id>` (never through a link or a network/device pointer, {@link gitPointers}) whose
+ * (not a link, and not naming a network/device path: {@link gitPointers}) naming an admin directory `<common>/worktrees/<id>` whose
  * `commondir` is `common` and whose `gitdir` points back to this `.git`, as `verifyRoleRepository` requires of a work root. So a
- * directory that merely copies a `.git` file, the main checkout and a deleted worktree are none.
+ * directory that merely copies a `.git` file, the main checkout and a deleted worktree are none. With `entry`, that admin directory
+ * must be `entry` itself: a stale entry that names the same path is not the worktree's own.
  */
-function linkedWorktree(path: string, common: string, platform: NodeJS.Platform, fs: WorktreeFs): LinkedWorktree | undefined {
+function linkedWorktree(path: string, common: string, platform: NodeJS.Platform, fs: WorktreeFs, entry?: string): LinkedWorktree | undefined {
   const P = pathApi(platform);
   try {
     const real = fs.realpath(path);
@@ -402,13 +412,20 @@ function linkedWorktree(path: string, common: string, platform: NodeJS.Platform,
     const admins = fs.realpath(P.join(common, "worktrees"));
     if (admin === undefined || backCommon === undefined || admins === undefined) return undefined;
     if (!samePath(backCommon, common, platform) || !samePath(P.dirname(admin), admins, platform)) return undefined;
+    if (entry !== undefined) {
+      const own = fs.realpath(entry);
+      if (own === undefined || !samePath(own, admin, platform)) return undefined;
+    }
     const pointer = fs.readFile(P.join(admin, "gitdir"), GITDIR_FILE_BYTES, "gitdir")?.trim() ?? "";
     if (pointer === "" || isNetworkOrDevicePath(pointer)) return undefined;
-    const listed = fs.realpath(P.resolve(admin, pointer));
-    const own = fs.realpath(P.join(real, ".git"));
-    return listed !== undefined && own !== undefined && samePath(listed, own, platform) ? { path, real, admin } : undefined;
+    const recorded = P.resolve(admin, pointer);
+    const listed = fs.realpath(recorded);
+    const dotGit = fs.realpath(P.join(real, ".git"));
+    return listed !== undefined && dotGit !== undefined && samePath(listed, dotGit, platform)
+      ? { path, real, admin, listed: P.dirname(recorded) } : undefined;
   } catch {
-    return undefined; // a refused pointer (a link, a network/device path, an oversized file) is no worktree
+    // gitPointers refused the `.git` (a link, a network/device pointer, an oversized pointer) or a pointer could not be read.
+    return undefined;
   }
 }
 
@@ -416,7 +433,8 @@ function linkedWorktree(path: string, common: string, platform: NodeJS.Platform,
  * The linked worktree of `root`'s repository whose top level `cwd` names, decided before the cwd itself is touched (M3):
  * 1. a network or device cwd (`\\host\…`, `//host/…`, `\\?\…`, `\\.\…`) is none, before any filesystem call;
  * 2. the admin entries `<common>/worktrees/<id>/gitdir` (at most {@link WORKTREES_MAX}, 4 KiB each) are compared with the cwd as
- *    TEXT, and only a match is resolved and verified ({@link linkedWorktree});
+ *    TEXT, and only a match is resolved and verified as that entry's worktree ({@link linkedWorktree}); a match that does not verify
+ *    (a stale entry) does not end the scan;
  * 3. otherwise the cwd is resolved only when it lies near the bound root ({@link resolvableNearRoot}: never with `..`; POSIX below
  *    the root's parent, win32 on its drive), and then its own `.git` must name the worktree.
  */
@@ -438,21 +456,32 @@ function siblingWorktree(bound: string, root: string, cwd: string, platform: Nod
     try {
       pointer = fs.readFile(P.join(admins, name, "gitdir"), GITDIR_FILE_BYTES, "gitdir")?.trim() ?? "";
     } catch {
-      continue; // an unreadable or refused entry (a link, an oversized file) names no worktree
+      continue; // an entry whose `gitdir` is not a readable regular file of at most 4 KiB names no worktree
     }
     if (pointer === "" || isNetworkOrDevicePath(pointer)) continue;
     const dotGit = P.resolve(admins, name, pointer);
     if (P.basename(dotGit) !== ".git") continue;
     const path = P.dirname(dotGit);
-    if (pathText(path, platform) === text) return linkedWorktree(path, common, platform, fs);
+    if (pathText(path, platform) !== text) continue;
+    const found = linkedWorktree(path, common, platform, fs, P.join(admins, name));
+    if (found !== undefined) return found;
   }
   if (!resolvableNearRoot(cwd, bound, root, platform)) return undefined;
   const real = fs.realpath(cwd);
   return real === undefined ? undefined : linkedWorktree(real, common, platform, fs);
 }
 
-/** What a call runs in: the canonical bound work root, and the directory (the root, or the top level of a sibling worktree). */
-export interface RunCwd { root: string; cwd: string }
+/**
+ * What a call runs in: the canonical bound work root, and the directory (the root, or the real top level of a sibling worktree). For a
+ * sibling, `listed` is its top level as git recorded it (what `git worktree list` prints), for the `root=` admission (L-B).
+ */
+export interface RunCwd { root: string; cwd: string; listed?: string }
+
+/** `\\?\C:\…` and `\\.\C:\…` name the local path `C:\…` (win32); any other path is returned as given. No filesystem call. */
+function localSpelling(path: string, platform: NodeJS.Platform): string {
+  if (platform !== "win32") return path;
+  return /^[\\/]{2}[?.][\\/]([A-Za-z]:(?:[\\/].*)?)$/.exec(path)?.[1] ?? path;
+}
 
 export interface RunCwdOptions {
   /**
@@ -494,10 +523,11 @@ export function authorizeRunCwd(bound: unknown, cwd: unknown, platform: NodeJS.P
     throw refuse(`cwd is a locked worktree (${sibling.real}): \`git worktree lock\` reserves it (an executor slot, for example), so router_run does not run there`);
   }
   const orchestrator = options.orchestratorDirectory;
-  if (typeof orchestrator === "string" && isFullPath(orchestrator, platform) && !isNetworkOrDevicePath(orchestrator)) {
-    const holds = (dir: string) => within(sibling.real, dir, platform) || within(sibling.path, dir, platform);
-    let held = holds(orchestrator);
-    if (!held) {
+  if (typeof orchestrator === "string" && isFullPath(orchestrator, platform)) {
+    const holds = (dir: string) => [sibling.real, sibling.path, sibling.listed].some(top => within(top, dir, platform));
+    // Text first, for every spelling (a device spelling `\\?\C:\…` names a local path); resolved only when it is no network or device path.
+    let held = holds(orchestrator) || holds(localSpelling(orchestrator, platform));
+    if (!held && !isNetworkOrDevicePath(orchestrator)) {
       const real = fs.realpath(orchestrator);
       held = real !== undefined && holds(real);
     }
@@ -511,13 +541,13 @@ export function authorizeRunCwd(bound: unknown, cwd: unknown, platform: NodeJS.P
     const key = pathText(other, platform);
     if (seen.has(key) || own.includes(key)) continue; // the work root's own tree is disjoint from the sibling (M1)
     seen.add(key);
-    if (overlaps(other, sibling.real, platform) || overlaps(other, sibling.path, platform)) throw anotherDispatch(sibling, other, undefined, platform);
+    if ([sibling.real, sibling.path, sibling.listed].some(top => overlaps(other, top, platform))) throw anotherDispatch(sibling, other, undefined, platform);
     // L2: resolved only when another spelling of the sibling is plausible: never a network or device path or `..`, only near it.
     if (isNetworkOrDevicePath(other) || !resolvableNearRoot(other, sibling.path, sibling.real, platform)) continue;
     const real = fs.realpath(other);
     if (real !== undefined && overlaps(real, sibling.real, platform)) throw anotherDispatch(sibling, other, real, platform);
   }
-  return { root: found.root, cwd: sibling.real };
+  return { root: found.root, cwd: sibling.real, listed: sibling.listed };
 }
 
 /**
@@ -943,26 +973,30 @@ function requireScript(scripts: Record<string, unknown>, name: string): void {
  * `--globalconfig`, and a planted global or user file could select a workspace
  * unchecked, QA-P13-3-3). Keys are read with npm's own ini parser (QA-P13-2-2) and
  * compared case-insensitively; a key using `${…}` substitution is refused outright
- * (npm substitutes keys too, so `work${X}space` can be `workspace`).
+ * (npm substitutes keys too, so `work${X}space` can be `workspace`). `owner` names the
+ * directory in the refusals: "the work root's", or "the cwd's" in a sibling worktree.
  */
-function checkNpmrc(root: string, platform: NodeJS.Platform, decode: IniDecode): void {
+function checkNpmrc(root: string, platform: NodeJS.Platform, decode: IniDecode, owner: NpmrcOwner): void {
   const text = readConfigFile(pathApi(platform).join(root, ".npmrc"), ".npmrc");
   if (text === undefined) return;
   let parsed: Record<string, unknown>;
-  try { parsed = decode(text); } catch { throw refuse("the work root's .npmrc cannot be parsed"); }
+  try { parsed = decode(text); } catch { throw refuse(`${owner} .npmrc cannot be parsed`); }
   for (const key of Object.keys(parsed)) {
-    if (key.includes("${")) throw refuse(`the work root's .npmrc has a key with environment substitution: npm would rewrite it`);
-    if (NPMRC_WORKSPACE_KEYS.has(key.toLowerCase())) throw refuse(`the work root's .npmrc sets "${key}": npm would run another package's scripts`);
-    if (NPMRC_LOCATION_KEYS.has(key.toLowerCase())) throw refuse(`the work root's .npmrc sets "${key}": npm would load config files the tool does not check`);
+    if (key.includes("${")) throw refuse(`${owner} .npmrc has a key with environment substitution: npm would rewrite it`);
+    if (NPMRC_WORKSPACE_KEYS.has(key.toLowerCase())) throw refuse(`${owner} .npmrc sets "${key}": npm would run another package's scripts`);
+    if (NPMRC_LOCATION_KEYS.has(key.toLowerCase())) throw refuse(`${owner} .npmrc sets "${key}": npm would load config files the tool does not check`);
   }
 }
 
-/** node, npm-cli.js, the shell and the hardening flags of an npm plan, after the work-root config checks. */
-function npmLaunch(root: string, host: RunHost, guards: readonly string[]): { node: string; flags: string[]; cli: string; shell: string } {
+/** Whose `.npmrc` a refusal names: the work root's, or (a sibling worktree run) the cwd's. */
+type NpmrcOwner = "the work root's" | "the cwd's";
+
+/** node, npm-cli.js, the shell and the hardening flags of an npm plan, after the config checks of the directory it runs in. */
+function npmLaunch(root: string, host: RunHost, guards: readonly string[], owner: NpmrcOwner): { node: string; flags: string[]; cli: string; shell: string } {
   const node = resolveNodeExecutable(host, guards);
   const shell = resolveSystemShell(host, guards);
   const cli = resolveNpmCli(node, host.platform, guards);
-  checkNpmrc(root, host.platform, loadNpmIni(cli, host.platform, guards));
+  checkNpmrc(root, host.platform, loadNpmIni(cli, host.platform, guards), owner);
   const env = runEnvironment(host.env, host.platform, shell, { guards });
   return { node, cli, shell, flags: npmHardeningFlags(shell, npmConfigPins(node, cli, env, host.platform, guards)) };
 }
@@ -1092,6 +1126,7 @@ export function planRun(input: RunInput, root: string, config: RunConfig, host: 
   let shell: string | undefined;
   let guards: string[] | undefined;
   const guarded = () => (guards ??= guardsOf(root, options.dispatchRoot, host.platform));
+  const npmrcOwner: NpmrcOwner = options.dispatchRoot === undefined ? "the work root's" : "the cwd's";
   const slotEnv = (host.slotEnv ?? slotEnvFor)(root, host.platform);
   if (command !== undefined) {
     if (!Array.isArray(command.argv) || command.argv.length === 0 || command.argv.some(part => typeof part !== "string" || part === "")) {
@@ -1126,7 +1161,7 @@ export function planRun(input: RunInput, root: string, config: RunConfig, host: 
       const report = options.failuresReport === undefined ? [] : failuresReportArgs(options.failuresReport, scripts,
         fixed[0] === "run" || fixed[0] === "run-script" ? fixed[1] : fixed[0] === "test" ? "test" : undefined, name,
         [...(separator === -1 ? [] : fixed.slice(separator + 1)), ...args], separator !== -1);
-      const launch = npmLaunch(root, host, guarded());
+      const launch = npmLaunch(root, host, guarded(), npmrcOwner);
       executable = launch.node;
       shell = launch.shell;
       argv = [launch.cli, ...launch.flags, ...fixed, ...args, ...report];
@@ -1140,7 +1175,7 @@ export function planRun(input: RunInput, root: string, config: RunConfig, host: 
     const scripts = packageScripts(root, host.platform);
     requireScript(scripts, name);
     const report = options.failuresReport === undefined ? [] : failuresReportArgs(options.failuresReport, scripts, name, name, [], false);
-    const launch = npmLaunch(root, host, guarded());
+    const launch = npmLaunch(root, host, guarded(), npmrcOwner);
     executable = launch.node;
     shell = launch.shell;
     argv = [launch.cli, ...launch.flags, "run", name, ...report];
@@ -1259,6 +1294,29 @@ function failuresAnswer(report: RunReport, cwd: string, run: { result: BoundedRe
   return renderSummaryUnavailable(run.status, text === undefined ? reason : "the vitest report is not a vitest JSON report", run.output);
 }
 
+/**
+ * Where a call with the `worktrees` dependency runs: the work root, or a sibling worktree that passed {@link authorizeRunCwd}, then the
+ * `root=` admission (`admitWorkRoot`, handed git's recorded spelling too, L-B), then {@link authorizeRunCwd} again (L-A): a dispatch
+ * bound to the sibling, or a lock taken on it, while the admission ran (it runs git) refuses the run, and so does a cwd that now names
+ * another directory.
+ */
+async function runDirectory(worktrees: NonNullable<RunToolDeps["worktrees"]>, bound: string, asked: unknown, platform: NodeJS.Platform,
+  sessionID: string): Promise<{ root: string; sibling?: string }> {
+  const authorize = (): RunCwd => authorizeRunCwd(bound, asked, platform, {
+    otherWorkRoots: () => worktrees.otherWorkRoots(sessionID),
+    ...(worktrees.orchestratorDirectory === undefined ? {} : { orchestratorDirectory: worktrees.orchestratorDirectory }),
+    ...(worktrees.fs === undefined ? {} : { fs: worktrees.fs }),
+  });
+  const first = authorize();
+  if (first.cwd === first.root) return { root: first.root };
+  // L1 (c): only a directory a dispatch's `root=` could bind (routing.workRoots, the worktree list, cross-repo admission).
+  const why = await worktrees.admitWorkRoot(first.cwd, sessionID, first.listed ?? first.cwd);
+  if (why !== undefined) throw refuse(`cwd is not an admissible work root (${first.cwd}): ${why}`);
+  const again = authorize();
+  if (again.root !== first.root || again.cwd !== first.cwd) throw refuse(notWorkRoot(again.root));
+  return { root: first.root, sibling: first.cwd };
+}
+
 /** The line naming the sibling worktree a run was admitted in: first in its answer, last in an error after the admission. */
 function siblingCwdLine(cwd: string): string {
   return `[router_run] cwd: ${cwd} (linked worktree of this dispatch's repository)`;
@@ -1320,21 +1378,12 @@ export function routerRunTool(deps: RunToolDeps) {
         const asked = (input as { cwd?: unknown } | undefined)?.cwd;
         const worktrees = deps.worktrees;
         // Without `worktrees`: the work root only. With it: or the top level of another linked worktree of its repository.
-        const { root, cwd } = worktrees === undefined
-          ? { root: authorizeCwd(answer.root, asked, platform), cwd: undefined }
-          : authorizeRunCwd(answer.root, asked, platform, {
-            otherWorkRoots: () => worktrees.otherWorkRoots(context.sessionID),
-            ...(worktrees.orchestratorDirectory === undefined ? {} : { orchestratorDirectory: worktrees.orchestratorDirectory }),
-            ...(worktrees.fs === undefined ? {} : { fs: worktrees.fs }),
-          });
+        const placed: { root: string; sibling?: string } = worktrees === undefined
+          ? { root: authorizeCwd(answer.root, asked, platform) }
+          : await runDirectory(worktrees, answer.root, asked, platform, context.sessionID);
+        const { root, sibling } = placed;
+        admittedSibling = sibling;
         // A sibling worktree's runs name it first: the agent sees where the command ran (the work root's answers are unchanged).
-        const sibling = cwd !== undefined && cwd !== root ? cwd : undefined;
-        if (sibling !== undefined && worktrees !== undefined) {
-          // L1 (c): only a directory a dispatch's `root=` could bind (routing.workRoots, the worktree list, cross-repo admission).
-          const why = await worktrees.admitWorkRoot(sibling, context.sessionID);
-          if (why !== undefined) throw refuse(`cwd is not an admissible work root (${sibling}): ${why}`);
-          admittedSibling = sibling;
-        }
         const where = sibling === undefined ? "" : `${siblingCwdLine(sibling)}\n`;
         const parsed = inputSchema.parse(input);
         if (deps.dedupe === true) {

@@ -927,12 +927,19 @@ its exit code. It never spawns a shell itself (fixed argv, `shell: false`).
   - `cwd is the work root of another dispatch (<path>)`: the worktree is, holds or lies inside the work root of
     another dispatch the router holds, bound or pending, so another agent may be editing it. A bound dispatch's root
     stays blocked until its session is deleted (or its binding leaves the router's bounded cache), also after it
-    finished. For an A/B baseline, add a fresh worktree that no dispatch uses
+    finished. With worktrees nested inside the main checkout (for example `.worktrees/`), a live dispatch without
+    `root=` is bound to the main checkout, which holds every nested worktree: nested siblings are refused while that
+    dispatch lives. For an A/B baseline, add a fresh worktree that no dispatch uses
     (`git worktree add --detach <path> <commit>`) and run there;
-  - `cwd is not an admissible work root (<path>): <why>`: a dispatch's `root=` could not bind it from the directory
-    OpenCode was started in: outside `routing.workRoots` (when set), not listed by that directory's
+  - `cwd is not an admissible work root (<path>): <why>`: it fails the work-root admission, checked from the
+    directory OpenCode was started in: outside `routing.workRoots` (when set), not listed by that directory's
     `git worktree list --porcelain`, or (with `routing.repoParents`) refused by cross-repo admission, for example by
-    `routing.repoExclude`. This check runs git (bounded) and comes last.
+    `routing.repoExclude`. This admission is stricter than `root=`: a dispatch's `root=` does not apply
+    `routing.workRoots`, so a worktree listed at start but outside them is a valid `root=` and still no sibling here.
+    The admission matches git's recorded spelling of the worktree (a symlinked parent, an 8.3 name or a `subst` drive
+    stay as git wrote them) and requires it to resolve to the worktree itself. It runs git (bounded) and comes last;
+    the other checks above run again after it, so a dispatch bound to the worktree or a lock taken on it meanwhile
+    still refuses the run.
 
   In a sibling worktree the run reads that worktree's own `package.json` and `.npmrc`, with the same allowlist and argument
   rules; path arguments stay inside that worktree (`names a path outside the cwd's worktree`); no executable comes

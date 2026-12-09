@@ -864,7 +864,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
    * with `routing.repoParents` the cross-repo admission, as a dispatch without `repo=` / `branch=` gets it). The known repositories are
    * this directory and the working set of the dispatch's recorded orchestrator (no host call: without a record, this directory only).
    */
-  const admitSiblingWorkRoot = async (sibling: string, sessionID: string): Promise<string | undefined> => {
+  const admitSiblingWorkRoot = async (sibling: string, sessionID: string, listed: string): Promise<string | undefined> => {
     const routing = resolveRolesRouting(cfg, "v2");
     const parent = lookupDispatch(sessionID)?.parentSessionID ?? undefined;
     const cross = routing.repoParents.length === 0 ? undefined : {
@@ -876,7 +876,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         ? [] : pruneLapsedApprovals(workingSetOf(parent), routing.repoApprovalDays).map((location) => location.worktree))])],
     };
     return siblingWorkRootRefusal(
-      { sibling, sessionDirectory: ctx.directory, workRoots: routing.workRoots, ...(cross === undefined ? {} : { cross }) },
+      { sibling, listed, sessionDirectory: ctx.directory, workRoots: routing.workRoots, ...(cross === undefined ? {} : { cross }) },
       { listWorktrees: gitWorktreeList, realpath: (path) => realpathSync.native(path), platform: process.platform },
     );
   };

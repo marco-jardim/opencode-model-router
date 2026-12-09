@@ -126,16 +126,16 @@ function countingFs(): { fs: WorktreeFs; calls: Array<[string, string]> } {
 
 describe("authorizeRunCwd: linked worktrees of the bound work root's repository", () => {
   it("returns the work root for the work root, as authorizeCwd does", () => {
-    expect(authorizeRunCwd(wtA, wtA)).toEqual({ root: wtA, cwd: wtA });
-    expect(authorizeRunCwd(wtA, `${wtA}${SEP}`)).toEqual({ root: wtA, cwd: wtA });
+    expect(authorizeRunCwd(wtA, wtA)).toMatchObject({ root: wtA, cwd: wtA });
+    expect(authorizeRunCwd(wtA, `${wtA}${SEP}`)).toMatchObject({ root: wtA, cwd: wtA });
     expect(authorizeCwd(wtA, wtA)).toBe(wtA);
   });
 
   it("admits the top level of another linked worktree of the same repository and names it", () => {
-    expect(authorizeRunCwd(wtA, wtB)).toEqual({ root: wtA, cwd: wtB });
-    expect(authorizeRunCwd(wtB, wtA)).toEqual({ root: wtB, cwd: wtA });
+    expect(authorizeRunCwd(wtA, wtB)).toMatchObject({ root: wtA, cwd: wtB });
+    expect(authorizeRunCwd(wtB, wtA)).toMatchObject({ root: wtB, cwd: wtA });
     // The main checkout may itself be the work root: a linked worktree is then a sibling.
-    expect(authorizeRunCwd(main, wtB)).toEqual({ root: main, cwd: wtB });
+    expect(authorizeRunCwd(main, wtB)).toMatchObject({ root: main, cwd: wtB });
     // authorizeCwd (the work-root-only check) still refuses it.
     expect(() => authorizeCwd(wtA, wtB)).toThrow(REFUSED_FOREIGN);
   });
@@ -143,14 +143,14 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
   it("resolves case, junction and trailing-separator spellings to the same real worktree", () => {
     const link = join(home, "link-to-b");
     symlinkSync(wtB, link, WIN ? "junction" : "dir");
-    expect(authorizeRunCwd(wtA, link)).toEqual({ root: wtA, cwd: wtB });
-    expect(authorizeRunCwd(wtA, `${wtB}${SEP}`)).toEqual({ root: wtA, cwd: wtB });
+    expect(authorizeRunCwd(wtA, link)).toMatchObject({ root: wtA, cwd: wtB });
+    expect(authorizeRunCwd(wtA, `${wtB}${SEP}`)).toMatchObject({ root: wtA, cwd: wtB });
     const linkA = join(home, "link-to-a");
     symlinkSync(wtA, linkA, WIN ? "junction" : "dir");
-    expect(authorizeRunCwd(linkA, wtB)).toEqual({ root: wtA, cwd: wtB });
+    expect(authorizeRunCwd(linkA, wtB)).toMatchObject({ root: wtA, cwd: wtB });
     if (WIN) {
-      expect(authorizeRunCwd(wtA, wtB.toUpperCase())).toEqual({ root: wtA, cwd: wtB });
-      expect(authorizeRunCwd(wtA.toLowerCase(), wtB.replace(/^./, c => c.toLowerCase()))).toEqual({ root: wtA, cwd: wtB });
+      expect(authorizeRunCwd(wtA, wtB.toUpperCase())).toMatchObject({ root: wtA, cwd: wtB });
+      expect(authorizeRunCwd(wtA.toLowerCase(), wtB.replace(/^./, c => c.toLowerCase()))).toMatchObject({ root: wtA, cwd: wtB });
     }
   });
 
@@ -161,7 +161,7 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     // A work root outside any repository has no siblings.
     expect(() => authorizeRunCwd(plain, wtB)).toThrow(REFUSED_FOREIGN);
     // And a work root in another repository admits that repository's worktrees only.
-    expect(authorizeRunCwd(foreign, foreignWt)).toEqual({ root: foreign, cwd: foreignWt });
+    expect(authorizeRunCwd(foreign, foreignWt)).toMatchObject({ root: foreign, cwd: foreignWt });
     expect(() => authorizeRunCwd(foreign, wtB)).toThrow(REFUSED_FOREIGN);
   });
 
@@ -190,7 +190,7 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
   it("refuses a worktree whose directory was deleted (a prunable entry)", () => {
     const gone = join(base, "wt-gone");
     git(main, "worktree", "add", "-q", "--detach", gone);
-    expect(authorizeRunCwd(wtA, gone)).toEqual({ root: wtA, cwd: gone });
+    expect(authorizeRunCwd(wtA, gone)).toMatchObject({ root: wtA, cwd: gone });
     rmSync(gone, RM);
     expect(() => authorizeRunCwd(wtA, gone)).toThrow(REFUSED_FOREIGN);
     git(main, "worktree", "prune");
@@ -203,12 +203,12 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     expect(() => authorizeRunCwd(pkg, wtA)).toThrow(REFUSED_FOREIGN);
     expect(() => authorizeRunCwd(pkg, `${wtA}${SEP}`)).toThrow(REFUSED_FOREIGN);
     if (WIN) expect(() => authorizeRunCwd(pkg, wtA.toUpperCase())).toThrow(REFUSED_FOREIGN);
-    expect(authorizeRunCwd(pkg, wtB)).toEqual({ root: realpathSync.native(pkg), cwd: wtB });
+    expect(authorizeRunCwd(pkg, wtB)).toMatchObject({ root: realpathSync.native(pkg), cwd: wtB });
     const inner = join(wtA, "inner");
     git(main, "worktree", "add", "-q", "--detach", inner);
     try {
       expect(() => authorizeRunCwd(wtA, inner)).toThrow(REFUSED_FOREIGN);
-      expect(authorizeRunCwd(wtB, inner)).toEqual({ root: wtB, cwd: realpathSync.native(inner) });
+      expect(authorizeRunCwd(wtB, inner)).toMatchObject({ root: wtB, cwd: realpathSync.native(inner) });
     } finally {
       git(main, "worktree", "remove", "--force", inner);
     }
@@ -220,7 +220,7 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     expect(() => authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [join(wtB, "pkg")] })).toThrow(REFUSED_OTHER); // holds it
     expect(() => authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [base] })).toThrow(REFUSED_OTHER); // lies inside it
     expect(() => authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [`${wtB}${SEP}`] })).toThrow(REFUSED_OTHER);
-    expect(authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [wtA, join(wtA, "pkg"), foreign, main, "relative", ""] })).toEqual({ root: wtA, cwd: wtB });
+    expect(authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [wtA, join(wtA, "pkg"), foreign, main, "relative", ""] })).toMatchObject({ root: wtA, cwd: wtB });
     const link = join(home, "other-link");
     symlinkSync(wtB, link, WIN ? "junction" : "dir");
     expect(() => authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [link] })).toThrow(REFUSED_OTHER);
@@ -229,7 +229,7 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     // The message points to a fresh worktree for an A/B baseline.
     expect(() => authorizeRunCwd(wtA, wtB, undefined, { otherWorkRoots: [wtB] })).toThrow(/fresh worktree/);
     // The work root itself is never "another dispatch's".
-    expect(authorizeRunCwd(wtA, wtA, undefined, { otherWorkRoots: [wtA] })).toEqual({ root: wtA, cwd: wtA });
+    expect(authorizeRunCwd(wtA, wtA, undefined, { otherWorkRoots: [wtA] })).toMatchObject({ root: wtA, cwd: wtA });
   });
 
   it("compares other work roots as text first and resolves only plausible ones (L2)", () => {
@@ -237,7 +237,7 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     const far = WIN ? `${base[0]!.toUpperCase() === "Z" ? "Y" : "Z"}:\\elsewhere\\root` : "/nonexistent-far/elsewhere/root";
     const network = WIN ? "\\\\host\\share\\root" : "//host/share/root";
     expect(authorizeRunCwd(wtA, wtB, undefined, { fs, otherWorkRoots: [wtA, far, network, wtA, `${base}${SEP}..${SEP}x`] }))
-      .toEqual({ root: wtA, cwd: wtB });
+      .toEqual({ root: wtA, cwd: wtB, listed: wtB });
     const resolved = calls.filter(([method]) => method === "realpath").map(([, path]) => fold(path));
     for (const skipped of [wtA, far, network]) expect(resolved, skipped).not.toContain(fold(skipped));
     // A text match refuses without resolving the entry.
@@ -272,7 +272,7 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     try {
       expect(() => authorizeRunCwd(wtA, slot)).toThrow(/^cwd is a locked worktree \(/);
       git(main, "worktree", "unlock", slot);
-      expect(authorizeRunCwd(wtA, slot)).toEqual({ root: wtA, cwd: realpathSync.native(slot) });
+      expect(authorizeRunCwd(wtA, slot)).toMatchObject({ root: wtA, cwd: realpathSync.native(slot) });
     } finally {
       git(main, "worktree", "remove", "-f", "-f", slot); // -f twice: also when the lock is still in place
     }
@@ -286,8 +286,61 @@ describe("authorizeRunCwd: linked worktrees of the bound work root's repository"
     symlinkSync(wtB, link, WIN ? "junction" : "dir");
     expect(() => authorizeRunCwd(wtA, wtB, undefined, { orchestratorDirectory: link })).toThrow(/orchestrator's checkout/);
     // The main checkout as the orchestrator's: every linked worktree stays a sibling.
-    expect(authorizeRunCwd(wtA, wtB, undefined, { orchestratorDirectory: main })).toEqual({ root: wtA, cwd: wtB });
+    expect(authorizeRunCwd(wtA, wtB, undefined, { orchestratorDirectory: main })).toMatchObject({ root: wtA, cwd: wtB });
   });
+
+  it("checks a network or device orchestrator directory as text, never resolving it (nit)", () => {
+    const { fs, calls } = countingFs();
+    const resolvedAs = (path: string) => calls.filter(([method, at]) => method === "realpath" && at === path);
+    const unc = WIN ? "\\\\host\\share\\wt-b" : "//host/share/wt-b";
+    expect(authorizeRunCwd(wtA, wtB, undefined, { fs, orchestratorDirectory: unc })).toMatchObject({ root: wtA, cwd: wtB });
+    expect(resolvedAs(unc)).toEqual([]);
+    if (WIN) {
+      // A device spelling of a local path names that path: refused as text, still without a filesystem call on it.
+      for (const device of [`\\\\?\\${wtB}`, `\\\\.\\${join(wtB, "sub")}`]) {
+        expect(() => authorizeRunCwd(wtA, wtB, undefined, { fs, orchestratorDirectory: device }), device).toThrow(/^cwd is the orchestrator's checkout \(/);
+        expect(resolvedAs(device), device).toEqual([]);
+      }
+    }
+  });
+
+  it("keeps scanning past a stale admin entry that names the same path (nit)", () => {
+    const admins = join(main, ".git", "worktrees");
+    const stale = join(admins, "aaa-stale");
+    mkdirSync(stale);
+    writeFileSync(join(stale, "gitdir"), `${wtB.replace(/\\/g, "/")}/.git\n`);
+    writeFileSync(join(stale, "commondir"), "../..\n");
+    const { fs } = countingFs();
+    const staleFirst: WorktreeFs = { ...fs, readdir: (path) => {
+      const names = fs.readdir(path);
+      return fold(path) === fold(admins) ? ["aaa-stale", ...names.filter(name => name !== "aaa-stale")] : names;
+    } };
+    try {
+      expect(authorizeRunCwd(wtA, wtB, undefined, { fs: staleFirst })).toEqual({ root: wtA, cwd: wtB, listed: wtB });
+      // The stale entry is not wt-b's own: a lock there does not lock wt-b.
+      writeFileSync(join(stale, "locked"), "stale\n");
+      expect(authorizeRunCwd(wtA, wtB, undefined, { fs: staleFirst })).toEqual({ root: wtA, cwd: wtB, listed: wtB });
+    } finally {
+      rmSync(stale, RM);
+    }
+  });
+
+  // L-B
+  it("names git's recorded spelling of a sibling as `listed`, also when it is not the real path", () => {
+    const parent = join(home, "jparent"); // a link to the fixture's directory: git records the worktree through it
+    symlinkSync(base, parent, WIN ? "junction" : "dir");
+    const wtJ = join(base, "wt-j");
+    git(main, "worktree", "add", "-q", "--detach", wtJ);
+    const recorded = join(parent, "wt-j");
+    writeFileSync(join(main, ".git", "worktrees", "wt-j", "gitdir"), `${recorded.replace(/\\/g, "/")}/.git\n`);
+    try {
+      expect(authorizeRunCwd(wtA, recorded)).toEqual({ root: wtA, cwd: wtJ, listed: recorded });
+      expect(authorizeRunCwd(wtA, wtJ)).toEqual({ root: wtA, cwd: wtJ, listed: recorded });
+      expect(authorizeRunCwd(wtA, wtA)).toEqual({ root: wtA, cwd: wtA });
+    } finally {
+      git(main, "worktree", "remove", "--force", wtJ);
+    }
+  }, SPAWN_TIMEOUT);
 });
 
 // L1 (c): the same work-root admission a dispatch's `root=` passes (resolveRoleWorkRoot, routing.workRoots).
@@ -308,6 +361,21 @@ describe("siblingWorkRootRefusal (a sibling must be an admissible root=)", () =>
     expect(await siblingWorkRootRefusal({ sibling: wtB, sessionDirectory: main, workRoots: [], cross: { admission, sessionRepository: main, known: [main] } }, deps))
       .toMatch(/excluded by routing\.repoExclude/);
   }, SPAWN_TIMEOUT);
+  // L-B
+  it("admits a sibling git lists under another spelling than its real path, and keeps the real-path check", async () => {
+    const parent = join(home, "listed-parent");
+    symlinkSync(base, parent, WIN ? "junction" : "dir");
+    const head = `HEAD ${"0".repeat(40)}\ndetached\n`;
+    const porcelain = (...paths: string[]) => paths.map(path => `worktree ${path.replace(/\\/g, "/")}\n${head}`).join("\n");
+    const listing = { ...deps, listWorktrees: async () => porcelain(main, join(parent, "wt-b"), join(parent, "wt-a")) };
+    // Matched by its real path only, git's spelling is not found: refused (the false refusal).
+    expect(await siblingWorkRootRefusal({ sibling: wtB, sessionDirectory: main, workRoots: [] }, listing))
+      .toMatch(/is neither the session directory nor a worktree listed/);
+    expect(await siblingWorkRootRefusal({ sibling: wtB, listed: join(parent, "wt-b"), sessionDirectory: main, workRoots: [] }, listing)).toBeUndefined();
+    // The bound root must still be the sibling's real path: a listed spelling of another worktree is refused.
+    expect(await siblingWorkRootRefusal({ sibling: wtB, listed: join(parent, "wt-a"), sessionDirectory: main, workRoots: [] }, listing))
+      .toMatch(/binds .*wt-a instead/);
+  });
 });
 
 describe("otherWorkRoots (the binding registry's work roots of the other dispatches)", () => {
@@ -411,6 +479,39 @@ describe("router_run with the worktrees dependency", () => {
     expect(existsSync(join(wtB, "ran.json"))).toBe(false);
   }, SPAWN_TIMEOUT);
 
+  // L-A
+  it("checks other dispatches and locks again after the admission's wait", async () => {
+    const others: string[] = [];
+    const binding = makeTool(withWorktrees([], { otherWorkRoots: () => others, admitWorkRoot: async () => { others.push(wtB); return undefined; } }));
+    expect(await binding({ script: "test", cwd: wtB })).toMatch(/^\[router_run\] error: refused: cwd is the work root of another dispatch \(/);
+    const locking = makeTool(withWorktrees([], { admitWorkRoot: async () => { git(main, "worktree", "lock", wtB); return undefined; } }));
+    try {
+      expect(await locking({ script: "test", cwd: wtB })).toMatch(/^\[router_run\] error: refused: cwd is a locked worktree \(/);
+    } finally {
+      git(main, "worktree", "unlock", wtB);
+    }
+    expect(childProcess.spawn).not.toHaveBeenCalled();
+    expect(existsSync(join(wtB, "ran.json"))).toBe(false);
+  }, SPAWN_TIMEOUT);
+
+  // L-B
+  it("hands the admission git's recorded spelling of the sibling with its real path", async () => {
+    const parent = join(home, "tool-parent");
+    symlinkSync(base, parent, WIN ? "junction" : "dir");
+    const wtK = join(base, "wt-k");
+    git(main, "worktree", "add", "-q", "--detach", wtK);
+    const recorded = join(parent, "wt-k");
+    writeFileSync(join(main, ".git", "worktrees", "wt-k", "gitdir"), `${recorded.replace(/\\/g, "/")}/.git\n`);
+    const asked: Array<[string, string, string]> = [];
+    const run = makeTool(withWorktrees([], { admitWorkRoot: async (cwd, sessionID, listed) => { asked.push([cwd, sessionID, listed]); return "stop here"; } }));
+    try {
+      expect(await run({ script: "test", cwd: wtK }, "runner-3")).toMatch(/refused: cwd is not an admissible work root/);
+      expect(asked).toEqual([[wtK, "runner-3", recorded]]);
+    } finally {
+      git(main, "worktree", "remove", "--force", wtK);
+    }
+  }, SPAWN_TIMEOUT);
+
   it("confines path arguments to the cwd's own worktree", async () => {
     const entries = { files: { argv: ["node", "probe.js"], args: ["data/*", "--*"] } };
     const run = makeTool({ ...withWorktrees(), config: () => config({ commands: entries }) });
@@ -450,12 +551,16 @@ describe("router_run with the worktrees dependency", () => {
     writeFileSync(join(wtB, ".npmrc"), "workspaces=true\n");
     try {
       const out = await makeTool(withWorktrees())({ script: "test", cwd: wtB });
-      expect(out).toMatch(/^\[router_run\] error: refused: the work root's \.npmrc sets "workspaces": npm would run another package's scripts/);
+      expect(out).toMatch(/^\[router_run\] error: refused: the cwd's \.npmrc sets "workspaces": npm would run another package's scripts/);
+      // In the work root the refusal keeps its exact text.
+      writeFileSync(join(wtA, ".npmrc"), "workspaces=true\n");
+      expect(await makeTool(withWorktrees())({ script: "test", cwd: wtA }))
+        .toBe(`[router_run] error: refused: the work root's .npmrc sets "workspaces": npm would run another package's scripts`);
       expect(out).toContain(`[router_run] cwd: ${wtB}`);
       expect(childProcess.spawn).not.toHaveBeenCalled();
       expect(existsSync(join(wtB, "ran.json"))).toBe(false);
     } finally {
-      rmSync(join(wtB, ".npmrc"), { force: true });
+      for (const dir of [wtA, wtB]) rmSync(join(dir, ".npmrc"), { force: true });
     }
   });
 
