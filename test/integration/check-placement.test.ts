@@ -57,7 +57,7 @@ const wired = vi.hoisted(() => ({
   }>,
 }));
 vi.mock("../../src/verify/wiring", async importOriginal => {
-  const actual = await importOriginal<typeof import("../../src/verify/wiring")>();
+  const actual = (await import("../helpers/deferred-finish")).withDeferredFinishBound(await importOriginal<typeof import("../../src/verify/wiring")>());
   return {
     ...actual,
     createVerificationWiring: (...args: Parameters<typeof actual.createVerificationWiring>) => {

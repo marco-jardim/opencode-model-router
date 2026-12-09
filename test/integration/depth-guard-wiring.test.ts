@@ -224,7 +224,9 @@ describe("delegation depth plugin wiring", () => {
         const { hooks, get } = await setup(ctx);
         await Promise.all(Array.from({ length: 50 }, (_, i) => dispatch(hooks, "C", 1, 1, `concurrent-${i}`)));
         expect(get.mock.calls.map(([request]) => request.path.id)).toEqual(["C", "O"]);
-      });
+        // 50 real dispatches, each starting the real verification wiring's git work in `dir`: 2.6 s alone on Windows, past
+        // the 5 s default with the whole suite at 15 workers. The bound only delays a genuine hang.
+      }, 30_000);
 
       it("fails open on a never-settling lookup and warns once", async () => {
         vi.useFakeTimers();

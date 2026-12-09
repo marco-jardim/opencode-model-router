@@ -18,6 +18,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import ModelRouterPlugin from "../../src/index";
 import { invalidateConfigCache } from "../../src/router/config";
+import { removeDirWhenReleased } from "../helpers/remove-dir";
 
 type Tree = Awaited<ReturnType<typeof import("../../src/verify/tree").snapshotTree>>;
 
@@ -45,6 +46,11 @@ vi.mock("../../src/verify/head", async importOriginal => {
       (headFail.on ? Promise.resolve(undefined) : actual.readHeadState(...args)),
   };
 });
+
+// The deferred finish's own 2 s bound is a wall clock over real git processes (head state, commit diff), which the tree pin
+// above does not cover: pinned larger so the load of the suite cannot decide the verdict.
+vi.mock("../../src/verify/wiring", async importOriginal =>
+  (await import("../helpers/deferred-finish")).withDeferredFinishBound(await importOriginal<typeof import("../../src/verify/wiring")>()));
 
 const DEFERRED_DOD = `VERIFY:deferred\n[acceptance]\ncheck: testsPass command="npm test"\ncheck: fileExists path=index.ts\n[/acceptance]`;
 const SINCE = /the working tree \S+ switched from branch \S+ to branch other since the producer returned; the checks would verify another branch/;
@@ -102,7 +108,13 @@ beforeEach(() => {
   invalidateConfigCache();
 }, 60_000); // setup only: git init/add/commit are slow when the whole suite runs in parallel
 
-afterEach(() => {
+/** The plugin instances of the running test: disposed before their repository is removed. */
+const plugins: Array<{ dispose(): Promise<void> }> = [];
+
+afterEach(async () => {
+  // An instance left running keeps its background git work (the reference capture, the start-up reference GC 45 s later)
+  // with the repository as cwd: on Windows that holds the directory (EPERM on removal) and runs git in a removed tree.
+  for (const plugin of plugins.splice(0)) await plugin.dispose();
   pinned.tree = undefined;
   pinned.absent = false;
   headFail.on = false;
@@ -113,8 +125,9 @@ afterEach(() => {
   delete process.env.MODEL_ROUTER_ENFORCE;
   delete process.env.MODEL_ROUTER_VERIFIED_DELEGATE;
   invalidateConfigCache();
-  for (const dir of [home, repo]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-});
+  // Retries a lock error until a git process that still has the directory open is gone; a lasting one fails with the path.
+  for (const dir of [home, repo]) await removeDirWhenReleased(dir);
+}, 60_000);
 
 let editCounter = 0;
 
@@ -154,6 +167,7 @@ async function makePlugin() {
     },
   };
   holder.hooks = await ModelRouterPlugin(ctx as unknown as Parameters<typeof ModelRouterPlugin>[0]);
+  plugins.push(holder.hooks);
   await pinTree();
   return holder.hooks;
 }

@@ -15,6 +15,7 @@ import {
 } from "../../src/router/run-summary";
 import { planRun, routerRunTool, type RunRecord, type WorkRootAnswer } from "../../src/router/run-tools";
 import { reportPathAllowed, REPORT_NAME_RE } from "../../src/verify/runner";
+import { killOwned, ownedPidFile } from "../helpers/owned-process";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -24,6 +25,8 @@ vi.mock("node:child_process", async importOriginal => {
 const WIN = process.platform === "win32";
 const SPAWN_TIMEOUT = 90_000;
 const RM = { recursive: true, force: true, maxRetries: 10, retryDelay: 200 } as const;
+/** The pid file a hanging stand-in vitest writes in its cwd (the work root). */
+const FAKE_PID_FILE = "fake-vitest.pid";
 const bytes = (text: string) => Buffer.byteLength(text);
 const STATUS = '[router_run] package.json script "test": exit code: 1; duration 1.0 s';
 
@@ -214,10 +217,13 @@ beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "router-run-summary-")));
   home = realpathSync.native(mkdtempSync(join(tmpdir(), "router-run-summary-home-")));
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
+  // A `hang` fake that the run's tree kill missed (a timed-out test, a tree kill cut short under load) would outlive the
+  // file: it is ended here, only once its creation time and its command line (naming `root`) prove it is still the fake.
+  await killOwned([ownedPidFile(join(root, FAKE_PID_FILE), root)]);
   for (const dir of [root, home]) rmSync(dir, RM);
-});
+}, 90_000); // the verifying PowerShell's own bound (KILL_OWNED_TIMEOUT_MS, 60 s) when a fake is still running
 
 const config = (over: Partial<RunConfig> = {}): RunConfig => ({ scripts: ["test", "typecheck"], commands: {}, timeoutMs: 60_000, ...over });
 const testEnv = (): NodeJS.ProcessEnv => ({
@@ -238,7 +244,8 @@ function packageJson(scripts: Record<string, string>) {
 }
 /**
  * A stand-in `vitest` on npm's script PATH: it records its arguments and copies report.json (when present) to --outputFile. With a
- * mode.txt: `hang` (report first, then never exits), `oversized` (a report above the cap), `malformed` (not JSON).
+ * mode.txt: `hang` (report first, then never exits; it records its pid in FAKE_PID_FILE for the cleanup), `oversized` (a
+ * report above the cap), `malformed` (not JSON).
  */
 function fakeVitest(mode?: "hang" | "oversized" | "malformed") {
   const bin = join(root, "node_modules", ".bin");
@@ -258,7 +265,7 @@ function fakeVitest(mode?: "hang" | "oversized" | "malformed") {
     "  else if (mode === 'malformed') fs.writeFileSync(path, 'not json');",
     "  else if (fs.existsSync('report.json')) fs.copyFileSync('report.json', path);",
     "}",
-    "if (mode === 'hang') setInterval(() => undefined, 1000);",
+    `if (mode === 'hang') { fs.writeFileSync('${FAKE_PID_FILE}', String(process.pid)); setInterval(() => undefined, 1000); }`,
     "else process.exit(fs.existsSync('report.json') ? 1 : 2);",
   ].join("\n"));
   writeFileSync(join(bin, "vitest.cmd"), "@node \"%~dp0\\..\\..\\fake-vitest.js\" %*\r\n");
