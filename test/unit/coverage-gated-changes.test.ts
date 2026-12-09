@@ -1,22 +1,32 @@
 // scripts/coverage-gated-changes.ts: which pull requests run the CI Windows test + coverage job, so that their coverage
 // gate merges Windows and Linux coverage and blocks before the merge (the gap of PR #289: a pull request changed
-// gated code, its Linux-only gate passed warn-only, and master's merged gate then failed).
+// gated code, its Linux-only gate passed warn-only, and master's merged gate then failed; a test-only or other code
+// change outside the gated paths could do the same, so every code change runs it).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { GATE_DEFINITION_FILES, gatedChanges, MERGED_GATE_PATHS, parseNameList } from "../../scripts/coverage-gated-changes.ts";
+import {
+  CODE_FILES, CODE_PREFIXES, GATE_DEFINITION_FILES, gatedChanges, MERGED_GATE_PATHS, parseNameList,
+} from "../../scripts/coverage-gated-changes.ts";
 import { MERGED_PER_FILE_GATED, MERGED_PREFIX_GATED } from "../../vitest.config.ts";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
+/** Every path whose change runs the Windows job, as the docs and the workflow must list it (a file under a listed prefix is covered by it). */
+const LISTED_TRIGGERS = [
+  ...CODE_PREFIXES,
+  ...CODE_FILES,
+  ...GATE_DEFINITION_FILES.filter((rel) => !CODE_PREFIXES.some((prefix) => rel.startsWith(prefix))),
+];
+
 describe("the paths that run the Windows job on a pull request", () => {
-  it("are the merged gate of vitest.config.ts, read from it (the trigger cannot drift from the gate)", () => {
-    expect(MERGED_GATE_PATHS.exact).toEqual([...MERGED_PER_FILE_GATED, ...GATE_DEFINITION_FILES]);
-    expect(MERGED_GATE_PATHS.prefixes).toEqual(MERGED_PREFIX_GATED.map((entry) => entry.prefix));
+  it("are the merged gate of vitest.config.ts, read from it (the trigger cannot drift from the gate), and the code", () => {
+    expect(MERGED_GATE_PATHS.exact).toEqual([...MERGED_PER_FILE_GATED, ...GATE_DEFINITION_FILES, ...CODE_FILES]);
+    expect(MERGED_GATE_PATHS.prefixes).toEqual([...MERGED_PREFIX_GATED.map((entry) => entry.prefix), ...CODE_PREFIXES]);
     for (const rel of MERGED_PER_FILE_GATED) expect(gatedChanges([rel]), rel).toEqual([rel]);
     for (const { prefix } of MERGED_PREFIX_GATED) {
       expect(gatedChanges([`${prefix}a-new-module.ts`])).toEqual([`${prefix}a-new-module.ts`]);
@@ -41,15 +51,51 @@ describe("the paths that run the Windows job on a pull request", () => {
     for (const rel of MERGED_PER_FILE_GATED) expect(existsSync(join(ROOT, rel)), rel).toBe(true);
   });
 
-  it("leave every other path out, also near misses of a gated path", () => {
+  it("include every file under src/, test/ and scripts/, and the top-level code files, which all exist", () => {
+    expect(CODE_PREFIXES).toEqual(["src/", "test/", "scripts/"]);
+    expect(CODE_FILES).toEqual(["server.ts", "tui.ts", "tiers.json", "tsconfig.json", ".gitattributes"]);
+    for (const prefix of CODE_PREFIXES) expect(statSync(join(ROOT, prefix)).isDirectory(), prefix).toBe(true);
+    for (const rel of CODE_FILES) {
+      expect(existsSync(join(ROOT, rel)), rel).toBe(true);
+      expect(gatedChanges([rel]), rel).toEqual([rel]);
+    }
+    const code = [
+      // src/: ungated modules, any extension, any depth, also a bare "src/executor" file and a non-gated sibling.
+      "src/index.ts", "src/verify/wiring.ts", "src/verify/exec.tsx", "src/executor", "src/executor-notes.md", "src/executors/a.ts",
+      "src/tui/opentui-solid.d.ts", "src/a/b/c/d.ts",
+      // test/: a test-only pull request (#294), helpers, setup, smoke helpers the unit tests import, fixtures (.md and .json too).
+      "test/unit/exec.test.ts", "test/unit/executor-runtime.test.ts", "test/helpers/owned-process.ts", "test/setup/home-guard.ts",
+      "test/smoke/helpers/cpx-idle-oracle.ts", "test/fixtures/cpx/plans/critical-path-execution-plan.md",
+      "test/unit/__fixtures__/ladder-v2.0.0-golden.json", "test/golden/__snapshots__/banners.golden.test.ts.snap",
+      // scripts/: tools the suite imports or spawns, and any other file there.
+      "scripts/soak-analyze.mjs", "scripts/routing-stats.ts", "scripts/coverage-merge.mjs.bak",
+    ];
+    expect(gatedChanges(code)).toEqual(code);
+  });
+
+  it("leave every non-code path out, also near misses of a code path", () => {
     const other = [
-      "README.md", "CHANGELOG.md", "docs/EXECUTOR.md", "src/index.ts", "src/verify/wiring.ts", "src/verify/exec.tsx",
-      "src/executor", "src/executor-notes.md", "src/executors/a.ts", "test/unit/exec.test.ts", "test/unit/executor-lfs.test.ts",
-      "lib/src/executor/a.ts", "scripts/coverage-merge.mjs.bak", ".github/workflows/smoke-keyless.yml", "vitest.smoke.config.ts",
+      // Docs, also with a code directory's name inside them.
+      "README.md", "CHANGELOG.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "docs/EXECUTOR.md", "docs/src/x.md",
+      "docs/test/x.ts", "docs/scripts/x.mjs", "docs/qa/cost-aware-routing/clean-install.mjs", "docs/adr/0009-opencode-v1-sunset.md",
+      // Near misses of a code directory: not at the root, another name, or the bare name.
+      "lib/src/executor/a.ts", "examples/src/a.ts", "source/a.ts", "srcs/a.ts", "tests/a.test.ts", "testing/a.ts", "scripts-old/a.ts",
+      "src", "test", "scripts",
+      // Near misses of a code file.
+      "docs/server.ts", "server.ts.bak", "tui.tsx", "tiers.example.json", "tsconfig.build.json", "docs/.gitattributes",
+      // .github/ other than test.yml, other config.
+      ".github/workflows/smoke-keyless.yml", ".github/workflows/smoke.yml", ".github/workflows/test.yml.bak", ".github/dependabot.yml",
+      ".github/PULL_REQUEST_TEMPLATE.md", ".github/ISSUE_TEMPLATE/bug-report.yml", ".gitignore", "vitest.smoke.config.ts",
     ];
     expect(gatedChanges(other)).toEqual([]);
-    expect(gatedChanges([...other, "src/executor/runtime.ts", "package-lock.json"])).toEqual(["src/executor/runtime.ts", "package-lock.json"]);
+    expect(gatedChanges([...other, "test/unit/exec.test.ts", "package-lock.json"])).toEqual(["test/unit/exec.test.ts", "package-lock.json"]);
     expect(gatedChanges([])).toEqual([]);
+  });
+
+  it("are listed in CONTRIBUTING.md and docs/EXECUTOR.md points there", () => {
+    const contributing = read("CONTRIBUTING.md").replace(/\s+/g, " ");
+    for (const rel of LISTED_TRIGGERS) expect(contributing, rel).toContain(`\`${rel}\``);
+    expect(read("docs/EXECUTOR.md")).toContain("[CONTRIBUTING.md](../CONTRIBUTING.md#setup)");
   });
 
   it("parse git's NUL-separated -z list (names unquoted) and a line list", () => {
@@ -80,6 +126,12 @@ describe(".github/workflows/test.yml wiring", () => {
     expect(workflow).toMatch(/elif \[ "\$GATED" = true \]; then\n\s+echo "::error::[^\n]+"\n\s+exit 1/);
     expect(workflow).not.toContain("if: github.event_name != 'pull_request'\n");
   });
+
+  it("lists every trigger in the warning of a pull request without code changes", () => {
+    const warning = workflow.split("\n").find((line) => line.includes("::warning::") && line.includes("changes no code"));
+    expect(warning).toBeDefined();
+    for (const rel of LISTED_TRIGGERS) expect(warning, rel).toContain(rel);
+  });
 });
 
 // The script as CI runs it: plain node (types stripped), the changed paths on stdin, the answer in $GITHUB_OUTPUT.
@@ -98,18 +150,27 @@ function runScript(name: string, stdin: string) {
 }
 
 describe.skipIf(!canStrip)("scripts/coverage-gated-changes.ts on stdin", () => {
-  it("answers gated=true and lists the gated paths of a pull request that changes the executor", () => {
+  it("answers gated=true and lists the code paths of a pull request that changes the executor and a test", () => {
     const r = runScript("gated", "README.md\0src/executor/runtime.ts\0test/unit/x.test.ts\0");
     expect(r.status).toBe(0);
-    expect(r.out).toContain("3 changed paths, 1 of them in the merged Windows + Linux coverage gate");
+    expect(r.out).toContain("3 changed paths, 2 of them code that runs the Windows job and the merged coverage gate");
     expect(r.out).toContain("  src/executor/runtime.ts");
+    expect(r.out).toContain("  test/unit/x.test.ts");
     expect(r.output).toBe("gated=true\n");
   });
 
-  it("answers gated=false for a pull request outside the gate, and for an empty change list", () => {
-    const docs = runScript("docs", "README.md\0docs/EXECUTOR.md\0");
+  it("answers gated=true for a test-only pull request", () => {
+    const r = runScript("tests", "test/unit/executor-runtime.test.ts\0");
+    expect(r.status).toBe(0);
+    expect(r.out).toContain("1 changed paths, 1 of them code");
+    expect(r.output).toBe("gated=true\n");
+  });
+
+  it("answers gated=false for a pull request without code changes, and for an empty change list", () => {
+    const docs = runScript("docs", "README.md\0docs/EXECUTOR.md\0docs/src/x.md\0.github/workflows/smoke.yml\0");
     expect(docs.status).toBe(0);
-    expect(docs.out).toContain("gated=false");
+    expect(docs.out).toContain("4 changed paths, 0 of them code");
+    expect(docs.out).toContain("gated=false: no code changed");
     expect(docs.output).toBe("gated=false\n");
     const empty = runScript("empty", "");
     expect(empty.status).toBe(0);
