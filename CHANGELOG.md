@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`router_run` (roles mode): `cwd` may be another linked worktree of the same repo; other repos stay refused.**
 - **Plan executor: the owner's `router_plan abort` reaches a plan that another process runs (#288).** When another
   live OpenCode process holds the plan's ledger writer lock, the owning session's abort no longer fails with
   `E_LOCK_HELD`: it writes an `abort.request` file in the plan directory, without taking the lock, and answers

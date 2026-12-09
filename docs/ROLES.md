@@ -248,9 +248,10 @@ parent's directory.
   paths included, for every role agent. The registered policy cannot tell dispatches apart; the router's permission
   hook narrows each session to its own bound work root (re-checked against a fresh `git worktree list`), and unknown
   bindings get no `external_directory` at all.
-- `router_run` takes `cwd`, which must name the bound work root; a network or device `cwd` (`\\host\share\…`,
-  `//host/…`, `\\?\…`, `\\.\…`) that differs from the work root as text is refused before any filesystem call, unless the
-  work root itself lies on that share.
+- `router_run` takes `cwd`, which must name the bound work root or the top level of another linked worktree of the
+  same repository under the rules of [where it runs](#router_run); a network or device `cwd`
+  (`\\host\share\…`, `//host/…`, `\\?\…`, `\\.\…`) that differs from the work root as text is refused before any
+  filesystem call, unless the work root itself lies on that share (and then it is never a linked worktree).
 - `router_git_*` run in the bound work root, never in the session location, and are limited to it: for a work root
   below the repository's top level every path and listing is limited to that subdirectory (a pathspec). They are
   refused when the work root belongs to another repository than the one the dispatch listed its worktrees in, or when
@@ -908,6 +909,44 @@ practice a `general` dispatch classed `review` whose grant holds no `edit`.
 `router_run({ script, args?, cwd, summary?, force? })` runs **one** allowlisted entry in the dispatch's work root and returns
 its exit code. It never spawns a shell itself (fixed argv, `shell: false`).
 
+- **Where it runs (`cwd`).** In the dispatch's work root, or in the top level of another **linked worktree of the
+  same repository** (the same git common directory): for example a clean baseline worktree, to run the same test
+  there and in the work root (an A/B check). There is no configuration key: it is part of roles mode. The `cwd` is
+  matched as text against the repository's own `worktrees/<id>/gitdir` entries, read through the same hardened `.git`
+  pointers as the git tools (no git process, never a link or a network or device path); only a match, or a `cwd`
+  near the work root (no `..`; on its drive on Windows, below its parent elsewhere), is resolved, and the worktree must
+  point back to its entry. A network or device `cwd` is refused before any filesystem call. Refused with
+  `cwd is not this dispatch's work root (<root>)`: the main checkout, a directory below a worktree, a `..` spelling,
+  a missing or deleted worktree, the work root's own tree (the worktree that holds a work root below its top level,
+  or a worktree nested in the work root), and **every other repository, also one in the read set**
+  (`routing.repoParents`, the working set): only worktrees of the same repository are in scope. Refused with their
+  own answers:
+  - `cwd is a locked worktree (<path>)`: `git worktree lock` reserves it (the executor's slots are locked);
+  - `cwd is the orchestrator's checkout (<path>)`: the worktree that holds the directory OpenCode was started in, also
+    when that is a linked worktree or a directory below one;
+  - `cwd is the work root of another dispatch (<path>)`: the worktree is, holds or lies inside the work root of
+    another dispatch the router holds, bound or pending, so another agent may be editing it. A bound dispatch's root
+    stays blocked until its session is deleted (or its binding leaves the router's bounded cache), also after it
+    finished. With worktrees nested inside the main checkout (for example `.worktrees/`), a live dispatch without
+    `root=` is bound to the main checkout, which holds every nested worktree: nested siblings are refused while that
+    dispatch lives. For an A/B baseline, add a fresh worktree that no dispatch uses
+    (`git worktree add --detach <path> <commit>`) and run there;
+  - `cwd is not an admissible work root (<path>): <why>`: it fails the work-root admission, checked from the
+    directory OpenCode was started in: outside `routing.workRoots` (when set), not listed by that directory's
+    `git worktree list --porcelain`, or (with `routing.repoParents`) refused by cross-repo admission, for example by
+    `routing.repoExclude`. This admission is stricter than `root=`: a dispatch's `root=` does not apply
+    `routing.workRoots`, so a worktree listed at start but outside them is a valid `root=` and still no sibling here.
+    The admission matches git's recorded spelling of the worktree (a symlinked parent, an 8.3 name or a `subst` drive
+    stay as git wrote them) and requires it to resolve to the worktree itself. It runs git (bounded) and comes last;
+    the other checks above run again after it, so a dispatch bound to the worktree or a lock taken on it meanwhile
+    still refuses the run.
+
+  In a sibling worktree the run reads that worktree's own `package.json` and `.npmrc`, with the same allowlist and argument
+  rules; path arguments stay inside that worktree (`names a path outside the cwd's worktree`); no executable comes
+  from it or from the work root; and the answer starts with
+  `[router_run] cwd: <path> (linked worktree of this dispatch's repository)` (an error answer keeps
+  `[router_run] error: …` first and ends with that line). Lease checks (`routing.leases.run`) look at the `cwd` given.
+  Runs in the work root answer exactly as before.
 - **Entries.** A `package.json` script named in `routing.run.scripts` (exact names; default
   `["test", "typecheck", "lint", "build"]`), or a `routing.run.commands` entry; a command wins over a script of the
   same name. Scripts take no caller arguments. To run another script (say `test:unit`), list it by name or add a
@@ -964,8 +1003,9 @@ its exit code. It never spawns a shell itself (fixed argv, `shell: false`).
   `--reporter`, `--reporters`, `--outputFile` or `--output-file` argument, and a caller or extra fixed `--`, are
   refused before anything runs. Without `summary`, and for the plan executor's checks, nothing changes.
 - **Repeated identical runs (#108).** A run always executes and feeds the `run` signal, but when its answer, with
-  `; duration <x>` removed from the status line, is byte-identical to the last one the same call (entry, `args` and
-  `summary`) got in full, the answer is the run's own status line followed by
+  `; duration <x>` removed from the status line, is byte-identical to the last one the same call (entry, `args`,
+  `summary` and the directory it ran in) got in full, the answer is the run's own status line (after the cwd line of
+  a sibling worktree) followed by
   `[router_run] unchanged: the output is exactly that of your previous identical run in this session. Pass force: true to see it again.`
   A different exit code or output gives the full answer, and `force: true` always does. Otherwise the rules of
   **Repeated identical answers** under [Work roots](#work-roots) apply: only answers above 512 bytes, within 20

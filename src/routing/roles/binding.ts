@@ -623,6 +623,25 @@ export function evict(sessionID: string): void {
   reg.inflight.delete(sessionID);
 }
 
+/**
+ * The work roots the registry holds for dispatches OTHER than `childSessionID`'s own: every bound child's (until its session is
+ * deleted or it falls out of the LRU) and every pending dispatch's that has not expired and that this child did not claim.
+ * Read only; absolute paths as registered (not canonicalised). `router_run` refuses a sibling worktree on this list: another
+ * agent may be editing it.
+ */
+export function otherWorkRoots(childSessionID: string): string[] {
+  const reg = registry();
+  const now = Date.now();
+  const roots = new Set<string>();
+  for (const [id, slot] of reg.bound) {
+    if (id !== childSessionID && slot.binding.grant.workRoot !== null) roots.add(slot.binding.grant.workRoot);
+  }
+  for (const slot of reg.pending.values()) {
+    if (slot.claimedBy !== childSessionID && now - slot.start < PENDING_TTL_MS && slot.entry.grant.workRoot !== null) roots.add(slot.entry.grant.workRoot);
+  }
+  return [...roots];
+}
+
 /** Sizes of the registry (observability and tests). */
 export function bindingRegistrySize(): { pending: number; bound: number; retired: number; deleted: number } {
   const reg = registry();

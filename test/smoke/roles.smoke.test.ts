@@ -873,11 +873,11 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(ownRead?.childID).toBe(big.childID);
       expectRefused(ownRead?.states[0], `own saved output without outputPaths (${savedPath}): fail closed`);
       expectRefused(foreignRead?.states[0], "another child reading the saved output");
-      // (e) the later worktree is covered by the workRoots glob; one outside the glob is not; router_run runs in the later root and refuses wt-1.
+      // (e) the later worktree is covered by the workRoots glob; one outside the glob is not; router_run runs in the later root and refuses wt-1 as another dispatch's work root.
       expectStatuses(lateRead.states, ["completed"], `later worktree under the workRoots glob (evaluates: ${evaluated(lateRead)})`);
       expectRefused(uncoveredRead.states[0], "worktree created after start without a pattern");
       expectText(lateRun.states[0], /\[router_run\] package\.json script "smoke-marker": exit code: 0/, "router_run in the later worktree");
-      expectText(lateRun.states[1], /\[router_run\] error: refused: cwd is not this dispatch's work root/, "router_run with wt-1 as a foreign cwd");
+      expectText(lateRun.states[1], /\[router_run\] error: refused: cwd is the work root of another dispatch \(/, "router_run with wt-1 (another dispatch's work root) as cwd");
       expect(disk.lateMarker).toBe(true);
       expect(disk.wt1Marker).toBe(false);
       expect(disk.mainMarker).toBe(false);

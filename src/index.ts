@@ -76,13 +76,14 @@ import { routerRunTool, type RunRecord } from "./router/run-tools";
 import { forgetAnswers, noteToolCall } from "./router/answer-dedup";
 import type { WorkRootAnswer } from "./router/git-tools";
 import { GUARD_CUMULATIVE_MULTIPLIER, roleGuardProfile, type GuardProfile } from "./router/guard-profile";
-import { currentBinding } from "./routing/roles/binding";
+import { currentBinding, otherWorkRoots } from "./routing/roles/binding";
 import { readRoleOrphans } from "./routing/roles/orphans";
 import { authorityTool, requestedAuthority } from "./routing/roles/authority";
 import {
-  CARRIED_NO_PROCESS_REASON, lapsedApprovalReason, pruneLapsedApprovals, roleAttemptVerification, roleEscalationAfterFail, roleMaxActions,
-  routedRoleOf, strippedRouteRoot,
+  CARRIED_NO_PROCESS_REASON, gitWorktreeList, lapsedApprovalReason, pruneLapsedApprovals, roleAttemptVerification, roleEscalationAfterFail,
+  roleMaxActions, routedRoleOf, strippedRouteRoot,
 } from "./routing/wire/dispatch";
+import { siblingWorkRootRefusal } from "./routing/roles/run-cwd-admission";
 import { roleTierOrder } from "./routing/engine/ladders";
 import { acceptanceScriptsOf, detectRedispatch, returnSignal, runSignal, parseReturnPrefix, type DispatchText } from "./routing/outcomes/signals";
 import type { IngestSettings } from "./routing/outcomes/ingest";
@@ -791,7 +792,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
    * Cross-repo 3b.4 (F10): one admission per resolved `{ repoParents, repoDepth, repoExclude }` for `router_git` `root` (it caches its
    * git results for 5 s). Created on first use.
    */
-  type GitRootAdmission = Pick<AdmissionService, "admit" | "find">;
+  type GitRootAdmission = Pick<AdmissionService, "admit" | "find" | "resolve">;
   let gitRootAdmissionMemo: { readonly key: string; readonly service: GitRootAdmission } | undefined;
   const gitRootAdmissionFor = async (config: AdmissionConfig): Promise<GitRootAdmission> => {
     const key = JSON.stringify([config.parents, config.depth, config.exclude, config.approvalDays ?? null]);
@@ -856,6 +857,28 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       ...(signal === undefined ? {} : { signal }),
       deadlineAt,
     });
+  };
+  /**
+   * `router_run` in a sibling worktree (roles mode at start, OpenCode v2): why the sibling would not pass the work-root admission a
+   * dispatch's `root=` passes from this directory (`siblingWorkRootRefusal`: `routing.workRoots`, this directory's worktree list, and
+   * with `routing.repoParents` the cross-repo admission, as a dispatch without `repo=` / `branch=` gets it). The known repositories are
+   * this directory and the working set of the dispatch's recorded orchestrator (no host call: without a record, this directory only).
+   */
+  const admitSiblingWorkRoot = async (sibling: string, sessionID: string, listed: string): Promise<string | undefined> => {
+    const routing = resolveRolesRouting(cfg, "v2");
+    const parent = lookupDispatch(sessionID)?.parentSessionID ?? undefined;
+    const cross = routing.repoParents.length === 0 ? undefined : {
+      admission: await gitRootAdmissionFor({
+        parents: routing.repoParents, depth: routing.repoDepth, exclude: routing.repoExclude, approvalDays: routing.repoApprovalDays,
+      }),
+      sessionRepository: ctx.directory,
+      known: [...new Set([ctx.directory, ...(parent === undefined || parent === ""
+        ? [] : pruneLapsedApprovals(workingSetOf(parent), routing.repoApprovalDays).map((location) => location.worktree))])],
+    };
+    return siblingWorkRootRefusal(
+      { sibling, listed, sessionDirectory: ctx.directory, workRoots: routing.workRoots, ...(cross === undefined ? {} : { cross }) },
+      { listWorktrees: gitWorktreeList, realpath: (path) => realpathSync.native(path), platform: process.platform },
+    );
   };
   const readProvenanceLine = async (input: any): Promise<string | undefined> => {
     const sid: unknown = input?.sessionID;
@@ -2134,6 +2157,9 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
           resolveWorkRoot: resolveWorkRootFor("router_run"),
           recordRun: (run) => pushBounded(roleRuns, run.sessionID, run),
           dedupe: true,
+          // Roles mode at start implies OpenCode v2: `cwd` may also be a sibling linked worktree of the work root's repository that no
+          // other dispatch holds (the binding registry), that is not this directory's checkout, and that a `root=` could bind.
+          worktrees: { otherWorkRoots, admitWorkRoot: admitSiblingWorkRoot, orchestratorDirectory: ctx.directory },
         }),
       } : {}),
       // #84 P2.1: the authority ladder (P1.6) for dynamic roles (`general`).
