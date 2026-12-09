@@ -30,7 +30,13 @@
  *
  * Authority (S11, P-10, P-12, I9). No `evaluate` hook fires for plugin tools, so the tool
  * checks its own authority: the session must be bound to a work root (resolver injected
- * by P2.1), and `cwd` must name that root after canonicalisation. The tool never reads
+ * by P2.1), and `cwd` must name that root after canonicalisation. With the `worktrees`
+ * dependency (always set in OpenCode v2 roles mode) `cwd` may instead be the top level of
+ * another LINKED worktree of the same repository ({@link authorizeRunCwd}: same common git
+ * directory; never the main checkout, another repository, the work root's own tree, a locked
+ * worktree, the orchestrator's checkout or another dispatch's work root; and only one a
+ * dispatch's `root=` could bind); the run then uses that worktree's own package.json and
+ * `.npmrc`, and the dispatch's work root is guarded like the sibling itself. The tool never reads
  * `context.directory`, `context.worktree` or the session location: under the v2 bridge
  * they name the main checkout, not a sibling worktree.
  *
@@ -59,7 +65,7 @@
  *   absolute, drive, UNC or URL path or a `..` segment, but a symlink or junction inside
  *   the work root, and the contents of an `@response` file, are repository content.
  */
-import { lstatSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { posix, win32 } from "node:path";
@@ -70,8 +76,9 @@ import {
   canonicalArgs, dedupeAnswer, forgetAnswer, forgetToolAnswers, FORCE_ARG_DESCRIPTION, RUN_UNCHANGED_NOTE, withoutRunDuration, type AnswerKey,
 } from "./answer-dedup";
 import {
-  checkWorkRootAnswer, dropPartialCredential, envLookup, errorMessage, firstOutside, isFullPath, readBoundedRegularFile as readBounded,
-  realFileOrUndefined, spawnBounded, stripUrlUserinfo, workRootGuards, type BoundedLabel, type BoundedResult, type WorkRootAnswer,
+  checkWorkRootAnswer, dropPartialCredential, envLookup, errorMessage, firstOutside, gitPointers, isFullPath, isNetworkOrDevicePath,
+  readBoundedRegularFile as readBounded, realFileOrUndefined, repositoryIdentity, spawnBounded, stripUrlUserinfo, workRootGuards,
+  type BoundedLabel, type BoundedResult, type GitPointers, type WorkRootAnswer,
 } from "./git-tools";
 import {
   newRunReportPath, parseVitestReport, renderFailureSummary, renderSummaryUnavailable, REPORTER_OPTION_RE, RUN_REPORT_MAX_BYTES, runReportPathAllowed,
@@ -169,6 +176,24 @@ export interface RunToolDeps {
    * executes and is recorded. Absent: schema and behaviour are unchanged.
    */
   dedupe?: boolean;
+  /**
+   * Sibling worktrees. The plugin always sets this when roles mode is selected at start (OpenCode v2); there is no configuration key
+   * for it. Then `cwd` may also be the top level of another LINKED worktree of the work root's repository ({@link authorizeRunCwd}),
+   * for example a clean baseline to run the same check in. Absent (tiers mode never registers the tool; unit tests of the work-root
+   * rule): `cwd` must name the work root, and the schema and answers are those of that rule.
+   * - `otherWorkRoots`: the work roots the router holds for the dispatches other than `sessionID`'s (bound or pending); a sibling that
+   *   overlaps one is refused.
+   * - `admitWorkRoot`: why the sibling would not pass the work-root admission a dispatch's `root=` passes, or undefined when it would.
+   * - `orchestratorDirectory`: the plugin's directory; the worktree that holds it is refused.
+   * A throw of either callback refuses the run (fail closed). A run in the work root asks neither.
+   */
+  worktrees?: {
+    otherWorkRoots: (sessionID: string) => readonly string[];
+    admitWorkRoot: (cwd: string, sessionID: string) => Promise<string | undefined>;
+    orchestratorDirectory?: string;
+    /** Test seam of {@link authorizeRunCwd}. */
+    fs?: WorktreeFs;
+  };
 }
 
 export interface RunInput { script: string; args?: readonly string[]; cwd: string }
@@ -181,6 +206,11 @@ export interface RunPlanOptions {
    * (every other caller, the plan executor's checks included): the plan is unchanged.
    */
   failuresReport?: string;
+  /**
+   * The dispatch's own work root when the run is in a sibling worktree (`root`): no executable may come from it either (it is agent
+   * writable), and the path-argument refusal names the cwd's worktree. Absent: the run is in the work root and the plan is unchanged.
+   */
+  dispatchRoot?: string;
 }
 
 /** A resolved, spawnable run. `executable` is absolute; argv never passes through a shell. */
@@ -277,21 +307,217 @@ function resolvableNearRoot(cwd: string, bound: string, root: string, platform: 
  * the root ({@link resolvableNearRoot}: POSIX below the root's parent, win32 on its drive).
  */
 export function authorizeCwd(bound: unknown, cwd: unknown, platform: NodeJS.Platform = process.platform): string {
+  const found = locateCwd(bound, cwd, platform);
+  if (!found.same) throw refuse(notWorkRoot(found.root));
+  return found.root;
+}
+
+const notWorkRoot = (root: string): string => `cwd is not this dispatch's work root (${root})`;
+
+/**
+ * {@link authorizeCwd} up to its verdict: the bound root as given and canonical, and whether `cwd` names it. Malformed input still
+ * throws.
+ */
+function locateCwd(bound: unknown, cwd: unknown, platform: NodeJS.Platform): { bound: string; root: string; same: boolean } {
   if (typeof bound !== "string" || bound === "") throw refuse("this session has no bound work root (I9); router_run only runs in a dispatch's work root");
   if (!isFullPath(bound, platform)) throw refuse("the bound work root is not an absolute path");
   const root = nativeRealpath(bound);
   if (root === undefined || !statSync(root).isDirectory()) throw refuse(`the bound work root does not exist: ${bound}`);
   if (typeof cwd !== "string" || !isFullPath(cwd, platform)) throw refuse(`cwd must be the absolute path of this dispatch's work root (${root})`);
   const text = pathText(cwd, platform);
-  if (text === pathText(bound, platform) || text === pathText(root, platform)) return root;
+  if (text === pathText(bound, platform) || text === pathText(root, platform)) return { bound, root, same: true };
   const share = networkShare(cwd, platform);
   if (share !== undefined && (share === "device" || (share !== networkShare(bound, platform) && share !== networkShare(root, platform)))) {
-    throw refuse(`cwd is not this dispatch's work root (${root})`);
+    return { bound, root, same: false };
   }
-  if (share === undefined && !resolvableNearRoot(cwd, bound, root, platform)) throw refuse(`cwd is not this dispatch's work root (${root})`);
+  if (share === undefined && !resolvableNearRoot(cwd, bound, root, platform)) return { bound, root, same: false };
   const real = nativeRealpath(cwd);
-  if (real === undefined || !samePath(real, root, platform)) throw refuse(`cwd is not this dispatch's work root (${root})`);
-  return root;
+  return { bound, root, same: real !== undefined && samePath(real, root, platform) };
+}
+
+/** `child` is `parent` or lies below it, as text ({@link pathText}: no filesystem call; case folded on win32). */
+function within(parent: string, child: string, platform: NodeJS.Platform): boolean {
+  const p = pathText(parent, platform);
+  const c = pathText(child, platform);
+  const sep = platform === "win32" ? "\\" : "/";
+  return c === p || c.startsWith(p.endsWith(sep) ? p : `${p}${sep}`);
+}
+
+/** One path holds the other (or they are the same), as text. */
+function overlaps(a: string, b: string, platform: NodeJS.Platform): boolean {
+  return within(a, b, platform) || within(b, a, platform);
+}
+
+/** Bounds of the admin entries {@link siblingWorktree} reads from the common git directory. */
+const WORKTREES_MAX = 256;
+const GITDIR_FILE_BYTES = 4 * 1024;
+
+/**
+ * The filesystem calls of the sibling-worktree check ({@link authorizeRunCwd}); a test seam, {@link defaultWorktreeFs} otherwise. A
+ * network or device cwd reaches none of them.
+ */
+export interface WorktreeFs {
+  /** `realpathSync.native`; undefined when the path does not resolve. */
+  realpath(path: string): string | undefined;
+  /** The entry names of a directory; throws when it cannot be read. */
+  readdir(path: string): string[];
+  /** A bounded regular file ({@link readBoundedRegularFile}); undefined when missing; throws on a link, a non-file or an oversized file. */
+  readFile(path: string, max: number, label: string): string | undefined;
+  /** {@link gitPointers}: throws on a `.git` link and on a network/device pointer. */
+  pointers(checkout: string): GitPointers | undefined;
+  /** The real common git directory of the repository holding `dir` ({@link repositoryIdentity}); undefined outside one. */
+  repository(dir: string): string | undefined;
+  /** An entry exists at `path` (`lstat`: not followed). */
+  exists(path: string): boolean;
+}
+
+export const defaultWorktreeFs: WorktreeFs = {
+  realpath: nativeRealpath,
+  readdir: (path) => readdirSync(path),
+  readFile: (path, max, label) => readBounded(path, max, label),
+  pointers: (checkout) => gitPointers(checkout),
+  repository: (dir) => repositoryIdentity(dir)?.repo,
+  exists: (path) => {
+    try { lstatSync(path); return true; } catch { return false; /* missing or unreadable: no entry */ }
+  },
+};
+
+/** A linked worktree of the work root's repository: its top level as listed (or as resolved), its real path, its real admin directory. */
+interface LinkedWorktree { path: string; real: string; admin: string }
+
+/**
+ * `path` is the top level of a LINKED worktree of the repository whose real common git directory is `common`: its `.git` is a file
+ * naming an admin directory `<common>/worktrees/<id>` (never through a link or a network/device pointer, {@link gitPointers}) whose
+ * `commondir` is `common` and whose `gitdir` points back to this `.git`, as `verifyRoleRepository` requires of a work root. So a
+ * directory that merely copies a `.git` file, the main checkout and a deleted worktree are none.
+ */
+function linkedWorktree(path: string, common: string, platform: NodeJS.Platform, fs: WorktreeFs): LinkedWorktree | undefined {
+  const P = pathApi(platform);
+  try {
+    const real = fs.realpath(path);
+    const back = real === undefined ? undefined : fs.pointers(real);
+    if (real === undefined || back === undefined || !back.file || !back.linked) return undefined;
+    const admin = fs.realpath(back.gitdir);
+    const backCommon = fs.realpath(back.common);
+    const admins = fs.realpath(P.join(common, "worktrees"));
+    if (admin === undefined || backCommon === undefined || admins === undefined) return undefined;
+    if (!samePath(backCommon, common, platform) || !samePath(P.dirname(admin), admins, platform)) return undefined;
+    const pointer = fs.readFile(P.join(admin, "gitdir"), GITDIR_FILE_BYTES, "gitdir")?.trim() ?? "";
+    if (pointer === "" || isNetworkOrDevicePath(pointer)) return undefined;
+    const listed = fs.realpath(P.resolve(admin, pointer));
+    const own = fs.realpath(P.join(real, ".git"));
+    return listed !== undefined && own !== undefined && samePath(listed, own, platform) ? { path, real, admin } : undefined;
+  } catch {
+    return undefined; // a refused pointer (a link, a network/device path, an oversized file) is no worktree
+  }
+}
+
+/**
+ * The linked worktree of `root`'s repository whose top level `cwd` names, decided before the cwd itself is touched (M3):
+ * 1. a network or device cwd (`\\host\…`, `//host/…`, `\\?\…`, `\\.\…`) is none, before any filesystem call;
+ * 2. the admin entries `<common>/worktrees/<id>/gitdir` (at most {@link WORKTREES_MAX}, 4 KiB each) are compared with the cwd as
+ *    TEXT, and only a match is resolved and verified ({@link linkedWorktree});
+ * 3. otherwise the cwd is resolved only when it lies near the bound root ({@link resolvableNearRoot}: never with `..`; POSIX below
+ *    the root's parent, win32 on its drive), and then its own `.git` must name the worktree.
+ */
+function siblingWorktree(bound: string, root: string, cwd: string, platform: NodeJS.Platform, fs: WorktreeFs): LinkedWorktree | undefined {
+  if (isNetworkOrDevicePath(cwd) || networkShare(cwd, platform) !== undefined) return undefined;
+  const common = fs.repository(root);
+  if (common === undefined) return undefined;
+  const P = pathApi(platform);
+  const admins = P.join(common, "worktrees");
+  let names: string[];
+  try {
+    names = fs.readdir(admins).slice(0, WORKTREES_MAX);
+  } catch {
+    names = []; // no linked worktree was ever added (or the directory cannot be read): nothing matches as text
+  }
+  const text = pathText(cwd, platform);
+  for (const name of names) {
+    let pointer: string;
+    try {
+      pointer = fs.readFile(P.join(admins, name, "gitdir"), GITDIR_FILE_BYTES, "gitdir")?.trim() ?? "";
+    } catch {
+      continue; // an unreadable or refused entry (a link, an oversized file) names no worktree
+    }
+    if (pointer === "" || isNetworkOrDevicePath(pointer)) continue;
+    const dotGit = P.resolve(admins, name, pointer);
+    if (P.basename(dotGit) !== ".git") continue;
+    const path = P.dirname(dotGit);
+    if (pathText(path, platform) === text) return linkedWorktree(path, common, platform, fs);
+  }
+  if (!resolvableNearRoot(cwd, bound, root, platform)) return undefined;
+  const real = fs.realpath(cwd);
+  return real === undefined ? undefined : linkedWorktree(real, common, platform, fs);
+}
+
+/** What a call runs in: the canonical bound work root, and the directory (the root, or the top level of a sibling worktree). */
+export interface RunCwd { root: string; cwd: string }
+
+export interface RunCwdOptions {
+  /**
+   * The work roots of the OTHER dispatches (absolute paths, asked only once a sibling matched). A sibling that is, holds or lies inside
+   * one of them is refused.
+   */
+  otherWorkRoots?: readonly string[] | (() => readonly string[]);
+  /** The orchestrator's directory (the plugin's `ctx.directory`): the worktree that holds it is never a sibling. */
+  orchestratorDirectory?: string;
+  /** Test seam: the filesystem calls of the sibling check. Default {@link defaultWorktreeFs}. */
+  fs?: WorktreeFs;
+}
+
+/** The refusal of a sibling that overlaps another dispatch's work root `other` (`otherReal`: its real path, when it was resolved). */
+function anotherDispatch(sibling: LinkedWorktree, other: string, otherReal: string | undefined, platform: NodeJS.Platform): RunRefused {
+  const same = [other, otherReal].some(path => path !== undefined && (pathText(path, platform) === pathText(sibling.real, platform)
+    || pathText(path, platform) === pathText(sibling.path, platform)));
+  return refuse(`cwd is the work root of another dispatch (${same ? sibling.real : `${sibling.real}, which overlaps ${other}`}): another agent `
+    + "may be editing that worktree. For an A/B baseline, add a fresh worktree that no dispatch uses (git worktree add --detach <path> <commit>) "
+    + "and run there");
+}
+
+/**
+ * {@link authorizeCwd}, plus (OpenCode v2 roles mode, the `worktrees` dependency of the tool) the top level of ANOTHER LINKED worktree
+ * of the bound work root's repository ({@link siblingWorktree}: the same common git directory, decided as text before the cwd is
+ * touched). Refused with the answer {@link authorizeCwd} gives: the main checkout, a directory below a worktree, another repository
+ * (also one in the read set), a network or device path, and the work root's own tree (M1: the worktree that holds a work root below
+ * its top level, or a worktree nested in the work root). Refused with their own answers: a locked worktree (`git worktree lock`, as
+ * executor slots are), the worktree that holds the orchestrator's directory, and one that is, holds or lies inside another dispatch's
+ * work root ({@link RunCwdOptions.otherWorkRoots}: compared as text first, L2). The tool adds the `root=` admission (L1 (c)).
+ */
+export function authorizeRunCwd(bound: unknown, cwd: unknown, platform: NodeJS.Platform = process.platform, options: RunCwdOptions = {}): RunCwd {
+  const found = locateCwd(bound, cwd, platform);
+  if (found.same) return { root: found.root, cwd: found.root };
+  const fs = options.fs ?? defaultWorktreeFs;
+  const sibling = siblingWorktree(found.bound, found.root, cwd as string, platform, fs);
+  if (sibling === undefined || overlaps(sibling.real, found.root, platform)) throw refuse(notWorkRoot(found.root));
+  if (fs.exists(pathApi(platform).join(sibling.admin, "locked"))) {
+    throw refuse(`cwd is a locked worktree (${sibling.real}): \`git worktree lock\` reserves it (an executor slot, for example), so router_run does not run there`);
+  }
+  const orchestrator = options.orchestratorDirectory;
+  if (typeof orchestrator === "string" && isFullPath(orchestrator, platform) && !isNetworkOrDevicePath(orchestrator)) {
+    const holds = (dir: string) => within(sibling.real, dir, platform) || within(sibling.path, dir, platform);
+    let held = holds(orchestrator);
+    if (!held) {
+      const real = fs.realpath(orchestrator);
+      held = real !== undefined && holds(real);
+    }
+    if (held) throw refuse(`cwd is the orchestrator's checkout (${sibling.real}): router_run does not run in the worktree OpenCode was started in`);
+  }
+  const others = typeof options.otherWorkRoots === "function" ? options.otherWorkRoots() : options.otherWorkRoots ?? [];
+  const seen = new Set<string>();
+  const own = [pathText(found.root, platform), pathText(found.bound, platform)];
+  for (const other of others) {
+    if (typeof other !== "string" || !isFullPath(other, platform)) continue;
+    const key = pathText(other, platform);
+    if (seen.has(key) || own.includes(key)) continue; // the work root's own tree is disjoint from the sibling (M1)
+    seen.add(key);
+    if (overlaps(other, sibling.real, platform) || overlaps(other, sibling.path, platform)) throw anotherDispatch(sibling, other, undefined, platform);
+    // L2: resolved only when another spelling of the sibling is plausible: never a network or device path or `..`, only near it.
+    if (isNetworkOrDevicePath(other) || !resolvableNearRoot(other, sibling.path, sibling.real, platform)) continue;
+    const real = fs.realpath(other);
+    if (real !== undefined && overlaps(real, sibling.real, platform)) throw anotherDispatch(sibling, other, real, platform);
+  }
+  return { root: found.root, cwd: sibling.real };
 }
 
 /**
@@ -837,8 +1063,15 @@ function failuresReportArgs(report: string, scripts: Record<string, unknown>, sc
   return [...(separated ? [] : ["--"]), "--reporter=json", `--outputFile=${report}`];
 }
 
+/** The directories no executable may come from: the run's tree, and the dispatch's work root when the run is in a sibling worktree. */
+function guardsOf(root: string, dispatchRoot: string | undefined, platform: NodeJS.Platform): string[] {
+  const own = workRootGuards(root);
+  if (dispatchRoot === undefined) return own;
+  return [...own, ...workRootGuards(dispatchRoot).filter(dir => !own.some(known => samePath(known, dir, platform)))];
+}
+
 /**
- * Resolve a call into a spawnable plan. `root` must come from authorizeCwd. Commands
+ * Resolve a call into a spawnable plan. `root` must come from authorizeCwd (or, in a sibling worktree, `cwd` of authorizeRunCwd). Commands
  * win over scripts of the same name. Package.json scripts take no caller arguments
  * (`RunConfig` has no per-script knob): parameterised runs need a `commands` entry
  * declaring `args`, e.g. `{ "argv": ["npm", "run", "test", "--"], "args": ["test/*"] }`.
@@ -858,7 +1091,7 @@ export function planRun(input: RunInput, root: string, config: RunConfig, host: 
   let argv: string[];
   let shell: string | undefined;
   let guards: string[] | undefined;
-  const guarded = () => (guards ??= workRootGuards(root));
+  const guarded = () => (guards ??= guardsOf(root, options.dispatchRoot, host.platform));
   const slotEnv = (host.slotEnv ?? slotEnvFor)(root, host.platform);
   if (command !== undefined) {
     if (!Array.isArray(command.argv) || command.argv.length === 0 || command.argv.some(part => typeof part !== "string" || part === "")) {
@@ -867,7 +1100,9 @@ export function planRun(input: RunInput, root: string, config: RunConfig, host: 
     const patterns = command.args ?? [];
     if (args.length > 0 && patterns.length === 0) throw refuse(`"${name}" takes no caller arguments (its entry declares no args)`);
     args.forEach((arg, index) => {
-      if (escapesWorkRoot(arg)) throw refuse(`argument ${index + 1} names a path outside the work root (absolute, drive or "..")`);
+      if (escapesWorkRoot(arg)) {
+        throw refuse(`argument ${index + 1} names a path outside the ${options.dispatchRoot === undefined ? "work root" : "cwd's worktree"} (absolute, drive or "..")`);
+      }
       if (!argAllowed(patterns, arg)) throw refuse(`argument ${index + 1} is not among the arguments "${name}" declares`);
     });
     const [program, ...fixed] = command.argv as string[];
@@ -1024,6 +1259,17 @@ function failuresAnswer(report: RunReport, cwd: string, run: { result: BoundedRe
   return renderSummaryUnavailable(run.status, text === undefined ? reason : "the vitest report is not a vitest JSON report", run.output);
 }
 
+/** The line naming the sibling worktree a run was admitted in: first in its answer, last in an error after the admission. */
+function siblingCwdLine(cwd: string): string {
+  return `[router_run] cwd: ${cwd} (linked worktree of this dispatch's repository)`;
+}
+
+/** The tool description's sentence about `cwd`: the work root only, or (the `worktrees` opt-in) a sibling worktree too. */
+const CWD_DESCRIPTION = "cwd must be the dispatch's work root.";
+const CWD_WORKTREES_DESCRIPTION = "cwd must be the dispatch's work root or the top level of another linked worktree of the same repository "
+  + "(never the main checkout, another repository, a locked worktree or another dispatch's work root). In a worktree the run uses that worktree's own package.json, "
+  + "arguments stay inside it, and the answer starts with a cwd line.";
+
 /**
  * The `router_run` tool (not registered here: P2.1 registers it for roles whose grant
  * holds exec, with the bound work-root resolver). Errors and refusals are returned as
@@ -1044,7 +1290,8 @@ export function routerRunTool(deps: RunToolDeps) {
   return tool({
     description: "Run one allowlisted package.json script or configured command in this dispatch's work root and report its exit code. "
       + "No shell is spawned by the tool; arguments are accepted only when the entry declares them, each 1-200 characters of [A-Za-z0-9_./:=@+-], never a path outside the work root. "
-      + "cwd must be the dispatch's work root. Output (stdout and stderr) is bounded to 64 KiB; URL credentials in it are redacted (best effort, not a secret scanner) "
+      + (deps.worktrees === undefined ? CWD_DESCRIPTION : CWD_WORKTREES_DESCRIPTION)
+      + " Output (stdout and stderr) is bounded to 64 KiB; URL credentials in it are redacted (best effort, not a secret scanner) "
       + "and credential-like environment variables are not passed to the run; agents and credential stores (ssh-agent, git credential helpers, "
       + "cloud CLI caches in the home directory) stay reachable to scripts. The run is time-limited."
       + " With summary \"failures\" (vitest npm scripts only) the answer is the test counts and the failing tests grouped by file, within 4 KiB."
@@ -1052,7 +1299,8 @@ export function routerRunTool(deps: RunToolDeps) {
     args: {
       script: tool.schema.string().describe("Entry name: a script listed in routing.run.scripts (e.g. test, typecheck) or a routing.run.commands entry"),
       args: tool.schema.array(tool.schema.string()).optional().describe("Arguments, only for command entries that declare them"),
-      cwd: tool.schema.string().describe("Absolute path of the dispatch's work root"),
+      cwd: tool.schema.string().describe(deps.worktrees === undefined ? "Absolute path of the dispatch's work root"
+        : "Absolute path of the dispatch's work root, or of the top level of another linked worktree of the same repository"),
       summary: tool.schema.enum(["failures"]).optional()
         .describe("failures: for an entry running a vitest npm script, return the counts and each failing test (first error block) instead of the raw output"),
       ...(deps.dedupe === true ? { force: tool.schema.boolean().optional().describe(FORCE_ARG_DESCRIPTION) } : {}),
@@ -1061,17 +1309,37 @@ export function routerRunTool(deps: RunToolDeps) {
       // #108 slice 4: the call's dedup key, once known; an error answer forgets it, a refusal before it is known forgets the
       // session's router_run entries.
       let dedupKey: AnswerKey | undefined;
+      // A sibling worktree once admitted: an error after that names it too (its first line stays `[router_run] error: …`).
+      let admittedSibling: string | undefined;
       try {
         const platform = deps.platform ?? process.platform;
         // Authority first (P-10, I9, QA-P13-2-8): nothing else is looked at for an unbound session.
         const answer = checkWorkRootAnswer(deps.resolveWorkRoot(context.sessionID));
         if (!answer.role) throw refuse("router_run is only available to role sessions (this session is not one)");
         if (answer.root === null) throw refuse("this session has no bound work root (I9); router_run only runs in a dispatch's work root");
-        const root = authorizeCwd(answer.root, (input as { cwd?: unknown } | undefined)?.cwd, platform);
+        const asked = (input as { cwd?: unknown } | undefined)?.cwd;
+        const worktrees = deps.worktrees;
+        // Without `worktrees`: the work root only. With it: or the top level of another linked worktree of its repository.
+        const { root, cwd } = worktrees === undefined
+          ? { root: authorizeCwd(answer.root, asked, platform), cwd: undefined }
+          : authorizeRunCwd(answer.root, asked, platform, {
+            otherWorkRoots: () => worktrees.otherWorkRoots(context.sessionID),
+            ...(worktrees.orchestratorDirectory === undefined ? {} : { orchestratorDirectory: worktrees.orchestratorDirectory }),
+            ...(worktrees.fs === undefined ? {} : { fs: worktrees.fs }),
+          });
+        // A sibling worktree's runs name it first: the agent sees where the command ran (the work root's answers are unchanged).
+        const sibling = cwd !== undefined && cwd !== root ? cwd : undefined;
+        if (sibling !== undefined && worktrees !== undefined) {
+          // L1 (c): only a directory a dispatch's `root=` could bind (routing.workRoots, the worktree list, cross-repo admission).
+          const why = await worktrees.admitWorkRoot(sibling, context.sessionID);
+          if (why !== undefined) throw refuse(`cwd is not an admissible work root (${sibling}): ${why}`);
+          admittedSibling = sibling;
+        }
+        const where = sibling === undefined ? "" : `${siblingCwdLine(sibling)}\n`;
         const parsed = inputSchema.parse(input);
         if (deps.dedupe === true) {
-          // `cwd` names `root` (authorizeCwd), whose real path is in the key already; however it was spelled, it is the same call.
-          dedupKey = { sessionID: context.sessionID, tool: RUN_TOOL_NAME, via: { kind: "workRoot" }, root, args: canonicalArgs(parsed, { args: [] }, ["cwd"]) };
+          // `cwd` names `sibling ?? root` (authorizeRunCwd), whose real path is in the key; however it was spelled, it is the same call.
+          dedupKey = { sessionID: context.sessionID, tool: RUN_TOOL_NAME, via: { kind: "workRoot" }, root: sibling ?? root, args: canonicalArgs(parsed, { args: [] }, ["cwd"]) };
         }
         // #108: opt-in; the report path is router-named in the OS temp directory (read once) and deleted once the run settles. A path
         // the guard would not admit (a relative TEMP/TMPDIR) is refused before planning, so no report can land in the work root.
@@ -1084,21 +1352,23 @@ export function routerRunTool(deps: RunToolDeps) {
           }
         }
         try {
-          const plan = planRun(parsed, root, deps.config(), {
+          const plan = planRun(parsed, sibling ?? root, deps.config(), {
             platform, env: deps.env ?? process.env,
             ...(deps.nodeExecPath !== undefined ? { nodeExecPath: deps.nodeExecPath } : {}),
-          }, report === undefined ? {} : { failuresReport: report.path });
+          }, { ...(report === undefined ? {} : { failuresReport: report.path }), ...(sibling === undefined ? {} : { dispatchRoot: root }) });
           const at = Date.now();
           const run = await executeRunPlan(plan, context.abort);
           const exitCode = run.result.failure === undefined ? run.result.code : null;
           try { deps.recordRun?.({ sessionID: context.sessionID, script: plan.name, exitCode, at }); } catch (error) {
             console.warn(`[model-router] router_run: could not record the run (${errorMessage(error)})`);
           }
-          const text = report === undefined ? run.text : failuresAnswer(report, plan.cwd, run);
-          // #108 slice 4: compared without the status line's duration; the stub keeps this run's status line. An answer given after
-          // the call was aborted may never reach the model: it is not stored.
+          const body = report === undefined ? run.text : failuresAnswer(report, plan.cwd, run);
+          const text = `${where}${body}`;
+          // #108 slice 4: compared without the status line's duration; the stub keeps this run's status line (and the cwd line of a
+          // sibling worktree). An answer given after the call was aborted may never reach the model: it is not stored.
           return dedupKey === undefined ? text : dedupeAnswer(dedupKey, text, {
-            force: "force" in parsed && parsed.force === true, compared: withoutRunDuration(text), stub: () => `${run.status}\n${RUN_UNCHANGED_NOTE}\n`,
+            force: "force" in parsed && parsed.force === true, compared: `${where}${withoutRunDuration(body)}`,
+            stub: () => `${where}${run.status}\n${RUN_UNCHANGED_NOTE}\n`,
             aborted: context.abort?.aborted === true,
           });
         } finally {
@@ -1110,7 +1380,8 @@ export function routerRunTool(deps: RunToolDeps) {
         if (dedupKey !== undefined) forgetAnswer(dedupKey);
         else if (deps.dedupe === true) forgetToolAnswers(context.sessionID, RUN_TOOL_NAME);
         const prefix = error instanceof RunRefused ? "refused: " : "";
-        return `[router_run] error: ${prefix}${stripUrlUserinfo(errorMessage(error))}`;
+        const where = admittedSibling === undefined ? "" : `\n${siblingCwdLine(admittedSibling)}`;
+        return `[router_run] error: ${prefix}${stripUrlUserinfo(errorMessage(error))}${where}`;
       }
     },
   });

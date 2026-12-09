@@ -1190,7 +1190,7 @@ describe("work roots (I3, P-13): the dispatch's own worktree only", () => {
   };
   const git = (args: string[], cwd: string) => execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd, stdio: "ignore" });
 
-  it.skipIf(!hasGit())("allows the bound worktree, denies another worktree, the base checkout and outside paths (incl. `..`, case, 8.3); router_run refuses a foreign cwd", async () => {
+  it.skipIf(!hasGit())("allows the bound worktree, denies another worktree, the base checkout and outside paths (incl. `..`, case, 8.3); router_run refuses a foreign cwd, admits a free sibling worktree", async () => {
     const base = temp("omr-p23-repo-");
     const main = join(base, "main");
     mkdirSync(main);
@@ -1260,8 +1260,14 @@ describe("work roots (I3, P-13): the dispatch's own worktree only", () => {
     expect(await catalog(v2, "z1", "runner")).toContain("router_run");
     await toolCall(v2, "z1", "runner", "read", { path: join(wt1, "a.ts") });
     const tools = hooks.tool as Record<string, { execute: (args: unknown, ctx: unknown) => Promise<string> }>;
-    expect(await tools.router_run!.execute({ script: "test", cwd: wt2 }, toolCtx("z1"))).toMatch(/cwd is not this dispatch's work root/);
+    // A linked worktree of the same repository that no dispatch holds is admitted as cwd (roles mode registers the worktrees
+    // opt-in): the call gets past the cwd check to wt-2's own package.json, which this fixture lacks. The main checkout is not a
+    // linked worktree: still refused.
+    const inSibling = await tools.router_run!.execute({ script: "test", cwd: wt2 }, toolCtx("z1"));
+    expect(inSibling).toMatch(/^\[router_run\] error: refused: no readable package\.json/);
+    expect(inSibling).not.toMatch(/cwd is not this dispatch's work root/);
     expect(await tools.router_run!.execute({ script: "test", cwd: main }, toolCtx("z1"))).toMatch(/cwd is not this dispatch's work root/);
+    expect(await tools.router_run!.execute({ script: "test", cwd: other }, toolCtx("z1"))).toMatch(/cwd is not this dispatch's work root/);
     // A general child with a local grant: router_run is not in its grant, so the tool refuses even its own root.
     await dispatch(v2, sessions, "g1", "y1", "general", `[route class=search risk=low scope=single root=${wt1}]\nlook at the parser`, main);
     await toolCall(v2, "y1", "general", "read", { path: join(wt1, "a.ts") });
@@ -1284,6 +1290,8 @@ describe("work roots (I3, P-13): the dispatch's own worktree only", () => {
     await dispatch(v2, sessions, "e2", "x2", "explorer", `[route class=search risk=low scope=single root=${wt2}]\nfind the parser`, main);
     expect(routedRoleOf("e2")?.workRoot).toBe(wt2);
     expect(await catalog(v2, "x2", "explorer")).toContain("read");
+    // Now wt-2 is another dispatch's work root: the runner bound to wt-1 may no longer run there.
+    expect(await tools.router_run!.execute({ script: "test", cwd: wt2 }, toolCtx("z1"))).toMatch(/refused: cwd is the work root of another dispatch/);
     rmSync(join(wt2, ".git"), { force: true });
     mkdirSync(join(wt2, ".git"));
     const replaced = await evaluate(v2, "x2", "explorer", "external_directory", [`${slash(wt2)}/*`]);
