@@ -1177,11 +1177,13 @@ forever. All are integers in milliseconds and live under `enforcement.verify`. T
 | Key | Bundled `tiers.json` | Code default (key unset) | Bounds |
 |-----|----------------------|--------------------------|--------|
 | `delegateTimeoutMs` | `600000` (10 min) | `600000` | One producer turn. |
-| `graderTimeoutMs` | `60000` (1 min), every tier | fast `60000` / medium `180000` / heavy `600000` | One grader turn. |
-| `gateBudgetMs` | not shipped | `90000` (90 s) | The whole acceptance gate. |
+| `graderTimeoutMs` | `120000` (2 min), every tier | fast `60000` / medium `180000` / heavy `600000` | One grader turn. |
+| `gateBudgetMs` | not shipped | `300000` (5 min) | The whole acceptance gate. |
 
 A set `graderTimeoutMs` replaces the per-tier grader defaults for every grader tier, so with
-the bundled file a medium or heavy grader also gets 60 s. To give slower graders longer, set a
+the bundled file a medium or heavy grader also gets 120 s. A grader turn that times out is
+retried once on the next tier, bounded by what is left of the gate budget, so the 300 s budget
+leaves that retry a usable share after a full first turn. To give slower graders longer, set a
 larger value in an overrides file, and raise `gateBudgetMs` with it: the gate budget bounds
 the whole gate, graders included ([`verify` keys](docs/CONFIG_REFERENCE.md#verify)).
 

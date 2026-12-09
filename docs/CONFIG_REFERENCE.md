@@ -401,8 +401,8 @@ permission to dispatch at all. See the [host-proof handoff](./qa/depth-and-effor
 | `graderTemperatureModels` | `string[]` | absent | V2 only: exact `providerID/modelID` entries allowed to receive grader temperature. Absent means none. Override arrays replace, not concatenate; `[]` clears the list. |
 | `minGraderTier` | `string \| null` | `null` | Optional floor for the grader tier, independent of producer. `null` means no floor and is identical to omitting the key. |
 | `delegateTimeoutMs` | `integer ≥ 1` | `600000` (10 min) | Ceiling for **one** producer `session.prompt` turn in the `delegate` tool. Each ladder attempt gets its own budget. On expiry the child session is aborted and deleted, the attempt is recorded as failed with `producer failed: …`, and the ladder advances — the delegation never fabricates a pass. |
-| `graderTimeoutMs` | `integer ≥ 1` | tier-dependent | Explicit override wins over grader-tier defaults: fast `60000`, medium `180000`, heavy/custom `600000` ms, defined in `GRADER_TIMEOUT_MS_BY_TIER` in `src/verify/timeout.ts`. Timeout produces `unverifiable`; the grader is aborted and deleted. |
-| `gateBudgetMs` | `integer ≥ 1` | `90000` (90 s) | Deadline for every synchronous verification: one delegate attempt's gate, one required `task` gate, one `router_verify` call. Expiry aborts that invocation's graders and test runs and produces `unverifiable`, not producer failure. Raise this too if a medium/heavy grader should use its full tier timeout. **No longer shipped in the bundled `tiers.json`** (removed; the in-code default applies — set it in an overrides file to change it). |
+| `graderTimeoutMs` | `integer ≥ 1` | tier-dependent | Explicit override wins over grader-tier defaults: fast `60000`, medium `180000`, heavy/custom `600000` ms, defined in `GRADER_TIMEOUT_MS_BY_TIER` in `src/verify/timeout.ts`. The bundled `tiers.json` sets `120000` (2 min) for every grader tier. Timeout produces `unverifiable`; the grader is aborted and deleted. |
+| `gateBudgetMs` | `integer ≥ 1` | `300000` (5 min) | Deadline for every synchronous verification: one delegate attempt's gate, one required `task` gate, one `router_verify` call. Expiry aborts that invocation's graders and test runs and produces `unverifiable`, not producer failure. Raise this too if a medium/heavy grader should use its full tier timeout. **No longer shipped in the bundled `tiers.json`** (removed; the in-code default applies — set it in an overrides file to change it). |
 | `strictUnverifiable` | `boolean` | `false` | Restores the former fail-closed rejection for unavailable verification. It does not buy producer retries or tier escalations. |
 | `testScope` | `"affected" \| "full"` | `"affected"` | Which tests a verification runs. `"affected"` runs only the tests related to the producer's changed files (see [Affected-test verification](#affected-test-verification)). `"full"` runs the configured `testsPass` command once, unscoped. |
 | `maxWorkers` | `integer ≥ 1` | `2` | Worker cap passed to runners that support one (vitest/jest). |
@@ -491,7 +491,7 @@ resolves the runner and maps paths with the native realpath. Before Phase 3.1
 `failureRecheck: false`; a one-time warning is logged).
 
 **Bundled defaults.** The bundled `tiers.json` no longer sets `gateBudgetMs`. The
-key is still supported, not deprecated; its in-code default of 90 s (90000 ms)
+key is still supported, not deprecated; its in-code default of 300 s (300000 ms)
 applies.
 
 ### Grader changed-file set
@@ -1661,8 +1661,8 @@ one. `CAP:N` is unaffected. Prompt rules asked for a reason; this makes it deter
 The bundled file ships an explicit `enforcement` block. **Every value in it but one equals the
 default the code applies when the key is absent**, so shipping it changes no behaviour — it
 only makes the defaults readable and reviewable. The exception is `verify.graderTimeoutMs`: its
-`60000` applies to every grader tier, where an absent key gives medium and heavy graders longer
-(see its row below). `test/unit/enforcement-defaults.test.ts`
+`120000` applies to every grader tier, where an absent key gives a fast grader less time and
+medium and heavy graders longer (see its row below). `test/unit/enforcement-defaults.test.ts`
 pins this: it resolves the real policies from the shipped file and from the same file with
 `enforcement` deleted and requires the results to be identical.
 
@@ -1684,7 +1684,7 @@ pins this: it resolves the real policies from the shipped file and from the same
 | `verify.graderTemperatureModels` | absent | `src/compat/v2-hooks.ts` (context hook; v2 grader temperature exact-model allowlist, absent means none) |
 | `verify.requireExplicitDoD` | `false` | `src/router/protocol.ts` |
 | `verify.delegateTimeoutMs` | `600000` | `src/index.ts` (`delegate` producer prompt) |
-| `verify.graderTimeoutMs` | `60000`, every grader tier | `src/verify/timeout.ts` (`graderTimeoutMs`), consumed by `dispatchGrader`; a set value applies to every grader tier, and the per-tier `GRADER_TIMEOUT_MS_BY_TIER` defaults (fast `60000` / medium `180000` / heavy/custom `600000`) apply only when the key is absent |
+| `verify.graderTimeoutMs` | `120000`, every grader tier | `src/verify/timeout.ts` (`graderTimeoutMs`), consumed by `dispatchGrader`; a set value applies to every grader tier, and the per-tier `GRADER_TIMEOUT_MS_BY_TIER` defaults (fast `60000` / medium `180000` / heavy/custom `600000`) apply only when the key is absent |
 | `verify.strictUnverifiable` | `false` | `src/verify/gate.ts` |
 | `escalate.ladder` | `["fast","medium","heavy"]` | `src/escalate/ladder.ts` |
 | `escalate.floorTier` | `null` | `src/escalate/ladder.ts` |
@@ -1697,7 +1697,7 @@ Fields deliberately **not** shipped, because no code reads them and a written-do
 would document a fiction: `verify.require` (no default — see above), `verify.graderPolicy`,
 `verify.preferDeterministic`, `proportional.trivialClassifier`, and
 `escalate.costCeiling.base`. These are validated when present but never consumed.
-`verify.gateBudgetMs` was removed from the bundled file; its in-code default (`90000`)
+`verify.gateBudgetMs` was removed from the bundled file; its in-code default (`300000`)
 still applies, as do the defaults of the other §1.4 `verify` keys (see the `verify` table).
 Also not shipped, but resolved by code rather than unread: `maxDelegationDepth`
 defaults to `1` in `resolveDepthLimit`, and `escalate.effortBump` / `escalate.effortBumpMax`

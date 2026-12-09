@@ -2613,8 +2613,9 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
                 // graderSessions set is shared by every concurrent delegation,
                 // so aborting it here would kill a healthy grader belonging to
                 // someone else's delegation — reachable with the shipped
-                // config, where a deterministic check may run a command for up
-                // to 120s against a 90s gate budget.
+                // config, where deterministic checks (up to 120s per command)
+                // and the grader ladder (up to 120s per turn) share one 300s
+                // gate budget.
                 gateDeadline.abort(
                   error instanceof RouterTimeoutError ? "verification gate timed out" : "verification gate failed",
                 );

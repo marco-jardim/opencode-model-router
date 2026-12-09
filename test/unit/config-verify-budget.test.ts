@@ -51,7 +51,7 @@ const DEFAULTS: VerifyBudget = {
   failureRecheck: true,
   recheckTimeoutMs: 60_000,
   baselineTimeoutMs: 15_000,
-  gateBudgetMs: 90_000,
+  gateBudgetMs: 300_000,
 };
 
 beforeEach(() => resetVerifyBudgetWarnings());

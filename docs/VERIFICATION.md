@@ -387,14 +387,14 @@ The plugin-owned `delegate` tool produces via the OpenCode client, runs the gate
 | key | default | bounds |
 |---|---|---|
 | `delegateTimeoutMs` | `600000` (10 min) | one producer `session.prompt` turn |
-| `graderTimeoutMs` | `60000` (1 min) | one grader `session.prompt` turn |
-| `gateBudgetMs` | `90000` (90 s) | the whole acceptance gate, grader ladder included |
+| `graderTimeoutMs` | `120000` (2 min), the bundled `tiers.json` value for every grader tier | one grader `session.prompt` turn |
+| `gateBudgetMs` | `300000` (5 min) | the whole acceptance gate, grader ladder included |
 
 **Fail-closed, in both directions.** A gate that runs out of budget never passes: it is `unverifiable` with the reason `verification gate timed out after <n>ms`, rendered `[router ⚠ UNVERIFIED: none]` (returned with that caveat by default, rejected under `strictUnverifiable`), and a failure the gate had already observed before the timeout still rejects it — because the one thing worse than a slow verifier is a fast fabricated pass. And an unusable configured value (zero, negative, non-finite, non-numeric) falls back to the *default* ceiling, never to "no ceiling"; `validateEnforcement` already rejects those in `tiers.json`, so `timeoutMs()` is defence in depth for config that reaches the runtime through an override layer or a hand-built `RouterConfig`.
 
 **A real cancellation, not an abandoned wait.** Every call site pairs the rejection with `session.abort` — directly, or via `disposeChildSession`, which aborts before it deletes. The abort is a genuine server-side call, so the underlying turn actually stops.
 
-**The gate's abort is scoped to its own delegation.** Each `accept()` call tracks the grader sessions *it* opened and aborts only those. The wiring-global grader set is shared by every concurrent delegation, so aborting that here would kill a healthy grader belonging to someone else's work — reachable with the shipped config, where a deterministic check may run a command for up to 120 s against a 90 s gate budget.
+**The gate's abort is scoped to its own delegation.** Each `accept()` call tracks the grader sessions *it* opened and aborts only those. The wiring-global grader set is shared by every concurrent delegation, so aborting that here would kill a healthy grader belonging to someone else's work — reachable with the shipped config, where deterministic checks (up to 120 s per command) and the grader ladder (up to 120 s per turn) share one 300 s gate budget.
 
 **Producer failure is not a timeout special case.** A producer that throws (including on its own ceiling) short-circuits to `pass: false` with `producer failed: <message>`; the gate is not even opened. A non-timeout gate error reports `verification failed (fail-closed)`. `RouterTimeoutError` is a distinct class precisely so these three stay distinguishable instead of collapsing into one message.
 
@@ -577,8 +577,8 @@ A role dispatch with a perimeter (a read set below `routing.repoParents`, a work
 | `graderTemperatureModels` | absent | `string[]`; v2-only exact `providerID/modelID` allowlist (absent means none). Override arrays replace rather than concatenate; `[]` clears it. |
 | `requireExplicitDoD` | `false` | Mode A: `true` = demand explicit block, no inference |
 | `delegateTimeoutMs` | `600000` | Producer turn ceiling — see [Time-boxes](#time-boxes) |
-| `graderTimeoutMs` | `60000` | Grader turn ceiling |
-| `gateBudgetMs` | `90000` | Whole-gate ceiling |
+| `graderTimeoutMs` | `120000` | Grader turn ceiling (bundled `tiers.json`, every grader tier) |
+| `gateBudgetMs` | `300000` | Whole-gate ceiling |
 | `strictUnverifiable` | `false` | `true` rejects an unverifiable verdict instead of accepting it with a caveat |
 
 Resource-budget keys used by `testsPass` and the deferred path: `failureRecheck`, `baselineTimeoutMs`, `captureWaitMs`, `recheckTimeoutMs`, `slotWaitMs`, `maxConcurrentVerifications`, `lowPriority`, `maxWorkers`, `batchWindowMs`, `pendingTtlMs` and `background`. Their defaults and bounds are in `docs/CONFIG_REFERENCE.md`.

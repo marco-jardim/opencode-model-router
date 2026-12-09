@@ -17,7 +17,7 @@
       "graderTemperature": 0,
       "requireExplicitDoD": false,
       "delegateTimeoutMs": 600000,
-      "graderTimeoutMs": 60000
+      "graderTimeoutMs": 120000
     },
     "escalate": {
       "ladder": ["fast", "medium", "heavy"],

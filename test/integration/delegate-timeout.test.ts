@@ -399,7 +399,7 @@ describe("delegate time-boxes (fake timers)", () => {
       tier: "fast",
       acceptance: ACCEPTANCE,
     });
-    // Below both the 60 s grader default and the (raised) gate budget, so only
+    // Below both the 120 s grader default and the (raised) gate budget, so only
     // the custom grader ceiling can be what fired.
     await vi.advanceTimersByTimeAsync(1000 * 8);
     const result = await pending;

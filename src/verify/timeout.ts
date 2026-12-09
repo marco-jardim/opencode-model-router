@@ -23,8 +23,8 @@
 
 /** Ceiling for one producer `session.prompt` turn (10 minutes). */
 export const DEFAULT_DELEGATE_PROMPT_TIMEOUT_MS = 600_000;
-/** Ceiling for one grader `session.prompt` turn (1 minute). */
-export const DEFAULT_GRADER_PROMPT_TIMEOUT_MS = 60_000;
+/** Ceiling for one grader `session.prompt` turn (2 minutes): the bundled `tiers.json` value, for every grader tier. */
+export const DEFAULT_GRADER_PROMPT_TIMEOUT_MS = 120_000;
 /** Per-tier grader ceilings; unknown/custom tiers receive the heavy ceiling. */
 export const GRADER_TIMEOUT_MS_BY_TIER: Readonly<Record<string, number>> = {
   fast: 60_000, medium: 180_000, heavy: 600_000,
@@ -33,8 +33,11 @@ export const GRADER_TIMEOUT_MS_BY_TIER: Readonly<Record<string, number>> = {
 export function graderTimeoutMs(tier: string, override?: number): number {
   return timeoutMs(override, GRADER_TIMEOUT_MS_BY_TIER[tier] ?? GRADER_TIMEOUT_MS_BY_TIER.heavy!);
 }
-/** Ceiling for the whole acceptance gate, grader ladder included (90 s). */
-export const DEFAULT_GATE_BUDGET_MS = 90_000;
+/**
+ * Ceiling for the whole acceptance gate, grader ladder included (5 minutes): a first grader turn of 120 s that
+ * times out leaves its retry on the next tier a usable share of the budget.
+ */
+export const DEFAULT_GATE_BUDGET_MS = 300_000;
 
 /**
  * Thrown by `withTimeout` when the budget elapses first. A distinct class so
