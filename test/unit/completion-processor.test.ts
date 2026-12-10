@@ -33,6 +33,8 @@ import {
   type HeldResults,
   type InFlightRegistry,
   type PersistedRecord,
+  type RestoredDispatch,
+  type RoleCompletionSource,
   type SyntheticFn,
   type Trigger,
   type VerificationMode,
@@ -85,10 +87,14 @@ interface Rig {
   claims: Set<string>;
   /** QA-2.1-4: handles given back through `releaseHeld`. */
   releasedHandles: string[];
+  /** Every `roleCompletion` call: the attempt's call id, the child's text and what the processor told it about the source. */
+  roleCompletions: Array<{ callID: string; text: string; from: RoleCompletionSource }>;
   behavior: {
     finish: (input: FinishInput) => Promise<FinishResult>;
     read: (child: string) => Promise<{ text?: string } | undefined>;
     notices: string[];
+    /** The journaled dispatch of an adopted attempt (`restoredDispatch`); undefined: none. */
+    restored: ((a: Attempt) => RestoredDispatch | undefined) | undefined;
     capture: ((callID: string, child: string) => Promise<unknown>) | undefined;
     release: (id: string) => void;
     synthetic: SyntheticFn;
@@ -124,10 +130,12 @@ function rig(opts: { withCapture?: boolean; observations?: V2Observations } = {}
   const finishCallers: FinishCaller[] = [];
   const released: string[] = [];
   const releasedHandles: string[] = [];
+  const roleCompletions: Rig["roleCompletions"] = [];
   const behavior: Rig["behavior"] = {
     finish: async () => finishResult(),
     read: async () => ({ text: "child text" }),
     notices: [],
+    restored: undefined,
     capture: opts.withCapture === true ? async () => ({ files: ["a.ts"] }) : undefined,
     release: (id) => void released.push(id),
     synthetic: async () => undefined,
@@ -152,16 +160,20 @@ function rig(opts: { withCapture?: boolean; observations?: V2Observations } = {}
       return behavior.finish(input);
     },
     readChildResult: (child) => behavior.read(child),
-    roleCompletion: async () => behavior.notices,
+    roleCompletion: async (a, text, from) => {
+      roleCompletions.push({ callID: a.callID, text, from });
+      return behavior.notices;
+    },
     releaseLeases: (id) => behavior.release(id),
     held,
     persist,
     now: () => clock.t,
     logger,
     releaseHeld: (handle) => void releasedHandles.push(handle),
+    restoredDispatch: (a) => behavior.restored?.(a),
     ...(opts.withCapture === true ? { captureDelta: (callID: string, child: string) => (behavior.capture ?? (async () => undefined))(callID, child) } : {}),
   });
-  return { clock, reg, proc, held, finishCalls, finishCallers, released, records, processedKeys, posts, warns, closed, claims, releasedHandles, behavior };
+  return { clock, reg, proc, held, finishCalls, finishCallers, released, records, processedKeys, posts, warns, closed, claims, releasedHandles, roleCompletions, behavior };
 }
 
 describe("DF-1-4 resumed background dispatch (registry)", () => {
@@ -723,6 +735,51 @@ describe("completion processor: recovery after a restart", () => {
   });
 });
 
+// PR #306 review: what `roleCompletion` is told decides whether the adapter makes the plugin's role observations (return / run signals).
+describe("completion processor: the source roleCompletion is told about", () => {
+  it("M1: an executor-owned attempt that succeeds never reaches roleCompletion (no return signal), nor finish; a later end is a duplicate", async () => {
+    const r = rig();
+    await launch(r, "c-exec", "ses_exec", { rec: { owner: "executor", role: "implementer" } });
+    await r.proc.process("ses_exec", { kind: "runner", status: "succeeded", text: "DONE: plan task", at: 9 });
+    await r.proc.process("ses_exec", endEvent());
+    expect(r.roleCompletions).toEqual([]);
+    expect(r.finishCalls).toEqual([]);
+    expect(r.reg.byChild("ses_exec")?.state).toBe("released");
+  });
+
+  it("L3: a recovery trigger tells roleCompletion it is one; a live end does not", async () => {
+    const live = rig();
+    await launch(live, "c1", "ses_c1");
+    await live.proc.process("ses_c1", endEvent());
+    expect(live.roleCompletions).toEqual([{ callID: "c1", text: "child text", from: { recovery: false } }]);
+    const recovered = rig();
+    await launch(recovered, "c2", "ses_c2");
+    await recovered.proc.process("ses_c2", { kind: "recovery", outcome: "succeeded", text: "recovered", at: 7 });
+    expect(recovered.roleCompletions).toEqual([{ callID: "c2", text: "recovered", from: { recovery: true } }]);
+  });
+
+  it("L2: an adopted attempt's journaled dispatch (a location handover) reaches roleCompletion and finish alike, read once", async () => {
+    const r = rig();
+    const journaled: RestoredDispatch = { prompt: "[route class=implement risk=low scope=single]\npatch e1.txt", subagentType: "implementer", cwd: "/repo" };
+    let reads = 0;
+    r.behavior.restored = () => {
+      reads += 1;
+      return journaled;
+    };
+    await launch(r, "c1", "ses_c1");
+    await r.proc.process("ses_c1", endEvent());
+    expect(r.roleCompletions.map((c) => c.from)).toEqual([{ recovery: false, restored: journaled }]);
+    expect(r.finishCalls[0]?.restored).toEqual(journaled);
+    expect(reads).toBe(1);
+    // An empty journaled dispatch (a record written without one) is none.
+    const empty = rig();
+    empty.behavior.restored = () => ({});
+    await launch(empty, "c2", "ses_c2");
+    await empty.proc.process("ses_c2", endEvent());
+    expect(empty.roleCompletions.map((c) => c.from)).toEqual([{ recovery: false }]);
+  });
+});
+
 describe("completion processor: finish, delta, notices", () => {
   it("passes the captured change set to finish; a capture failure is logged and finish still runs", async () => {
     const r = rig({ withCapture: true });
@@ -783,6 +840,66 @@ describe("completion processor: finish, delta, notices", () => {
     expect(r.posts[0]?.text).toContain('verdict="UNVERIFIABLE"');
     expect(r.posts[0]?.text).toContain("child text\n[router] not verified: gate exploded");
     expect(a.state).toBe("released");
+  });
+
+  // OpenCode 2.3+: the parent's call ended with a `running` acknowledgement, so a held child reaches the parent only through its verdict.
+  it("role notices of a held attempt ride on its verdict when no gate runs (the processor posts it)", async () => {
+    const r = rig();
+    r.behavior.notices = ["[router] @explorer stopped on its tool-call budget", "  "];
+    r.behavior.finish = async () => finishResult({ verification: { kind: "required", verdict: "PASS" } });
+    await launch(r, "c1", "ses_c1", { handle: "vrf_h1" });
+    await r.proc.process("ses_c1", completion());
+    expect(r.posts).toHaveLength(1);
+    expect(r.posts[0]?.text).toContain('verdict="PASS"');
+    expect(r.posts[0]?.text).toContain("[router] @explorer stopped on its tool-call budget");
+  });
+
+  it("role notices of a held attempt ride on the verdict the GATE posts later, once", async () => {
+    const r = rig();
+    r.behavior.notices = ["[router] @general asked for more authority: edit."];
+    r.behavior.finish = async () => finishResult({ verification: { kind: "held", handle: "vrf_h1" } });
+    await launch(r, "c1", "ses_c1", { handle: "vrf_h1" });
+    await r.proc.process("ses_c1", completion());
+    expect(r.posts).toHaveLength(0); // the gate has not answered yet
+    await r.held.verdict("vrf_h1", { verdict: "UNVERIFIABLE", text: "ESCALATE: authority\n[router] UNVERIFIABLE", reason: "read-only" });
+    expect(r.posts).toHaveLength(1);
+    expect(r.posts[0]?.text).toContain("ESCALATE: authority\n[router] UNVERIFIABLE\n\n[router] @general asked for more authority: edit.");
+    // The notice was consumed by that post: a verdict of a later round on the same handle carries none.
+    expect(r.held.isHeld("ses_c1")).toBe(false);
+  });
+
+  it("held notices join with a blank line between them, as the foreground result's role notices do", async () => {
+    const r = rig();
+    await r.held.hold({ handle: "vrf_two", parentSessionID: PARENT, childSessionID: "ses_two", callID: "c2" });
+    r.held.annotate("vrf_two", ["[router] first notice", "[router] second notice"]);
+    await r.held.verdict("vrf_two", { verdict: "PASS", text: "body" });
+    expect(r.posts.map((p) => String(p.text))).toEqual([
+      verdictText("vrf_two", "ses_two", { verdict: "PASS", text: "body\n\n[router] first notice\n\n[router] second notice" }),
+    ]);
+  });
+
+  it("forgetSession drops the notices waiting on the session's handles: a later hold of the same handle posts none", async () => {
+    const r = rig();
+    await r.held.hold({ handle: "vrf_f", parentSessionID: PARENT, childSessionID: "ses_f", callID: "cf" });
+    r.held.annotate("vrf_f", ["[router] stale notice"]);
+    r.held.forgetSession(PARENT);
+    await r.held.hold({ handle: "vrf_f", parentSessionID: PARENT, childSessionID: "ses_f", callID: "cf" });
+    await r.held.verdict("vrf_f", { verdict: "PASS", text: "fresh" });
+    expect(r.posts.map((p) => String(p.text))).toEqual([verdictText("vrf_f", "ses_f", { verdict: "PASS", text: "fresh" })]);
+  });
+
+  it("held.annotate: nothing without notices, blank notices dropped, the text kept intact for another handle", async () => {
+    const r = rig();
+    await r.held.hold({ handle: "vrf_a", parentSessionID: PARENT, childSessionID: "ses_a", callID: "ca" });
+    await r.held.hold({ handle: "vrf_b", parentSessionID: PARENT, childSessionID: "ses_b", callID: "cb" });
+    r.held.annotate("vrf_a", ["  "]);
+    r.held.annotate("vrf_b", ["[router] note for b"]);
+    await r.held.verdict("vrf_a", { verdict: "PASS", text: "plain a" });
+    await r.held.verdict("vrf_b", { verdict: "PASS", text: "plain b" });
+    expect(r.posts.map((p) => String(p.text))).toEqual([
+      verdictText("vrf_a", "ses_a", { verdict: "PASS", text: "plain a" }),
+      verdictText("vrf_b", "ses_b", { verdict: "PASS", text: "plain b\n\n[router] note for b" }),
+    ]);
   });
 
   it("a journal that throws does not fail the processing", async () => {

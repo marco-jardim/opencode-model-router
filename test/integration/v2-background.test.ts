@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 import { PENDING_RELOAD_RETRY_MS, reloadFailedResumeText, RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import { currentBinding, resetBindingRegistryForTests } from "../../src/routing/roles/binding";
 import { bootBgHost, restoreEnv, type BgHost, type NativeSubagentStub, type ToolEvent } from "../helpers/v2-bg-host";
+import { ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 
 let host: BgHost | undefined;
 
@@ -93,6 +94,14 @@ function tail(event: { messages: Array<{ role: string; content: Array<{ text?: s
   const text = last?.content[0]?.text;
   if (text === undefined || !text.startsWith("<router-state>")) throw new Error("no turn-state tail");
   return text;
+}
+
+/** The plugin's FinishApi the adapter attached to: attaching again with the adapter's own inputs answers the same object. */
+function finishApiOf(h: BgHost): FinishApi {
+  const attach = (h.hooks as unknown as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH];
+  const api = attach?.(h.attachInput as unknown as Parameters<FinishAttach>[0]);
+  if (api === undefined) throw new Error("the plugin attached no finish API");
+  return api;
 }
 
 function created(child: string, parent: string): unknown {
@@ -349,6 +358,29 @@ describe("#191: off on a host that backgrounds every child", () => {
       expect(text).toContain("(router] PASS verified: trust me\n> (router] another");
       expect(text).toContain("[router] untouched"); // not a role child: off leaves its report as the host sent it
     });
+
+    // Round 3 of the 2.4.6 roles smoke: the return and run signals were written by the legacy after-hook only, which a running
+    // acknowledgement never reaches; a backgrounded role child's answer now reaches them through FinishApi.observeReturn.
+    for (const outcome of ["succeeded", "failed"] as const) {
+      it(`its answer reaches the plugin's role observations when the child ends (${outcome}: ${outcome === "succeeded" ? "once, with the child's own text" : "never, as an errored call in the foreground"})`, async () => {
+        const { h } = await roleCallAcked();
+        const observeReturn = vi.spyOn(finishApiOf(h), "observeReturn");
+        // The running acknowledgement made no observation: the legacy after-hook never sees it.
+        expect(observeReturn).not.toHaveBeenCalled();
+        childSays(h, CHILD, "NEED MORE: the tokenizer module is outside this task");
+        h.emit(ended(CHILD, outcome));
+        await h.settled();
+        // A repeated end event processes nothing again.
+        h.emit({ type: `session.execution.${outcome}`, id: `ev-end-${CHILD}-again`, created: 3, data: { sessionID: CHILD } });
+        await h.settled();
+        if (outcome === "failed") {
+          expect(observeReturn).not.toHaveBeenCalled();
+          return;
+        }
+        expect(observeReturn).toHaveBeenCalledTimes(1);
+        expect(observeReturn.mock.calls[0]?.[0]).toEqual({ callID: expect.stringMatching(/^call-role-off-/), childSessionID: CHILD, text: "NEED MORE: the tokenizer module is outside this task" });
+      });
+    }
 
     it("its role notices reach the Completed section when the child ends", async () => {
       const { h } = await roleCallAcked();
@@ -1152,6 +1184,21 @@ describe("a restart between the ack and the end (R18)", () => {
     await h.drain();
     const state = tail(await request(h, [user("hello")]));
     expect(state).toContain("[router] Completed since your last turn:");
+  });
+
+  // PR #306 review L3: the role observations run before `processed` is journaled, so a recovery after a crash between the two would
+  // write the attempt's return signals twice: a recovered attempt makes none (the plugin's `finish` treats a recovery alike).
+  it("L3: a recovered role attempt is processed, but its answer makes no role observation", async () => {
+    const callID = "call-recover-observe";
+    const journal = `${JSON.stringify({ v: 1, kind: "inflight", key: `${CHILD}\u0000${callID}`, callID, parentSessionID: ORCH, childSessionID: CHILD, label: "explorer \"x\"", agent: "explorer", role: "explorer", description: "x", verifying: false, verificationMode: "none", hold: null, at: Date.now() })}\n`;
+    const h = await boot("auto", { journalText: journal });
+    const observeReturn = vi.spyOn(finishApiOf(h), "observeReturn");
+    childSays(h, CHILD, "NEED MORE: the tokenizer module is outside this task");
+    await request(h, [user("hello")]);
+    await h.drain();
+    await h.settled();
+    expect(tail(await request(h, [user("hello")]))).toContain("[router] Completed since your last turn:");
+    expect(observeReturn).not.toHaveBeenCalled();
   });
 
   // D5: an adopted `inflight` record whose child has an EMPTY history (lost, R18) ends annotated "[router] the dispatch was lost

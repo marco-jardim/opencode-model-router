@@ -57,7 +57,7 @@ import { buildEscalatePolicy, newLadderState, nextAction } from "../../src/escal
 import { BUDGET_INCOMPLETE_REASON, incompleteVerdict } from "../../src/verify/checker";
 import { createVerificationWiring } from "../../src/verify/wiring";
 import { CRITERIA_BUDGET_CHARS, type DoD } from "../../src/verify/dod";
-import { routedRoleSnapshotOf } from "../../src/compat/background";
+import { ROUTER_FINISH_ATTACH, routedRoleSnapshotOf, type FinishAttach } from "../../src/compat/background";
 import { runAdvisor } from "../../src/routing/advisor";
 
 // A pass-through spy on the cost doctor's entry point: the tests read the extras the plugin hands it (P2.2 wiring).
@@ -627,6 +627,60 @@ describe("signals with the real guard state (handoffs 15, 23)", () => {
     await hooks["tool.execute.after"]({ tool: "task", sessionID: "root", agent: "build", callID: "p1", args: { subagent_type: "explorer", prompt: "Find the parser" } }, output);
     const kinds = onSignal.mock.calls.filter(([child]) => child === "x2").map(([, observation]) => observation.kind);
     expect(kinds).toContain("incomplete");
+  });
+
+  // Round 3 of the 2.4.6 roles smoke: on a host that backgrounds every child the parent's `task` call returns a running
+  // acknowledgement, so the legacy after-hook never sees the child's answer; the adapter's completion processor hands it to
+  // FinishApi.observeReturn, which makes the same observations.
+  it("FinishApi.observeReturn: a backgrounded role child's answer writes the signals the legacy after-hook would (incomplete); tiers mode none", async () => {
+    const { dir } = home(ROLES, { MODEL_ROUTER_ENFORCE: "1" });
+    const { hooks, ingest } = await plugin(dir);
+    const onSignal = vi.spyOn(ingest!, "onSignal");
+    await hooks["tool.execute.before"]({ tool: "read", sessionID: "x4", agent: "explorer", callID: "r0" }, { args: { filePath: join(dir, "a.ts") } });
+    await hooks["tool.execute.after"]({ tool: "read", sessionID: "x4", agent: "explorer", callID: "r0", args: { filePath: join(dir, "a.ts") } }, { title: "", output: "x", metadata: {} });
+    const attach = (hooks as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH];
+    const api = attach?.({ host: "v2", held: { verdict: async () => undefined } });
+    expect(api?.observeReturn).toBeDefined();
+    api!.observeReturn!({ callID: "p4", childSessionID: "x4", text: "ESCALATE: the parser lives in another repository" });
+    expect(onSignal.mock.calls.filter(([child]) => child === "x4").map(([, observation]) => observation.kind)).toEqual(["incomplete"]);
+    // A DONE answer is no signal (I6), as in the foreground.
+    onSignal.mockClear();
+    api!.observeReturn!({ callID: "p5", childSessionID: "x4", text: "DONE: parser.ts:1" });
+    expect(onSignal.mock.calls.filter(([child]) => child === "x4")).toEqual([]);
+
+    // Tiers mode: no role table, nothing observed.
+    const tiers = home({}, { MODEL_ROUTER_ENFORCE: "1" });
+    const plain = await plugin(tiers.dir);
+    const plainSignal = plain.ingest === undefined ? undefined : vi.spyOn(plain.ingest, "onSignal");
+    const plainApi = (plain.hooks as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH]?.({ host: "v2", held: { verdict: async () => undefined } });
+    expect(plainApi?.observeReturn).toBeDefined();
+    plainApi!.observeReturn!({ callID: "p6", childSessionID: "x5", text: "ESCALATE: blocked" });
+    expect(plainSignal?.mock.calls ?? []).toEqual([]);
+  });
+
+  // PR #306 review L2: after a location handover this instance has neither the call's arguments nor the child's role; the journaled
+  // dispatch stands in for the arguments, as it does for `finish`.
+  it("FinishApi.observeReturn after a location handover: the journaled dispatch stands in for the lost call arguments", async () => {
+    const { dir, cfg } = home(ROLES, { MODEL_ROUTER_ENFORCE: "1" });
+    const { hooks, ingest } = await plugin(dir);
+    const onSignal = vi.spyOn(ingest!, "onSignal");
+    const roles = resolveRoles(cfg, "v2");
+    // Both children asked for authority (a planted record, as above); neither ever made a call through this instance.
+    for (const child of ["hand-1", "hand-2"]) {
+      requestAuthority(child, { actions: ["edit"], reason: "patch" }, {
+        roleOf: () => roles.get("general"), roles: () => roles,
+        bindingOf: () => ({ childSessionID: child, kind: "exact", grant: { actions: new Set(), notes: [], workRoot: dir }, candidates: ["c"], decisionID: null, budget: 1 }),
+      });
+    }
+    const api = (hooks as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH]?.({ host: "v2", held: { verdict: async () => undefined } });
+    expect(api?.observeReturn).toBeDefined();
+    const text = "ESCALATE: authority\nedit is needed to patch e1.txt";
+    // Without the journaled dispatch nothing names the role: no observation (as before).
+    api!.observeReturn!({ callID: "hand-call-1", childSessionID: "hand-1", text });
+    expect(onSignal.mock.calls.filter(([child]) => child === "hand-1")).toEqual([]);
+    // With it, its subagent type names the role: the authority signal.
+    api!.observeReturn!({ callID: "hand-call-2", childSessionID: "hand-2", text, restored: { subagentType: "general", prompt: "patch e1.txt", cwd: dir } });
+    expect(onSignal.mock.calls.filter(([child]) => child === "hand-2").map(([, observation]) => observation.kind)).toEqual(["authority"]);
   });
 
   it("enforcement off: the budget guard is unobserved, so an ESCALATE writes no incomplete signal (I7)", async () => {

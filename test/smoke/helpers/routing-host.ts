@@ -362,6 +362,23 @@ export class RoutingProvider {
     const done = messages.slice(at + 1).reduce((n, m) => n + (m.type === "function_call_output" ? 1 : 0) + this.blocks(m.content).filter(b => b.type === "tool_result").length, 0);
     return { ...(done < steps.length ? { step: steps[done]! } : {}), final: str(parsed.final) ?? "CHILD_OK", index: done, of: steps.length };
   }
+  /** Failure diagnostics only: where the scripted child stood at a request (`index` of `of` steps), or undefined when the history has no script. */
+  scriptPosition(messages: Obj[]): { index: number; of: number; hasStep: boolean } | undefined {
+    try {
+      const found = this.childScript(messages);
+      return found === undefined ? undefined : { index: found.index, of: found.of, hasStep: found.step !== undefined };
+    } catch {
+      return undefined;
+    }
+  }
+  /** Failure diagnostics only: the tool results (Anthropic `tool_result` blocks / Responses `function_call_output` items) a request carries, in order. */
+  toolResultsOf(messages: Obj[]): { id?: string | undefined; isError?: boolean; text: string }[] {
+    const text = (content: unknown): string => (typeof content === "string" ? content : arr(content).map(c => str(obj(c).text) ?? JSON.stringify(c)).join("\n"));
+    return messages.flatMap(m => {
+      if (m.type === "function_call_output") return [{ id: str(m.call_id), text: text(m.output) }];
+      return this.blocks(m.content).filter(b => b.type === "tool_result").map(b => ({ id: str(b.tool_use_id), ...(typeof b.is_error === "boolean" ? { isError: b.is_error } : {}), text: text(b.content) }));
+    });
+  }
   private systemText(system: unknown): string {
     if (typeof system === "string") return system;
     if (Array.isArray(system)) return system.map(part => String(obj(part).text ?? JSON.stringify(part))).join("\n");
@@ -1136,15 +1153,91 @@ export class RoutingHost {
   /** Prompts the root so that its scripted model emits one tool call; waits for the matching execute.after and for the root to go idle. */
   async call(rootID: string, tool: "subagent" | "delegate", input: Obj, timeoutMs = 120_000): Promise<Dispatched> {
     const seen = new Set((await this.hooks()).filter(h => h.hook === "after" && h.sessionID === rootID && h.tool === tool).map(h => h.callID));
+    const seenBefore = new Set((await this.hooks()).filter(h => h.hook === "before" && h.sessionID === rootID && h.tool === tool).map(h => h.callID));
+    const errorsBefore = this.provider.errors.length;
+    // A resume continues a stored conversation: the new run is the one that grows it past this many messages.
+    const resumeOf = str(input.sessionID);
+    const baseline = this.awaitBackgroundChildren && resumeOf !== undefined ? (await this.client.session.context({ sessionID: resumeOf })).length : 0;
+    const requestsBefore = this.requestsOf(rootID).length;
     await this.client.session.prompt({ sessionID: rootID, text: `${tool === "subagent" ? "SPIKE_CALL" : "SPIKE_DELEGATE"}=${JSON.stringify(input)}` });
-    const after = await waitFor(`${tool} execute.after of ${rootID}`, async () => (await this.hooks()).find(h => h.hook === "after" && h.sessionID === rootID && h.tool === tool && !seen.has(h.callID)), timeoutMs);
+    // A scripted-provider error (a 400 to the host) fails the wait at once with its text, as `callMany` does; only errors that arrived since THIS call count.
+    // Fail fast too on the contradictory state: the root's model already got the call's tool result but no execute.after was recorded — the call was
+    // rejected before it ran (an execute.before refusal, e.g. the resume of a child still held for verification), so no after will ever come.
+    let answeredAt: number | undefined;
+    const after = await waitFor(`${tool} execute.after of ${rootID}`, async () => {
+      if (this.provider.errors.length > errorsBefore) throw new Error(`scripted provider error while waiting for ${tool} execute.after of ${rootID}: ${this.provider.errors.at(-1)}`);
+      const found = (await this.hooks()).find(h => h.hook === "after" && h.sessionID === rootID && h.tool === tool && !seen.has(h.callID));
+      if (found !== undefined) return found;
+      const answered = answeredWithoutAfter(this.requestsOf(rootID).slice(requestsBefore), this.provider);
+      if (answered !== undefined) {
+        answeredAt ??= Date.now();
+        // execute.after is written (synchronously) before the host sends the next request; the grace only covers a slow file read here.
+        if (Date.now() - answeredAt > 3_000) throw new Error(`${tool} call ${answered.callID} of ${rootID} ended without execute.after (refused before it ran): the root's model got this tool result in request #${answered.seq}: ${answered.text.slice(0, 600)}`);
+      }
+      return undefined;
+    }, timeoutMs).catch(async (error: unknown) => {
+      // A timeout names what the hooks did see: a `before` without an `after` is a call that started and never ended; no `before` at all is a call that never reached the probe
+      // (refused by an earlier hook, or never made). The root's own requests say whether its model answered at all.
+      if (!(error instanceof Error) || !error.message.startsWith("Timed out waiting for")) throw error;
+      const hooks = await this.hooks();
+      const befores = hooks.filter(h => h.hook === "before" && h.sessionID === rootID && h.tool === tool && !seenBefore.has(h.callID));
+      const requests = this.requestsOf(rootID).slice(-3).map(r => `#${r.seq} ${r.kind ?? "?"} ${r.reply}${r.toolResult ? " (after a tool result)" : ""}`);
+      throw new Error(`${error.message} [new ${tool} before records: ${befores.length} (${befores.map(b => b.callID).join(", ") || "none"}); provider errors since the call: ${this.provider.errors.length - errorsBefore}; the root's last requests: ${requests.join("; ") || "none"}]`);
+    });
     const before = (await this.hooks()).find(h => h.hook === "before" && h.callID === after.callID);
     if (!before) throw new Error(`no execute.before record for ${after.callID}`);
     await this.settle(rootID);
     const output = obj(obj(after.result).output);
     const failed = /sessionID: (ses_[A-Za-z0-9]+)/.exec(String(obj(after.error).string ?? ""))?.[1];
-    return { before, after, callID: after.callID, childID: str(output.sessionID) ?? failed };
+    const childID = str(output.sessionID) ?? failed;
+    if (this.awaitBackgroundChildren && tool === "subagent" && output.status === "running" && childID !== undefined) {
+      await this.awaitBackground(rootID, [{ childID, baseline }]);
+    }
+    return { before, after, callID: after.callID, childID };
   }
+  /**
+   * OpenCode 2.3+ runs every subagent in the background: the parent's `execute.after` carries `status: "running"` and returns at once, the child
+   * runs on, and its report reaches the parent later (the host's `<background-result>`, or the router's `<router-verdict>` once verification
+   * ended). A test that reads the child (its tool states, its requests) or resumes it must wait for that. Opt-in per host (default off: other
+   * smokes rely on the immediate return).
+   */
+  awaitBackgroundChildren = false;
+  /** What {@link awaitBackground} observed (failure diagnostics): per child, how long the run and the delivery took, or that the delivery never came. */
+  readonly backgroundNotes: string[] = [];
+  /**
+   * Waits for each child's NEW run to finish (it has left the active set and its stored conversation grew past `baseline` messages and ends with
+   * `idle`), then — best effort, never failing — for the report about it to reach the root, then for the root to settle. A child that never
+   * finishes fails with that message.
+   */
+  async awaitBackground(rootID: string, children: readonly { childID: string; baseline: number }[], timeoutMs = 90_000, deliveryMs = 45_000): Promise<void> {
+    for (const { childID, baseline } of children) {
+      const started = Date.now();
+      // The last state seen, for the timeout message; a run that ENDED failed or interrupted since the call fails at once with its event.
+      let last = "not polled yet";
+      const label = `background child ${childID} to finish its run (stored messages past ${baseline}, last one idle)`;
+      await waitFor(label, async () => {
+        const ended = (await this.eventsOf(childID)).find(e => (e.__t ?? 0) >= started && /^session\.execution\.(failed|interrupted)$/.test(e.type));
+        if (ended !== undefined) throw new Error(`${label}: the run ended ${ended.type.slice("session.execution.".length)}: ${JSON.stringify(clip(ended.data, 600))}`);
+        const active = Object.hasOwn(await this.client.session.active(), childID);
+        const context = await this.client.session.context({ sessionID: childID });
+        last = `active=${active}, ${context.length} stored messages, last ${String(obj(context.at(-1)).type ?? "none")}`;
+        if (active) return undefined;
+        return context.length > baseline && obj(context.at(-1)).type === "idle" ? true : undefined;
+      }, timeoutMs, 200).catch((error: unknown) => {
+        if (error instanceof Error && error.message.startsWith("Timed out waiting for")) throw new Error(`${error.message} [last seen: ${last}]`);
+        throw error;
+      });
+      const ran = Date.now() - started;
+      const delivered = await waitFor(`the report about ${childID} in ${rootID}`, () => (this.reportsAbout(rootID, childID).length > 0 ? true : undefined), deliveryMs, 250).then(() => true, () => false);
+      this.backgroundNotes.push(`${childID}: run finished after ${ran} ms; report to the root ${delivered ? `seen after ${Date.now() - started} ms` : `NOT seen within ${deliveryMs} ms`}`);
+    }
+    await this.settle(rootID);
+  }
+  /**
+   * The reports about `childID` in the root's conversation, as the root's newest provider request carries them: a `<background-result …>` or a
+   * `<router-verdict …>` text block that names the child (the call's own `running` acknowledgement mentions the tag too and is not one).
+   */
+  reportsAbout(rootID: string, childID: string): string[] { return reportsIn(this.requestsOf(rootID), childID); }
   /** One parent turn that emits SEVERAL `subagent` calls in a single reply (`SPIKE_CALLS=[…]`); waits for every matching execute.after. Results follow the order of the parent's execute.before records. */
   async callMany(rootID: string, inputs: Obj[], timeoutMs = 120_000): Promise<Dispatched[]> {
     const seen = new Set((await this.hooks()).filter(h => h.hook === "after" && h.sessionID === rootID && h.tool === "subagent").map(h => h.callID));
@@ -1157,10 +1250,15 @@ export class RoutingHost {
     const hooks = await this.hooks();
     const befores = hooks.filter(h => h.hook === "before" && h.sessionID === rootID && h.tool === "subagent" && afters.some(a => a.callID === h.callID));
     await this.settle(rootID);
-    return befores.map(before => {
+    const dispatched = befores.map(before => {
       const after = afters.find(a => a.callID === before.callID)!;
       return { before, after, callID: before.callID, childID: str(obj(obj(after.result).output).sessionID) };
     });
+    if (this.awaitBackgroundChildren) {
+      const running = dispatched.filter(d => d.childID !== undefined && obj(obj(d.after.result).output).status === "running");
+      await this.awaitBackground(rootID, running.map(d => ({ childID: d.childID!, baseline: 0 })));
+    }
+    return dispatched;
   }
   /** `call("subagent", …)` that must identify exactly one child (from the result, or from a parent with exactly one child). */
   async dispatch(rootID: string, input: Obj): Promise<Dispatched & { childID: string }> {
@@ -1220,6 +1318,110 @@ export class RoutingHost {
     const names = existsSync(this.outcomes) ? await readdir(this.outcomes) : [];
     return Promise.all(names.sort().map(async name => ({ name, size: (await stat(path.join(this.outcomes, name))).size })));
   }
+
+  /**
+   * Failure diagnostics, for a test that FAILED (never called on a pass; the caller writes the result, redacted, under the smoke's real
+   * temp directory): per session what the scripted provider received (request count, kinds, replies, the scripted child's position,
+   * the last tool results), what the probe's hooks recorded (before / after, call ids, status, arguments with their nonces, error),
+   * the host's session events, the stored conversation, and the decision log (every row, so a missing binding note is visible).
+   * Every section is best effort: a failing section is reported as `{ error }` and the others still run.
+   */
+  async failureSnapshot(): Promise<Obj> {
+    const section = async <T>(fn: () => Promise<T> | T): Promise<T | { error: string }> => { try { return await fn(); } catch (error) { return { error: String(error) }; } };
+    const countBy = (values: readonly string[]): Record<string, number> => values.reduce<Record<string, number>>((acc, v) => { acc[v] = (acc[v] ?? 0) + 1; return acc; }, {});
+    const sessions = await section(() => this.everySession());
+    const sessionIDs = Array.isArray(sessions) ? sessions.map(s => s.id) : [];
+    const requestIDs = [...new Set(this.provider.requests.map(r => r.session ?? "<none>"))];
+    const requests = Object.fromEntries(requestIDs.map(id => {
+      const own = this.provider.requests.filter(r => (r.session ?? "<none>") === id);
+      const lastWithResult = [...own].reverse().find(r => r.toolResult);
+      return [id, {
+        count: own.length,
+        kinds: countBy(own.map(r => r.kind ?? "?")),
+        replies: countBy(own.map(r => r.reply)),
+        list: own.map(r => ({
+          seq: r.seq, kind: r.kind, agent: r.agent, model: r.catalogModel, reply: r.reply, stream: r.stream, toolResult: r.toolResult, tools: r.toolNames.length, messages: r.messages.length,
+          toolResultBlocks: this.provider.toolResultsOf(r.messages).length, script: this.provider.scriptPosition(r.messages), lastText: clip(r.lastText, 300),
+        })),
+        lastToolResults: lastWithResult === undefined ? [] : this.provider.toolResultsOf(lastWithResult.messages).slice(-3).map(x => ({ ...x, text: clip(x.text, 700) })),
+      }];
+    }));
+    const hooks = await section(async () => (await this.hooks()).map(h => ({
+      n: h.__n, hook: h.hook, session: h.sessionID, callID: h.callID, agent: h.agent, tool: h.tool, status: h.status,
+      input: h.input === undefined ? undefined : clip(h.input, 1200), error: h.error === undefined ? undefined : clip(h.error, 700),
+      result: h.result === undefined ? undefined : clip(h.result, 500),
+    })));
+    const events = await section(async () => {
+      const bySession = new Map<string, { t?: number; type: string; detail?: unknown }[]>();
+      for (const e of await this.events()) {
+        const id = str(obj(e.data).sessionID) ?? str(e.sessionID);
+        if (id === undefined) continue;
+        const list = bySession.get(id) ?? [];
+        bySession.set(id, list);
+        list.push({ ...(e.__t === undefined ? {} : { t: e.__t }), type: e.type, ...(/fail|error|interrupt|retry|abort|denied|refus/i.test(e.type) ? { detail: clip(e.data, 500) } : {}) });
+      }
+      return Object.fromEntries([...bySession].map(([id, list]) => [id, { count: list.length, types: countBy(list.map(x => x.type)), last: list.slice(-40) }]));
+    });
+    const context = await section(async () => Object.fromEntries(await Promise.all(sessionIDs.map(async id => {
+      const messages = await section(() => this.client.session.context({ sessionID: id }));
+      return [id, Array.isArray(messages) ? messages.map(m => ({
+        type: m.type ?? m.role,
+        parts: arr(m.content).map(obj).map(p => {
+          const state = obj(p.state);
+          return p.type === "tool" ? { type: p.type, tool: p.tool ?? p.name, status: state.status, error: clip(state.error, 400), text: clip(state.content ?? state.output, 200) } : { type: p.type, text: clip(p.text, 200) };
+        }),
+      })) : messages];
+    }))));
+    const rows = await section(async () => {
+      const all = await this.logRows();
+      const decisions = all.filter((r): r is DecisionRow => r.kind === "decision");
+      return {
+        kinds: countBy(all.map(r => r.kind)),
+        decisions: decisions.map(r => ({
+          decisionID: r.decisionID, ts: r.ts, session: r.sessionID, child: r.childSessionID, reason: r.reason, binding: r.binding, role: r.role, tier: r.tier,
+          resume: r.resume, explore: r.explore, switched: r.switched, signal: r.signal,
+        })),
+      };
+    });
+    return {
+      host: evidenceHostVersion(), takenAt: new Date().toISOString(),
+      sessions: Array.isArray(sessions) ? sessions.map(s => ({ id: s.id, parentID: s.parentID, agent: s.agent, title: s.title, model: s.model ? ref(s.model) : undefined })) : sessions,
+      active: await section(() => this.client.session.active().then(a => Object.keys(a))),
+      providerErrors: this.provider.errors, backgroundNotes: this.backgroundNotes, requests, hooks, events, context, decisionLog: rows,
+      store: await section(() => this.storeListing()), hostErrors: this.errorLines(), routerWarnings: this.routerLogLines(), hostOutputTail: this.tail(4_000),
+    };
+  }
+}
+
+/**
+ * The reports about `childID` in the newest of `requests` (the root's provider requests, oldest first) that carries any: a text block with a
+ * `<background-result …>` or `<router-verdict …>` tag that names the child. The call's own `running` acknowledgement mentions the tag
+ * in prose ("…will receive a <background-result …> message…") and is not a report.
+ */
+export function reportsIn(requests: readonly WireRequest[], childID: string): string[] {
+  const texts = (content: unknown): string[] => (typeof content === "string" ? [content] : arr(content).map(obj).flatMap(b => (typeof b.text === "string" ? [b.text] : typeof b.content === "string" ? [b.content] : [])));
+  for (const request of [...requests].reverse()) {
+    const found = request.messages.flatMap(m => texts(m.content))
+      .filter(text => text.includes(childID) && /<(?:background-result|router-verdict)\b/.test(text) && !text.includes("is working in the background"));
+    if (found.length > 0) return [...new Set(found)];
+  }
+  return [];
+}
+
+/**
+ * The root's tool call that its model got a tool result for, in `requests` (the root's provider requests since a `call`, oldest first): the scripted
+ * provider names its tool calls `toolu_smoke_<seq>` (Anthropic) / `call_smoke_<seq>` (Responses) after the request that emitted them, so the call
+ * is the one a `tool` reply emitted, and its result the `tool_result` / `function_call_output` naming it in a later request. Undefined when no
+ * such result exists yet.
+ */
+export function answeredWithoutAfter(requests: readonly WireRequest[], provider: Pick<RoutingProvider, "toolResultsOf">): { callID: string; seq: number; text: string } | undefined {
+  const ids = new Set(requests.filter(r => r.reply === "tool").flatMap(r => [`toolu_smoke_${r.seq}`, `call_smoke_${r.seq}`]));
+  for (const r of requests) {
+    if (!r.toolResult) continue;
+    const result = provider.toolResultsOf(r.messages).find(x => x.id !== undefined && ids.has(x.id));
+    if (result !== undefined && result.id !== undefined) return { callID: result.id, seq: r.seq, text: result.text };
+  }
+  return undefined;
 }
 
 /** Kills whatever a failed test left running. */

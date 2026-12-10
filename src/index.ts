@@ -4945,6 +4945,19 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         ...(routed === undefined ? {} : { routed }),
       };
     },
+    observeReturn(input): void {
+      // The legacy after-hook's role observations for a backgrounded role child (FinishApi.observeReturn): the same call, with the
+      // `task` output the host would have handed it in the foreground. Its arguments are the live call's (they hold the prompt whose
+      // acceptance the run signal reads); after a location handover they are gone and the journaled dispatch stands in, as in
+      // `finish` (PR #306 L2). The attempt's start is gone with them: no run signal then (I6).
+      try {
+        if (rolesNow().size === 0) return;
+        const args = taskArgsByCall.get(input.callID) ?? (input.restored === undefined ? {} : restoredTaskArgs(input.restored));
+        observeRoleReturn(input.callID, args, { output: taskOutputText(input.childSessionID, input.text), metadata: { sessionId: input.childSessionID } });
+      } catch (error) {
+        logger.warn("[router] roles: the role return could not be observed", { error: describeError(error) });
+      }
+    },
     async finish(fin: FinishInput): Promise<FinishResult> {
       // QA-2.1-17: after a restart the in-memory call arguments are gone; the journaled dispatch stands in for them.
       const args: Record<string, unknown> = taskArgsByCall.get(fin.callID) ?? (fin.restored === undefined ? {} : restoredTaskArgs(fin.restored));

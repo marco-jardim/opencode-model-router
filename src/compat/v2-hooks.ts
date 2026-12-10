@@ -4341,12 +4341,24 @@ export async function registerV2Hooks(
         finish: (input, caller) => withinCaller({ parentSessionID: input.parentSessionID, callID: input.callID, ...caller }, () => api.finish(input), input.status === "succeeded"),
         readChildResult: lastAssistantText,
         // The `!running` half of `roleAfterCall`: budget and authority notices, plus its evictions (run through its own `finish`).
-        roleCompletion: async (attempt, text) => {
+        roleCompletion: async (attempt, text, from) => {
           const completed = await roleAfterCall({
             id: attempt.callID, sessionID: attempt.parentSessionID, status: "completed",
             result: { output: { status: "completed", output: text, sessionID: attempt.childSessionID }, content: [{ type: "text", text }] },
             input: { agent: attempt.agent },
           });
+          // The parent's call returned the running acknowledgement, so the legacy after-hook never saw this answer: its role
+          // observations (return / run signals, the attempt's end for re-dispatch checks) are made now, after the host-budget
+          // settle above and before `finish()` attaches or drops the authority request — the foreground order. Only a child that
+          // succeeded, as only a completed call reaches the legacy hook in the foreground. Never (PR #306 review) for a plan
+          // task (executor-owned: the legacy hook never saw those either; the processor does not hand them over anyway), nor for
+          // a recovery (a crash between these observations and the journaled `processed` would make them twice). An adopted
+          // attempt's journaled dispatch stands in for call arguments this instance never had, as in `finish`.
+          if (attempt.outcome === "succeeded" && !from.recovery && !isExecutorOwned(attempt)) {
+            api.observeReturn?.({
+              callID: attempt.callID, childSessionID: attempt.childSessionID, text, ...(from.restored === undefined ? {} : { restored: from.restored }),
+            });
+          }
           if (completed === undefined) return [];
           completed.finish();
           evictCall(attempt.parentSessionID, attempt.callID);

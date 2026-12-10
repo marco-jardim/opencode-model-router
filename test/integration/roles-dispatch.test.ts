@@ -355,6 +355,69 @@ describe("detection and binding rows", () => {
       [unknown.decisionID, "child-u", "note:binding:unknown", "unknown"],
     ]);
   });
+
+  it("a background host: the child binds AFTER the parent's call ended with a running acknowledgement; its note is still written, once", async () => {
+    const world = makeWorld(config({ delegation: "roles", engine: "enforce", ...outcomesDir() }));
+    const exactInput = { agent: "explorer", prompt: "[route class=search risk=low scope=single]\nfind x" };
+    const exactCall = call(world, exactInput);
+    const exact = await world.router.route(exactCall);
+    world.router.commit(exactCall.callID, applied(exactInput, exact));
+    world.router.onCallResult(exactCall.callID, "child-e"); // execute.after: the child is named, the pending entry is dropped
+    world.router.noteBinding("child-e", { kind: "exact", decisionID: exact.decisionID! });
+    world.router.noteBinding("child-e", { kind: "exact", decisionID: exact.decisionID! });
+
+    // An unknown binding carries no decision id: the one the result registered for the child answers.
+    const unknownInput = { agent: "explorer", prompt: "[route class=search risk=low scope=single]\nfind y", description: "find y" };
+    const unknownCall = call(world, unknownInput);
+    const unknown = await world.router.route(unknownCall);
+    world.router.commit(unknownCall.callID, applied(unknownInput, unknown));
+    world.router.onCallResult(unknownCall.callID, "child-u");
+    world.router.noteBinding("child-u", { kind: "unknown", decisionID: null });
+
+    // A child no dispatch of this router knows is still not noted.
+    world.router.noteBinding("child-x", { kind: "unknown", decisionID: null });
+
+    const notes = (await world.rows()).filter((r) => r.reason.startsWith("note:binding:"));
+    expect(notes.map((r) => [r.decisionID, r.childSessionID, r.reason, r.binding])).toEqual([
+      [exact.decisionID, "child-e", "note:binding:exact", "exact"],
+      [unknown.decisionID, "child-u", "note:binding:unknown", "unknown"],
+    ]);
+  });
+
+  // PR #306 review L1: the registry keeps a misclaimed child registered under the dispatch that wrongly claimed it (only marked);
+  // its unknown binding names no decision id, so the registry's would credit that dispatch's row to the wrong child.
+  it("L1: a child misclaimed for a dispatch that binds unknown is never credited with that dispatch's row", async () => {
+    const world = makeWorld(config({ delegation: "roles", engine: "enforce", ...outcomesDir() }));
+    const input = { agent: "explorer", prompt: "[route class=search risk=low scope=single]\nfind z", description: "find z" };
+    const dispatch = call(world, input);
+    const routed = await world.router.route(dispatch);
+    world.router.commit(dispatch.callID, applied(input, routed));
+    // Another child's creation event comes first and is claimed for this dispatch (same parent, agent and title).
+    world.router.onSessionCreated({ sessionID: "child-wrong", parentID: "root", agent: "explorer", title: routed.description });
+    // The call's result names the real child: the claim was wrong (marked), and the call's entry is gone (a background ack).
+    world.router.onCallResult(dispatch.callID, "child-real");
+    world.router.noteBinding("child-wrong", { kind: "unknown", decisionID: null });
+    world.router.noteBinding("child-real", { kind: "exact", decisionID: routed.decisionID! });
+    const notes = (await world.rows()).filter((r) => r.reason.startsWith("note:binding:"));
+    expect(notes.map((r) => [r.decisionID, r.childSessionID, r.reason])).toEqual([[routed.decisionID, "child-real", "note:binding:exact"]]);
+  });
+
+  it("L1: the binding's own decision id decides the row, never an earlier dispatch that claimed the same child", async () => {
+    const world = makeWorld(config({ delegation: "roles", engine: "enforce", ...outcomesDir() }));
+    const firstInput = { agent: "explorer", prompt: "[route class=search risk=low scope=single]\nfind a", description: "find a" };
+    const first = call(world, firstInput);
+    const firstRouted = await world.router.route(first);
+    world.router.commit(first.callID, applied(firstInput, firstRouted));
+    const secondInput = { agent: "explorer", prompt: "[route class=search risk=low scope=single]\nfind b", description: "find b" };
+    const second = call(world, secondInput);
+    const secondRouted = await world.router.route(second);
+    world.router.commit(second.callID, applied(secondInput, secondRouted));
+    // The creation event is claimed for the FIRST dispatch (its title), but the child binds exactly to the SECOND (its nonce).
+    world.router.onSessionCreated({ sessionID: "child-b", parentID: "root", agent: "explorer", title: firstRouted.description });
+    world.router.noteBinding("child-b", { kind: "exact", decisionID: secondRouted.decisionID! });
+    const notes = (await world.rows()).filter((r) => r.reason.startsWith("note:binding:"));
+    expect(notes.map((r) => [r.decisionID, r.childSessionID, r.reason])).toEqual([[secondRouted.decisionID, "child-b", "note:binding:exact"]]);
+  });
 });
 
 describe("detection with per-check check roots (P2.5)", () => {

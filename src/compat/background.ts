@@ -305,6 +305,18 @@ export interface FinishApi {
    * written with its `inflight` and `hold` records; undefined when the plugin does not know the call.
    */
   dispatchOf(callID: string): RestoredDispatch | undefined;
+  /**
+   * The role observations the plugin's legacy `tool.execute.after` makes when a role child's `task` call returns (the return and run
+   * signals, the attempt's end for later re-dispatch checks): on a host that backgrounds the child (OpenCode 2.3+) the call returned
+   * a `running` acknowledgement and the legacy hook never saw the child's answer, so the completion processor reports it here, with
+   * the child's own text, once, BEFORE the role call's authority request is attached or dropped (the foreground order). A call the
+   * plugin does not know as a role dispatch is ignored. Never throws. Absent: an older plugin (nothing is observed).
+   */
+  observeReturn?(input: {
+    readonly callID: string; readonly childSessionID: string; readonly text: string;
+    /** The journaled dispatch of an adopted attempt (a location handover): it stands in for call arguments this instance never had. */
+    readonly restored?: RestoredDispatch;
+  }): void;
   finish(input: FinishInput): Promise<FinishResult>;
   /**
    * The ONE journal (memo §11): `pending.jsonl`, shared by the pending store, the in-flight registry and the held results.
@@ -855,6 +867,12 @@ export interface HeldResults extends HeldSink {
   hold(rec: HeldRecord): Promise<void>;
   /** Persists the child's final text with an active hold (`hold-text`), so a restart can re-run the gate (QA-2.1-6). */
   noteText(handle: string, text: string): Promise<void>;
+  /**
+   * Router notices for the parent about a held child (a role's authority request, a budget stop): they are appended to the verdict text of
+   * `handle`, whoever posts it (the gate or the processor). On a background host the parent's `subagent` call already ended with a
+   * `running` acknowledgement, so the verdict is the only report the parent gets (OpenCode 2.3+). Bounded; consumed by the post.
+   */
+  annotate(handle: string, notices: readonly string[]): void;
   /** True until the verdict entry is posted. */
   isHeld(child: string): boolean;
   /** Pure (§7.1). */
@@ -1158,6 +1176,9 @@ export function createHeldResults(deps: {
     }
   }
 
+  /** Notices waiting for the verdict of a handle ({@link HeldResults.annotate}). */
+  const noticesByHandle = new Map<string, string[]>();
+
   return {
     available: deps.available,
 
@@ -1279,7 +1300,20 @@ export function createHeldResults(deps: {
         .map((e) => ({ handle: e.handle, child: e.childSessionID, label: e.label ?? `session ${e.childSessionID}`, status: e.status }));
     },
 
-    async verdict(handle, v) {
+    annotate(handle, notices) {
+      const kept = notices.map((n) => n.trim()).filter((n) => n.length > 0);
+      if (kept.length === 0) return;
+      noticesByHandle.delete(handle);
+      noticesByHandle.set(handle, [...(noticesByHandle.get(handle) ?? []), ...kept]);
+      trimMap(noticesByHandle, MAX_EARLY_VERDICTS, () => false);
+    },
+
+    async verdict(handle, posted) {
+      // The router's notices for this child ride on its verdict (see `annotate`): taken once, here, before any path posts it.
+      const notices = noticesByHandle.get(handle);
+      noticesByHandle.delete(handle);
+      // Notices are separated as on the foreground result (`roleAfterCall`): one blank line between them.
+      const v: HeldVerdict = notices === undefined ? posted : { ...posted, text: `${posted.text}\n\n${notices.join("\n\n")}` };
       const entry = byHandle.get(handle);
       if (entry === undefined) {
         // QA-2.1-24: its hold failed: the verdict that settles after the failure is posted as a plain notice too.
@@ -1315,8 +1349,13 @@ export function createHeldResults(deps: {
       for (const entry of heldChildren(sessionID)) {
         remove(entry);
         early.delete(entry.handle);
+        noticesByHandle.delete(entry.handle);
       }
-      for (const [handle, rec] of unheld) if (rec.parentSessionID === sessionID) unheld.delete(handle);
+      for (const [handle, rec] of unheld) {
+        if (rec.parentSessionID !== sessionID) continue;
+        unheld.delete(handle);
+        noticesByHandle.delete(handle);
+      }
       deps.journal.append({ v: 1, kind: "forget", session: sessionID, at: now() }).catch((error: unknown) => {
         warnSafe(deps.logger, "[router] held forget not journaled", { sessionID, error: errorText(error) });
       });
@@ -1466,6 +1505,17 @@ export type Trigger =
   /** 3.1 (launcher A). */
   | { kind: "runner"; status: EndFact["outcome"]; text: string; at: number };
 
+/**
+ * What the completion processor tells `roleCompletion` about the answer it hands over. `recovery`: the attempt is being recovered after a
+ * restart (its role observations may already have been made before the crash: `processed` is journaled after them). `restored`: the
+ * journaled dispatch of an adopted attempt (absent when there is none, or it is empty), the call's arguments as far as they are known.
+ * An executor-owned attempt never reaches `roleCompletion` (its runner trigger settles it without a result).
+ */
+export interface RoleCompletionSource {
+  readonly recovery: boolean;
+  readonly restored?: RestoredDispatch;
+}
+
 export interface CompletionDeps {
   observations?: V2Observations;
   /** `caller` (QA-PDF12-9): the caller journaled on the attempt being finished, for the context the finish runs in. */
@@ -1473,7 +1523,7 @@ export interface CompletionDeps {
   /** The child's last assistant message (`ctx.session.context`, C7/O1). */
   readChildResult(child: string): Promise<{ outcome?: EndFact["outcome"]; text?: string } | undefined>;
   /** The `!running` half of `roleAfterCall` (§4.2): budget and authority notices, plus its evictions. */
-  roleCompletion(a: Attempt, text: string): Promise<string[]>;
+  roleCompletion(a: Attempt, text: string, from: RoleCompletionSource): Promise<string[]>;
   /** Idempotent by holder id. */
   releaseLeases(holderID: string): void;
   held: HeldResults;
@@ -1703,14 +1753,20 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
         warnSafe(deps.logger, "[router] change-set capture failed", { callID: a.callID, error: errorText(error) });
       }
     }
-    const notices = await deps.roleCompletion(a, text);
-    const holdForGate = status === "succeeded" ? handle : undefined;
     // QA-2.1-17: a recovery runs after a restart: the plugin rebuilds the gate inputs from the journaled dispatch (`{}` when none).
     // An adopted dispatch whose child kept running (QA-DF1-21: a location the host evicted) ends by its end event instead, and its
     // call arguments went with the evicted instance: it too is finished with the journaled dispatch, when there is one. A live
     // attempt of this instance has none (and a record journaled without a dispatch has an empty one), and keeps its own arguments.
+    // Read once (the adapter hands it over once), before the role completion, which gets the same dispatch (PR #306 L2).
     const adopted = adoptedDispatchSafe(a);
-    const restored = trigger.kind === "recovery" ? (adopted ?? {}) : adopted !== undefined && Object.keys(adopted).length > 0 ? adopted : undefined;
+    const journaled = adopted !== undefined && Object.keys(adopted).length > 0 ? adopted : undefined;
+    const notices = await deps.roleCompletion(a, text, { recovery: trigger.kind === "recovery", ...(journaled === undefined ? {} : { restored: journaled }) });
+    // A held child reaches the parent only through its verdict, and the parent's call already ended with the running acknowledgement:
+    // the router's notices (authority request, budget stop, catalog failure) ride on that verdict. They are computed (and consumed) once,
+    // before the gate can post, so no path drops them. An unheld attempt shows them through the `completed` turn-state provider.
+    if (handle !== undefined) deps.held.annotate(handle, notices);
+    const holdForGate = status === "succeeded" ? handle : undefined;
+    const restored = trigger.kind === "recovery" ? (adopted ?? {}) : journaled;
     observeV2(deps.observations, () => ({ family: "completion-effect", effect: "finish-dispatch", source: "background",
       parentSessionID: a.parentSessionID, callID: a.callID, childSessionID: a.childSessionID }));
     const result = await deps.finish({
