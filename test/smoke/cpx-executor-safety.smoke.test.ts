@@ -139,6 +139,50 @@ function contradiction(ledger: LedgerV1, allowPaused: boolean): string | undefin
   return bad.length > 0 ? `a plan child ended badly: ${bad.join(", ")}` : undefined;
 }
 
+const clipped = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max)}…[${text.length} chars]` : text);
+/** Git-directory entries that mean an operation is in progress in a slot (src/executor/slots/pool.ts OPERATION_STATE_ENTRIES). */
+const OPERATION_ENTRIES = ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
+
+/**
+ * What a failed wait prints about the plan, as cpx-e2e does: the unanswered and answered inbox items, the journal's status
+ * changes (with their reason) and its last events, and every slot's marker with its HEAD, `git status` and any operation in
+ * progress in its git directory. Never throws.
+ */
+async function planStateDetail(run: Pick<Run, "store" | "project" | "planId">): Promise<string> {
+  const parts: string[] = [];
+  try {
+    if (run.planId === undefined) return "plan state: no plan id yet";
+    const ledger = await run.store.read(run.planId);
+    parts.push(`plan ${ledger.planId}: status=${ledger.status}, integration head ${ledger.integration.head}`);
+    parts.push(`inbox (${ledger.inbox.length}): ${ledger.inbox.map(item => json({ id: item.id, kind: item.kind, severity: item.severity, taskId: item.taskId, answer: item.answer, text: clipped(item.text, 700) })).join("\n  ") || "none"}`);
+    parts.push(`tasks: ${json(Object.values(ledger.tasks).map(task => ({ id: task.id, state: task.state, slot: task.slot, attempts: task.attempts.map(attempt => ({ n: attempt.n, outcome: attempt.outcome, verdict: attempt.verdict })) })))}`);
+    try {
+      const events = (await run.store.exportPlan(run.planId)).events;
+      const changes = events.filter(event => event.type === "status-changed");
+      parts.push(`status changes: ${changes.map(event => clipped(json(event), 400)).join("\n  ") || "none"}`);
+      parts.push(`last events (${events.length} in all):\n  ${events.slice(-12).map(event => clipped(json(event), 400)).join("\n  ")}`);
+    } catch (error) { parts.push(`events unavailable: ${String(error)}`); }
+    const markers = path.join(run.project, ".git", "omr-executor", "slots", run.planId);
+    for (const file of (await readdir(markers).catch(() => [] as string[])).filter(name => name.endsWith(".json"))) {
+      const marker = obj(JSON.parse(await readFile(path.join(markers, file), "utf8").catch(() => "{}")));
+      const slotPath = str(marker.path);
+      const view: Obj = { slot: marker.slot, state: marker.state, owner: marker.owner, commit: marker.commit, managers: marker.managers };
+      if (slotPath !== undefined && existsSync(slotPath)) {
+        const read = (...args: string[]): string => {
+          const result = spawnSync("git", args, { cwd: slotPath, encoding: "utf8", windowsHide: true, timeout: 15_000 });
+          return result.error || result.status !== 0 ? `(git ${args[0]} failed: ${(result.stderr || result.error?.message || "").trim().slice(0, 200)})` : result.stdout.trim();
+        };
+        const gitdir = read("rev-parse", "--absolute-git-dir");
+        view.head = read("rev-parse", "HEAD");
+        view.status = read("status", "--porcelain", "--untracked-files=all");
+        view.operationInProgress = OPERATION_ENTRIES.filter(entry => existsSync(path.join(gitdir, entry)));
+      } else view.path = `${slotPath ?? "?"} (missing)`;
+      parts.push(`slot: ${json(view)}`);
+    }
+  } catch (error) { parts.push(`plan state unavailable: ${String(error)}`); }
+  return parts.join("\n");
+}
+
 /** Scheduler rows of the host's v2 observation files: `{family:"scheduler",action,state:{clockMs,detail}}` (src/executor/observations.ts). */
 interface SchedulerRow { readonly action: string; readonly slot: string | null; readonly taskId: string | null; readonly clockMs: number | null; readonly detail: Obj }
 async function schedulerRows(host: RoutingHost): Promise<SchedulerRow[]> {
@@ -252,11 +296,11 @@ async function drive<T>(scenario: Scenario, body: (run: Run, repo: { head: strin
               const ledger = await store.read(run.planId).catch(() => undefined);
               if (ledger !== undefined) {
                 const reason = contradiction(ledger, allowPaused);
-                if (reason !== undefined) throw new Error(`${label}: ${reason} (ledger seq ${ledger.seq}, status ${ledger.status})`);
+                if (reason !== undefined) throw new Error(`${label}: ${reason} (ledger seq ${ledger.seq}, status ${ledger.status})\n${await planStateDetail(run)}`);
                 const markers = await readdir(path.join(host.project, ".git", "omr-executor", "slots", run.planId)).catch(() => [] as string[]);
                 const key = `${ledger.seq}|${front.requests.length}|${markers.join(",")}|${(await schedulerRows(host)).length}`;
                 if (key !== progress.key) progress = { key, at: Date.now() };
-                else if (Date.now() - progress.at > STALL_MS) throw new Error(`${label}: no ledger, provider, slot or observation progress for ${STALL_MS} ms (seq ${ledger.seq}, ${front.requests.length} provider requests)`);
+                else if (Date.now() - progress.at > STALL_MS) throw new Error(`${label}: no ledger, provider, slot or observation progress for ${STALL_MS} ms (seq ${ledger.seq}, ${front.requests.length} provider requests)\n${await planStateDetail(run)}`);
               }
             }
           }
