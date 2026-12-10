@@ -62,8 +62,11 @@ const PROBE_SOURCE = path.join(ROOT, "test", "smoke", "probe", "cpx-probe-plugin
 const RUN_ID = randomUUID().slice(0, 8);
 const CHILD = "cpx-child";
 const SONNET = "anthropic/claude-sonnet-5-5";
-/** Completion envelope of a background child as the host writes it (`<subagent sessionID="..." state="...">`); the probe uses the same pattern. */
-const ENVELOPE = /<subagent\s+sessionID=/;
+/** Completion envelope of a background child as the host writes it; the probe uses the same pattern. Two shapes (the router matches both, src/compat/child-report.ts):
+ *  OpenCode 2.0.x `<subagent sessionID="..." state="...">`; OpenCode 2.3+ (observed on 2.4.6, stored as a `synthetic` message with metadata.source=subagent)
+ *  `<background-result kind="subagent" sessionID="..." state="..." description="...">`. The 2.3+ acknowledgement text names `<background-result kind="subagent">` without a
+ *  sessionID attribute, so it never matches. */
+const ENVELOPE = /<subagent\s+sessionID=|<background-result\s+kind=\\?"subagent\\?"\s+sessionID=/;
 /** Text the probe's `rewrite-completion` mode puts in place of the envelope. */
 const PLACEHOLDER = "held \u2014 verdict pending (probe)";
 const MARKER = /CPX_TAIL_MARKER/;
@@ -676,8 +679,9 @@ d("C6 one-hour cache hint set by a plugin in the context hook", () => {
 });
 
 // ---------------------------------------------------------------------------- C7 ----
-/** `<subagent sessionID="…" state="…">` pairs found in the JSON text of stored messages (quotes may be JSON-escaped). */
-const envelopeStates = (value: unknown): Obj[] => [...json(value).matchAll(/<subagent\s+sessionID=\\?"([^"\\]+)\\?"\s+state=\\?"([^"\\]+)\\?"/g)].map(m => ({ sessionID: m[1], state: m[2] }));
+/** `sessionID` / `state` pairs of the completion envelopes found in the JSON text of stored messages (quotes may be JSON-escaped): `<subagent sessionID="…" state="…">` (2.0.x)
+ *  and `<background-result kind="subagent" sessionID="…" state="…" …>` (2.3+). */
+const envelopeStates = (value: unknown): Obj[] => [...json(value).matchAll(/<(?:subagent|background-result\s+kind=\\?"subagent\\?")\s+sessionID=\\?"([^"\\]+)\\?"\s+state=\\?"([^"\\]+)\\?"/g)].map(m => ({ sessionID: m[1], state: m[2] }));
 /** `JSON.parse` of a probe `error` field (a JSON string cut to 1000 characters); `{ unparsed }` when it is not complete JSON. */
 function parseJsonObject(value: unknown): Obj {
   if (typeof value !== "string") return { unparsed: value };
@@ -945,14 +949,22 @@ d("C10 provider errors: 429, 529 and usage limit", () => {
           const outcome = (lines: readonly ProbeLine[]) => lines.find(l => l.sessionID === root && l.t >= promptedAt && CHILD_ENDED.has(l.kind));
           const terminal = await tryWait(`terminal execution event of the ${c.name} root`, async () => outcome(await probeLines(s.probeFile)), c.capMs);
           let stillRetrying = false;
+          // OpenCode 2.4 answers the test's own interrupt of a step that is in provider retry with `session.step.failed {type: "aborted", message: "Step interrupted"}` (then
+          // `session.execution.interrupted`). That event is the INTERRUPT's, not the host giving up on the fault: only step.failed lines before `interruptedAt` are the host's
+          // (`stepFailed`); the interrupt's own are recorded apart (`stepFailedByInterrupt`) and never counted against "a persistent fault produces no step.failed in the window".
+          let interruptedAt: number | undefined;
           if (!terminal) {
             stillRetrying = true;
             front(host).clearFaults();
+            interruptedAt = Date.now();
             await host.client.session.interrupt({ sessionID: root });
           }
           const idle = await waitIdle(host, root, 60_000);
-          const lines = (await probeLines(s.probeFile)).filter(l => l.sessionID === root && l.t >= promptedAt && l.kind.startsWith("session."));
-          o.relied.push(...lines.filter(l => l.kind === "session.step.failed" || CHILD_ENDED.has(l.kind)));
+          const allLines = (await probeLines(s.probeFile)).filter(l => l.sessionID === root && l.t >= promptedAt && l.kind.startsWith("session."));
+          const byInterrupt = (l: ProbeLine): boolean => interruptedAt !== undefined && l.t >= interruptedAt;
+          const lines = allLines.filter(l => !(l.kind === "session.step.failed" && byInterrupt(l)));
+          const stepFailedByInterrupt = allLines.filter(l => l.kind === "session.step.failed" && byInterrupt(l));
+          o.relied.push(...allLines.filter(l => l.kind === "session.step.failed" || CHILD_ENDED.has(l.kind)));
           const requests = front(host).requests.filter(mine);
           const stored = await host.client.session.context({ sessionID: root });
           const events = (await host.events()).filter(e => obj(e.data).sessionID === root && !/(delta|streamed)/.test(e.type));
@@ -1003,7 +1015,8 @@ d("C10 provider errors: 429, 529 and usage limit", () => {
             requestCount: requests.length, faultsServed: requests.filter(r => r.served !== "forwarded" && r.served !== undefined).length,
             succeededAfterReset: c.kind === "usage-limit" ? requests.some(r => r.served === "forwarded" && (arrivals.get(r.index) ?? 0) >= resetAtMs) : undefined,
             stepFailed: lines.filter(l => l.kind === "session.step.failed").map(lineBrief),
-            probeSessionLines: lines.map(l => ({ kind: l.kind, t: l.t, error: l.error })),
+            stepFailedByInterrupt: stepFailedByInterrupt.map(lineBrief), interruptedAt,
+            probeSessionLines: allLines.map(l => ({ kind: l.kind, t: l.t, error: l.error })),
             // O2: the retry event's error (type / status / message) and the parsed step.failed error, as the host emitted them.
             retryScheduled: events.filter(e => e.type === "session.retry.scheduled").map(e => ({ attempt: obj(e.data).attempt, at: obj(e.data).at, error: { type: obj(obj(e.data).error).type, status: obj(obj(e.data).error).status, message: str(obj(obj(e.data).error).message)?.slice(0, 300), keys: Object.keys(obj(obj(e.data).error)) } })),
             stepFailedParsed: lines.filter(l => l.kind === "session.step.failed").map(l => parseJsonObject(l.error)),
@@ -2086,7 +2099,7 @@ const at = (value: unknown, ...keys: (string | number)[]): unknown => keys.reduc
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const same = (a: unknown, b: unknown): boolean => json(a) === json(b);
 const sortedKeys = (value: unknown): string => json([...list(value).map(String)].sort());
-const ENVELOPE_COMPLETED = /<subagent\s+sessionID=\\?"ses_[A-Za-z0-9]+\\?"\s+state=\\?"completed\\?"/;
+const ENVELOPE_COMPLETED = /<(?:subagent|background-result\s+kind=\\?"subagent\\?")\s+sessionID=\\?"ses_[A-Za-z0-9]+\\?"\s+state=\\?"completed\\?"/;
 const TERMINAL = { ok: "session.execution.succeeded", fail: "session.execution.failed", interrupted: "session.execution.interrupted" } as const;
 
 /** ADR 0007 "Host contracts: branch taken". Each check fails with the contract and decision to reopen when the host stops behaving as decided. */
@@ -2102,7 +2115,7 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     const ob = o.observed;
     check(o, "C2/D2", at(ob, "completion", "parentWoke") === true && at(ob, "completion", "userPromptsAfterAck") === 0, "the host must wake an idle parent with the completion, without a user prompt; D2 relies on the host's completion as a trigger and the router posts none");
     const wire = at(ob, "completion", "wireEnvelope", 0);
-    check(o, "C2/D2", at(wire, "role") === "user" && ENVELOPE_COMPLETED.test(json(at(wire, "message"))), "the completion must reach the model as a `user` message whose text starts `<subagent sessionID=\"ses_…\" state=\"completed\"`; D2/D3 match this exact shape");
+    check(o, "C2/D2", at(wire, "role") === "user" && ENVELOPE_COMPLETED.test(json(at(wire, "message"))), "the completion must reach the model as a `user` message whose text starts `<subagent sessionID=\"ses_…\" state=\"completed\"` (2.0.x) or `<background-result kind=\"subagent\" sessionID=\"ses_…\" state=\"completed\"` (2.3+, observed on 2.4.6); D2/D3 match these exact shapes (src/compat/child-report.ts)");
     const storedEnv = at(ob, "completion", "storedEnvelope", 0);
     check(o, "C2/D2", /"type":"synthetic"/.test(json(storedEnv)) && /"source":"subagent"/.test(json(storedEnv)) && /"state":"completed"/.test(json(storedEnv)), "the completion must be stored as a `synthetic` message with metadata.source=subagent and metadata.state=completed");
   },
@@ -2158,8 +2171,18 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     // The plugin API's own lever is the part field `cache: {type, ttlSeconds}` (SystemPart / TextPart, @opencode/ai schema/messages.d.ts + options.d.ts);
     // the Anthropic protocol maps ttlSeconds >= 3600 to `cache_control {type: "ephemeral", ttl: "1h"}` (protocols/anthropic-messages.js).
     check(o, "C6/D5", at(ob, "variants", "system", "hintsApplied") === true && at(ob, "variants", "message", "hintsApplied") === true, "the probe must be able to set `cache` on the last system part and on the last text part of the last message in the context hook (no lever => D5 stays withdrawn)");
-    check(o, "C6/D5", at(ob, "providerCarriesOneHourOnSystem") === true, "D5 decision: a `cache: {type: ephemeral, ttlSeconds: 3600}` hint on the last system part must reach the provider as cache_control ttl 1h on the system block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.system); if it does not, D5 stays withdrawn (re-decide D5 from variants.system in C6.json)");
-    check(o, "C6/D5", at(ob, "providerCarriesOneHourOnMessage") === true, "D5 decision: the same hint on the last text part of the last message must reach the provider as cache_control ttl 1h on that message block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.message); if it does not, re-decide D5 from variants.message in C6.json");
+    // Host change (observed on OpenCode 2.4.6; v2.0.26 carried the hint): the part field `cache: {type: "ephemeral", ttlSeconds: 3600}` is accepted by the context hook but the provider
+    // request carries NO `ttl` anywhere (every cache_control stays `{type: "ephemeral"}`). D5 is withdrawn in ADR 0007 and the router never sets a TTL (no `ttlSeconds` in src/), so a host that
+    // ignores the hint changes nothing for the product: the branch below pins that the hint is ignored COMPLETELY (no 1 h marker anywhere, no `ttl` key in any request), not just on one block.
+    const honoursTtl = at(ob, "providerCarriesOneHourAnywhere") === true || at(ob, "variants", "all", "oneHourAnywhere") === true;
+    const noTtlAnywhere = (variant: string): boolean => { const rs = list(at(ob, "variants", variant, "requests")); return rs.length >= 2 && rs.every(r => list(at(r, "ttl")).length === 0 && list(at(r, "oneHourStrings")).length === 0 && at(r, "oneHourOnSystem") === false && at(r, "oneHourOnMessage") === false); };
+    if (honoursTtl) {
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnSystem") === true, "D5 decision: a `cache: {type: ephemeral, ttlSeconds: 3600}` hint on the last system part must reach the provider as cache_control ttl 1h on the system block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.system); if it does not, D5 stays withdrawn (re-decide D5 from variants.system in C6.json)");
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnMessage") === true, "D5 decision: the same hint on the last text part of the last message must reach the provider as cache_control ttl 1h on that message block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.message); if it does not, re-decide D5 from variants.message in C6.json");
+    } else {
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnSystem") === false && noTtlAnywhere("system"), "the host ignores the `cache.ttlSeconds` hint on the last system part (OpenCode 2.3+): no request of the system variant may carry a `ttl` key or a 1 h marker anywhere; D5 stays withdrawn (a 1 h marker on one block only is a partial lever: re-decide D5 from variants.system in C6.json)");
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnMessage") === false && noTtlAnywhere("message"), "the host ignores the `cache.ttlSeconds` hint on the last text part of the last message (OpenCode 2.3+): no request of the message variant may carry a `ttl` key or a 1 h marker anywhere; D5 stays withdrawn (re-decide D5 from variants.message in C6.json)");
+    }
     // QA-0.1-17: the host keeps 5-minute markers on the last tool and the first system part; the provider wants longer TTLs before shorter ones (tools -> system -> messages).
     // The "all" variant sets 1 h on the first + last system part, the last tool and the last message. When every one of them reached the wire as 1 h, the order must be monotonic;
     // otherwise the branch (what cannot carry 1 h, and why) is recorded in observed.oneHourLayout.branch and is not a failure of this check.
@@ -2410,7 +2433,7 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     check(o, "C15/O5", at(ob, "compaction", "requestKind") === "compaction" && at(ob, "compaction", "requestHasPlaceholder") === true && at(ob, "compaction", "requestHasOriginal") === false && typeof at(ob, "compaction", "placeholderLeaf") === "string", "O5: the compaction request body must carry the placeholder (asserted at a leaf path) and not the original");
     // QA-0.1-11: variant with a REAL background completion in the compacted history and both rewrite modes active.
     const v = at(ob, "realCompletion");
-    check(o, "C15/D3", at(v, "storedEnvelopeBeforeCompact") === true, "scenario precondition: the history to compact must hold a real `<subagent …>` completion envelope (a real background child's completion)");
+    check(o, "C15/D3", at(v, "storedEnvelopeBeforeCompact") === true, "scenario precondition: the history to compact must hold a real completion envelope (`<subagent …>` on 2.0.x, `<background-result kind=\"subagent\" …>` on 2.3+; a real background child's completion)");
     check(o, "C15/D3", at(v, "hookSawEnvelope") === true && Number(at(v, "completionReplacements")) >= 1, "the compaction hook must see the real completion envelope in event.messages and be able to replace it with the placeholder (D3 held results in compaction)");
     check(o, "C15/D3", at(v, "requestKind") === "compaction" && at(v, "requestHasPlaceholder") === true && at(v, "requestHasEnvelope") === false, "the compaction request must carry the placeholder and NOT the raw completion envelope when a real background completion is in the compacted history");
     check(o, "C15/O5", at(v, "statuses") !== undefined && list(at(v, "statuses")).length >= 1 && at(v, "succeeded") === true, "the compaction of a session holding a real completion must complete: every compaction record has status `completed` and no error");

@@ -1440,6 +1440,8 @@ describe("classifyCapacity (QA-1.1-8; ADR 0007 D6 and D13)", () => {
     [{ status: 529 }, "overload"],
     [{ type: null, status: null }, null],
     [{}, null],
+    // OpenCode 2.4: the step.failed an interrupt emits (`{type: "aborted", message: "Step interrupted"}`) is no capacity signal.
+    [{ type: "aborted" }, null],
   ] as const)("%j → %s", (error, expected) => {
     expect(classifyCapacity(error)).toBe(expected);
   });

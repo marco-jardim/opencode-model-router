@@ -814,6 +814,9 @@ describe("provider error classification (R3)", () => {
     { type: "unknown", status: null, klass: null },
     { type: "provider.auth", status: 401, klass: null },
     { type: "Provider.Quota", status: null, klass: null },
+    // OpenCode 2.4: interrupting a step in provider retry emits `session.step.failed {type: "aborted", message: "Step interrupted"}`
+    // (C10 persistent faults, C13 foreground interrupt). It is no capacity signal and must never halve a limit or pause a plan.
+    { type: "aborted", status: null, klass: null },
   ];
 
   it.each(cases)("classifies $type / $status as $klass", ({ type, status, klass }) => {
