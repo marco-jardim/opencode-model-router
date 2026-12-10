@@ -83,6 +83,8 @@ export const obj = (value: unknown): Obj => (value !== null && typeof value === 
 export const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 export const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 export const ref = (m: ModelRef) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
+/** The bound of each step of a host boot (the listening line, then each plugin's state); `launch` waits on it per step. */
+export const HOST_START_MS = 40_000;
 export async function waitFor<T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = 30_000, stepMs = 100): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -945,7 +947,8 @@ export class RoutingHost {
       // A signal-terminated child (SIGTERM/SIGKILL on POSIX) has exitCode null and signalCode set; both mean it is gone.
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`OpenCode 2 exited early:\n${this.output}`);
       return /server listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(this.output.slice(outputFrom))?.[1];
-    }, 40_000);
+    }, HOST_START_MS);
+    this.restartProgress?.("host-booting");
     timing?.mark("host.listening.observed", { launch });
     if (tree) this.registerRoot(child, tree, await rootRow);
     this.authorization = basic("opencode", password);
@@ -954,6 +957,7 @@ export class RoutingHost {
     timing?.mark("host.client.end", { launch });
     timing?.mark("host.catalog.start", { launch });
     await this.client.agent.list(); // a catalog read starts the native plugin graph
+    this.restartProgress?.("host-booting");
     timing?.mark("host.catalog.end", { launch });
     const wanted = [...(preProbe ? ["routing-smoke-preprobe"] : []), ...(this.options.withoutRouter ? ["routing-smoke-probe"] : ["opencode-model-router", "routing-smoke-probe"])];
     for (const id of wanted) {
@@ -961,8 +965,9 @@ export class RoutingHost {
       const state = await waitFor(`${id} plugin state`, async () => {
         const found = (await this.client.plugin.list()).data.find(p => p.id === id)?.state;
         return found && (found.status === "active" || found.status === "failed") ? found : undefined;
-      }, 40_000);
+      }, HOST_START_MS);
       if (state.status !== "active") throw new Error(`${id} plugin is ${state.status}: ${state.error ?? ""}\n${this.output}`);
+      this.restartProgress?.("host-booting");
       timing?.mark("host.plugin.wait.end", { launch, plugin: id });
     }
     timing?.mark("host.launch.end", { launch });
@@ -974,12 +979,15 @@ export class RoutingHost {
    * override/probe/opencode.json rewrite, no log truncation (hooks/events observed before the restart survive). New password,
    * port, client and authorization. `stop()` still works afterwards. Opt-in `{ tree: false, serverPid }` kills only the
    * SDK-reported server pid (no descendants); `beforeRelaunch` can observe the kill with the provider still live.
-   * The default kill path is unchanged.
+   * The default kill path is unchanged. `onPhase` (smoke-only, optional) reports the restart's progress to a caller that waits on
+   * it: "host-stopping" before the kill, "host-stopped" once the old port closed, "host-booting" at the relaunch and again after
+   * each boot step that completed (listening line, catalog, each plugin), "host-ready" when the relaunch returned.
    */
-  async restart(options?: { tree: false; serverPid: number; beforeRelaunch?: () => Promise<void> }): Promise<void> {
+  async restart(options?: { tree: false; serverPid: number; beforeRelaunch?: () => Promise<void> }, onPhase?: (phase: "host-stopping" | "host-stopped" | "host-booting" | "host-ready") => void): Promise<void> {
     if (this.teardown) throw new Error("RoutingHost.restart(): the host is already stopped");
     if (!this.plan) throw new Error("RoutingHost.restart(): the host never booted");
     const oldPort = this.port;
+    onPhase?.("host-stopping");
     if (options?.tree === false) {
       const pid = options.serverPid;
       if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) throw new Error("RoutingHost.restart(): invalid server pid");
@@ -989,9 +997,15 @@ export class RoutingHost {
       } else process.kill(pid, "SIGKILL");
     } else await this.killChild();
     await waitFor("old host port to close", async () => (await portOpen(oldPort)) ? undefined : true, 10_000, 200);
+    onPhase?.("host-stopped");
     if (options?.beforeRelaunch) await options.beforeRelaunch();
-    await this.launch();
+    onPhase?.("host-booting");
+    this.restartProgress = onPhase;
+    try { await this.launch(); } finally { this.restartProgress = undefined; }
+    onPhase?.("host-ready");
   }
+  /** Set only while `restart` relaunches: `launch` reports each completed boot step through it. */
+  private restartProgress: ((phase: "host-booting") => void) | undefined;
 
   /**
    * #95: registers the spawned child as its tree's root (name, created after the spawn, not in the baseline: `ProcessTree.setRoot`).
