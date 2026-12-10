@@ -6,7 +6,7 @@
 
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
-  gitEnvironment, gitExecutable, gitPointers, hardeningArgs, isNetworkOrDevicePath, repositoryDriverArgs,
+  gitEnvironment, gitExecutable, gitPointers, hardeningArgs, isNetworkOrDevicePath, realGitExecutable, repositoryDriverArgs,
   spawnBounded, stripUrlUserinfo, workRootGuards,
 } from "../router/git-tools";
 import {
@@ -71,7 +71,24 @@ export function hardenedEnvironment(extra: Readonly<Record<string, string>> | un
 }
 
 /**
- * Production GitRunner: `spawnBounded(gitExecutable(workRootGuards(toplevel)), args, cwd, {env, timeoutMs, maxBytes, signal})`.
+ * The git executable of the executor's runners for `toplevel`, resolved on first use and then kept (as the runners kept it
+ * before): {@link gitExecutable} outside the work-root guards, and on Windows, for a Git for Windows `cmd\git.exe` redirector,
+ * the `git.exe` it starts ({@link realGitExecutable}, same trust checks), which saves a process per call. A call and the driver
+ * listing before it ({@link withRepositoryDrivers}) take it from one such function (`create.ts` shares it), so they run one binary.
+ */
+export function executorGitExecutable(toplevel: string): () => string {
+  let resolved: string | undefined;
+  return () => {
+    if (resolved === undefined) {
+      const guards = workRootGuards(toplevel);
+      resolved = realGitExecutable(gitExecutable(guards), guards);
+    }
+    return resolved;
+  };
+}
+
+/**
+ * Production GitRunner: `spawnBounded(<executorGitExecutable(toplevel)>, args, cwd, {env, timeoutMs, maxBytes, signal})`.
  * mode "hardened": env = `gitEnvironment(o.env ?? {})` (`o.env` is EXTRA, never a replacement) with `LC_ALL=C` and an
  * empty `LANGUAGE` forced.
  * mode "user": the process environment minus GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE,
@@ -80,19 +97,19 @@ export function hardenedEnvironment(extra: Readonly<Record<string, string>> | un
  * A timeout throws `{code: "ETIMEDOUT"}`, truncated output `{code: "EOUTPUT"}`, an abort `{code: "ABORT_ERR"}`.
  * Never a shell (git-tools `spawnBounded` spawns with `shell: false`).
  */
-export function createGitRunner(o: { mode: "hardened" | "user"; toplevel: string }): GitRunner {
-  let executable: string | undefined;
+export function createGitRunner(o: { mode: "hardened" | "user"; toplevel: string; executable?: () => string }): GitRunner {
+  const executable = o.executable ?? executorGitExecutable(o.toplevel);
   return {
     async run(args: readonly string[], p: ProcOpts): Promise<ProcessResult> {
       try { p.service?.prepare(); } catch { /* Diagnostics only. */ }
       try {
         if (p.stdin !== undefined) throw new Error("the git runner does not support stdin");
-        executable ??= gitExecutable(workRootGuards(o.toplevel));
+        const file = executable();
         const env = o.mode === "hardened" ? hardenedEnvironment(p.env) : userEnvironment(p.env);
         const started = Date.now();
         const bounds = { env, timeoutMs: p.timeoutMs, maxBytes: p.maxOutputBytes ?? GIT_MAX_OUTPUT_BYTES, settleOnFailure: true,
           ...(p.service === undefined ? {} : { service: p.service }) };
-        const result = await spawnBounded(executable, args, p.cwd, p.signal === undefined ? bounds : { ...bounds, signal: p.signal });
+        const result = await spawnBounded(file, args, p.cwd, p.signal === undefined ? bounds : { ...bounds, signal: p.signal });
         if (result.failure !== undefined) {
           throw new GitRunnerError(result.failure.endsWith("timed out") ? "ETIMEDOUT" : "ABORT_ERR", result.failure);
         }
@@ -190,7 +207,8 @@ export function gitCallLocation(args: readonly string[], cwd: string): { cwd: st
  * A hardened `GitRunner` (`createGitRunner({ mode: "hardened" })`, possibly with a hardening prefix) whose every call first
  * blanks the filter/merge drivers only the repository's own configuration names and sets its own `protocol.<name>.allow` to
  * `never` (git-tools `repositoryDriverArgs`, include targets of any condition included), placed before the call's own
- * arguments. The configuration is read again for every call (one `git config` process, plus one per include target): a
+ * arguments. The configuration is read again for every call (one `git config` process, plus one per include target, plus, with a filter
+ * or merge program configured, the `.lfsconfig` reads, started together: `rev-parse` and two blob queries): a
  * driver added or changed mid-plan (a hook-less `git config` in a slot, a checkout that switches an `onbranch:` include) is
  * never missed, and it costs far less than the call it protects. The listing runs where the call runs (its `-C`, `--git-dir`,
  * `--work-tree`) in the call's own environment with the user's system/global configuration visible, so a global LFS filter
@@ -216,8 +234,7 @@ export function gitCallLocation(args: readonly string[], cwd: string): { cwd: st
  * call's outcome: what it leaves as pointer files is one warning (each distinct message once per process), and (#227) the
  * call's result carries them as `lfsLeft`, from which a land raises its inbox item.
  */
-export function withRepositoryDrivers(inner: GitRunner, toplevel: string): GitRunner {
-  let executable: string | undefined;
+export function withRepositoryDrivers(inner: GitRunner, toplevel: string, executableOf: () => string = executorGitExecutable(toplevel)): GitRunner {
   const restore = async (target: LfsRestoreTarget, o: { timeoutMs: number; env?: Readonly<Record<string, string>>; signal?: AbortSignal }):
     Promise<LfsPointersLeft[]> => {
     const call: LfsRestoreGit = (args, extra) => runner.run(args, {
@@ -243,9 +260,8 @@ export function withRepositoryDrivers(inner: GitRunner, toplevel: string): GitRu
       const env = { ...(p.env ?? {}), ...EXECUTOR_GIT_ENV };
       let drivers: string[];
       try {
-        executable ??= gitExecutable(workRootGuards(toplevel));
         drivers = await repositoryDriverArgs(cwd, {
-          executable, env: hardenedEnvironment(env), required: true, forwardUser: true, location,
+          executable: executableOf(), env: hardenedEnvironment(env), required: true, forwardUser: true, location,
           timeoutMs: Math.min(p.timeoutMs, DRIVER_LISTING_TIMEOUT_MS), ...(p.signal === undefined ? {} : { signal: p.signal }),
         });
       } catch (error) {

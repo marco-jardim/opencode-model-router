@@ -675,17 +675,50 @@ function enclosingWorktree(roots: readonly string[], path: string): string | und
   return roots.find(root => inside(root, target) && foldCase(relative(root, target).split(/[\\/]/)[0] ?? "") !== ".git");
 }
 
+/** The two blobs git-lfs reads `.lfsconfig` from when the work tree has no such file, in its order. */
+const LFSCONFIG_BLOBS = [":.lfsconfig", "HEAD:.lfsconfig"] as const;
+
+/** A query's outcome, kept apart from its promise so that a result nobody reads cannot become an unhandled rejection. */
+type Settled<T> = { readonly value: T } | { readonly error: unknown };
+
+/** Runs `run` now (a query's process starts before the first await) and never rejects: the outcome is the value. */
+async function settled<T>(run: () => Promise<T>): Promise<Settled<T>> {
+  try { return { value: await run() }; } catch (error) { return { error }; }
+}
+
+/** The value of a {@link Settled}, or its error thrown now: the failure serial code would have raised at this point. */
+function unsettled<T>(outcome: Settled<T>): T {
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
+}
+
 /**
  * #184: the `.lfsconfig` entries git-lfs would read where the protected command runs, picked as git-lfs picks the file: the
  * work tree's `.lfsconfig` when it exists, else the index's (`:.lfsconfig`), else `HEAD:.lfsconfig` (a bare repository, or a
  * call outside a work tree, starts at the index). The work tree's file must be a regular file git reads with exit 0 (else
  * this fails closed); a blob git cannot read is skipped, as git-lfs skips it, keeping whatever git printed before it failed.
- * Throws for a work-tree `.lfsconfig` that is a link, and for an include directive in the file read: git-lfs has git read `.lfsconfig` with
- * `--includes`, so git would open the included file (on Windows a network path there sends the user's credentials).
+ * `rev-parse` and both blob queries start together (see the body). Only what the precedence reads can fail the call with
+ * its own error; but all three share the listing's deadline and are awaited together, so a blob query that is not read and
+ * hangs (a very large blob) delays the listing to the deadline and then fails it with the timeout error, where asking them one
+ * after the other would have succeeded. Every read here passes `--no-includes`: none opens an include's target.
+ * Throws for a work-tree `.lfsconfig` that is a link, and for an include directive in the file read (the `include.path` entry is
+ * still listed): git-lfs has git read `.lfsconfig` with `--includes`, so git would open the included file (on Windows a network
+ * path there sends the user's credentials).
  * `deadline` bounds the work tree's lstat as it bounds the include checks.
  */
 async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined): Promise<ConfigEntry[]> {
-  const top = await query(["rev-parse", "--show-toplevel"], { anyExit: true });
+  // The toplevel and both blobs are started together, before it is known whether the work tree holds the file (each is a git
+  // process, so asking one after the other costs three process times). All three are awaited, so none is left running and
+  // none rejects unobserved; their results are then taken in the order git-lfs picks the file, and a failure of one that is
+  // not read (the blobs, when the work tree's file is) is not raised. Not the same as asking them one after the other: a
+  // query that hangs holds all three to the shared deadline (no cancellation).
+  const [topProbe, ...blobProbes] = await Promise.all([
+    settled(() => query(["rev-parse", "--show-toplevel"], { anyExit: true })),
+    // `--no-includes`: git follows an include in a blob by default (not in a `--file`), and would open its target (a network path
+    // sends the user's credentials) before the check below, which looks only at the listed `include.path` entry, could refuse it.
+    ...LFSCONFIG_BLOBS.map(blob => settled(() => query(["config", "--blob", blob, "--no-includes", "-z", "--list"], { anyExit: true }))),
+  ]);
+  const top = unsettled(topProbe);
   const worktree = top.code === 0 ? top.stdout.replace(/\r?\n$/, "") : "";
   const file = worktree === "" ? undefined : join(worktree, ".lfsconfig");
   const stats = file === undefined ? undefined : await statWithin(file, deadline, false);
@@ -693,12 +726,12 @@ async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined
   if (stats !== undefined && !stats.isFile()) throw new Error("Refusing to run git: the work tree's .lfsconfig is not a regular file");
   const entries: ConfigEntry[] = [];
   if (file !== undefined && stats !== undefined) {
-    const read = await query(["config", "--file", file, "-z", "--list"]);
+    const read = await query(["config", "--file", file, "--no-includes", "-z", "--list"]);
     if (read.code !== 0) throw new Error(`Cannot read the work tree's .lfsconfig (exit ${read.code})`);
     entries.push(...configEntries(read.stdout));
   } else {
-    for (const blob of [":.lfsconfig", "HEAD:.lfsconfig"]) {
-      const read = await query(["config", "--blob", blob, "-z", "--list"], { anyExit: true });
+    for (const probe of blobProbes) {
+      const read = unsettled(probe);
       entries.push(...configEntries(read.stdout));
       if (read.code === 0) break;
     }
@@ -884,6 +917,64 @@ export function selectGitExecutable(candidates: readonly string[], guarded: read
   const selected = firstOutside(candidates, guarded);
   if (selected !== undefined) return selected;
   throw new Error(`Refusing git executable inside the session repository: ${candidates[0]}`);
+}
+
+/** Where Git for Windows keeps the git.exe its `cmd\git.exe` redirector starts: one layout per install (x64, ARM64, 32-bit). */
+const GIT_FOR_WINDOWS_LAYOUTS = ["mingw64", "clangarm64", "mingw32"] as const;
+
+/**
+ * The git.exe a Git for Windows redirector starts. `selected` (what {@link gitExecutable} chose, a real path that already passed
+ * the work-root guards) is replaced only when it is `<install>\cmd\git.exe` and exactly one of
+ * `<install>\{mingw64,clangarm64,mingw32}\bin\git.exe` exists as a regular file whose real path is that very path (no link on
+ * the way: the redirector's own path is a real path, so the install directory is) and lies outside every guard, the same checks
+ * as the redirector's. Nothing else is looked at (never PATH). Anything else (another platform, a scoop shim, `bin\git.exe`,
+ * a missing, ambiguous, linked or guarded sibling) keeps `selected`. The redirector costs a second process per git call
+ * (about 15 ms on Windows). The real executable gets the caller's environment unchanged. Probed against the redirector (with
+ * and without MSYSTEM, HOME and a minimal PATH inherited): the environment of the shell git starts for an alias or a filter
+ * is the same in every variable but one, the order of PATH, where git.exe puts `$HOME/bin` before `mingw64\bin` and
+ * `usr\bin` and the redirector after them. Prefixing PATH like the redirector does not reproduce its order (it duplicates
+ * them), so the difference stays. `sh`, `git`, `git-lfs` and the exec path resolve to the same files either way.
+ */
+export function realGitExecutable(selected: string, guards: readonly string[], platform: NodeJS.Platform = process.platform,
+  host: { real?: (path: string) => string | undefined; outside?: (real: string, guards: readonly string[]) => boolean;
+    /** Candidate homes (default: HOME, HOMEDRIVE + HOMEPATH, `homedir()`), and the real path of a home or guard directory. */
+    homes?: readonly (string | undefined)[]; realDir?: (dir: string) => string } = {}): string {
+  if (platform !== "win32" || !win32.isAbsolute(selected)) return selected;
+  const [file, directory] = [win32.basename(selected).toLowerCase(), win32.basename(win32.dirname(selected)).toLowerCase()];
+  if (file !== "git.exe" || directory !== "cmd") return selected;
+  const real = host.real ?? realFile;
+  const outside = host.outside ?? ((path, dirs) => firstOutside([path], dirs) !== undefined);
+  const install = win32.dirname(win32.dirname(selected));
+  const found: { path: string; real: string }[] = [];
+  for (const layout of GIT_FOR_WINDOWS_LAYOUTS) {
+    const path = win32.join(install, layout, "bin", "git.exe");
+    const resolved = real(path);
+    if (resolved !== undefined) found.push({ path, real: resolved });
+  }
+  const [only] = found;
+  if (found.length !== 1 || only === undefined || only.real.toLowerCase() !== only.path.toLowerCase() || !outside(only.real, guards)) return selected;
+  // The real git.exe puts `$HOME/bin` before the install's own directories in the PATH of the shells git starts (the redirector
+  // after them). When a work-root guard is the home directory, contains it, or lies at or above `<home>\bin`, that directory is
+  // repository content: keep the redirector. Same resolution of home and of the guards as `guardable` and `firstOutside`.
+  // Git builds `$HOME/bin` from the HOME it sees, else HOMEDRIVE + HOMEPATH, else USERPROFILE (`homedir()`): all three are
+  // checked, read from this process's environment (what the runner's git gets, `gitEnvironment` keeps them). A candidate that is
+  // unset, empty or not absolute is ignored. Any failure to resolve a home or a guard keeps the redirector: this never throws.
+  try {
+    const drive = envValue(process.env, "HOMEDRIVE");
+    const homePath = envValue(process.env, "HOMEPATH");
+    const candidates = host.homes ?? [envValue(process.env, "HOME"), drive && homePath ? `${drive}${homePath}` : undefined, homedir()];
+    const resolveDir = host.realDir ?? ((dir: string) => (existsSync(dir) ? realpath(dir) : dir));
+    const homeBins = candidates.filter((home): home is string => home !== undefined && home !== "" && win32.isAbsolute(home))
+      .map(home => win32.join(resolveDir(home), "bin"));
+    for (const guard of guards) {
+      const dir = resolveDir(guard);
+      for (const homeBin of homeBins) {
+        const relation = win32.relative(dir, homeBin);
+        if (relation === "" || (relation !== ".." && !relation.startsWith("..\\") && !win32.isAbsolute(relation))) return selected;
+      }
+    }
+  } catch { return selected; }
+  return only.real;
 }
 
 /** `path` is `root` or below it (lexical; callers pass real paths). */
