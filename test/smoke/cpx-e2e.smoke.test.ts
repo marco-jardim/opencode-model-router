@@ -19,6 +19,7 @@ import { detectManagers, planProvision } from "../../src/executor/slots/provisio
 import { isSlotRecord } from "../../src/executor/slots/pool";
 import { spawnBounded } from "../../src/router/git-tools";
 import { observeFull } from "../../src/executor/integrate/checks";
+import { LATE_ANNOTATION_HEADING, PENDING_GUARANTEES_TEXT } from "../../src/compat/background";
 import type { TaskScript } from "../fixtures/cpx/e2e/scripts";
 import type { TestEvent } from "node:test/reporters";
 import { loadScript, scriptedTurns, type PlanScript } from "../fixtures/cpx/e2e/scripts";
@@ -138,14 +139,48 @@ function assertSinglePassVerdict(history: unknown, childID: string, criterion = 
   expect(verdicts.filter(tag => /\bverdict="PASS"/.test(tag)), `${criterion}: completion-time PASS verdict for ${childID}`).toHaveLength(1);
 }
 
-/** PENDING_GUARANTEES_TEXT (src/compat/background.ts): the child's completion was still processing when the request was built. */
-const ADHOC_PENDING = "router guarantees pending";
+/** The child's completion was still processing when the request was built (ADR 0007 D2). */
+const ADHOC_PENDING = PENDING_GUARANTEES_TEXT;
 /** One `Completed since your last turn` line of a background child in one request's tail, with the handles listed for its description. */
 interface AdHocTailLine { requestIndex: number; text: string; listed: string[] }
+/**
+ * One distinct late-annotation entry (PR #310) naming a background child: `position` is its index in the parent's history (append-only
+ * within a session), `requestIndex` the first request whose history carries it, `lines` every line of the entry.
+ */
+interface AdHocLateEntry { requestIndex: number; position: number; description: string; text: string; lines: string[] }
+
+/** A message's text as the model reads it, never JSON-escaped. */
+function messageText(message: Obj): string {
+  return typeof message.content === "string" ? message.content : arr(message.content).map(block => String(obj(block).text ?? "")).join("\n");
+}
 
 /** The text of a request's dynamic tail (`<router-state>`) as the model reads it, never JSON-escaped. */
 function tailText(request: CpxRequest): string {
-  return messages(request).filter(tail).map(message => typeof message.content === "string" ? message.content : arr(message.content).map(block => String(obj(block).text ?? "")).join("\n")).join("\n");
+  return messages(request).filter(tail).map(messageText).join("\n");
+}
+
+/** `- <role> "<description>" (<child>): <annotations>` (src/compat/background.ts renderCompleted and renderLateAnnotation). */
+function annotationLine(line: string, childID: string): { description: string; text: string } | undefined {
+  const marker = ` (${childID}): `;
+  const at = line.indexOf(marker);
+  if (!line.startsWith("- ") || at < 0) return undefined;
+  const label = line.slice(2, at);
+  return { description: /"(.*)"$/.exec(label)?.[1] ?? label, text: line.slice(at + marker.length) };
+}
+
+/** The handles a request's tail lists under `Unverified delegations` for this description. */
+function listedHandles(request: CpxRequest, description: string): string[] {
+  let section = "";
+  const handles: string[] = [];
+  for (const line of tailText(request).split(/\r?\n/)) {
+    if (line.startsWith("[router] ")) {
+      section = line;
+      continue;
+    }
+    const entry = section.startsWith("[router] Unverified delegations") ? /^- (vrf_[A-Za-z0-9]+) · (?:.+ · )?risk \S+ · (.+)$/.exec(line) : null;
+    if (entry && entry[2] === description) handles.push(entry[1]!);
+  }
+  return handles;
 }
 
 /**
@@ -153,53 +188,76 @@ function tailText(request: CpxRequest): string {
  * request order, each with the handles the same tail lists under `Unverified delegations` for the line's description.
  */
 function adHocTailLines(requests: readonly CpxRequest[], childID: string): AdHocTailLine[] {
-  const marker = ` (${childID}): `;
   const lines: AdHocTailLine[] = [];
   for (const request of [...requests].sort((a, b) => a.index - b.index)) {
     let section = "";
-    const found: Array<{ description: string; text: string }> = [];
-    const handles: Array<{ handle: string; description: string }> = [];
     for (const line of tailText(request).split(/\r?\n/)) {
       if (line.startsWith("[router] ")) {
         section = line;
         continue;
       }
-      const at = line.indexOf(marker);
-      if (section.startsWith("[router] Completed since your last turn:") && line.startsWith("- ") && at >= 0) {
-        // `- <role> "<description>" (<child>): <annotations>` (src/compat/background.ts renderCompleted).
-        const label = line.slice(2, at);
-        found.push({ description: /"(.*)"$/.exec(label)?.[1] ?? label, text: line.slice(at + marker.length) });
-      } else if (section.startsWith("[router] Unverified delegations")) {
-        const entry = /^- (vrf_[A-Za-z0-9]+) · (?:.+ · )?risk \S+ · (.+)$/.exec(line);
-        if (entry) handles.push({ handle: entry[1]!, description: entry[2]! });
-      }
-    }
-    for (const line of found) {
-      lines.push({ requestIndex: request.index, text: line.text, listed: handles.filter(entry => entry.description === line.description).map(entry => entry.handle) });
+      const found = section.startsWith("[router] Completed since your last turn:") ? annotationLine(line, childID) : undefined;
+      if (found) lines.push({ requestIndex: request.index, text: found.text, listed: listedHandles(request, found.description) });
     }
   }
   return lines;
 }
 
 /**
- * G2 for a background child (ADR 0007 D2): its annotation reaches the tail on exactly one line. One `router guarantees pending` line
- * may precede it (the first request's settle wait ran out before the completion was processed); a second one fails. A deferred child's
- * annotation carries the footer `[router] unverified · vrf_…`, whose handle is the one `Unverified delegations` lists for the child.
+ * G2: the distinct late-annotation entries (`session.synthetic`, heading LATE_ANNOTATION_HEADING) that name this child in the history
+ * of the requests. Every later request repeats an entry at the same history position, so an entry counts once, at its first request.
  */
-function judgeAdHocAnnotation(lines: readonly AdHocTailLine[], childID: string, deferred: boolean): { annotation: AdHocTailLine; pending?: AdHocTailLine } {
+function adHocLateEntries(requests: readonly CpxRequest[], childID: string): AdHocLateEntry[] {
+  const entries = new Map<string, AdHocLateEntry>();
+  for (const request of [...requests].sort((a, b) => a.index - b.index)) {
+    messages(request).forEach((message, position) => {
+      if (tail(message) || message.role !== "user") return;
+      const text = messageText(message);
+      if (!text.startsWith(LATE_ANNOTATION_HEADING)) return;
+      const lines = text.slice(LATE_ANNOTATION_HEADING.length).split(/\r?\n/).filter(line => line.trim().length > 0);
+      const named = lines.map(line => annotationLine(line, childID)).find(found => found !== undefined);
+      const key = `${position}\0${text}`;
+      if (named && !entries.has(key)) entries.set(key, { requestIndex: request.index, position, description: named.description, text: named.text, lines });
+    });
+  }
+  return [...entries.values()].sort((a, b) => a.requestIndex - b.requestIndex || a.position - b.position);
+}
+
+/**
+ * G2 for a background child (ADR 0007 D2, PR #310): its annotation reaches the parent exactly once. Either the first tail line for the
+ * child carries it (and no late entry exists), or that line is `router guarantees pending` and the parent's succeeded turn left the
+ * annotation to one late entry in its history (and no tail line carries it). A deferred child's annotation carries the footer
+ * `[router] unverified · vrf_…`, whose handle is the one `Unverified delegations` lists for the child's description.
+ */
+function judgeAdHocAnnotation(requests: readonly CpxRequest[], childID: string, deferred: boolean): { via: "tail" | "late"; text: string; listed: string[] } {
+  const lines = adHocTailLines(requests, childID);
+  const late = adHocLateEntries(requests, childID);
   expect(lines.length, `G2: a Completed-since line for ${childID}`).toBeGreaterThan(0);
   const pending = lines.filter(line => line.text === ADHOC_PENDING);
   expect(pending.length, `G2: at most one '${ADHOC_PENDING}' line for ${childID}; a second one means the annotation missed the next request too`).toBeLessThanOrEqual(1);
   const annotated = lines.filter(line => line.text !== ADHOC_PENDING);
-  expect(annotated.length, "G2: annotation exactly once").toBe(1);
-  const annotation = annotated[0]!;
-  if (pending[0]) expect(pending[0].requestIndex, `G2: the '${ADHOC_PENDING}' line precedes the annotation`).toBeLessThan(annotation.requestIndex);
+  let annotation: { via: "tail" | "late"; text: string; listed: string[] };
+  if (lines[0]!.text === ADHOC_PENDING) {
+    expect(annotated.length, `G2: after the '${ADHOC_PENDING}' line no tail line carries the annotation for ${childID}; the late entry does`).toBe(0);
+    expect(late.length, `G2: late annotation for ${childID} exactly once (distinct history entries)`).toBe(1);
+    const entry = late[0]!;
+    expect(entry.lines, `G2: the late annotation names exactly ${childID}`).toHaveLength(1);
+    expect(pending[0]!.requestIndex, `G2: the '${ADHOC_PENDING}' line precedes the late annotation`).toBeLessThan(entry.requestIndex);
+    // The handle as listed by the tails the child's annotation should have reached: the pending request's and the late entry's first.
+    const tails = requests.filter(request => request.index === pending[0]!.requestIndex || request.index === entry.requestIndex);
+    annotation = { via: "late", text: entry.text, listed: [...new Set(tails.flatMap(request => listedHandles(request, entry.description)))] };
+  } else {
+    expect(late.length, `G2: no late annotation for ${childID} when the tail carried it`).toBe(0);
+    expect(pending.length, `G2: no '${ADHOC_PENDING}' line for ${childID} after its annotation`).toBe(0);
+    expect(annotated.length, "G2: annotation exactly once").toBe(1);
+    annotation = { via: "tail", text: annotated[0]!.text, listed: annotated[0]!.listed };
+  }
   if (deferred) {
     expect(annotation.text, "G2: deferred completion annotation carries the unverified handle footer").toContain("[router] unverified · vrf_");
     const handle = /\[router\] unverified · (vrf_[A-Za-z0-9]+)/.exec(annotation.text)?.[1];
     expect(annotation.listed, `G2: the footer's handle is the one Unverified delegations lists for ${childID}`).toEqual([handle]);
   }
-  return pending[0] ? { annotation, pending: pending[0] } : { annotation };
+  return annotation;
 }
 
 type BackgroundRejection = { error: unknown };
@@ -375,42 +433,80 @@ describe("CPX e2e assertion negative controls", () => {
     const listed = (handle: string) => `[router] Unverified delegations in this session (newest first):\n- ${handle} · risk high · ${description}\n[router] Before your final answer, call \`router_verify\` with the handles that matter, or with \`pending: true\` for all of them.`;
     const completed = (text: string, who = child) => `[router] Completed since your last turn:\n- implementer "${description}" (${who}): ${text}`;
     const footer = (handle: string) => `[router] unverified · ${handle} · risk high (no test files changed) [router] Call \`router_verify\` with this handle before building on this work if the risk matters.`;
-    const request = (index: number, ...sections: string[]): CpxRequest => ({ index, method: "POST", url: "/v1/messages", headers: { "x-proof-session": "parent-fixture", "x-proof-kind": "primary" },
-      body: { messages: [{ role: "user", content: [{ type: "text", text: `<router-state>\n${sections.join("\n\n")}\n</router-state>` }] }] } });
-    const judge = (...requests: CpxRequest[]) => judgeAdHocAnnotation(adHocTailLines(requests, child), child, true);
+    const late = (text: string, who = child) => `${LATE_ANNOTATION_HEADING}\n- implementer "${description}" (${who}): ${text}`;
+    /** A parent request: `history` as user text messages, then the tail made of `sections`. */
+    const request = (index: number, sections: string[], history: string[] = []): CpxRequest => ({ index, method: "POST", url: "/v1/messages", headers: { "x-proof-session": "parent-fixture", "x-proof-kind": "primary" },
+      body: { messages: [...history.map(text => ({ role: "user", content: [{ type: "text", text }] })), { role: "user", content: [{ type: "text", text: `<router-state>\n${sections.join("\n\n")}\n</router-state>` }] }] } });
+    const judge = (...requests: CpxRequest[]) => judgeAdHocAnnotation(requests, child, true);
+    const pendingRequest = request(3, [listed("vrf_a1"), completed(ADHOC_PENDING)]);
 
-    it("passes the footer on the first line, with the listed handle", () => {
-      const judged = judge(request(3, listed("vrf_a1"), completed(footer("vrf_a1"))));
-      expect(judged.annotation).toEqual({ requestIndex: 3, text: footer("vrf_a1"), listed: ["vrf_a1"] });
-      expect(judged.pending).toBeUndefined();
+    // The footer reaches the first tail line.
+    it("passes the footer on the first tail line, with the listed handle and no late entry", () => {
+      expect(judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]))).toEqual({ via: "tail", text: footer("vrf_a1"), listed: ["vrf_a1"] });
     });
-    it("passes one pending line, then the footer in a later request", () => {
-      const judged = judge(request(3, listed("vrf_a1"), completed(ADHOC_PENDING)), request(5, listed("vrf_a1"), completed(footer("vrf_a1"))));
-      expect(judged.pending?.requestIndex).toBe(3);
-      expect(judged.annotation.requestIndex).toBe(5);
+    it("fails a late entry as well as a footer tail line", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]), request(5, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toThrow(/no late annotation for .* when the tail carried it/);
     });
-    it("fails a second pending line, with or without a footer after it", () => {
-      expect(() => judge(request(3, completed(ADHOC_PENDING)), request(5, completed(ADHOC_PENDING)))).toThrow(/at most one 'router guarantees pending' line/);
-      expect(() => judge(request(3, completed(ADHOC_PENDING)), request(5, completed(ADHOC_PENDING)), request(7, listed("vrf_a1"), completed(footer("vrf_a1"))))).toThrow(/at most one 'router guarantees pending' line/);
-    });
-    it("fails a pending line alone, a pending line after the footer, and a footer twice", () => {
-      // The failing r6 tail: the handle is listed, but the line is still pending and nothing follows.
-      expect(() => judge(request(3, listed("vrf_a1"), completed(ADHOC_PENDING)))).toThrow(/G2: annotation exactly once/);
-      expect(() => judge(request(3, listed("vrf_a1"), completed(footer("vrf_a1"))), request(5, completed(ADHOC_PENDING)))).toThrow(/precedes the annotation/);
-      expect(() => judge(request(3, listed("vrf_a1"), completed(footer("vrf_a1"))), request(5, listed("vrf_a1"), completed(footer("vrf_a1"))))).toThrow(/G2: annotation exactly once/);
+    it("fails a footer tail line twice, and a pending line after the footer", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]), request(5, [listed("vrf_a1"), completed(footer("vrf_a1"))]))).toThrow(/G2: annotation exactly once/);
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]), request(5, [completed(ADHOC_PENDING)]))).toThrow(/no 'router guarantees pending' line for .* after its annotation/);
     });
     it("fails a footer whose handle differs from the one listed for the child, or is not listed", () => {
-      expect(() => judge(request(3, listed("vrf_a1"), completed(footer("vrf_b2"))))).toThrow(/footer's handle is the one Unverified delegations lists/);
-      expect(() => judge(request(3, completed(footer("vrf_a1"))))).toThrow(/footer's handle is the one Unverified delegations lists/);
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_b2"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+      expect(() => judge(request(3, [completed(footer("vrf_a1"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
     });
     it("fails an annotation without the footer", () => {
-      expect(() => judge(request(3, listed("vrf_a1"), completed("completed")))).toThrow(/carries the unverified handle footer/);
+      expect(() => judge(request(3, [listed("vrf_a1"), completed("completed")]))).toThrow(/carries the unverified handle footer/);
     });
     it("fails when no tail line names the child: another child, history text or no tail", () => {
-      expect(() => judge(request(3, listed("vrf_a1"), completed(footer("vrf_a1"), "ses_other")))).toThrow(/G2: a Completed-since line for/);
-      const history: CpxRequest = { ...request(3), body: { messages: [{ role: "user", content: completed(footer("vrf_a1")) }] } };
-      expect(() => judge(history)).toThrow(/G2: a Completed-since line for/);
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"), "ses_other")]))).toThrow(/G2: a Completed-since line for/);
+      expect(() => judge(request(3, [], [completed(footer("vrf_a1"))]))).toThrow(/G2: a Completed-since line for/);
       expect(() => judge()).toThrow(/G2: a Completed-since line for/);
+    });
+
+    // The first tail line is pending; the parent's succeeded turn leaves the annotation to one late entry (PR #310).
+    it("passes a pending line, then one late entry in a later request's history", () => {
+      expect(judge(pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toEqual({ via: "late", text: footer("vrf_a1"), listed: ["vrf_a1"] });
+      // The handle listed by the pending request's tail holds when the late request's tail no longer lists it.
+      expect(judge(pendingRequest, request(5, [], [late(footer("vrf_a1"))])).listed).toEqual(["vrf_a1"]);
+    });
+    it("counts the same late entry repeated in the history of three later requests once", () => {
+      const entry = late(footer("vrf_a1"));
+      const requests = [pendingRequest, request(5, [listed("vrf_a1")], [entry]), request(7, [listed("vrf_a1")], [entry, "CHILD_OK", "next"]), request(9, [listed("vrf_a1")], [entry, "CHILD_OK", "next", "again"])];
+      expect(adHocLateEntries(requests, child).map(found => [found.requestIndex, found.position])).toEqual([[5, 0]]);
+      expect(judge(...requests).via).toBe("late");
+    });
+    it("fails a pending line with no late entry", () => {
+      // The r6 and r12 failures: the handle is listed, the line is pending, and no annotation follows in a tail.
+      expect(() => judge(pendingRequest)).toThrow(/late annotation for .* exactly once \(distinct history entries\)/);
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], ["CHILD_OK"]))).toThrow(/late annotation for .* exactly once/);
+    });
+    it("fails two distinct late entries, even with the same text", () => {
+      const entry = late(footer("vrf_a1"));
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [entry]), request(7, [listed("vrf_a1")], [entry, "CHILD_OK", entry]))).toThrow(/late annotation for .* exactly once/);
+    });
+    it("fails a late entry whose handle differs from the listed one", () => {
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_b2"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+      expect(() => judge(request(3, [completed(ADHOC_PENDING)]), request(5, [], [late(footer("vrf_a1"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+    });
+    it("does not count a late entry naming another child, and fails one naming this child and another", () => {
+      const other = [pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_a1"), "ses_other")])];
+      expect(adHocLateEntries(other, child)).toEqual([]);
+      expect(() => judge(...other)).toThrow(/late annotation for .* exactly once/);
+      const both = `${late(footer("vrf_a1"))}\n- implementer "${description}" (ses_other): ${footer("vrf_c3")}`;
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [both]))).toThrow(/the late annotation names exactly/);
+    });
+    it("fails a late entry without a preceding pending line", () => {
+      expect(() => judge(request(3, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toThrow(/G2: a Completed-since line for/);
+      expect(() => judge(request(3, [listed("vrf_a1")], [late(footer("vrf_a1"))]), request(5, [listed("vrf_a1"), completed(ADHOC_PENDING)], [late(footer("vrf_a1"))]))).toThrow(/line precedes the late annotation/);
+    });
+    it("fails a footer tail line after the pending line, with or without a late entry", () => {
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1"), completed(footer("vrf_a1"))]))).toThrow(/no tail line carries the annotation/);
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_a1"))]), request(7, [listed("vrf_a1"), completed(footer("vrf_a1"))], [late(footer("vrf_a1"))]))).toThrow(/no tail line carries the annotation/);
+    });
+    it("fails a second pending line, with or without a late entry after it", () => {
+      expect(() => judge(pendingRequest, request(5, [completed(ADHOC_PENDING)]))).toThrow(/at most one 'router guarantees pending' line/);
+      expect(() => judge(pendingRequest, request(5, [completed(ADHOC_PENDING)]), request(7, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toThrow(/at most one 'router guarantees pending' line/);
     });
   });
   it("a rejected background operation surfaces its first error before the plan deadline probe", async () => {
@@ -1811,24 +1907,17 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         const first = await waitFor("G2 ad hoc completion annotation", () => adHocTailLines(parentRequests(), call.childID)[0], HOST_SLACK_MS);
         expect(first, "G2: completion annotation").toBeDefined();
         // The deferred footer is one of the verification annotations of `Completed since` (per-turn router state, never history).
-        // ADR 0007 D2: a completion not processed within the first request's settle wait shows `router guarantees pending`, and its
-        // annotation appears in the parent's next request. Nothing wakes the parent for it, so the smoke asks for that one turn, after the
-        // completion is durable (its `processed` row), with a reply scripted for this parent's next primary request only.
-        let extraTurn: number | undefined;
+        // ADR 0007 D2 and PR #310: a completion not processed within the first request's settle wait shows `router guarantees pending`.
+        // When the parent's turn then ends with success, the router posts the annotation once as a late entry (`session.synthetic`,
+        // `resume: true`) that resumes the parent by itself; no later tail lists the child. The resumed request is a background root's
+        // primary turn, which the scripted front never scripts (see `backgroundRoots` above): the upstream default answers it.
         if (first.text === ADHOC_PENDING) {
-          await waitFor("G2 ad hoc completion processed before the parent's next turn", async () => (await jsonl<Obj>(path.join(journalDirectory, "pending.jsonl"))).find(row => row.kind === "processed" && row.child === call.childID && row.callID === call.callID), HOST_SLACK_MS);
-          front.replyNext({ text: "ROOT_G2_ANNOTATION_TURN_DONE" }, { when: candidate => {
-            const next = header(candidate, "x-proof-session") === parent && header(candidate, "x-proof-kind") === "primary";
-            if (next) extraTurn = candidate.index;
-            return next;
-          } });
-          await activeHost.prompt(parent, "Continue the independent step; the background delegation has completed.");
-          expect(extraTurn, "G2: the scripted reply answered the parent's next turn").toBeDefined();
-          await waitFor("G2 ad hoc completion annotation after the pending line", () => adHocTailLines(parentRequests(), call.childID)[1], HOST_SLACK_MS);
+          await waitFor("G2 ad hoc late annotation entry in the parent's history", () => adHocLateEntries(parentRequests(), call.childID)[0], HOST_SLACK_MS);
+          await activeHost.settle(parent);
         }
-        const judged = judgeAdHocAnnotation(adHocTailLines(parentRequests(), call.childID), call.childID, dispatch.verify === "deferred");
-        if (judged.pending) expect(judged.annotation.requestIndex, "G2: the annotation arrives in the turn the smoke asked for after the pending line").toBe(extraTurn);
-        obligation("adhoc-tail-annotation-once", adHocTailLines(parentRequests(), call.childID).filter(line => line.text !== ADHOC_PENDING).length === 1);
+        judgeAdHocAnnotation(parentRequests(), call.childID, dispatch.verify === "deferred");
+        // Exactly once, by the tail or by the late entry, never by both and never twice.
+        obligation("adhoc-tail-annotation-once", adHocTailLines(parentRequests(), call.childID).filter(line => line.text !== ADHOC_PENDING).length + adHocLateEntries(parentRequests(), call.childID).length === 1);
       }
       const timings = await waitFor(`G2 timing for ${dispatch.id}`, async () => {
         const rows = await jsonl<Obj>(path.join(activeHost.outcomes, "timings.jsonl"));
