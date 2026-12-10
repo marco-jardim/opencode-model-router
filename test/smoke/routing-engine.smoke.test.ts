@@ -522,6 +522,95 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
     }
   }, 400_000);
 
+  // ---- a timed-out grader is retried once on the next tier (CHANGELOG 2.15.0); run alone: -t "4b grader timeout" / -t "4c grader timeout" ----
+  /** `graderTimeoutMs` is one bound for every tier; the scripted grader outlasts it by this much (the router has long moved on). */
+  const GRADER_TIMEOUT_MS = 4_000;
+  const GRADER_OUTLASTS_MS = 7_000;
+  const graderTimeoutHost = (name: string) => RoutingHost.start(name, {
+    routing: { engine: "advise" },
+    overrides: {
+      experimental: { verifiedDelegateTool: true },
+      enforcement: {
+        mode: "advisory",
+        // minGraderTier fast: the producer is fast, so the first grader runs on fast and its retry on medium (checker.ts nextGraderTier).
+        verify: { require: "always", defaultVerify: "required", minGraderTier: "fast", preferDeterministic: false, background: false, graderTimeoutMs: GRADER_TIMEOUT_MS },
+        // One producer attempt: an unverifiable verdict must end the delegation, not start a second producer run with a fresh grader.
+        escalate: { maxAttemptsPerTier: 1, maxTotalAttempts: 1, costCeiling: { multiple: 100 } },
+      },
+    },
+  });
+  const wireOf = (t: "fast" | "medium" | "heavy") => `${SMOKE_PRESET[t].model}#${SMOKE_PRESET[t].variant}`;
+  const delegateGraded = async (host: RoutingHost, label: string) => {
+    const rootID = await host.newRoot(label);
+    const mark = host.provider.requests.length;
+    const startedAt = Date.now();
+    const delegated = await host.call(rootID, "delegate", {
+      tier: "fast",
+      task: "[route class=search risk=low scope=single]\nVERIFY:required\nCHILD_DONE",
+      acceptance: "[acceptance]\ncriteria: the reply says CHILD_DONE\n[/acceptance]",
+    }, 120_000);
+    const requests = host.provider.requests.slice(mark);
+    return { rootID, delegated, elapsedMs: Date.now() - startedAt, requests, graders: requests.filter(r => r.reply === "grader") };
+  };
+  it("4b grader timeout: the first grader outlasts graderTimeoutMs, the router retries once on the next tier and the PASS verdict says so", async () => {
+    const host = await graderTimeoutHost("grader-timeout-retry");
+    try {
+      host.provider.graderDelays.push(GRADER_OUTLASTS_MS); // the first grader only; the retry answers at once
+      await runScenario("4b-grader-timeout-retry", `graderTimeoutMs=${GRADER_TIMEOUT_MS}: the fast grader is held ${GRADER_OUTLASTS_MS} ms, so its turn times out; the router retries ONCE on medium (a second grader request on the medium model, none on a third), the medium grader passes, and the verdict the orchestrator gets carries the notice "grader on fast timed out (grader prompt timed out after ${GRADER_TIMEOUT_MS}ms); retried once on medium".`, async s => {
+        const run = await delegateGraded(host, "grader timeout retry root");
+        const content = JSON.stringify(obj(run.delegated.after.result).content);
+        s.observed.rootID = run.rootID;
+        s.observed.elapsedMs = run.elapsedMs;
+        s.observed.delegateResult = content;
+        s.observed.graderRequests = run.graders.map(r => ({ seq: r.seq, session: r.session, catalogModel: r.catalogModel, agent: r.agent }));
+        s.observed.producerRequests = run.requests.filter(r => r.reply !== "grader" && r.session !== run.rootID).map(r => ({ session: r.session, catalogModel: r.catalogModel }));
+        s.observed.providerErrors = host.provider.errors;
+        s.observed.routerLogLines = host.routerLogLines();
+        // precondition against a vacuous pass: the first grader really started (so the timeout, not an absent grader, caused the retry)
+        expect(run.graders.length, `a grader request reached the provider; delegate result ${content}`).toBeGreaterThanOrEqual(1);
+        expect(run.graders[0]!.catalogModel, "the first grader runs on the fast tier").toBe(wireOf("fast"));
+        expect(run.elapsedMs, `the delegation outlasted graderTimeoutMs (${GRADER_TIMEOUT_MS} ms): the timeout was exercised`).toBeGreaterThanOrEqual(GRADER_TIMEOUT_MS);
+        expect(run.graders.map(r => r.catalogModel), `exactly one retry, on the next tier's model; delegate result ${content}`).toEqual([wireOf("fast"), wireOf("medium")]);
+        expect(run.graders[1]!.session, "the retry is a new grader session").not.toBe(run.graders[0]!.session);
+        expect(content, "the PASS verdict names the timed-out attempt and the retry tier").toMatch(new RegExp(`grader on fast timed out \\(grader prompt timed out after ${GRADER_TIMEOUT_MS}ms\\); retried once on medium`));
+        expect(content, "the retry's verdict is a verified pass").toContain("verified");
+        expect(content, "not reported as unverifiable").not.toMatch(/grader dispatch failed/);
+        s.verdict(true, `graders ${run.graders.map(r => r.catalogModel).join(" -> ")}; delegation took ${run.elapsedMs} ms; notice present in the delegate result`);
+      });
+    } finally {
+      const teardown = await host.stop();
+      expect(teardown.hostPortClosed && teardown.providerStopped && teardown.rootRemoved).toBe(true);
+    }
+  }, 300_000);
+  it("4c grader timeout twice: both grader attempts time out, the verdict is unverifiable and names both attempts, and no third grader runs", async () => {
+    const host = await graderTimeoutHost("grader-timeout-twice");
+    try {
+      host.provider.graderDelays.push(GRADER_OUTLASTS_MS, GRADER_OUTLASTS_MS);
+      await runScenario("4c-grader-timeout-twice", `graderTimeoutMs=${GRADER_TIMEOUT_MS}: both the fast grader and its medium retry are held ${GRADER_OUTLASTS_MS} ms: exactly two grader requests, no third; the verdict is unverifiable and its one reason names both attempts ("on fast: … timed out after ${GRADER_TIMEOUT_MS}ms; retry on medium: … timed out after ${GRADER_TIMEOUT_MS}ms"); the delegation is not reported as verified.`, async s => {
+        const run = await delegateGraded(host, "grader timeout twice root");
+        await new Promise(resolve => setTimeout(resolve, 2_000)); // a third grader, if the product made one, arrives right after the second timeout
+        const graders = host.provider.requests.filter(r => r.reply === "grader");
+        const content = JSON.stringify(obj(run.delegated.after.result).content);
+        s.observed.rootID = run.rootID;
+        s.observed.elapsedMs = run.elapsedMs;
+        s.observed.delegateResult = content;
+        s.observed.graderRequests = graders.map(r => ({ seq: r.seq, session: r.session, catalogModel: r.catalogModel }));
+        s.observed.providerErrors = host.provider.errors;
+        s.observed.routerLogLines = host.routerLogLines();
+        expect(graders.length, `a grader request reached the provider; delegate result ${content}`).toBeGreaterThanOrEqual(1);
+        expect(graders.map(r => r.catalogModel), `exactly two attempts, fast then medium, and no third; delegate result ${content}`).toEqual([wireOf("fast"), wireOf("medium")]);
+        expect(run.elapsedMs, `both timeouts were waited out (2 x ${GRADER_TIMEOUT_MS} ms)`).toBeGreaterThanOrEqual(2 * GRADER_TIMEOUT_MS);
+        const named = new RegExp(`on fast: [^;]*timed out after ${GRADER_TIMEOUT_MS}ms; retry on medium: [^;]*timed out after ${GRADER_TIMEOUT_MS}ms`);
+        expect(content, "the verdict names both attempts").toMatch(named);
+        expect(content, "an unverifiable delegation is not a verified one").not.toContain("✓ verified");
+        s.verdict(true, `graders ${graders.map(r => r.catalogModel).join(" -> ")}; delegation took ${run.elapsedMs} ms; reason names both attempts`);
+      });
+    } finally {
+      const teardown = await host.stop();
+      expect(teardown.hostPortClosed && teardown.providerStopped && teardown.rootRemoved).toBe(true);
+    }
+  }, 300_000);
+
   it("5 advisor: /router reports the title finding only when the host finds no small model for the session's provider", async () => {
     const host = await RoutingHost.start("advisor", {
       routing: { engine: "advise" },

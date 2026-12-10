@@ -217,6 +217,8 @@ export class RoutingProvider {
   graders = 0;
   /** Held before a grader answers, so a poller can see the producer child between two attempts (the runner removes its children when the delegation ends). */
   graderDelayMs = 0;
+  /** Per grader request, consumed in arrival order before {@link graderDelayMs} applies (empty: every grader waits `graderDelayMs`). */
+  readonly graderDelays: number[] = [];
   /** See `loopSource` in `handle`: repeat the READ_ONLY_PROBE tool call on every request after the first tool result. */
   loopProbe = false;
   /** When set, requests whose last user text contains `marker` are held until `n` of them are in flight (`arrivals`, `releasedByArrival`, `timedOut` record what happened). */
@@ -310,7 +312,8 @@ export class RoutingProvider {
         text = JSON.stringify({ pass, reasons: [pass ? "CHILD_DONE observed" : "scripted verification failure"] });
       }
       const input = callInput ? JSON.parse(callInput) as Obj : undefined;
-      if (grader && this.graderDelayMs > 0) await delay(this.graderDelayMs);
+      const graderWait = grader ? (this.graderDelays.length > 0 ? this.graderDelays.shift()! : this.graderDelayMs) : 0;
+      if (graderWait > 0) await delay(graderWait);
       if (responses) this.sendResponses(res, request, inputTokens, text, callName, input);
       else this.sendAnthropic(res, request, inputTokens, text, callName, input, multi?.slice(1));
     } catch (error) {
