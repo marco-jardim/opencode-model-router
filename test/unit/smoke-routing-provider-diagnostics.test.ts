@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { RoutingProvider, answeredWithoutAfter, reportsIn, scriptLine, type WireRequest } from "../smoke/helpers/routing-host";
+import { RoutingProvider, answeredWithoutAfter, newReportsIn, reportBlocksIn, reportsIn, scriptLine, type WireRequest } from "../smoke/helpers/routing-host";
 
 const requestWith = (seq: number, texts: string[]): WireRequest => ({
   seq, protocol: "anthropic", stream: true, system: "", toolNames: [], toolDefs: [], payload: {}, inputTokens: 1, lastText: "", toolResult: false, reply: "text",
@@ -29,6 +29,30 @@ it("reportsIn finds the report about a background child, never the running ackno
   expect(reportsIn([requestWith(1, [ack, held])], "ses_c1")).toEqual([]);
   expect(reportsIn([requestWith(1, [ack, held]), requestWith(2, [ack, held, other, verdict])], "ses_c1")).toEqual([verdict]);
   expect(reportsIn([requestWith(2, [ack, held, other, verdict])], "ses_c2")).toEqual([other]);
+});
+
+it("newReportsIn: after a resume, the child's earlier report is not the report of its new run (a held resume is still waited for)", () => {
+  const verdict1 = "<router-verdict handle=\"vrf_1\" sessionID=\"ses_c1\" verdict=\"PASS\">\nCHILD_OK\n</router-verdict>";
+  const held2 = "<subagent sessionID=\"ses_c1\" state=\"held\">held — verdict pending (vrf_2)</subagent>";
+  const verdict2 = "<router-verdict handle=\"vrf_2\" sessionID=\"ses_c1\" verdict=\"PASS\">\nCHILD_OK\n</router-verdict>";
+  const beforeResume = [requestWith(3, [verdict1])];
+  const known = reportBlocksIn(beforeResume, "ses_c1");
+  expect(known).toEqual([verdict1]);
+  // The resumed run is held: the root's newest request carries only the first run's verdict. Any report about the child (the
+  // condition before this fix) is already there; no report of the new run is.
+  const pending = [...beforeResume, requestWith(5, [verdict1, held2])];
+  expect(reportsIn(pending, "ses_c1")).toEqual([verdict1]);
+  expect(newReportsIn(pending, "ses_c1", known)).toEqual([]);
+  const delivered = [...pending, requestWith(7, [verdict1, held2, verdict2])];
+  expect(newReportsIn(delivered, "ses_c1", known)).toEqual([verdict2]);
+  // A fresh child (nothing known) is waited for as before: any report about it.
+  expect(newReportsIn(delivered, "ses_c1", [])).toEqual([verdict1, verdict2]);
+  expect(newReportsIn(pending, "ses_c1", [])).toEqual([verdict1]);
+  // Counted per text: an unheld run whose report repeats the earlier one word for word is new; a known report gone from the history is no new one.
+  const result = "<background-result kind=\"subagent\" sessionID=\"ses_c1\">CHILD_OK</background-result>";
+  expect(newReportsIn([requestWith(9, [result])], "ses_c1", [result])).toEqual([]);
+  expect(newReportsIn([requestWith(9, [result, result])], "ses_c1", [result])).toEqual([result]);
+  expect(newReportsIn([requestWith(9, [held2])], "ses_c1", [verdict1])).toEqual([]);
 });
 
 /** The failure-diagnostics helpers of the smoke's scripted provider: the scripted child's position and the tool results a request carries. */
