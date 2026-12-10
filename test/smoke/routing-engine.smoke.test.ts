@@ -739,7 +739,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
   it("H6 resume: floor lift, kept:resume:running, an honoured agent switch, a pinned resume, a non-child resume and a denied agent (A30 amended)", async () => {
     const host = await startBackgroundHost("resume", { routing: { engine: "enforce" }, overrides: { enforcement: { escalate: { floorTier: "medium" } } } });
     try {
-      await runScenario("H6-resume-rules-on-the-host", "On a real host with escalate.floorTier=medium in enforce: (1) a fast dispatch is lifted to medium and the host's child runs medium/sonnet#medium; (2) a resume naming the original pick `fast` is rewritten to `medium` (row reason kept:resume:running) and the host's child STAYS medium; (3) a resume naming `heavy` on purpose is honoured: the host's switchAgent moves the child to heavy AND to heavy's model; (4) a resume naming `fast` is lifted to the floor (medium), never below it; (5) a resume of another root's child is rejected by the host AFTER the plugin's hooks ran, and the next resume naming the pick is still corrected (R2-1: the rejected call did not take the registration); a PINNED resume naming `fast` is not rewritten and the host moves the child to fast/sonnet#low (the behaviour the rule protects against); (6) an agent the session's permissions deny is refused by the host (`Subagent denied`) and the child stays where it was.", async s => {
+      await runScenario("H6-resume-rules-on-the-host", "On a real host with escalate.floorTier=medium in enforce: (1) a fast dispatch is lifted to medium and the host's child runs medium/sonnet#medium; (2) a resume naming the original pick `fast` is rewritten to `medium` (row reason kept:resume:running) and the host's child STAYS medium; (3) a resume naming `heavy` on purpose is honoured: the host's switchAgent moves the child to heavy AND to heavy's model; (4) a resume naming `fast` is lifted to the floor (medium), never below it; (5) a resume of another root's child is rejected by the host AFTER the plugin's hooks ran, and the next resume naming the pick is still corrected (R2-1: the rejected call did not take the registration); a PINNED resume naming `fast` is not rewritten and the host moves the child to fast/sonnet#low (the behaviour the rule protects against); (6) an agent the session's permissions deny is refused by the host (a Permission.BlockedError; OpenCode 2.4.6 words it `Permission denied: subagent`, 2.0.22 said `Subagent denied: heavy`) and the child stays where it was.", async s => {
         const rootID = await host.newRoot("resume root");
         const state = async (childID: string) => { const c = await host.client.session.get({ sessionID: childID }); return { agent: c.agent, model: c.model ? ref(c.model) : undefined, parentID: c.parentID }; };
         const steps: Obj[] = [];
@@ -774,16 +774,23 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
         s.observed.routerLogLines = host.routerLogLines();
         const rootRows = rows.filter(r => r.sessionID === rootID);
         const medium = `${MODELS.sonnet}#medium`;
-        const ok = first.after.agent === "medium" && first.after.model === medium && rootRows[0]?.reason.startsWith(FLOOR_LIFT_REASON) === true
-          && keep.after.agent === "medium" && keep.after.model === medium && obj(keep.d.before.input).agent === "medium" && rootRows[1]?.reason.startsWith(RESUME_RUNNING_REASON) === true
-          && up.after.agent === "heavy" && up.after.model === `${MODELS.opus}#xhigh`
-          && down.after.agent === "medium" && down.after.model === medium && rootRows[3]?.reason.startsWith(FLOOR_LIFT_REASON) === true
-          && foreign.after.status === "error" && String(obj(foreign.after.error).string).includes("is not a child of the current session") && afterForeign.agent === "medium"
-          && again.after.agent === "medium" && again.after.model === medium && obj(again.d.before.input).agent === "medium" && rootRows[4]?.reason.startsWith(RESUME_RUNNING_REASON) === true && rootRows[4]?.reason.includes("sent to @medium") === true
-          && pinned.after.agent === "fast" && pinned.after.model === `${MODELS.sonnet}#low` && rootRows[5]?.pinned === true && rootRows[5]?.reason.startsWith(RESUME_PINNED_REASON) === true && rootRows[5]?.reason.includes("NOT rewritten") === true && !rootRows[5]?.reason.includes("sent to @medium")
-          && String(obj(denied.after.error).string).includes("Subagent denied: heavy") && afterDenied.agent === "medium"
-          && host.errorLines().length === 0;
-        s.verdict(ok, `fresh fast -> ${first.after.agent}; resume naming fast -> ${keep.after.agent}; resume naming heavy -> ${up.after.agent}/${up.after.model}; resume naming fast after heavy -> ${down.after.agent}; pinned resume naming fast -> ${pinned.after.agent}/${pinned.after.model}; foreign resume status ${String(foreign.after.status)}; denied resume status ${String(denied.after.status)}`);
+        // OpenCode 2.4.6 words the session's `subagent heavy deny` as a generic permission block that no longer names the agent
+        // (2.0.22: "Tool.Error: Subagent denied: heavy"), so the check also requires that the call the host refused named heavy.
+        const deniedError = obj(denied.after.error);
+        const checks: Record<string, boolean> = {
+          "1 fresh fast lifted to medium (lift:floor)": first.after.agent === "medium" && first.after.model === medium && rootRows[0]?.reason.startsWith(FLOOR_LIFT_REASON) === true,
+          "2 resume naming the pick stays medium (kept:resume:running)": keep.after.agent === "medium" && keep.after.model === medium && obj(keep.d.before.input).agent === "medium" && rootRows[1]?.reason.startsWith(RESUME_RUNNING_REASON) === true,
+          "3 resume naming heavy runs heavy/opus#xhigh": up.after.agent === "heavy" && up.after.model === `${MODELS.opus}#xhigh`,
+          "4 resume naming fast after heavy lifted to medium (lift:floor)": down.after.agent === "medium" && down.after.model === medium && rootRows[3]?.reason.startsWith(FLOOR_LIFT_REASON) === true,
+          "5a foreign resume rejected as not a child": foreign.after.status === "error" && String(obj(foreign.after.error).string).includes("is not a child of the current session") && afterForeign.agent === "medium",
+          "5b resume naming the pick still corrected (R2-1)": again.after.agent === "medium" && again.after.model === medium && obj(again.d.before.input).agent === "medium" && rootRows[4]?.reason.startsWith(RESUME_RUNNING_REASON) === true && rootRows[4]?.reason.includes("sent to @medium") === true,
+          "5c pinned resume runs fast/sonnet#low (kept:resume:pinned)": pinned.after.agent === "fast" && pinned.after.model === `${MODELS.sonnet}#low` && rootRows[5]?.pinned === true && rootRows[5]?.reason.startsWith(RESUME_PINNED_REASON) === true && rootRows[5]?.reason.includes("NOT rewritten") === true && !rootRows[5]?.reason.includes("sent to @medium"),
+          "6 resume naming heavy blocked by the session's permissions": denied.after.status === "error" && obj(denied.before.input).agent === "heavy"
+            && String(deniedError.string) === "Tool.Error: Permission denied: subagent" && obj(obj(deniedError.props).error)._tag === "Permission.BlockedError" && afterDenied.agent === "medium",
+          "no host ERROR lines": host.errorLines().length === 0,
+        };
+        const failed = Object.keys(checks).filter(name => !checks[name]);
+        s.verdict(failed.length === 0, `fresh fast -> ${first.after.agent}; resume naming fast -> ${keep.after.agent}; resume naming heavy -> ${up.after.agent}/${up.after.model}; resume naming fast after heavy -> ${down.after.agent}; pinned resume naming fast -> ${pinned.after.agent}/${pinned.after.model}; foreign resume status ${String(foreign.after.status)}; denied resume status ${String(denied.after.status)} (${String(deniedError.string)}); failed: ${failed.length === 0 ? "none" : failed.join(" | ")}`);
       });
     } finally {
       const teardown = await host.stop();
