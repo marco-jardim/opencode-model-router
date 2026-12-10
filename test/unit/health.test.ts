@@ -200,19 +200,47 @@ describe("createHealthResolver — resolveTier escalation", () => {
 describe("createHealthResolver — probe hardening and the branches without a test (#319, smaller items)", () => {
   const ladder = ["fast", "medium", "heavy"];
 
-  it("never follows a redirect: the probe asks fetch to fail on one, so a redirecting endpoint is down", async () => {
-    const fetchImpl = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+  /**
+   * An endpoint whose `/models` redirects, as fetch answers it per `redirect` mode: `manual` returns the redirect response itself
+   * (`shape`: a real 3xx, or the spec's opaque redirect), `error` rejects, and `follow` (the default) answers with what the
+   * `Location` target lists, reached with the Authorization header.
+   */
+  function redirecting(shape: { status: number; type: string }) {
+    return vi.fn(async (_url: string | URL, init?: RequestInit) => {
       if (init?.redirect === "error") throw new TypeError("fetch failed: unexpected redirect");
-      // What following the redirect would have reached, with the Authorization header.
-      return { ok: true, status: 200, json: async () => ({ data: [{ id: "Groot-19B" }] }) } as unknown as Response;
+      if (init?.redirect === "manual") {
+        return { ok: false, status: shape.status, type: shape.type, json: async () => ({}) } as unknown as Response;
+      }
+      return { ok: true, status: 200, type: "basic", json: async () => ({ data: [{ id: "Groot-19B" }] }) } as unknown as Response;
     });
+  }
+
+  it.each([
+    ["301", { status: 301, type: "basic" }],
+    ["302", { status: 302, type: "basic" }],
+    ["307", { status: 307, type: "basic" }],
+    ["308", { status: 308, type: "basic" }],
+    ["an opaque redirect (status 0)", { status: 0, type: "opaqueredirect" }],
+  ])("never follows a redirect (%s): one request with `redirect: \"manual\"`, nothing to the target, and the health is unknown", async (_label, shape) => {
+    const fetchImpl = redirecting(shape);
     const r = createHealthResolver({
       cfg: cfgWith({ enabled: true }),
       listProviders: async () => endpoints,
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
-    expect(await r.tierHealth("pod/Groot-19B")).toBe("down");
-    expect(fetchImpl).toHaveBeenCalledWith("http://pod.local/v1/models", expect.objectContaining({ redirect: "error" }));
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledWith("http://pod.local/v1/models", expect.objectContaining({ redirect: "manual" }));
+  });
+
+  it("does not escalate a tier whose endpoint redirects: a redirect is unknown, as 401/403/429 are", async () => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: redirecting({ status: 308, type: "basic" }) as unknown as typeof fetch,
+    });
+    const candidatesOf = (tier: string) => ({ fast: ["pod/groot"], medium: ["pod/qwen"], heavy: ["remote/deepseek"] })[tier] ?? [];
+    expect(await r.resolveTier("fast", ladder, candidatesOf)).toEqual({ tier: "fast", changed: false });
   });
 
   it("a provider listing that throws gives no endpoint: unknown, never down, so nothing escalates and nothing is probed", async () => {
@@ -230,7 +258,7 @@ describe("createHealthResolver — probe hardening and the branches without a te
     expect(log).toHaveBeenCalledWith(expect.stringContaining("provider list failed"));
   });
 
-  it("a requested tier that is not on the ladder is probed first, then the whole ladder from its bottom", async () => {
+  it("pins current behaviour, not a requirement: a requested tier off the ladder is probed first, then the walk restarts from the bottom of the ladder", async () => {
     // `mini` (off the ladder) is down; the walk goes on at the ladder's first tier, `fast`, which is up.
     const r = resolver({ enabled: true }, ["groot"]);
     const candidatesOf = (tier: string) => ({ mini: ["pod/mini"], fast: ["pod/groot"], medium: ["pod/qwen"], heavy: ["remote/deepseek"] })[tier] ?? [];
@@ -383,6 +411,21 @@ describe("healthLadder — the tiers the preflight walks, in the preset's tier o
       mini: null,
       fast: { model: "pod/groot", costRatio: 1 },
     }))).toEqual(["fast", "heavy"]);
+  });
+
+  it("resolves the active preset as the candidates do: an activePreset that differs from its key only by case is that preset", () => {
+    const cfg = {
+      activePreset: "LOCAL",
+      presets: {
+        other: { heavy: { model: "remote/deepseek", costRatio: 1 }, fast: { model: "pod/groot", costRatio: 2 } },
+        local: {
+          medium: { model: "pod/qwen", costRatio: 3 },
+          fast: { model: "pod/groot", costRatio: 1 },
+          heavy: { model: "remote/deepseek", costRatio: 9 },
+        },
+      },
+    } as unknown as RouterConfig;
+    expect(health.healthLadder(cfg)).toEqual(["fast", "medium", "heavy"]);
   });
 
   it("keeps the listing order when a tier has no costRatio (presetTierOrder's own fallback)", () => {

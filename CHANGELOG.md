@@ -9,22 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **OpenCode v2: opt-in endpoint health preflight with upward tier escalation (`healthCheck`).** When enabled, before a
-  tier subagent is dispatched the router probes the tier model's provider `/models` endpoint (OpenAI-compatible,
-  TTL-cached) and, if the endpoint is unreachable or the model id is absent, escalates the dispatch to the next tier up
-  (`fast`→`medium`→`heavy`). A tier set to `probe: false` is treated as always-up and stops the walk (e.g. a remote
-  floor tier). Inert unless `healthCheck.enabled` is `true`; a provider without a baseURL is never probed. Config:
+- **OpenCode v2: opt-in endpoint health preflight (`healthCheck`).** When enabled, before a `subagent` dispatch that
+  names a tier, fresh or resumed, the router probes the provider `/models` endpoint (OpenAI-compatible, TTL-cached) of
+  the tier's model. When the tier is down, the dispatch keeps the agent it named, with its permissions and its prompt,
+  and carries the model, and variant, of the next tier up that is not down; it changes neither tier nor agent. The
+  walk follows the preset's tier order (by `costRatio` when every tier has one, otherwise as listed). A tier is down
+  when its endpoint is unreachable or times out, answers a non-2xx status other than 401, 403 and 429, or does not
+  list the model (an empty `data` included). Unknown, and never escalated: 401, 403 and 429, a redirect (never
+  followed), a 2xx without a usable model list, a provider without a `baseURL`, a provider listing that fails. A tier
+  set to `probe: false` is never probed and stops the walk. A model the caller pins on a fresh dispatch skips the
+  preflight. A config reload is honoured. Inert unless `healthCheck.enabled` is `true`, and on OpenCode v1. Config:
   `healthCheck: { enabled, ttlMs (default 45000), timeoutMs (default 1500), probe: { <tier>: boolean } }`.
-- **OpenCode v2: the endpoint health preflight also covers a resume.** A tier subagent keeps the model it was pinned to
-  when it was created, so resuming it after its box went away used to end the turn at the provider
-  (`no route for model '<id>'`) instead of escalating. The same probe now runs on a resume: the child keeps its agent,
-  and the turn carries the escalated tier's model (its first candidate) — the host applies a `model` on a resumed
-  `subagent` call.
-- **OpenCode v2: the acceptance grader escalates the same way instead of grading an unreachable tier.** The grader is
-  dispatched through the host's native runner, which fires no plugin tool hook, so a tier whose box had gone away made
-  every verification `unverifiable` (`no route for model '<id>'`). With `healthCheck.enabled`, a failed grader dispatch
-  now walks up the active preset's tier ladder and grades on the next tier that answers; the verdict records the model
-  actually used. Without `healthCheck` the behaviour is unchanged.
+- **OpenCode v2: under `routing.engine: "enforce"` the health preflight keeps the engine's choice unless it is down.**
+  The agent the engine routes an escalated dispatch to is always kept; the escalated model replaces the engine's only
+  when the model the dispatch ended on is down. The decision row's reason ends with a `health: …` note.
+- **OpenCode v2: the acceptance grader's tier is checked before the grader is dispatched.** The grader runs through the
+  host's native runner, which fires no plugin tool hook, so a tier whose box had gone away made every verification
+  `unverifiable` (`no route for model '<id>'`). With `healthCheck.enabled`, the grader's tier is checked with the same
+  resolver and the same cached probes as dispatches, and the grader runs on the next tier that is not down; its
+  timeout follows that tier and the verdict records the model used.
 
 ## [2.15.2] - 2026-12-10
 

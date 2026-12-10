@@ -162,7 +162,7 @@ describe("health preflight through the v2 entry: one resolver source for the dis
     const host = await boot(gatewayWithoutGroot());
     expect(await host.delegate()).toContain("[router ✓ verified:");
     expect(host.graderModels).toEqual([DEEPSEEK]);
-  }, 30_000);
+  });
 
   it("one probe serves both: a dispatch preflight and a grader call inside the TTL fetch the endpoint's /models once", async () => {
     configure({ enabled: true });
@@ -173,7 +173,7 @@ describe("health preflight through the v2 entry: one resolver source for the dis
     expect(await host.delegate()).toContain("[router ✓ verified:");
     expect(host.graderModels).toEqual([DEEPSEEK]);
     expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual(["https://gw.example/v1/models"]);
-  }, 30_000);
+  });
 
   it("with healthCheck off nothing is probed: the dispatch and the grader stay on their own tier", async () => {
     configure(undefined);
@@ -185,5 +185,5 @@ describe("health preflight through the v2 entry: one resolver source for the dis
     expect(await host.delegate()).toContain("[router ✓ verified:");
     expect(host.graderModels).toEqual([GROOT]);
     expect(fetchImpl).not.toHaveBeenCalled();
-  }, 30_000);
+  });
 });

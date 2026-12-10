@@ -166,18 +166,32 @@ that first check. Existing agents still get the tier model: on v1 the host built
 
 ## `healthCheck` (OpenCode v2)
 
-Opt-in live health checks for delegation targets. On OpenCode v1 this block is inert: the feature is v2-only, like roles mode, and the v1 freeze rule forbids new config keys with v1 behaviour. Validation accepts only the known keys below and throws at load on a wrong-typed value, like the rest of `tiers.json`.
+Opt-in health checks of the tier models' endpoints. On OpenCode v1 the whole block is inert, the grader's check included: the feature is v2-only, like roles mode, and the v1 freeze rule forbids new config keys with v1 behaviour. Validation accepts only the known keys below and throws at load on a wrong-typed value, like the rest of `tiers.json`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `healthCheck.enabled` | `boolean` | `false` | Turns the feature on. Off by default — with the block absent or disabled nothing is probed and routing ignores health entirely. |
-| `healthCheck.ttlMs` | `number` | `45000` | How long a probe verdict is reused before the next delegation re-probes. Must be a finite number > 0. |
-| `healthCheck.timeoutMs` | `number` | `1500` | Per-probe deadline; a probe that outlives it counts as unhealthy. Must be a finite number > 0. |
-| `healthCheck.probe` | `object` | — | Per-tier map (`tier` → `boolean`). A tier set to `false` is never probed and is treated as an always-up floor — e.g. a remote tier whose health cannot be measured from here. |
+| `healthCheck.enabled` | `boolean` | `false` | Turns the feature on. Off by default — with the block absent or disabled nothing is listed or probed and routing ignores health entirely. |
+| `healthCheck.ttlMs` | `number` | `45000` | How long the provider listing and a model's probe result are reused before the next check lists or probes again. Must be a finite number > 0. |
+| `healthCheck.timeoutMs` | `number` | `1500` | Per-probe deadline; a probe that outlives it counts as down. Must be a finite number > 0. |
+| `healthCheck.probe` | `object` | — | Per-tier map (`tier` → `boolean`). A tier set to `false` is never probed and counts as up: the walk stops there, and under `enforce` a dispatch the engine routes to that tier keeps the engine's model — e.g. a remote tier whose health cannot be measured from here. |
 
-When health steers routing, escalation walks `fast` → `medium` → `heavy`: a dispatch aimed at a tier found unhealthy moves on to the next tier in that order instead of failing outright.
+A config reload is honoured: the resolver, with its cached results, is rebuilt when the `healthCheck` block changes.
 
-**Limitation:** the health preflight runs only when `args.agent` is a tier name. Agents reached through `subagentTiers` (e.g. `tester → fast`) do not pass through the preflight — a `@tester` dispatch skips the health check even though it lands on the `fast` tier.
+**The probe.** Before a `subagent` dispatch that names a tier, fresh or resumed, the router lists the host's providers and sends `GET <baseURL>/models` (OpenAI-compatible, with the provider's `apiKey` as a bearer token) for the tier's first candidate model. Concurrent probes of one model share one request. The model part of the tier's `provider/model` ref, the model's key in the OpenCode provider config, must be the id the provider's `/models` lists, or the probe reports the model absent.
+
+**What counts as down.** A tier is down when its endpoint refuses the connection or outlives `timeoutMs`, answers a non-2xx status other than 401, 403 and 429 (a stopped pod's proxy can answer 404 for every path), or lists models without the tier's model id (an empty `data: []` included). These are unknown, and an unknown tier is never escalated: 401, 403 and 429; a redirect, which the probe never follows; a 2xx without a usable model list (a body that is not JSON, no `data` array, a non-empty `data` without a string `id`); a provider without a `baseURL`, or one the listing does not name; a provider listing that fails.
+
+**What a down tier does to a dispatch.** The dispatch keeps the agent it named, with its permissions and its prompt, and carries the model, and variant, of the next tier up that is not down, for a fresh dispatch and a resume alike. It changes neither tier nor agent. The walk goes up the preset's tier order (by `costRatio` when every tier has one, otherwise as the preset lists them) from the tier named, and stops at the first tier that is not down or that has `probe: false`. When every tier it probes is down, the dispatch keeps its own model.
+
+**A model pinned by the caller.** A fresh dispatch whose call already names a `model` skips the preflight: the pin wins, nothing is probed, and a notice says so once per process. A resume is always checked.
+
+**Under `routing.engine: "enforce"`.** The engine routes the dispatch after the preflight, and the agent it routes to is always kept. When the engine moved the dispatch, the escalated model replaces the engine's only when the model the dispatch ended on is down; a `probe: false` tier counts as up, and a dispatch that already carries the escalated model is not probed again. When the engine writes a decision row for an escalated dispatch, its reason ends with a `health: …` note.
+
+**The grader.** The acceptance grader runs through the host's native runner, which fires no plugin tool hook. Its tier is checked before it is dispatched, with the same resolver and the same cached probes as dispatches, and it runs on the next tier that is not down, on that tier's model. Its timeout follows that tier, and the verdict records the model used.
+
+**Where the preflight does not run.** Role dispatches (roles mode). A dispatch whose agent is not a tier of the active preset: agents reached through `subagentTiers` (e.g. `tester → fast`) skip it even though they land on a tier's model. Children the router starts itself through the host's runner, which fires no plugin tool hook: the `delegate` tool's producer and the plan executor's launches. The grader is the one runner child that is checked, as above.
+
+**Known limits.** An escalated dispatch is recorded and verified under the tier of the agent it named, not under the tier of the model it carried. A grader's verdict records the grader tier it was asked for, with the model it ran on.
 
 ## `falseRefusalDetection`
 

@@ -211,13 +211,17 @@ describe("health preflight — a resume runs on the escalated tier's model", () 
     expect(input.agent).toBe("medium");
   });
 
-  it("the caller-pinned model is logged once per process, its control characters escaped and its length clipped", async () => {
+  it("the caller-pinned model is logged once per process, secret-scrubbed, its control characters escaped and its length clipped", async () => {
     const call = await host(home, gatewayWithoutGroot());
-    const pinned = `${GROOT}\u001b[31m\nFORGED LOG LINE ${"x".repeat(500)}`;
+    // The token (a value of test/unit/scrub.test.ts) sits well inside the clip, so only the scrubber can keep it out of the log.
+    const token = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX";
+    const pinned = `${GROOT}#${token}\u001b[31m\nFORGED LOG LINE ${"x".repeat(500)}`;
     await call({ agent: "fast", prompt: "do the thing", description: "task", model: pinned });
     await call({ agent: "fast", prompt: "do the other thing", description: "task", model: pinned });
     const lines = vi.mocked(console.warn).mock.calls.map(([line]) => String(line)).filter((line) => line.includes("the caller pinned"));
     expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(token);
+    expect(lines[0]).toContain("REDACTED");
     expect(lines[0]).not.toMatch(/[\u0000-\u001f\u007f]/);
     expect(lines[0]!.length).toBeLessThan(300);
   });
@@ -385,6 +389,29 @@ describe("health preflight under `enforce`: after route() only the model is re-a
   });
 
   /** A resume naming @fast of a child that runs @medium on `model`, with an escalate ladder that skips @medium. */
+  it("a resume `enforce` sends to a child that already runs the escalated model: nothing to re-assert, no second probe, the engine's variant kept", async () => {
+    // @fast and @medium on the box (gone); @heavy, never probed, on another model of the box: the walk resolves @heavy. The
+    // child runs @medium on @heavy's model with its own variant, so `enforce` sends the resume there (A30): only the agent moved.
+    resetDispatchRegistry();
+    rememberDispatch("child-7", {
+      facts: { class: "implement", risk: "low", scope: "single", needs: [], confidence: 0.5, source: "test" },
+      agent: "medium", model: "custom-gpu/llama-70b", variant: "high", picked: "fast", parentSessionID: "root",
+    });
+    const outcomes = join(home, "outcomes");
+    const fetchImpl = gatewayWithoutGroot();
+    const call = await host(home, fetchImpl, enforced(outcomes, {
+      ...OVERRIDE.presets.local, heavy: { model: "custom-gpu/llama-70b", costRatio: 3, steps: 120 },
+    }), ALLOW_ALL);
+    const input = await call({ agent: "fast", prompt: ROUTED, sessionID: "child-7" });
+    const row = (await decisionRows(outcomes)).at(-1);
+    resetDispatchRegistry();
+    expect(input.agent).toBe("medium");
+    expect(input.model).toBe("custom-gpu/llama-70b#high");
+    expect(String(row?.reason)).toMatch(/^kept:resume:running: /);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @heavy\); @medium already carries @heavy's model \(custom-gpu\/llama-70b#high\), so the engine's dispatch is kept$/);
+    expect(fetchImpl).toHaveBeenCalledOnce(); // the walk's probe of groot; llama-70b is never probed
+  });
+
   async function resumeOffEscalateLadder(model: string) {
     resetDispatchRegistry();
     rememberDispatch("child-9", {

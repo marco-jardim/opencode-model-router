@@ -12,8 +12,9 @@ import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { loadConfig, resolveRolesRouting, resolveCandidates } from "../router/config";
 import { getActiveTiers } from "../router/protocol";
-import { createHealthResolverSource, healthLadder, resumeModelRef, type HealthResolverSource } from "../router/health";
+import { createHealthResolverSource, healthLadder, resumeModelRef, stripVariant, type HealthResolverSource } from "../router/health";
 import { clipText } from "../executor/integrate/queue";
+import { scrubText } from "../guard/scrub";
 import { DEFER_MISSING_SUBAGENT_NOTICE, HOST_SEED_AGENTS, resolveSubagentOverrides } from "../router/subagents";
 import { warnAgentOptionsEffortOnce } from "../router/agent-options";
 import { pluginAgentMarker } from "../router/plugin-agents";
@@ -4078,10 +4079,11 @@ export async function registerV2Hooks(
           // A fresh dispatch whose caller pinned a model skips the whole preflight — no probe, no escalation; the
           // pin wins. A resume keeps probing: its model came from the router, not the caller.
           if (!resumed && typeof args.model === "string" && args.model !== "") {
-            // The model is the caller's string: logged once per process, its control characters escaped, its length clipped.
+            // The model is the caller's string: logged once per process, secret-scrubbed, then its control characters
+            // escaped, then its length clipped.
             if (!pinnedModelNoticeLogged) {
               pinnedModelNoticeLogged = true;
-              ingestLogger.warn(`[router] health: the caller pinned ${clipText(displaySafe(args.model), PINNED_MODEL_NOTICE_MAX)}; the pin wins — the health preflight is skipped (logged once per process)`);
+              ingestLogger.warn(`[router] health: the caller pinned ${clipText(displaySafe(scrubText(args.model)), PINNED_MODEL_NOTICE_MAX)}; the pin wins — the health preflight is skipped (logged once per process)`);
             }
           } else {
             const ladder = healthLadder(cfg);
@@ -4142,14 +4144,18 @@ export async function registerV2Hooks(
           const routedAgent = args.agent;
           const routedModel = typeof args.model === "string" ? args.model : healthModel;
           const moved = routed.agent !== undefined || routed.model !== undefined;
-          const down = moved && await health.modelDown(routedAgent, routedModel);
+          // A dispatch that already carries the escalated model (its variant aside) has nothing to re-assert: not probed.
+          const carriesEscalated = stripVariant(routedModel) === stripVariant(healthModel);
+          const down = moved && !carriesEscalated && await health.modelDown(routedAgent, routedModel);
           if (down) args.model = healthModel;
           const escalation = `health: @${healthFrom}'s endpoint is down (escalated to @${healthTier})`;
           dispatchRouter.noteReason(event.id, !moved
             ? `${escalation}; the dispatch carries @${healthTier}'s model ${healthModel}`
-            : down
-              ? `${escalation}; @${routedAgent}'s endpoint is down for ${routedModel}, so @${healthTier}'s model ${healthModel} is re-asserted`
-              : `${escalation}; @${routedAgent}'s endpoint is not down for ${routedModel}, so the engine's dispatch is kept`);
+            : carriesEscalated
+              ? `${escalation}; @${routedAgent} already carries @${healthTier}'s model (${routedModel}), so the engine's dispatch is kept`
+              : down
+                ? `${escalation}; @${routedAgent}'s endpoint is down for ${routedModel}, so @${healthTier}'s model ${healthModel} is re-asserted`
+                : `${escalation}; @${routedAgent}'s endpoint is not down for ${routedModel}, so the engine's dispatch is kept`);
         }
       }
       // After routing: the prompt the legacy hook starts from is the one the engine left (a stripped route line is not "added" text).

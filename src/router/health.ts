@@ -9,8 +9,7 @@
  * TTL window. No network/SDK beyond a single `fetch`; the live provider list
  * and clock are injected so the resolver is unit-testable.
  */
-import type { Preset, RouterConfig } from "./config";
-import { getActiveTiers } from "./protocol";
+import { resolveActiveTiers, type Preset, type RouterConfig } from "./config";
 import { presetTierOrder } from "./roles";
 
 export type TierHealth = "up" | "down" | "unknown";
@@ -38,6 +37,8 @@ interface ProbeResult {
   reachable: boolean;
   /** Set when a response was received (any status). */
   httpStatus?: number;
+  /** The endpoint answered with a redirect, which the probe does not follow. */
+  redirected?: boolean;
   /** Model ids from an OpenAI-compatible `{ data: [{ id }] }` body; absent when the body has no `data` array or a malformed one. */
   modelIds?: Set<string>;
 }
@@ -46,6 +47,12 @@ interface ProbeResult {
 export function splitModelRef(model: string): { providerId: string; modelId: string } {
   const i = model.indexOf("/");
   return i < 0 ? { providerId: "", modelId: model } : { providerId: model.slice(0, i), modelId: model.slice(i + 1) };
+}
+
+/** A dispatch ref without its `#variant` (`provider/model`, the id form the endpoint lists). */
+export function stripVariant(model: string): string {
+  const hash = model.lastIndexOf("#");
+  return hash > 0 ? model.slice(0, hash) : model;
 }
 
 /**
@@ -62,7 +69,7 @@ export function resumeModelRef(
 }
 
 export interface HealthResolver {
-  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 (which are "unknown"), or a model id absent from the listed `data` (an empty list included); a 2xx without a model list (no JSON, no `data` array, a non-empty `data` without a string `id`) is "unknown". Concurrent probes for one model coalesce into a single fetch. */
+  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 and redirects (which are "unknown"; a redirect is never followed), or a model id absent from the listed `data` (an empty list included); a 2xx without a model list (no JSON, no `data` array, a non-empty `data` without a string `id`) is "unknown". Concurrent probes for one model coalesce into a single fetch. */
   tierHealth(model: string): Promise<TierHealth>;
   /**
    * Whether a dispatch on `tier` carrying `model` (a dispatch ref, `provider/model[#variant]`) lands on a dead endpoint: never
@@ -114,9 +121,10 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
     try {
       const headers: Record<string, string> = {};
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      // `redirect: "error"`: the Authorization header never follows a redirect to another URL. A redirect fails the fetch,
-      // which the catch below reads as unreachable ("down").
-      const res = await doFetch(url, { method: "GET", headers, signal: controller.signal, redirect: "error" });
+      // `redirect: "manual"`: the probe never contacts the redirect target, so the Authorization header never follows it.
+      const res = await doFetch(url, { method: "GET", headers, signal: controller.signal, redirect: "manual" });
+      // A redirect (a 3xx, or the opaque redirect a spec runtime returns under "manual") says nothing about health.
+      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) return { reachable: true, redirected: true };
       if (!res.ok) return { reachable: true, httpStatus: res.status };
       let body: unknown;
       try {
@@ -152,9 +160,10 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
     const result = await probe(ep.baseURL, ep.apiKey);
     let status: TierHealth;
     if (!result.reachable) status = "down"; // connection failure or timeout ⇒ gone
-    // Auth (401/403) and rate-limit (429) mean busy or misconfigured, not gone ⇒
+    // Auth (401/403), rate-limit (429) and a redirect mean busy, misconfigured or moved, not gone ⇒
     // "unknown" (resolveTier escalates only on "down"). Other non-2xx stays down:
     // RunPod and similar proxies answer 404 for every path when the pod is stopped.
+    else if (result.redirected === true) status = "unknown";
     else if (result.httpStatus === 401 || result.httpStatus === 403 || result.httpStatus === 429) status = "unknown";
     else if (result.httpStatus !== undefined && (result.httpStatus < 200 || result.httpStatus >= 300)) status = "down";
     // A 2xx without a model list (no `data` array, or a body that is not JSON) cannot say the id is absent ⇒ "unknown".
@@ -204,20 +213,20 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
   async function modelDown(tier: string, model: string): Promise<boolean> {
     if (deps.cfg.healthCheck?.probe?.[tier] === false) return false; // never probed ⇒ never down
     // The endpoint lists bare ids: `model#high` would read as an absent id.
-    const hash = model.lastIndexOf("#");
-    return (await tierHealth(hash > 0 ? model.slice(0, hash) : model)) === "down";
+    return (await tierHealth(stripVariant(model))) === "down";
   }
 
   return { tierHealth, resolveTier, modelDown };
 }
 
 /**
- * The ladder the preflight walks (dispatch and grader alike): the active preset's tiers in `presetTierOrder` (cheapest first by
- * `costRatio` when every tier has one, else as listed, the order role ranges use), without a tier an override removed (`null`),
- * so a preset that lists `heavy` before `fast` still escalates upward.
+ * The ladder the preflight walks (dispatch and grader alike): the tiers of the active preset, resolved by `resolveActiveTiers`
+ * (the case-insensitive `resolvePresetName` the candidates use, as role ranges do), in `presetTierOrder` (cheapest first by
+ * `costRatio` when every tier has one, else as listed), without a tier an override removed (`null`). A preset that lists
+ * `heavy` before `fast` with those costs still escalates upward.
  */
 export function healthLadder(cfg: RouterConfig): string[] {
-  const tiers = getActiveTiers(cfg);
+  const tiers = resolveActiveTiers(cfg);
   const live: Preset = {};
   for (const name of Object.keys(tiers)) if (tiers[name] != null) live[name] = tiers[name];
   return presetTierOrder(live);
