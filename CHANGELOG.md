@@ -74,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
   A call whose driver listing fails now records a preparation span that ends in error, where it used to open a
   service span pair.
+- **Plan executor: the work-in-progress save and the task commit see a slot's files as the checkout made them.**
+  A slot is
+  checked out with the user's `core.autocrlf` / `core.eol` (GitOps applies them), but the runtime's own git calls ran
+  without them. When git compared a file's content because its stat was not trusted (a file written in the
+  same second as the index, on a git without sub-second stat times), a CRLF file of an `autocrlf=true` checkout
+  looked modified, and the save or the commit
+  took it as a change of the task. Every executor git call now carries the same conversion, so a restored work file is
+  written the way the other files of the slot are (CRLF under `core.autocrlf=true`).
 
 ## [2.15.1] - 2026-12-09
 

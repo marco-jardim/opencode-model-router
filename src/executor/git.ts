@@ -390,6 +390,35 @@ export async function slotCommitIdentityArgs(
   }
 }
 
+/**
+ * The user's `core.autocrlf` / `core.eol` (the DV6 snapshot GitOps applies) as `-c` arguments, read once per resolver; a failed
+ * read, or a value GitOps would refuse, gives no conversion for that call and is not kept (GitOps fails the same read with its
+ * own error before it touches a slot). The runtime's own slot work (the work-in-progress save, the task commit) runs on the bare hardened runner,
+ * and a hardened git ignores the user's configuration: a checkout GitOps made with `core.autocrlf=true` has CRLF files that the
+ * bare runner reads as changed whenever git compares content, which it does for a file whose stat is not trusted (a file
+ * written in the same second as the index, on a git built without sub-second times). The save and the commit then take the
+ * converted checkout as a change of its own. The runner of that work carries the same conversion as GitOps.
+ */
+export function lineEndingArgs(userGit: GitRunner, toplevel: string): () => Promise<string[]> {
+  let pending: Promise<string[]> | undefined;
+  return () => {
+    if (pending !== undefined) return pending;
+    const read = (async (): Promise<string[]> => {
+      const [autocrlf, eol] = await Promise.all([readConfig(userGit, toplevel, "core.autocrlf"), readConfig(userGit, toplevel, "core.eol")]);
+      const conversion = { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") };
+      return [
+        ...(conversion.autocrlf === null ? [] : ["-c", `core.autocrlf=${conversion.autocrlf}`]),
+        ...(conversion.eol === null ? [] : ["-c", `core.eol=${conversion.eol}`]),
+      ];
+    })();
+    pending = read;
+    return read.catch(() => {
+      if (pending === read) pending = undefined;
+      return [];
+    });
+  };
+}
+
 const identityCache = new WeakMap<GitRunner, Map<string, Promise<CommitIdentity & { conversion: GitContext["conversion"] }>>>();
 
 async function readConfig(userGit: GitRunner, toplevel: string, key: string): Promise<string | null> {

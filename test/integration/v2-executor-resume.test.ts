@@ -467,7 +467,10 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect(child.sessions[1]).not.toBe(child.sessions[0]);
     expect(second.cwd).toBe(firstSlot);
     expect(git(second.cwd, "rev-parse", "HEAD")).toBe(integrationHead);
-    expect(await readFile(join(second.cwd, "first.txt"), "utf8")).toBe("attempt 1\n");
+    // The restore runs with the user's line-ending conversion, as every other executor git call does: a user with
+    // core.autocrlf=true (Git for Windows' default) gets the file as every other checked-out file of the slot is, in CRLF.
+    const checkedOutAsCrlf = git(fixture.repo, "config", "--default", "false", "core.autocrlf") === "true";
+    expect(await readFile(join(second.cwd, "first.txt"), "utf8")).toBe(checkedOutAsCrlf ? "attempt 1\r\n" : "attempt 1\n");
     expect(git(second.cwd, "status", "--porcelain", "--untracked-files=all")).toMatch(/first\.txt/);
     expect((await executor.deps.store.read("plan-a")).tasks.T1?.attempts.map(attempt => attempt.n)).toEqual([1, 2]);
     expect(second.prompt).toContain("Your previous attempt's work (attempt 1, 1 files) is already in your work root as uncommitted changes. Continue it; do not start over.");

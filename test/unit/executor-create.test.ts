@@ -530,14 +530,19 @@ describe("createExecutor assembly seams", () => {
   beforeEach(() => { vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue([]); });
 
   it("every assembled executor git call carries the repository-only driver blanking, read for that call (required, the call's location and environment)", async () => {
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      { code: args.includes("--includes") ? 1 : 0, signal: null, stdout: args.includes("--includes") ? "" : "output", stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const listing = vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue(["-c", "filter.evil.clean=", "-c", "filter.evil.required=true"]);
     const h = capture();
     await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
     await h.compiler.git.run(["status"], prepared.toplevel);
-    expect(run).toHaveBeenNthCalledWith(1, [...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
-      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } });
+    // The runner also reads the user's line-ending configuration (`config --includes --get`) before its first call; that is
+    // not one of the calls under test.
+    const commands = run.mock.calls.filter(([args]) => !args.includes("--includes"));
+    expect(commands[0]).toEqual([[...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
+      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } }]);
     expect(listing).toHaveBeenCalledTimes(2); // read again for every call
     expect(listing.mock.calls[0]?.[0]).toBe(prepared.toplevel);
     expect(listing.mock.calls[0]?.[1]).toMatchObject({ required: true, location: [], env: gitModule.hardenedEnvironment({ GIT_LFS_SKIP_SMUDGE: "1" }) });
@@ -820,8 +825,26 @@ describe("createExecutor assembly seams", () => {
     await expect(h.deps.checkSlotsDir?.(expected, prepared.toplevel, value.planId)).rejects.toThrow("slots point into repo");
   }, 15_000);
 
+  it("every assembled executor git call carries the user's line-ending conversion, read once (the WIP save and the commit see the checkout as GitOps made it)", async () => {
+    const answer = (args: readonly string[]) => args.includes("--includes")
+      ? { code: args.at(-1) === "core.autocrlf" ? 0 : 1, stdout: args.at(-1) === "core.autocrlf" ? "true\n" : "" }
+      : { code: 0, stdout: "output" };
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => ({ ...answer(args), signal: null, stderr: "", truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
+    await h.compiler.git.run(["status"], prepared.toplevel);
+    expect(run.mock.calls.filter(([args]) => !args.includes("--includes")).map(([args]) => args)).toEqual([
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "rev-parse", "HEAD"],
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "status"],
+    ]);
+    expect(run.mock.calls.filter(([args]) => args.includes("--includes")).map(([args]) => args.at(-1))).toEqual(["core.autocrlf", "core.eol"]);
+  });
+
   it("compiler git is hardened and bounded; missing exit codes fail closed", async () => {
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      { code: args.includes("--includes") ? 1 : 0, signal: null, stdout: args.includes("--includes") ? "" : "output", stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
     expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
