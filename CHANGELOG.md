@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the serial code would have succeeded. The extra processes are the `config --blob` queries only (`rev-parse` always
   ran): both when the file exists, `HEAD`'s when the index's blob is read. A repository with no program configured
   still starts one process per listing.
+- **Plan executor: a task slot created and read clean at the launch base starts without launch's second reset.**
 
 ### Fixed
 
@@ -61,13 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry that resumes the parent, when the child's processing ends (at the turn's end, if processing ended first). Only
   a turn that succeeded leads to the entry, not a stopped or failed one. No entry follows when a request already
   showed the annotation or when the pending line was never shown. No timeout changed.
+- **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
 
 ## [2.15.1] - 2026-12-09
 
 ### Changed
 
 - `/router-goal <objective>` is refused at start while the built-in `/goal` is active, not only at the first round.
-- **Plan executor: a task slot created and read clean at the launch base starts without launch's second reset.**
 
 ### Fixed
 
@@ -78,7 +79,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the only report the parent gets, also when the child failed or was interrupted. When the child succeeds, its return
   and run signals (`note:signal:authority`, `budget`, `incomplete`, `run`) are written instead of never, and the
   dispatch's end is recorded, so a later dispatch of the same task to a higher tier writes `note:signal:redispatch`.
-- **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
 
 ## [2.15.0] - 2026-12-09
 
