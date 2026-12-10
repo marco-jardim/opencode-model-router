@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the only report the parent gets, also when the child failed or was interrupted. When the child succeeds, its return
   and run signals (`note:signal:authority`, `budget`, `incomplete`, `run`) are written instead of never, and the
   dispatch's end is recorded, so a later dispatch of the same task to a higher tier writes `note:signal:redispatch`.
+- **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
 
 ## [2.15.0] - 2026-12-09
 

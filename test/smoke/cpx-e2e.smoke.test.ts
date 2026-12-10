@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, writeFile, readdir, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, open, readFile, writeFile, readdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,11 +31,14 @@ const waitFor = waitForHost;
 // Owner amendment (2026-10-14): the per-host watchdog is derived from the G8 contract instead of a fixed 90 s, which
 // run 12 showed cannot hold a complete run (serial integration alone is ~75–85 s). The G8 metric still uses the
 // intrinsic service under A-6.1-1/A-6.1-2; the per-entry allowance below only sizes the watchdog. Run 12 measured 3.4–4.5 s per
-// task integration entry (throughput npm 11 entries / 40.9 s, pnpm 10 / 45.5 s, pip 10 / 34.2 s).
-const INTEGRATION_ENTRY_ALLOWANCE_MS = 5_000;
+// task integration entry (throughput npm 11 entries / 40.9 s, pnpm 10 / 45.5 s, pip 10 / 34.2 s). On OpenCode 2.4.6 with the
+// 2026-12 executor (every executor git call lists the repository's drivers first; each entry resets the integration and the
+// verification slot), throughput node-npm ran 5 entries in 132 s, 13-35 s each, so the allowance is 25 s. The waits under it
+// fail on HOST_SLACK_MS without ledger, slot or provider progress, so this bound only catches a run that keeps moving forever.
+const INTEGRATION_ENTRY_ALLOWANCE_MS = 25_000;
 const SETUP_WATCHDOG_MS = 60_000; // host boot through the compiled ledger
 const AUDIT_MARGIN_MS = 60_000; // G1/G2/G3 proofs, background dispatches, integration-head audits and evidence capture
-const HOST_RUN_CEILING_MS = 300_000; // a genuine stall still fails within this bound
+const HOST_RUN_CEILING_MS = 900_000; // the derived contract fits under it; a stall fails sooner (HOST_SLACK_MS without progress)
 /**
  * m-B (#193): a verifying run's budget from its crash: the host restart (24 s on 2.4.2), the queue's resume of the entry the
  * crash cut, the recovered re-verify and the task's integration. Each of those waits fails sooner on a stall (no progress).
@@ -333,7 +336,8 @@ describe("CPX e2e assertion negative controls", () => {
     const entries = integratingEntries(throughput, 4);
     expect(entries).toBe(24 + throughput.injections.length);
     // The allowance dominates CP (59 s) and W/p (39 s) for this fixture; without entries the CP term rules.
-    expect(executionWatchdogMs(59_000, 156_000, 4, entries)).toBe(Math.ceil(1.3 * entries * INTEGRATION_ENTRY_ALLOWANCE_MS) + AUDIT_MARGIN_MS);
+    // Same association as the formula: 1.3 * (entries * allowance). Left to right, 1.3 * 24 * 25_000 is 780000.0000000001.
+    expect(executionWatchdogMs(59_000, 156_000, 4, entries)).toBe(Math.ceil(1.3 * (entries * INTEGRATION_ENTRY_ALLOWANCE_MS)) + AUDIT_MARGIN_MS);
     expect(executionWatchdogMs(59_000, 156_000, 4, 0)).toBe(Math.ceil(1.3 * 59_000) + AUDIT_MARGIN_MS);
     // Run 12's measured ~10.5 s boot-to-approval must fit next to the derived budget under the ceiling.
     expect(executionWatchdogMs(59_000, 156_000, 4, entries) + 15_000, "derived budget fits the host ceiling").toBeLessThanOrEqual(HOST_RUN_CEILING_MS);
@@ -1227,14 +1231,73 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     if (name === "resilience") expect(compiled.edges.some(edge => [edge.from, edge.to].every(id => ["1.1.2", "1.1.3"].includes(id))), "G6: overlap not serialized by compiler").toBe(false);
     await timing.span("approve", () => command(activeHost, root, `approve ${planId}`, { action: "approve", planId }, timing));
     timing.mark("g1.start");
+    const slotMarkers = path.join(activeHost.project, ".git", "omr-executor", "slots", planId);
+    /** Bytes of each v2 observation file already read, and the service rows (span starts and ends) seen in them. */
+    const observationOffsets = new Map<string, number>();
+    let serviceRows = 0;
+    /** Reads only what the host appended since the last call (the files reach tens of MB), complete lines only. */
+    const countServiceRows = async (): Promise<number> => {
+      const directory = activeHost.observationDirectory;
+      for (const file of (await readdir(directory).catch(() => [])).filter(name => name.endsWith(".jsonl"))) {
+        const full = path.join(directory, file);
+        const from = observationOffsets.get(full) ?? 0;
+        const handle = await open(full, "r").catch(() => undefined);
+        if (handle === undefined) continue;
+        try {
+          const size = (await handle.stat()).size;
+          if (size <= from) continue;
+          const buffer = Buffer.alloc(size - from);
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
+          const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
+          if (end < 0) continue;
+          const text = buffer.subarray(0, end + 1).toString("utf8");
+          observationOffsets.set(full, from + end + 1);
+          serviceRows += (text.match(/"family":"service"/g) ?? []).length;
+        } finally { await handle.close(); }
+      }
+      return serviceRows;
+    };
+    /**
+     * What the smoke can see of the executor's progress: the ledger seq, the provider requests, the slot markers (each
+     * slot create, provision, reset, lease and release rewrites its marker) and the service spans of the v2 observation
+     * stream (each git call, check command, snapshot and grading step opens and closes one). On 2.4.6 the slot work behind
+     * a launch, an integration entry's checkouts and a verification's change capture run for many seconds without a ledger
+     * line: the first launch took ~20 s, a queue entry 13-35 s, and pnpm verification 31 s between two ledger lines. The
+     * waits below fail after HOST_SLACK_MS with none of these signals moving, not after a fixed duration.
+     */
+    const stallWatch = (label: string): { moved(): void; check(ledger: LedgerV1): Promise<void> } => {
+      let key = "";
+      let at = Date.now();
+      return {
+        moved() { at = Date.now(); },
+        async check(ledger) {
+          const files = (await readdir(slotMarkers).catch(() => [])).filter(file => file.endsWith(".json")).sort();
+          const markers = await Promise.all(files.map(file => readFile(path.join(slotMarkers, file), "utf8").catch(() => "")));
+          const service = await countServiceRows();
+          const next = `${ledger.seq}|${front.requests.length}|${service}|${markers.join("\n")}`;
+          if (next !== key) {
+            key = next;
+            at = Date.now();
+          } else if (Date.now() - at > HOST_SLACK_MS) {
+            throw new Error(`${label}: no ledger, slot, service-span or provider progress for ${HOST_SLACK_MS} ms (ledger seq ${ledger.seq}, ${front.requests.length} provider requests, ${service} service rows)`);
+          }
+        },
+      };
+    };
+    // The first launch provisions its slot before any child exists (worktree add, dependency install, the forced reset of
+    // a created slot, the check reference), and the host then boots an instance for the slot directory before the child's
+    // first request: ~31 s from the approval on 2.4.6 (node-npm, four slots provisioned at once), past HOST_SLACK_MS.
+    const g1Watch = stallWatch("G1 launch stalled");
     await timing.span("g1.launch-wait", () => waitFor("G1 actual plan child launched after approval turn ends", async () => {
       const ledger = await store.read(planId!);
       recordProgress(ledger);
       observations.lastLedger = ledger;
       const blocking = ledger.inbox.filter(item => item.answer === null && item.severity !== "info");
       if (ledger.status === "paused" || blocking.length) throw new Error(`G1 launch blocked: status=${ledger.status}; inbox=${json(blocking)}`);
-      return g1Child && ledger.tasks["1.1.1"]?.state === "running" && ledger.tasks["1.1.1"]?.attempts.at(-1)?.childSessionID === g1Child ? true : undefined;
-    }));
+      if (g1Child && ledger.tasks["1.1.1"]?.state === "running" && ledger.tasks["1.1.1"]?.attempts.at(-1)?.childSessionID === g1Child) return true;
+      await g1Watch.check(ledger);
+      return undefined;
+    }, Math.max(0, hostDeadlineAt - Date.now())));
     // Retained launches start AFTER the approval turn. That turn's old request cannot show future children.
     // Gate one provider response, give the parent a genuine next turn, and inspect its request-time ledger/tail.
     timing.mark("g1.parent.prompt.start", { sessionID: root });
@@ -1501,6 +1564,10 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     };
 
     const observedHeads = new Set<string>();
+    // The plan's own pace sets this wait, not a fixed duration: on 2.4.6 each integration entry resets two slots and took
+    // 13-35 s, so a progressing run outlasted the contract watchdog. A stall still fails after HOST_SLACK_MS; a driver step
+    // below (restart, answer, background dispatches) counts as progress when it returns.
+    const completion = stallWatch("plan completion stalled");
     const final = await waitFor("plan completion (no orchestrator polling turns)", async () => {
       throwBackgroundRejection(backgroundRejection);
       if (front.frontErrors.length || activeHost.provider.errors.length) throw new Error(`Scripted provider failed: ${json([front.frontErrors, activeHost.provider.errors])}`);
@@ -1509,6 +1576,13 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       observations.lastLedger = ledger;
       if (ledger.status === "paused" || (name === "throughput" && ledger.phases.some(phase => phase.paused))) {
         throw new Error(`Plan paused unexpectedly before lease sampling: ${json({ phases: ledger.phases, inbox: ledger.inbox })}\n${activeHost.tail()}`);
+      }
+      // Neither plan scripts a circuit breaker: an open one stops its phase until a human answers, while the other phases
+      // keep the stall watch moving, so the run would only end at the watchdog.
+      const breakers = ledger.inbox.filter(item => item.kind === "breaker" && item.answer === null);
+      if (breakers.length) {
+        const verdicts = Object.values(ledger.tasks).flatMap(task => task.attempts.filter(attempt => attempt.verdict !== null && attempt.verdict !== "pass").map(attempt => `${task.id}#${attempt.n}:${attempt.verdict}`));
+        throw new Error(`Plan opened an unscripted circuit breaker: ${json(breakers)}; non-pass verdicts: ${verdicts.join(", ")}`);
       }
       try {
         const snapshot = await readLeaseSnapshot();
@@ -1520,6 +1594,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       observedHeads.add(ledger.integration.head);
       if (restart && checkpointAt === "verifying" && checkpoint && !restarted) {
         await restartWhileVerifying(ledger, checkpoint.task);
+        completion.moved();
         if (verifyingDone) return store.read(immutableId);
       }
       if (restart && checkpointAt === "running" && checkpoint && !restarted && ledger.tasks["2.1.1"]?.state === "integrated" && ledger.tasks[checkpoint.task]?.state === "running") {
@@ -1586,6 +1661,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           const current = await store.read(immutableId);
           return current.status === "running" ? current : undefined;
         }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50);
+        completion.moved();
       }
       // m-B (#193): a verifying run answers the human question only after the restart, so the approved 2.1.3 attempt never
       // runs into the crash window (the checkpoint task's success is what this answer waits for).
@@ -1599,6 +1675,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           observations.humanWait = { item, independent };
           humanAnswered = true;
           await command(activeHost, root, `answer --plan ${immutableId} ${item.id} ${human.answer}`, { action: "answer", planId: immutableId, inboxId: item.id, text: human.answer }, timing);
+          completion.moved();
         }
       }
       if (!launchedBackgrounds && ledger.tasks["2.2.2"]?.state === "running") {
@@ -1609,7 +1686,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           backgrounds.push(operation);
         }
       }
-      return ledger.status === "completed" ? ledger : undefined;
+      if (ledger.status === "completed") return ledger;
+      await completion.check(ledger);
+      return undefined;
     }, Math.max(0, hostDeadlineAt - Date.now()), 50);
     await Promise.all(backgrounds);
     if (checkpointAt === "verifying") {

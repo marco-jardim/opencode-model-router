@@ -256,6 +256,10 @@ export function withRepositoryDrivers(inner: GitRunner, toplevel: string, execut
       await restore({ prefix: [...prefix], cwd }, o);
     },
     async run(args: readonly string[], p: ProcOpts): Promise<ProcessResult> {
+      // The driver listing is this call's preparation: claim it first (ServiceExecution.prepare is idempotent, the inner
+      // runner's claim is then a no-op). Claimed after the listing, the preparation row carries the call's earlier start
+      // clock but lands after the rows other operations wrote meanwhile, and the stream's service clock goes backwards.
+      try { p.service?.prepare(); } catch { /* Diagnostics only. */ }
       const { cwd, location } = gitCallLocation(args, p.cwd);
       const env = { ...(p.env ?? {}), ...EXECUTOR_GIT_ENV };
       let drivers: string[];
