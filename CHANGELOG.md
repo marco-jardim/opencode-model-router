@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **OpenCode 2.3+: a background child's verification annotation reaches a parent whose turn ended on
+  `router guarantees pending`.** When the parent's request showed the pending line for a child and the parent's turn
+  then ended, the annotation (for a deferred child, the `[router] unverified · vrf_…` footer) waited for the user's
+  next message, and the parent could give its final answer on unverified work. The router now posts it once, as an
+  entry that resumes the parent, when the child's processing ends (at the turn's end, if processing ended first). Only
+  a turn that succeeded leads to the entry, not a stopped or failed one. No entry follows when a request already
+  showed the annotation or when the pending line was never shown. No timeout changed.
+
 ## [2.15.1] - 2026-12-09
 
 ### Changed

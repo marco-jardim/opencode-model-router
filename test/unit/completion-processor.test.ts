@@ -17,6 +17,7 @@ import {
   MAX_PROCESS_CLAIMS,
   precedesDispatch,
   renderCompleted,
+  renderLateAnnotation,
   renderHeld,
   renderInFlight,
   storedVerdictOf,
@@ -89,7 +90,10 @@ interface Rig {
   releasedHandles: string[];
   /** Every `roleCompletion` call: the attempt's call id, the child's text and what the processor told it about the source. */
   roleCompletions: Array<{ callID: string; text: string; from: RoleCompletionSource }>;
+  /** Every `wakeParent` call: the attempt's call id and the text posted to the parent. */
+  wakes: Array<{ callID: string; text: string }>;
   behavior: {
+    wake: (a: Attempt, text: string) => Promise<void>;
     finish: (input: FinishInput) => Promise<FinishResult>;
     read: (child: string) => Promise<{ text?: string } | undefined>;
     notices: string[];
@@ -131,7 +135,9 @@ function rig(opts: { withCapture?: boolean; observations?: V2Observations } = {}
   const released: string[] = [];
   const releasedHandles: string[] = [];
   const roleCompletions: Rig["roleCompletions"] = [];
+  const wakes: Rig["wakes"] = [];
   const behavior: Rig["behavior"] = {
+    wake: async () => undefined,
     finish: async () => finishResult(),
     read: async () => ({ text: "child text" }),
     notices: [],
@@ -171,9 +177,13 @@ function rig(opts: { withCapture?: boolean; observations?: V2Observations } = {}
     logger,
     releaseHeld: (handle) => void releasedHandles.push(handle),
     restoredDispatch: (a) => behavior.restored?.(a),
+    wakeParent: async (a, text) => {
+      wakes.push({ callID: a.callID, text });
+      await behavior.wake(a, text);
+    },
     ...(opts.withCapture === true ? { captureDelta: (callID: string, child: string) => (behavior.capture ?? (async () => undefined))(callID, child) } : {}),
   });
-  return { clock, reg, proc, held, finishCalls, finishCallers, released, records, processedKeys, posts, warns, closed, claims, releasedHandles, roleCompletions, behavior };
+  return { clock, reg, proc, held, finishCalls, finishCallers, released, records, processedKeys, posts, warns, closed, claims, releasedHandles, roleCompletions, wakes, behavior };
 }
 
 describe("DF-1-4 resumed background dispatch (registry)", () => {
@@ -1157,7 +1167,7 @@ describe("completed provider: completedFor / endTurn", () => {
     expect(first).toHaveLength(1);
     expect(first[0]?.text).toBe("[router] ok");
     expect(r.proc.completedFor(PARENT)).toEqual(first);
-    r.proc.endTurn(PARENT);
+    r.proc.endTurn(PARENT, "succeeded");
     expect(r.proc.completedFor(PARENT)).toEqual([]);
     expect(r.reg.byChild("ses_c1")?.state).toBe("released");
   });
@@ -1165,10 +1175,10 @@ describe("completed provider: completedFor / endTurn", () => {
   it("an annotation that arrives after the turn started is shown in the next turn only once", async () => {
     const r = rig();
     await launch(r, "c1", "ses_c1");
-    r.proc.endTurn(PARENT);
+    r.proc.endTurn(PARENT, "succeeded");
     await r.proc.process("ses_c1", completion());
     expect(r.proc.completedFor(PARENT)).toHaveLength(1);
-    r.proc.endTurn(PARENT);
+    r.proc.endTurn(PARENT, "succeeded");
     expect(r.proc.completedFor(PARENT)).toEqual([]);
   });
 
@@ -1185,6 +1195,349 @@ describe("completed provider: completedFor / endTurn", () => {
     release(finishResult());
     await p;
     expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+  });
+
+  describe("late annotation wake", () => {
+    function gated(r: Rig): { release: (v: FinishResult) => void; fail: (e: unknown) => void } {
+      const gate = { release: (_v: FinishResult): void => undefined, fail: (_e: unknown): void => undefined };
+      r.behavior.finish = () => new Promise<FinishResult>((resolve, reject) => {
+        gate.release = resolve;
+        gate.fail = reject;
+      });
+      return gate;
+    }
+    const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+    async function untilFinishing(r: Rig): Promise<void> {
+      for (let i = 0; i < 20 && r.finishCalls.length === 0; i += 1) await Promise.resolve();
+      expect(r.finishCalls).toHaveLength(1);
+    }
+
+    it("a parent turn that ends on the pending line gets the annotation once, as a wake, when processing ends", async () => {
+      const r = rig();
+      const gate = gated(r);
+      const a = await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      expect(r.wakes).toEqual([]);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toHaveLength(1);
+      expect(r.wakes[0]?.callID).toBe("c1");
+      expect(r.wakes[0]?.text).toBe(renderLateAnnotation([{ child: "ses_c1", label: attemptLabel(a), text: "[router] ok" }]));
+      expect(r.wakes[0]?.text).not.toContain("Completed since your last turn");
+      expect(r.wakes[0]?.text.split("\n")[0]).toBe("[router] Annotation for a background child that your last turn did not see:");
+      expect(r.wakes[0]?.text).toContain(`- ${attemptLabel(a)} (ses_c1): [router] ok`);
+      expect(r.proc.completedFor(PARENT)).toEqual([]);
+      expect(r.reg.byChild("ses_c1")?.state).toBe("released");
+      r.proc.endTurn(PARENT, "succeeded");
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("an attempt that was already annotated when the turn ends is woken at the turn's end, once", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toEqual([]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+      expect(r.wakes[0]?.text).toContain("[router] ok");
+      expect(r.proc.completedFor(PARENT)).toEqual([]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("no wake when the annotation was shown in a request before the turn ended", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toEqual([]);
+      expect(r.reg.byChild("ses_c1")?.state).toBe("released");
+    });
+
+    it("no wake when the pending line was never shown", async () => {
+      const r = rig();
+      const gate = gated(r);
+      const a = await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(a.pendingShown).toBe(false);
+      expect(r.wakes).toEqual([]);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+    });
+
+    it("an empty annotation is not posted: the next request shows 'completed'", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult({ suffix: "" }));
+      await p;
+      expect(r.wakes).toEqual([]);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["completed"]);
+    });
+
+    it("a wake that rejects is logged, processing still ends and the next request still shows the line", async () => {
+      const r = rig();
+      const gate = gated(r);
+      r.behavior.wake = async () => { throw new Error("synthetic refused"); };
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await expect(p).resolves.toBeUndefined();
+      expect(r.wakes).toHaveLength(1);
+      expect(r.warns).toContain("[router] late annotation not posted to the parent");
+      expect(r.reg.byChild("ses_c1")?.state).toBe("annotated");
+      expect(r.records.some((x) => x.kind === "processed")).toBe(true);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("a wake that rejects at the turn's end is logged and leaves the line for the next request", async () => {
+      const r = rig();
+      const gate = gated(r);
+      r.behavior.wake = async () => { throw new Error("synthetic refused"); };
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(() => r.proc.endTurn(PARENT, "succeeded")).not.toThrow();
+      await flush();
+      expect(r.warns).toContain("[router] late annotation not posted to the parent");
+      expect(r.reg.byChild("ses_c1")?.state).toBe("annotated");
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+    });
+
+    it("a processing failure with annotations wakes the parent once too", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.fail(new Error("gate exploded"));
+      await p;
+      expect(r.wakes).toHaveLength(1);
+      expect(r.wakes[0]?.text).toContain("router guarantees failed: gate exploded");
+      expect(r.proc.completedFor(PARENT)).toEqual([]);
+      expect(r.reg.byChild("ses_c1")?.state).toBe("released");
+    });
+
+    it("an attempt that reaches the parent through a held verdict is never woken by this path", async () => {
+      const r = rig();
+      r.behavior.finish = async () => finishResult({ verification: { kind: "required", verdict: "PASS" } });
+      await launch(r, "c1", "ses_c1", { handle: "vrf_h1" });
+      const p = r.proc.process("ses_c1", completion());
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await p;
+      expect(r.wakes).toEqual([]);
+      expect(r.posts).toHaveLength(1);
+    });
+
+    /** The attempt is annotated, its pending line was shown, its turn ended (owed) and its finish ran: the post is started and gated. */
+    async function postInFlight(r: Rig, wake: { resolve: () => void; reject: (e: unknown) => void }): Promise<{ a: Attempt; p: Promise<void> }> {
+      const gate = gated(r);
+      r.behavior.wake = () => new Promise<void>((resolve, reject) => {
+        wake.resolve = resolve;
+        wake.reject = reject;
+      });
+      const a = await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      for (let i = 0; i < 20 && r.wakes.length === 0; i += 1) await flush();
+      expect(r.wakes).toHaveLength(1);
+      return { a, p };
+    }
+    const noWake = { resolve: (): void => undefined, reject: (_e: unknown): void => undefined };
+
+    it("while the post is in flight the attempt stays annotated, shows no line, is not live, and a turn end arms nothing", async () => {
+      const r = rig();
+      const wake = { ...noWake };
+      const { a, p } = await postInFlight(r, wake);
+      expect(a.state).toBe("annotated");
+      expect(r.proc.completedFor(PARENT)).toEqual([]);
+      expect(r.reg.liveCount()).toBe(0);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(a.owedWake).toBe(false);
+      expect(r.wakes).toHaveLength(1);
+      wake.resolve();
+      await p;
+      expect(a.state).toBe("released");
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+      expect(r.proc.completedFor(PARENT)).toEqual([]);
+    });
+
+    it("a turn end during a post that then fails does not arm a retry: the next request shows the line, later turn ends post nothing", async () => {
+      const r = rig();
+      const wake = { ...noWake };
+      const { a, p } = await postInFlight(r, wake);
+      r.proc.endTurn(PARENT, "succeeded");
+      wake.reject(new Error("synthetic refused"));
+      await p;
+      expect(r.warns).toContain("[router] late annotation not posted to the parent");
+      expect(a.state).toBe("annotated");
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+      expect(a.state).toBe("released");
+    });
+
+    it.each(["rejects", "resolves"] as const)("a post that %s after the attempt was cancelled meanwhile keeps the cancelled state", async (how) => {
+      const r = rig();
+      const wake = { ...noWake };
+      const { a, p } = await postInFlight(r, wake);
+      r.reg.cancel("c1");
+      expect(a.state).toBe("cancelled");
+      if (how === "rejects") wake.reject(new Error("synthetic refused"));
+      else wake.resolve();
+      await p;
+      expect(a.state).toBe("cancelled");
+    });
+
+    it("an interrupted turn drops the owed wake without blocking the next turn's: it ends on the pending line, one wake", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      r.proc.endTurn(PARENT, "interrupted");
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toHaveLength(1);
+      expect(r.wakes[0]?.text).toContain("[router] ok");
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("an interrupted turn does not block the next turn's wake when processing ends before that turn's end", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "interrupted");
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toEqual([]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("the late entry's heading is the literal text, true on both paths", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes[0]?.text.split("\n")[0]).toBe("[router] Annotation for a background child that your last turn did not see:");
+    });
+
+    it("settled() for the child does not wait for the post", async () => {
+      const r = rig();
+      const wake = { ...noWake };
+      const { p } = await postInFlight(r, wake);
+      await expect(r.proc.settled("ses_c1", 50)).resolves.toBe(true);
+      wake.resolve();
+      await p;
+    });
+
+    it.each(["interrupted", "failed"] as const)("a turn that ended %s owes no wake: the next request shows the annotation", async (outcome) => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, outcome);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      r.proc.endTurn(PARENT, outcome);
+      await flush();
+      expect(r.wakes).toEqual([]);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+    });
+
+    it.each(["interrupted", "failed"] as const)("an attempt already annotated when the turn ended %s is not woken", async (outcome) => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      r.proc.endTurn(PARENT, outcome);
+      await flush();
+      expect(r.wakes).toEqual([]);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+    });
+
+    it("a wake owed by an earlier succeeded turn is dropped when a later turn does not succeed", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      r.proc.endTurn(PARENT, "interrupted");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toEqual([]);
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual(["[router] ok"]);
+    });
   });
 
   it("lines are ordered by end time and an empty annotation reads 'completed'", async () => {
@@ -1205,13 +1558,13 @@ describe("completed provider: completedFor / endTurn", () => {
     r.reg.sweep(r.clock.t + ATTEMPT_SWEEP_AGE_MS + 1);
     await r.proc.closeUnknown(a, "swept");
     expect(r.proc.completedFor(PARENT)).toHaveLength(1);
-    r.proc.endTurn(PARENT);
+    r.proc.endTurn(PARENT, "succeeded");
     expect(r.proc.completedFor(PARENT)).toEqual([]);
   });
 
   it("forgetSession resets the turn counter without affecting other parents", async () => {
     const r = rig();
-    r.proc.endTurn(PARENT);
+    r.proc.endTurn(PARENT, "succeeded");
     r.proc.forgetSession(PARENT);
     await launch(r, "c1", "ses_c1");
     await r.proc.process("ses_c1", completion());
@@ -1329,7 +1682,7 @@ describe("race matrix leftovers (R4, R11, R22, R23) and memory caps", () => {
 
   it("completed-turn counters for more than 1000 parents are bounded without error", () => {
     const r = rig();
-    for (let i = 0; i < 1010; i += 1) r.proc.endTurn(`parent${i}`);
+    for (let i = 0; i < 1010; i += 1) r.proc.endTurn(`parent${i}`, "succeeded");
     expect(r.proc.completedFor("parent0")).toEqual([]);
   });
 });
