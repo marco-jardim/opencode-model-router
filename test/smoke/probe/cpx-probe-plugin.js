@@ -82,7 +82,8 @@ const OBSERVED_TOOLS = new Set([
 ]);
 const PICKED_ARGS = ["path", "filePath", "pattern", "cwd", "directory", "background", "agent", "subagent_type", "description", "script", "sessionID"];
 const PLACEHOLDER = "held \u2014 verdict pending (probe)";
-const COMPLETION = /<subagent\s+sessionID=/;
+// Both host envelopes: `<subagent sessionID=...>` (OpenCode 2.0.x) and `<background-result kind="subagent" sessionID=...>` (2.3+, observed on 2.4.6).
+const COMPLETION = /<subagent\s+sessionID=|<background-result\s+kind="subagent"\s+sessionID=/;
 const HIDDEN_NOTE = "[cpx: 1 hidden]";
 /** retained-launch with CPX_PROBE_MOVE_DIR: how long the recording `progress` blocks (a timer inside the probe; the experiment, not a harness sleep). */
 const PROGRESS_DELAY_MS = 2000;
@@ -582,7 +583,9 @@ export default {
                       try {
                         const got = await ctx.session.get({ sessionID });
                         const session = got && typeof got === "object" && "data" in got ? got.data : got;
-                        directoryAfter = session && typeof session === "object" ? session.directory : undefined;
+                        // 2.0.x: `session.directory`; 2.3+ (observed on 2.4.6): `session.location.directory` (no top-level `directory`).
+                        const located = session && typeof session === "object" && session.location && typeof session.location === "object" ? session.location.directory : undefined;
+                        directoryAfter = session && typeof session === "object" ? (typeof located === "string" ? located : session.directory) : undefined;
                       } catch (error) {
                         getError = String(error);
                       }

@@ -136,6 +136,10 @@ show how the host classifies those answers, not what a real provider sends (O15)
   children (`C13/O4a`). Background-first therefore also keeps long delegations alive across an orchestrator interrupt.
   Stopping them is explicit: D2 tracks every in-flight child, and `client.session.interrupt` /
   `ctx.session.interrupt` stop one (C7, O6b).
+- On OpenCode 2.3+ (observed on 2.4.6) every `subagent` call is acknowledged `running` at once and its child is detached,
+  so an interrupt of the parent does not stop its children even when the call was written without `background`; the
+  smoke's `C13/D14` check accepts both branches (foreground children `interrupted` on 2.0.x, all `succeeded` on 2.3+,
+  told apart by the `running` acknowledgements). The router adds no interrupt of its own: D14 stands.
 
 **Rationale.** P1 and P2 force every routed dispatch to the foreground, and the owner backgrounds by hand. A background
 acknowledgement returns in 36–55 ms (`C1 ack.returnedMs`). D2 applies every guarantee at completion, so a background
@@ -766,6 +770,9 @@ toplevel is reconciled with host evidence. Each child is classified from `ctx.se
 - A child that finished, with its completion stored, before the restart had that completion delivered once, before the
   restart, and not again afterwards (`C12/D2`).
 - A completion stored but not yet delivered at the kill is unobserved (O10). D2's persisted dedupe covers both cases.
+  Observed on 2.4.6: the wake for a completion stored just before `restart()` can still reach the provider in the
+  milliseconds between the call and the old process's death (9 ms after, 30 s before the relaunched process loaded). It
+  is that completion's only delivery (stored once, carried once); the new process delivered nothing for it.
 - *Amended 2026-10-15 (Phase 6.1, C16).* The plugin, and every child it launches through the native `subagent`, runs in
   the server process: the probe's `process.pid` equals `client.server.info().pid`. Killing only that pid (no process
   tree) closes the held child's provider connection before the relaunch; afterwards the child has no terminal event, is
