@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   ROOT, RoutingHost, SMOKE_PRESET, agentWithoutModel, arr, clip, decodeScriptsForEvidence, effectiveEffort, obj, redact, ref, scriptLine,
-  stopAllHosts, str, type Dispatched, type HostOptions, type Obj, type ScriptStep,
+  stopAllHosts, str, waitFor, type Dispatched, type HostOptions, type Obj, type ScriptStep,
 } from "./helpers/routing-host";
 import { SHIPPED_ROLE_SPECS, classifyAction, separationProblem } from "../../src/router/roles";
 import { FLUSH_MIN_INTERVAL_MS, type DecisionRow } from "../../src/routing/outcomes/types";
@@ -87,9 +87,15 @@ async function makeWorld(root: string, project: string): Promise<World> {
     "parser.ts": "export function parse(text: string): string[] {\n  return text.split(' ');\n}\n",
     "package.json": `${JSON.stringify({
       name: "roles-smoke-world", version: "1.0.0", private: true,
-      scripts: Object.fromEntries(RUN_SCRIPTS.map(name => [name, name === "smoke-marker" ? "node smoke-marker.js" : `node smoke-marker.js ${name}`])),
+      scripts: {
+        ...Object.fromEntries(RUN_SCRIPTS.map(name => [name, name === "smoke-marker" ? "node smoke-marker.js" : `node smoke-marker.js ${name}`])),
+        "slow-marker": "node slow-marker.js",
+      },
     }, null, 2)}\n`,
     "smoke-marker.js": "require('fs').writeFileSync(require('path').join(process.cwd(), (process.argv[2] || 'smoke-marker') + '.txt'), 'ran\\n');\n",
+    // The long command of the abort test (`slow-marker` is allowed in that test's routing.run.scripts only): it records its own pid, then
+    // lives 90 s; `slow-finished.txt` is written only if nothing killed it.
+    "slow-marker.js": "const fs = require('fs'); fs.writeFileSync('slow-pid.txt', String(process.pid)); setTimeout(() => fs.writeFileSync('slow-finished.txt', 'done'), 90000);\n",
     // QA-P31-1-2 (a): the files the probe's `retarget` rewrites to wt-1/m.txt after the router approved the read.
     "i9-retarget.txt": "retarget source\n",
   };
@@ -571,6 +577,60 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(host.provider.errors).toEqual([]);
     } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
+
+  it("I3b router_run abort: a runner child's in-flight long command is interrupted; the tool says OpenCode aborted it after the command started, and the process is gone", async () => {
+    // Allowlist of THIS host only (the shipped RUN_SCRIPTS stay as they are): the fixture world holds `slow-marker` (see makeWorld).
+    const { host, w } = await startRolesHost("i3b", { routing: { run: { scripts: [...RUN_SCRIPTS, "slow-marker"], timeoutMs: 120_000 } } });
+    // The child does not end by itself: the default wait for a background child's end would hang on it.
+    host.awaitBackgroundChildren = false;
+    const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    let pid: number | undefined;
+    try {
+      const root = await host.newRoot("i3b root", undefined, host.project, []);
+      const call = await host.dispatch(root, roleInput("runner", "I3b runner", `class=mechanical risk=low scope=single ${rootField(w.wt1)}`,
+        ["TASK: run the slow marker", scriptLine([{ tool: "router_run", input: { script: "slow-marker", cwd: w.wt1 } }], "DONE: ran")]));
+      const childID = call.childID;
+      // Progress, not a sleep: the command wrote its pid, so it STARTED (the wording under test says "after the command started").
+      const pidFile = path.join(w.wt1, "slow-pid.txt");
+      pid = await waitFor("the slow command to start (slow-pid.txt in wt-1)", async () => {
+        if (!existsSync(pidFile)) return undefined;
+        const n = Number((await readFile(pidFile, "utf8")).trim());
+        return Number.isInteger(n) && n > 0 ? n : undefined;
+      }, 60_000, 250);
+      // Preconditions against a vacuous pass: the command lives, the host still holds the tool call open, and nothing finished.
+      expect(alive(pid), `the slow command (pid ${pid}) is alive before the interrupt`).toBe(true);
+      const before = toolParts(await host.client.session.context({ sessionID: childID })).map(stateOf);
+      expect(before.map(s => s.status), `the router_run call is still in flight before the interrupt: ${describeStates(before)}`).toEqual(["running"]);
+      expect(existsSync(path.join(w.wt1, "slow-finished.txt")), "the slow command had not finished by itself").toBe(false);
+
+      await host.client.session.interrupt({ sessionID: childID });
+      const final = await waitFor("the router_run tool call to leave the running state", async () => {
+        const states = toolParts(await host.client.session.context({ sessionID: childID })).map(stateOf);
+        return states.length === 1 && states[0]!.status !== "running" && states[0]!.status !== "pending" ? states[0] : undefined;
+      }, 60_000, 500);
+      const after = (await host.hooks()).filter(h => h.sessionID === childID && h.tool === "router_run" && h.hook === "after");
+      // The tool's own words can reach the host's stored state, the after-hook record, or both: each source is recorded and searched.
+      const sources = { stateText: final.text, stateError: final.errorMessage ?? "", afterHooks: JSON.stringify(after.map(h => ({ status: h.status, result: h.result, error: h.error }))) };
+      const seen = Object.values(sources).join("\n");
+      await save("I3b-router-run-abort", { childID, pid, finalState: final, sources, hostEvents: (await host.eventsOf(childID)).map(e => e.type), routerWarnings: host.routerLogLines(), hostErrors: host.errorLines() });
+      const said = `tool state ${describeState(final)} | after-hook records ${sources.afterHooks.slice(0, 400)}`;
+
+      // The host stores an aborted call whose tool returned text as `completed` with that text (observed on 2.4.6), not as an error.
+      expect(final.status, `the host stored the call as completed with the tool's text: ${said}`).toBe("completed");
+      // run-tools.ts keeps its wording in unexported constants (RUN_ABORTED_BY_HOST, RUN_ABORT_SOURCE): the sentence is spelled out here, in full.
+      expect(final.text, `the tool says OpenCode aborted it, that the command had started, and why: ${said}`).toMatch(
+        /\[router_run\] package\.json script "slow-marker": aborted by OpenCode after the command started \(the tool call's abort signal: the turn was interrupted or the call cancelled\), process tree killed; exit code: none/);
+      expect(seen, `not the "before the command started; nothing ran" wording: ${said}`).not.toMatch(/before the command started|nothing ran/);
+      // No orphan: the spawned command (the leaf of the script's process tree) is gone shortly after the abort, and never finished by itself.
+      await waitFor(`the slow command (pid ${pid}) to be gone`, async () => (alive(pid!) ? undefined : true), 30_000, 250);
+      expect(existsSync(path.join(w.wt1, "slow-finished.txt")), "the command was killed, it did not run to its end").toBe(false);
+      expect(host.errorLines()).toEqual([]);
+    } catch (error) { await diagnose(host, error); throw error; } finally {
+      // A failed test must not leave the 90 s command behind.
+      if (pid !== undefined && alive(pid)) { try { process.kill(pid); } catch { /* gone meanwhile */ } }
+      await finish(host);
+    }
+  }, 240_000);
 
   it("I5 + I9: identical parallel dispatches bind exactly by their own nonces; a child carrying two dispatches' markers is unknown (max ∩ local: edit, router_run and external_directory denied); an exact child of ANOTHER worktree is denied external_directory of wt-1; a router context-hook error empties the catalog and annotates the parent; a router evaluate-hook error denies with an explicit message", async () => {
     // QA-P31-1-2 (a): reads the ROUTER's execute.before approves (the session directory for the unknown child, wt-2 for the wt-2 child) are

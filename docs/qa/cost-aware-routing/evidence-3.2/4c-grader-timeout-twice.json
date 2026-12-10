@@ -1,0 +1,36 @@
+{
+  "scenario": "4c-grader-timeout-twice",
+  "host": "opencode v2.4.6 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "8819e693-4bc1-4f99-b4cf-9cb235bedc73",
+  "recordedAt": "2026-12-10T18:04:59.790Z",
+  "harness": {
+    "headSha": "4e403a92a17835430edd544d619d03a005c3f941",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "11e44e899b27d83c3bb87e9076f00565bcf9b045",
+      "test/smoke/helpers/routing-host.ts": "6942c5cfc40c70196fcb4568e70947cf0233976b"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "graderTimeoutMs=4000: both the medium grader (sonnet) and its heavy retry (opus) are held 7000 ms: exactly two grader requests, no third; the verdict is \"[router ⚠ UNVERIFIED: checker]\" and its one caveat names both attempts (\"grader dispatch failed: on medium: … timed out after 4000ms; retry on heavy: … timed out after 4000ms\"); the delegation is not reported as verified.",
+  "observed": {
+    "rootID": "ses_d9edee597ffeyHZHkniO2opTat",
+    "elapsedMs": 8646,
+    "delegateResult": "[{\"type\":\"text\",\"text\":\"CHILD_DONE\\n\\n[router ⚠ UNVERIFIED: checker]\\nVerification caveats — NOT verified (acceptance is not a passing check):\\n- grader dispatch failed: on medium: RouterTimeoutError: grader prompt timed out after 4000ms; retry on heavy: RouterTimeoutError: grader prompt timed out after 4000ms\"}]",
+    "graderRequests": [
+      {
+        "seq": 3,
+        "session": "ses_d9edee395ffe0RYksh9QEvgMlD",
+        "catalogModel": "anthropic/claude-sonnet-5-5#default"
+      },
+      {
+        "seq": 4,
+        "session": "ses_d9eded3dcffeJurz9vV7kL5vbP",
+        "catalogModel": "anthropic/claude-opus-5-5#default"
+      }
+    ],
+    "providerErrors": [],
+    "routerLogLines": []
+  },
+  "assertionResult": "PASS: graders anthropic/claude-sonnet-5-5#default -> anthropic/claude-opus-5-5#default; delegation took 8646 ms; reason names both attempts",
+  "notes": []
+}
