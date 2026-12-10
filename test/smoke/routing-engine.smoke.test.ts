@@ -24,7 +24,7 @@ import { noticeFiles } from "../../src/routing/advisor";
 import { HOST_SMALL_MODEL_FAMILIES } from "../../src/routing/advisor/findings";
 import { scrubReadOnlyEvidence } from "./helpers/readonly-evidence";
 import {
-  MODELS, ROOT, RoutingHost, seenProjectDirs, seenSessionIDs, inBandEfforts, SMOKE_PRESET, arr, effectiveEffort, obj, ref, runScenario, stopAllHosts, type HookRecord, type ModelRef, type Obj, type Rule, type Seed, type WireRequest,
+  MODELS, ROOT, RoutingHost, seenProjectDirs, seenSessionIDs, inBandEfforts, SMOKE_PRESET, arr, effectiveEffort, obj, ref, runScenario, stopAllHosts, type HookRecord, type ModelRef, type ModelsRequest, type Obj, type Rule, type Seed, type WireRequest,
 } from "./helpers/routing-host";
 
 const RUN = process.env.RUN_OC_SMOKE_ROUTING === "1";
@@ -526,7 +526,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
   /** `graderTimeoutMs` is one bound for every tier; the scripted grader outlasts it by this much (the router has long moved on). */
   const GRADER_TIMEOUT_MS = 4_000;
   const GRADER_OUTLASTS_MS = 7_000;
-  const graderTimeoutHost = (name: string, extraOverrides: Obj = {}) => RoutingHost.start(name, {
+  const graderTimeoutHost = (name: string, extraOverrides: Obj = {}, graderTimeoutMs = GRADER_TIMEOUT_MS) => RoutingHost.start(name, {
     routing: { engine: "advise" },
     overrides: {
       ...extraOverrides,
@@ -536,7 +536,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
         // minGraderTier medium: the first grader runs on medium and its retry on heavy (checker.ts nextGraderTier). A grader request carries
         // the tier's MODEL only, never its variant (tierModel, dispatch.ts: {providerID, modelID}; the wire shows `#default`), and fast and medium
         // share one model in the smoke preset: only medium -> heavy (sonnet -> opus) is told apart on the wire.
-        verify: { require: "always", defaultVerify: "required", minGraderTier: "medium", preferDeterministic: false, background: false, graderTimeoutMs: GRADER_TIMEOUT_MS },
+        verify: { require: "always", defaultVerify: "required", minGraderTier: "medium", preferDeterministic: false, background: false, graderTimeoutMs },
         // One producer attempt: an unverifiable verdict must end the delegation, not start a second producer run with a fresh grader.
         escalate: { maxAttemptsPerTier: 1, maxTotalAttempts: 1, costCeiling: { multiple: 100 } },
       },
@@ -617,19 +617,38 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
   }, 300_000);
 
   // ---- the opt-in `healthCheck` preflight on the real host (#319); run alone: -t "4d health dispatch preflight" / -t "4e health grader preflight" ----
-  // The provider answers `GET <baseURL>/models` (RoutingProvider.listedModelIds, default: every model of MODELS) and records each one
-  // (RoutingProvider.modelListings). In the smoke preset fast and medium share one model (sonnet) and heavy runs opus, so with sonnet
+  // The provider answers `GET <baseURL>/models` only when a test sets RoutingProvider.listedModelIds (else 404, as for every other lane) and
+  // records each GET (RoutingProvider.modelListings). In the smoke preset fast and medium share one model (sonnet) and heavy runs opus, so with sonnet
   // unlisted the walk from fast (or from medium) skips every sonnet tier and ends on heavy: the only tier told apart on the wire.
   /** Per-probe deadline of the router's `healthCheck` (product default 1500 ms): generous, so a busy machine cannot make a live local provider look down. */
   const HEALTH_PROBE_TIMEOUT_MS = 5_000;
   const HEALTH_CHECK: Obj = { healthCheck: { enabled: true, timeoutMs: HEALTH_PROBE_TIMEOUT_MS } };
-  /** The ids `GET /models` lists with every model of the smoke catalogue except `down` (a `provider/model` ref of MODELS). */
-  const listedWithout = (down: string): string[] => Object.values(MODELS).filter(model => model !== down).map(model => model.slice(model.indexOf("/") + 1));
+  /** The ids `GET /models` lists: every model of the smoke catalogue except `down` (a `provider/model` ref of MODELS), or all of them. */
+  const listedWithout = (down?: string): string[] => Object.values(MODELS).filter(model => model !== down).map(model => model.slice(model.indexOf("/") + 1));
   const stopHost = async (host: RoutingHost) => {
     const teardown = await host.stop();
     expect(teardown.hostPortClosed && teardown.providerStopped && teardown.rootRemoved).toBe(true);
   };
-  /** What the host's own provider listing shows per provider: key names and the TYPES of `settings.baseURL` / `settings.apiKey`, never a value. */
+  /**
+   * Runs every half, always: a failing half does not end the others (its evidence, written by `runScenario`, and its host teardown are
+   * kept), and the test fails afterwards with the error of the failing half, or with all of them. Not `expect.soft`: `runScenario`
+   * would then record PASS evidence for a test vitest fails.
+   */
+  const runHalves = async (halves: ReadonlyArray<readonly [string, () => Promise<void>]>) => {
+    const failures: { half: string; error: unknown }[] = [];
+    for (const [half, run] of halves) {
+      try { await run(); } catch (error) { failures.push({ half, error }); }
+    }
+    const first = failures[0];
+    if (first === undefined) return;
+    if (failures.length === 1) throw first.error;
+    throw new Error(failures.map(f => `[${f.half}] ${f.error instanceof Error ? f.error.message : String(f.error)}`).join("\n---\n"));
+  };
+  /**
+   * What the host's HTTP `/api/provider` route shows per provider: key names and the TYPES of `settings.baseURL` / `settings.apiKey`,
+   * never a value. It is the HTTP view of the host, NOT the object the router reads (`ctx.provider.list` inside the plugin); the router's
+   * own reading is proven by the probe reaching the provider. Read AFTER the probes are snapshotted: the route may itself touch the provider.
+   */
   const hostProviderShape = async (host: RoutingHost): Promise<unknown> => {
     try {
       return arr(obj(await host.getJson("/api/provider")).data).map(obj).map(p => ({
@@ -640,35 +659,52 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
       return { error: String(error) };
     }
   };
-  /** The router's probe, as the provider received it: at least one `GET …/models`, each with a bearer Authorization and none tagged as the host's own model request. */
-  const expectProbed = (host: RoutingHost, detail: string) => {
-    const probes = host.provider.modelListings;
-    expect(probes.length, `a GET /models reached the provider (the host's provider listing gave the router a baseURL); ${detail}`).toBeGreaterThanOrEqual(1);
+  /**
+   * The router's probes, as the provider received them (`probes`: a snapshot of `modelListings` taken BEFORE anything else could add one):
+   * exactly `count` of them (the walk is deterministic, see each test), each a `GET /v1/models` the provider answered, carrying the smoke
+   * key as a bearer (the provider listing's `apiKey` reached the router), and neither header the host's own Anthropic requests carry
+   * (`x-api-key`, `anthropic-version`: the router's `fetch` in src/router/health.ts sends only `Authorization`), so no probe is the host's.
+   */
+  const expectProbed = (probes: readonly ModelsRequest[], count: number, detail: string) => {
+    expect(probes.length, `exactly ${count} GET /models reached the provider (the host's provider listing gave the router a baseURL; one per probed model, the cache serving a model already probed); ${detail}`).toBe(count);
+    expect(probes.map(p => p.path), `every probe requested <baseURL>/models, baseURL being the provider's /v1; ${detail}`).toEqual(probes.map(() => "/v1/models"));
+    expect(probes.map(p => p.answered), `the provider answered every probe with its model list; ${detail}`).toEqual(probes.map(() => true));
     expect(probes.map(p => p.authorization), `every probe carried a bearer Authorization (the listing's apiKey); ${detail}`).toEqual(probes.map(() => "bearer"));
-    expect(probes.map(p => p.taggedAsHostRequest), `a probe is the router's own fetch, not a host model request; ${detail}`).toEqual(probes.map(() => false));
+    expect(probes.map(p => p.configuredKey), `every probe's bearer is the key the host's provider is configured with (the listing's apiKey, not another); ${detail}`).toEqual(probes.map(() => true));
+    expect(probes.map(p => [p.hasXApiKey, p.hasAnthropicVersion]), `no probe carries a header only the host's own Anthropic requests send (x-api-key, anthropic-version); ${detail}`).toEqual(probes.map(() => [false, false]));
   };
-  const healthHost = (name: string) => startBackgroundHost(name, { routing: { engine: "shadow" }, overrides: HEALTH_CHECK });
+  /** A host with `healthCheck` on whose provider lists `listed` (set before the host's first dispatch; the router never probes at start). */
+  const healthHost = async (name: string, listed: string[]) => {
+    const host = await startBackgroundHost(name, { routing: { engine: "shadow" }, overrides: HEALTH_CHECK });
+    host.provider.listedModelIds = listed;
+    return host;
+  };
   /** A fresh `subagent` call that names the fast tier and no model: the one dispatch the preflight may re-model. */
   const dispatchFast = async (host: RoutingHost, label: string) => {
     const rootID = await host.newRoot(label);
     const dispatched = await host.dispatch(rootID, { agent: "fast", description: "Find usages", prompt: "CHILD_DONE", background: false });
     const child = await host.client.session.get({ sessionID: dispatched.childID });
     const wire = host.requestsOf(dispatched.childID).filter(r => r.kind === "primary");
-    // The child's answer reaches the parent as the call's result (foreground) or as the host's report (background host): either carries CHILD_DONE.
-    const delivered = [JSON.stringify(obj(dispatched.after.result)), ...host.reportsAbout(rootID, dispatched.childID)].join("\n");
-    const rootAnswered = host.requestsOf(rootID).some(r => r.toolResult);
-    return { rootID, dispatched, child, wire, delivered, rootAnswered, input: inputOf(dispatched.before) };
+    // On a host that runs every subagent in the background the call itself returns `running` at once (its ack only says the child works on) and
+    // `host.dispatch` has waited (`awaitBackground`) for the child's run to end and for its report to reach the root. The child's answer reaches
+    // the parent as that report (`<background-result …>`, as the root's newest provider request carries it): the observation of delivery.
+    const reports = host.reportsAbout(rootID, dispatched.childID);
+    const callResult = JSON.stringify(obj(dispatched.after.result));
+    return { rootID, dispatched, child, wire, reports, callResult, backgroundNotes: [...host.backgroundNotes], input: inputOf(dispatched.before) };
   };
-  const observeDispatch = (s: { observed: Obj }, host: RoutingHost, run: Awaited<ReturnType<typeof dispatchFast>>) => {
+  /** Records what the run saw. `probes` is the snapshot of `modelListings` the assertions use, taken before the host's `/api/provider` was read. */
+  const observeDispatch = (s: { observed: Obj }, host: RoutingHost, run: Awaited<ReturnType<typeof dispatchFast>>, probes: readonly ModelsRequest[]) => {
     s.observed.rootID = run.rootID;
     s.observed.childID = run.dispatched.childID;
     s.observed.hookBeforeInput = run.dispatched.before.input;
     s.observed.hookAfterStatus = run.dispatched.after.status;
     s.observed.hostChild = { agent: run.child.agent, model: run.child.model, parentID: run.child.parentID };
     s.observed.childWire = run.wire.map(r => ({ catalogModel: r.catalogModel, wireModel: r.model, agent: r.agent, kind: r.kind }));
-    s.observed.modelsRequests = host.provider.modelListings;
+    s.observed.modelsRequests = probes;
     s.observed.listedModelIds = host.provider.listedModelIds;
-    s.observed.delivered = run.delivered;
+    s.observed.callResult = run.callResult;
+    s.observed.reportsToTheParent = run.reports;
+    s.observed.backgroundNotes = run.backgroundNotes;
     s.observed.providerErrors = host.provider.errors;
     s.observed.routerLogLines = host.routerLogLines();
   };
@@ -681,45 +717,63 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
     expect(sameModel(run.child.model, model, variant), `the host's child session model is ${wanted} (saw ${run.child.model ? ref(run.child.model) : "none"}); ${detail}`).toBe(true);
     expect(run.wire.map(r => r.catalogModel), `every provider request of the child carries ${wanted}; ${detail}`).toEqual(run.wire.map(() => wanted));
   };
+  /**
+   * The dispatch completed and the parent got the child's answer. The first half is the call's own tool status; the second is the host's report about
+   * the child in the PARENT's newest provider request (`reportsAbout`, the way the background lanes of this file decide delivery: `awaitBackground`,
+   * `reportsIn`). An earlier version asserted `requestsOf(root).some(r => r.toolResult)`, which only holds when a root request's LAST message is a
+   * tool result: on a host that returns `running` and delivers the child's result later as a `<background-result>` message, the root's requests
+   * after the call end in that user message, so it was false although the dispatch and the delivery had succeeded.
+   */
   const expectDelivered = (host: RoutingHost, run: Awaited<ReturnType<typeof dispatchFast>>) => {
-    expect(run.dispatched.after.status, `the parent's subagent call completed; result ${run.delivered}`).toBe("completed");
-    expect(run.delivered, "the child's answer reached the parent").toContain("CHILD_DONE");
-    expect(run.rootAnswered, "the parent's model got the call's tool result").toBe(true);
+    expect(run.dispatched.after.status, `the parent's subagent call completed; result ${run.callResult}`).toBe("completed");
+    expect(run.reports.length, `a report about the child reached the parent's model (a <background-result> or <router-verdict> in the parent's newest request); background notes ${JSON.stringify(run.backgroundNotes)}; call result ${run.callResult}`).toBeGreaterThanOrEqual(1);
+    expect(run.reports.join("\n"), "the report carries the child's answer").toContain("CHILD_DONE");
     expect(host.provider.errors, "the scripted provider rejected nothing").toEqual([]);
   };
   it("4d health dispatch preflight: with the fast tier's model unlisted the fast child keeps agent fast and runs on the next tier up's model; with every model listed it runs on its own", async () => {
-    const control = await healthHost("health-dispatch-control");
-    try {
-      await runScenario("4d-health-dispatch-control", "healthCheck on, GET /models lists every model: a probe reaches the provider and the fast dispatch is left alone — the child runs as agent fast on fast's own model (sonnet-5-5#low). Precondition of the escalated half: the probe is really sent and an up tier changes nothing.", async s => {
-        const run = await dispatchFast(control, "health dispatch control root");
-        observeDispatch(s, control, run);
-        s.observed.hostProviderShape = await hostProviderShape(control);
-        expectProbed(control, `control; modelsRequests ${JSON.stringify(control.provider.modelListings)}`);
-        expectFastChildOn(run, SONNET, "low", "control: every model listed, so the dispatch keeps fast's own model");
-        expectDelivered(control, run);
-        s.verdict(true, `${control.provider.modelListings.length} probe(s); child agent=${String(run.child.agent)} model=${run.child.model ? ref(run.child.model) : "?"}; wire ${run.wire.map(r => r.catalogModel).join(",")}`);
-      });
-    } finally {
-      await stopHost(control);
-    }
-    const down = await healthHost("health-dispatch-down");
-    try {
-      down.provider.listedModelIds = listedWithout(MODELS.sonnet);
-      await runScenario("4d-health-dispatch-escalated", "healthCheck on, GET /models lists every model except sonnet-5-5 (the model of the fast and medium tiers): the fast dispatch keeps agent fast and carries the next tier up that is not down, heavy (opus-5-5#xhigh). The host's child session has agent fast and model opus-5-5 variant xhigh, every provider request of the child is tagged agent fast and carries opus-5-5#xhigh and none carries sonnet, the probe reached the provider with a bearer Authorization, and the parent got the child's result.", async s => {
-        const run = await dispatchFast(down, "health dispatch down root");
-        observeDispatch(s, down, run);
-        s.observed.hostProviderShape = await hostProviderShape(down);
-        expectProbed(down, `escalated; listed ${JSON.stringify(down.provider.listedModelIds)}; modelsRequests ${JSON.stringify(down.provider.modelListings)}`);
-        expect(run.input.agent, "the call the host ran still names agent fast (the preflight never writes the agent)").toBe("fast");
-        expect(run.input.model, "the call the host ran carries the escalated tier's model and variant").toBe(`${MODELS.opus}#xhigh`);
-        expectFastChildOn(run, OPUS, "xhigh", `escalated: sonnet unlisted; router log ${JSON.stringify(down.routerLogLines())}`);
-        expect(run.wire.filter(r => r.catalogModel?.startsWith(MODELS.sonnet)), "no request of the child carried the down tier's model").toEqual([]);
-        expectDelivered(down, run);
-        s.verdict(true, `${down.provider.modelListings.length} probe(s); child agent=${String(run.child.agent)} model=${run.child.model ? ref(run.child.model) : "?"}; wire ${run.wire.map(r => r.catalogModel).join(",")}; call input model ${String(run.input.model)}`);
-      });
-    } finally {
-      await stopHost(down);
-    }
+    // Probe counts (src/router/health.ts `resolveTier`, one `tierHealth` per model, cached by the candidate's `provider/model`; the ladder is fast, medium, heavy):
+    //   control   fast -> sonnet probed (up) and the walk stops: 1 GET.
+    //   escalated fast -> sonnet probed (down); medium -> sonnet again, served by the cache; heavy -> opus probed (up): 2 GETs. The shadow engine
+    //             does not move the dispatch, so the re-assert's `modelDown` is never asked (were it asked, opus is cached too: still 2).
+    await runHalves([
+      ["control", async () => {
+        const control = await healthHost("health-dispatch-control", listedWithout());
+        try {
+          await runScenario("4d-health-dispatch-control", "healthCheck on, GET /models lists every model: exactly one probe (fast's model) reaches the provider and the fast dispatch is left alone — the child runs as agent fast on fast's own model (sonnet-5-5#low) and the parent gets its report. Precondition of the escalated half: the probe is really sent and an up tier changes nothing.", async s => {
+            const run = await dispatchFast(control, "health dispatch control root");
+            const probes = [...control.provider.modelListings]; // before /api/provider is read
+            observeDispatch(s, control, run, probes);
+            s.observed.hostApiProviderView = { note: "the host's HTTP /api/provider route (types only), not the object the router reads", shape: await hostProviderShape(control) };
+            expectProbed(probes, 1, `control; modelsRequests ${JSON.stringify(probes)}`);
+            expectFastChildOn(run, SONNET, "low", "control: every model listed, so the dispatch keeps fast's own model");
+            expectDelivered(control, run);
+            s.verdict(true, `${probes.length} probe(s); child agent=${String(run.child.agent)} model=${run.child.model ? ref(run.child.model) : "?"}; wire ${run.wire.map(r => r.catalogModel).join(",")}; ${run.reports.length} report(s) to the parent`);
+          });
+        } finally {
+          await stopHost(control);
+        }
+      }],
+      ["escalated", async () => {
+        const down = await healthHost("health-dispatch-down", listedWithout(MODELS.sonnet));
+        try {
+          await runScenario("4d-health-dispatch-escalated", "healthCheck on, GET /models lists every model except sonnet-5-5 (the model of the fast and medium tiers): exactly two probes (sonnet, then opus) reach the provider; the fast dispatch keeps agent fast and carries the next tier up that is not down, heavy (opus-5-5#xhigh). The host's child session has agent fast and model opus-5-5 variant xhigh, every provider request of the child is tagged agent fast and carries opus-5-5#xhigh and none carries sonnet, and the parent gets the child's report.", async s => {
+            const run = await dispatchFast(down, "health dispatch down root");
+            const probes = [...down.provider.modelListings]; // before /api/provider is read
+            observeDispatch(s, down, run, probes);
+            s.observed.hostApiProviderView = { note: "the host's HTTP /api/provider route (types only), not the object the router reads", shape: await hostProviderShape(down) };
+            expectProbed(probes, 2, `escalated; listed ${JSON.stringify(down.provider.listedModelIds)}; modelsRequests ${JSON.stringify(probes)}`);
+            expect(run.input.agent, "the call the host ran still names agent fast (the preflight never writes the agent)").toBe("fast");
+            expect(run.input.model, "the call the host ran carries the escalated tier's model and variant").toBe(`${MODELS.opus}#xhigh`);
+            expectFastChildOn(run, OPUS, "xhigh", `escalated: sonnet unlisted; router log ${JSON.stringify(down.routerLogLines())}`);
+            expect(run.wire.filter(r => r.catalogModel?.startsWith(MODELS.sonnet)), "no request of the child carried the down tier's model").toEqual([]);
+            expectDelivered(down, run);
+            s.verdict(true, `${probes.length} probe(s); child agent=${String(run.child.agent)} model=${run.child.model ? ref(run.child.model) : "?"}; wire ${run.wire.map(r => r.catalogModel).join(",")}; call input model ${String(run.input.model)}; ${run.reports.length} report(s) to the parent`);
+          });
+        } finally {
+          await stopHost(down);
+        }
+      }],
+    ]);
   }, 300_000);
   it("4e health grader preflight: with the medium grader tier's model unlisted the grader runs on the next tier up's model and the verdict arrives; with every model listed it runs on its own tier's", async () => {
     // minGraderTier medium (graderTimeoutHost): the grader's own tier is medium (sonnet). The producer is a `delegate` call on fast, which the
@@ -731,52 +785,71 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
       const producerModels = run.requests.filter(r => r.reply !== "grader" && r.session !== run.rootID).map(r => r.catalogModel);
       return { ...run, content, producerModels };
     };
-    const observeGrader = (s: { observed: Obj }, host: RoutingHost, run: Awaited<ReturnType<typeof graderRun>>) => {
+    /** A grader turn a healthy run cannot outlast: 4b/4c's 4 s would turn a slow machine into a timeout retry and break the exact grader-model lists. */
+    const HEALTH_GRADER_TIMEOUT_MS = 60_000;
+    // Probe counts (src/router/health.ts, as in 4d; the grader's tier is medium, the producer's `delegate` is not probed):
+    //   control   medium -> sonnet probed (up): 1 GET.   escalated   medium -> sonnet probed (down), heavy -> opus probed (up): 2 GETs.
+    const expectNoTimeout = (content: string) => expect(content, "no grader turn timed out or was retried: the verdict text names no timeout").not.toMatch(/timed out|RouterTimeoutError|retried once/);
+    const observeGrader = (s: { observed: Obj }, host: RoutingHost, run: Awaited<ReturnType<typeof graderRun>>, probes: readonly ModelsRequest[]) => {
       s.observed.rootID = run.rootID;
       s.observed.elapsedMs = run.elapsedMs;
       s.observed.delegateResult = run.content;
       s.observed.graderRequests = run.graders.map(r => ({ seq: r.seq, session: r.session, catalogModel: r.catalogModel, agent: r.agent }));
       s.observed.producerModels = run.producerModels;
-      s.observed.modelsRequests = host.provider.modelListings;
+      s.observed.modelsRequests = probes;
       s.observed.listedModelIds = host.provider.listedModelIds;
       s.observed.providerErrors = host.provider.errors;
       s.observed.routerLogLines = host.routerLogLines();
     };
-    const control = await graderTimeoutHost("health-grader-control", HEALTH_CHECK);
-    try {
-      await runScenario("4e-health-grader-control", "healthCheck on, GET /models lists every model: a probe reaches the provider and the medium grader runs on its own tier's model (sonnet-5-5, request model sonnet-5-5#default); the delegation's verdict is the checker's verified one. Precondition of the escalated half: the grader's tier is probed and, up, is not moved.", async s => {
-        const run = await graderRun(control, "health grader control root");
-        observeGrader(s, control, run);
-        s.observed.hostProviderShape = await hostProviderShape(control);
-        expectProbed(control, `control; delegate result ${run.content}`);
-        expect(run.graders.length, `a grader request reached the provider; delegate result ${run.content}`).toBeGreaterThanOrEqual(1);
-        expect(run.graders.map(r => r.catalogModel), `control: the grader runs on the medium tier's own model (sonnet); delegate result ${run.content}`).toEqual([graderWire("medium")]);
-        expect(run.producerModels.filter(m => m?.startsWith(MODELS.opus)), "no producer request carried heavy's model (opus)").toEqual([]);
-        expect(run.content, "the verdict arrived: the checker's verified verdict").toContain("[router ✓ verified: checker]");
-        s.verdict(true, `graders ${run.graders.map(r => r.catalogModel).join(" -> ")}; ${control.provider.modelListings.length} probe(s); producer models ${[...new Set(run.producerModels)].join(",")}`);
-      });
-    } finally {
-      await stopHost(control);
-    }
-    const down = await graderTimeoutHost("health-grader-down", HEALTH_CHECK);
-    try {
-      down.provider.listedModelIds = listedWithout(MODELS.sonnet);
-      await runScenario("4e-health-grader-escalated", "healthCheck on, GET /models lists every model except sonnet-5-5: the medium grader's tier is down, so exactly the next tier up that is not down, heavy, grades — every grader request carries opus-5-5#default and none carries sonnet-5-5#default — and the delegation's verdict is the checker's verified one. The producer (a delegate child, outside the dispatch preflight) never runs on opus, so the grader's model is the grader preflight's, not the dispatch preflight's.", async s => {
-        const run = await graderRun(down, "health grader down root");
-        observeGrader(s, down, run);
-        s.observed.hostProviderShape = await hostProviderShape(down);
-        expectProbed(down, `escalated; listed ${JSON.stringify(down.provider.listedModelIds)}; delegate result ${run.content}`);
-        expect(run.graders.length, `a grader request reached the provider; delegate result ${run.content}`).toBeGreaterThanOrEqual(1);
-        expect(run.graders.map(r => r.catalogModel), `no grader request carried the down tier's model (medium: sonnet); delegate result ${run.content}`).not.toContain(graderWire("medium"));
-        expect(run.graders.map(r => r.catalogModel), `the grader runs on the next tier up's model (heavy: opus), once; router log ${JSON.stringify(down.routerLogLines())}; delegate result ${run.content}`).toEqual([graderWire("heavy")]);
-        expect(run.producerModels.filter(m => m?.startsWith(MODELS.opus)), "no producer request carried heavy's model (opus): the dispatch preflight is not what moved the grader").toEqual([]);
-        expect(run.content, "the verdict arrived: the checker's verified verdict").toContain("[router ✓ verified: checker]");
-        expect(run.content, "not reported as unverifiable").not.toMatch(/grader dispatch failed|UNVERIFIED/);
-        s.verdict(true, `graders ${run.graders.map(r => r.catalogModel).join(" -> ")}; ${down.provider.modelListings.length} probe(s); producer models ${[...new Set(run.producerModels)].join(",")}`);
-      });
-    } finally {
-      await stopHost(down);
-    }
+    const graderHealthHost = async (name: string, listed: string[]) => {
+      const host = await graderTimeoutHost(name, HEALTH_CHECK, HEALTH_GRADER_TIMEOUT_MS);
+      host.provider.listedModelIds = listed;
+      return host;
+    };
+    await runHalves([
+      ["control", async () => {
+        const control = await graderHealthHost("health-grader-control", listedWithout());
+        try {
+          await runScenario("4e-health-grader-control", "healthCheck on, GET /models lists every model: exactly one probe (the grader tier's model) reaches the provider and the medium grader runs on its own tier's model (sonnet-5-5, request model sonnet-5-5#default); the delegation's verdict is the checker's verified one, with no timeout in it. Precondition of the escalated half: the grader's tier is probed and, up, is not moved.", async s => {
+            const run = await graderRun(control, "health grader control root");
+            const probes = [...control.provider.modelListings]; // before /api/provider is read
+            observeGrader(s, control, run, probes);
+            s.observed.hostApiProviderView = { note: "the host's HTTP /api/provider route (types only), not the object the router reads", shape: await hostProviderShape(control) };
+            expectProbed(probes, 1, `control; delegate result ${run.content}`);
+            expect(run.graders.length, `a grader request reached the provider; delegate result ${run.content}`).toBeGreaterThanOrEqual(1);
+            expect(run.graders.map(r => r.catalogModel), `control: the grader runs on the medium tier's own model (sonnet); delegate result ${run.content}`).toEqual([graderWire("medium")]);
+            expect(run.producerModels.filter(m => m?.startsWith(MODELS.opus)), "no producer request carried heavy's model (opus)").toEqual([]);
+            expect(run.content, "the verdict arrived: the checker's verified verdict").toContain("[router ✓ verified: checker]");
+            expectNoTimeout(run.content);
+            s.verdict(true, `graders ${run.graders.map(r => r.catalogModel).join(" -> ")}; ${probes.length} probe(s); producer models ${[...new Set(run.producerModels)].join(",")}`);
+          });
+        } finally {
+          await stopHost(control);
+        }
+      }],
+      ["escalated", async () => {
+        const down = await graderHealthHost("health-grader-down", listedWithout(MODELS.sonnet));
+        try {
+          await runScenario("4e-health-grader-escalated", "healthCheck on, GET /models lists every model except sonnet-5-5: exactly two probes (sonnet, then opus) reach the provider; the medium grader's tier is down, so exactly the next tier up that is not down, heavy, grades — every grader request carries opus-5-5#default and none carries sonnet-5-5#default — and the delegation's verdict is the checker's verified one, with no timeout in it. The producer (a delegate child, outside the dispatch preflight) never runs on opus, so the grader's model is the grader preflight's, not the dispatch preflight's.", async s => {
+            const run = await graderRun(down, "health grader down root");
+            const probes = [...down.provider.modelListings]; // before /api/provider is read
+            observeGrader(s, down, run, probes);
+            s.observed.hostApiProviderView = { note: "the host's HTTP /api/provider route (types only), not the object the router reads", shape: await hostProviderShape(down) };
+            expectProbed(probes, 2, `escalated; listed ${JSON.stringify(down.provider.listedModelIds)}; delegate result ${run.content}`);
+            expect(run.graders.length, `a grader request reached the provider; delegate result ${run.content}`).toBeGreaterThanOrEqual(1);
+            expect(run.graders.map(r => r.catalogModel), `no grader request carried the down tier's model (medium: sonnet); delegate result ${run.content}`).not.toContain(graderWire("medium"));
+            expect(run.graders.map(r => r.catalogModel), `the grader runs on the next tier up's model (heavy: opus), once; router log ${JSON.stringify(down.routerLogLines())}; delegate result ${run.content}`).toEqual([graderWire("heavy")]);
+            expect(run.producerModels.filter(m => m?.startsWith(MODELS.opus)), "no producer request carried heavy's model (opus): the dispatch preflight is not what moved the grader").toEqual([]);
+            expect(run.content, "the verdict arrived: the checker's verified verdict").toContain("[router ✓ verified: checker]");
+            expect(run.content, "not reported as unverifiable").not.toMatch(/grader dispatch failed|UNVERIFIED/);
+            expectNoTimeout(run.content);
+            s.verdict(true, `graders ${run.graders.map(r => r.catalogModel).join(" -> ")}; ${probes.length} probe(s); producer models ${[...new Set(run.producerModels)].join(",")}`);
+          });
+        } finally {
+          await stopHost(down);
+        }
+      }],
+    ]);
   }, 300_000);
 
   it("5 advisor: /router reports the title finding only when the host finds no small model for the session's provider", async () => {

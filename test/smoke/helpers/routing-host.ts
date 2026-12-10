@@ -192,19 +192,25 @@ export interface WireRequest {
 /** The fake key the smoke hosts' providers are configured with (`settings.apiKey`); a bearer carrying it is what the router's health probe should send. */
 export const SMOKE_API_KEY = "keyless-smoke-fake";
 /**
- * One `GET <baseURL>/models` the provider answered (the router's opt-in `healthCheck` probe). The `Authorization` header's VALUE is never
- * kept, only its kind, so evidence can name a probe without carrying a credential.
+ * One `GET <baseURL>/models` the provider received (the router's opt-in `healthCheck` probe, or anything else that lists models). The
+ * `Authorization` header's VALUE is never kept, only its kind (and whether it is the smoke key), so evidence can name a probe without
+ * carrying a credential. Header presence is recorded for the two headers the host's own Anthropic SDK requests carry and the router's
+ * plain `fetch` does not, so a host-originated GET can be told from the router's.
  */
 export interface ModelsRequest {
-  /** Arrival order, in the same sequence as {@link WireRequest.seq} (a probe and a model request can be ordered against each other). */
+  /** Order against the model requests: the sequence number of {@link WireRequest.seq} when the provider answered with a list, else the last number issued (an unanswered GET takes none). */
   seq: number;
   path: string;
+  /** Whether the provider answered with a model list (`listedModelIds` was configured) or with a 404. */
+  answered: boolean;
   /** `absent`: no Authorization header; `bearer`: `Bearer <something>`; `other`: any other scheme. */
   authorization: "absent" | "bearer" | "other";
   /** The bearer is exactly {@link SMOKE_API_KEY} (the key the host's provider config holds). */
   configuredKey: boolean;
-  /** The request carries the probe plugin's `x-proof-*` tags, which only the host's own model requests get (the router's probe is a plain fetch). */
-  taggedAsHostRequest: boolean;
+  /** Presence only: an `x-api-key` header (the Anthropic SDK's auth header, which the host's own requests send). */
+  hasXApiKey: boolean;
+  /** Presence only: an `anthropic-version` header (the Anthropic SDK sends it on every request). */
+  hasAnthropicVersion: boolean;
 }
 const GRADER_MARK = "independent, skeptical verification grader";
 /** One scripted step of a child (`CHILD_SCRIPT64`, see RoutingProvider.childScript). */
@@ -229,13 +235,13 @@ export interface ReplyOverride { readonly text?: string; readonly tool?: string;
  * Reported input tokens are body-length/4 so the context growth of a resumed child is visible in the host's own totals. */
 export class RoutingProvider {
   readonly requests: WireRequest[] = [];
-  /** Every `GET …/models` answered (see {@link listedModelIds}); empty unless something lists models (the router's `healthCheck` probe). */
+  /** Every `GET …/models` received, answered or not (see {@link listedModelIds}); empty unless something lists models (the router's `healthCheck` probe). */
   readonly modelListings: ModelsRequest[] = [];
   /**
-   * The model ids `GET …/models` lists, as the provider's own ids (no `provider/` prefix: `claude-sonnet-5-5`). Default: every model of
-   * {@link MODELS}, so a router whose `healthCheck` is on finds every tier up. A test removes ids to make the tiers on them look down.
+   * Opt-in: the model ids `GET …/models` lists, as the provider's own ids (no `provider/` prefix: `claude-sonnet-5-5`). Undefined (the
+   * default): the route answers 404, as it always did, so no lane changes behaviour. A `healthCheck` test sets it (before its first dispatch).
    */
-  listedModelIds: string[] = Object.values(MODELS).map(model => model.slice(model.indexOf("/") + 1));
+  listedModelIds: string[] | undefined = undefined;
   readonly errors: string[] = [];
   readonly graderVerdicts: boolean[] = [];
   graders = 0;
@@ -269,18 +275,22 @@ export class RoutingProvider {
       const raw = Buffer.concat(chunks).toString();
       const header = (key: string) => { const value = req.headers[key]; return Array.isArray(value) ? value[0] : value; };
       const url = req.url ?? "";
-      // The router's opt-in `healthCheck` probe: GET <baseURL>/models (baseURL ends in /v1, see `start`). Any other non-POST stays a 404.
+      // The router's opt-in `healthCheck` probe: GET <baseURL>/models (baseURL ends in /v1, see `start`). Every such GET is recorded; it is
+      // answered with the list only when `listedModelIds` is set, else 404 like any other non-POST (and takes no sequence number).
       const pathname = url.split("?")[0] ?? "";
       if (req.method === "GET" && /\/models\/?$/.test(pathname)) {
         const authorization = header("authorization");
+        const listed = this.listedModelIds;
         this.modelListings.push({
-          seq: ++this.sequence, path: pathname,
+          seq: listed === undefined ? this.sequence : ++this.sequence, path: pathname, answered: listed !== undefined,
           authorization: authorization === undefined ? "absent" : /^Bearer\s+\S+/i.test(authorization) ? "bearer" : "other",
           configuredKey: authorization === `Bearer ${SMOKE_API_KEY}`,
-          taggedAsHostRequest: header("x-proof-session") !== undefined,
+          hasXApiKey: header("x-api-key") !== undefined,
+          hasAnthropicVersion: header("anthropic-version") !== undefined,
         });
+        if (listed === undefined) { res.writeHead(404).end(); return; }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", data: this.listedModelIds.map(id => ({ id, object: "model" })) }));
+        res.end(JSON.stringify({ object: "list", data: listed.map(id => ({ id, object: "model" })) }));
         return;
       }
       if (req.method !== "POST") { res.writeHead(404).end(); return; }
