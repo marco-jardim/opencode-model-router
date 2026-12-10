@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.15.2] - 2026-12-10
+
 ### Security
 
 - **The driver listing no longer lets git open the target of an include in a committed `.lfsconfig`.**
