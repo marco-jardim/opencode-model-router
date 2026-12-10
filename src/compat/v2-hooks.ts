@@ -27,6 +27,7 @@ import { budgetClaimObserved, GRADER_SYSTEM } from "../verify/checker";
 import { EXECUTION_END_TYPES, FLUSH_EVENT_TYPES, NOOP_INGEST } from "../routing/outcomes/ingest";
 import type { Ingest } from "../routing/outcomes/ingest";
 import { createEngineRuntime } from "../routing/wire/runtime";
+import { tierRankOf } from "../routing/engine/ladders";
 import {
   annotateSubagentResult, childSessionOf, createDispatchRouter, forgetRoutedRole, gitWorktreeList, normalizeRootText, parseWorktreeList,
   ROLE_REFUSALS, RoleDispatchRefusal, roleMaxActions, routedRoleOf, takeSubagentAnnotations,
@@ -4044,23 +4045,22 @@ export async function registerV2Hooks(
           }
         }
         // Opt-in endpoint health preflight: if the requested tier's provider is
-        // unreachable (GPU pod down), escalate the dispatch to the next tier up
-        // before routing runs. Roles and `probe:false` tiers are left untouched.
+        // unreachable (GPU pod down), escalate the dispatch's model to the next tier
+        // up before routing runs. Roles and `probe:false` tiers are left untouched.
         // A resume is covered too: the resumed child keeps the model it was pinned
         // to when it was created, so a tier whose box went away would otherwise
-        // abort the resumed turn. A fresh dispatch escalates its tier (routing
-        // then fills that tier's model); a resume keeps its agent but carries the
-        // escalated tier's model for this turn.
+        // abort the resumed turn. A fresh dispatch and a resume alike keep the agent
+        // they name (its permissions and prompt) and carry only the escalated tier's
+        // model for this turn (#319 item 1).
         const health = getHealthResolver(cfg);
         // Whether this call resumes an existing session: the re-assert after `route()` branches on it.
         const resumed = typeof args.sessionID === "string" && args.sessionID !== "";
-        // A model this block chose: the endpoint said the tier is unreachable, so it outranks what the router later
-        // restores from the child's dispatch record (see the re-assert after `route()`). For a fresh dispatch it is
-        // the escalated tier's first candidate; for a resume, the model the resumed turn carries.
+        // The model this block chose: the escalated tier's first candidate (`provider/model[#variant]`).
         let healthModel: string | undefined;
-        // The tier a fresh dispatch escalated to: `enforce` may switch it to a cheaper rung inside `route()`, and the
-        // re-assert below puts it back, so the fresh turn cannot land back on the dead box.
+        // The tier the preflight escalated to, and the one it escalated from: the re-assert after `route()` compares the
+        // tier `route()` moved the dispatch to with `healthTier`.
         let healthTier: string | undefined;
+        let healthFrom: string | undefined;
         if (health !== undefined && !roles.has(args.agent)) {
           // A fresh dispatch whose caller pinned a model skips the whole preflight — no probe, no escalation; the
           // pin wins. A resume keeps probing: its model came from the router, not the caller.
@@ -4076,16 +4076,16 @@ export async function registerV2Hooks(
                 (tier) => resolveCandidates(tier, cfg).map((rung) => rung.model),
               );
               if (resolved.changed) {
-                if (!resumed) {
-                  args.agent = resolved.tier;
-                  args.subagent_type = resolved.tier;
+                const escalated = resumeModelRef(resolveCandidates(resolved.tier, cfg));
+                if (escalated !== undefined) {
+                  args.model = escalated;
+                  healthModel = escalated;
                   healthTier = resolved.tier;
-                  healthModel = resumeModelRef(resolveCandidates(resolved.tier, cfg));
-                  delete args.model; // let routing fill the escalated tier's model
+                  healthFrom = args.agent;
+                } else if (resumed) {
+                  ingestLogger.warn(`[router] health: @${resolved.tier} has no candidate model to resume on; the turn keeps the child's own`);
                 } else {
-                  const escalated = resumeModelRef(resolveCandidates(resolved.tier, cfg));
-                  if (escalated !== undefined) { args.model = escalated; healthModel = escalated; }
-                  else ingestLogger.warn(`[router] health: @${resolved.tier} has no candidate model to resume on; the turn keeps the child's own`);
+                  ingestLogger.warn(`[router] health: @${resolved.tier} has no candidate model to dispatch on; the dispatch keeps @${args.agent}'s own`);
                 }
               }
             }
@@ -4115,13 +4115,28 @@ export async function registerV2Hooks(
         if (routed.agent !== undefined) { args.agent = routed.agent; args.subagent_type = routed.agent; }
         if (routed.model !== undefined) args.model = routed.model;
         if (args.model === undefined && tierModel !== undefined) args.model = tierModel;
-        // A fresh escalation `enforce` switched to a cheaper rung inside `route()` gets its escalated tier back:
-        // a fresh turn must not land back on the dead box.
-        if (!resumed && healthTier !== undefined) { args.agent = healthTier; args.subagent_type = healthTier; }
-        // A resume in `enforce` restores the child's own model from its record; when the preflight measured that tier's
-        // endpoint unreachable, the escalated model wins, or the turn goes straight back to the dead box. A fresh
-        // escalation carries the same assert for the escalated tier's first candidate.
-        if (healthModel !== undefined) args.model = healthModel;
+        // #319 item 3: the escalated model is re-asserted only when `route()` moved the dispatch to a tier ranked below the
+        // health-resolved one (an `enforce` floor lift onto the dead box, a resume sent back to where the child runs on it):
+        // that turn must not land back on the dead box. A move to or above the health-resolved tier (an up-switch, a higher
+        // floor lift) keeps the engine's agent, model and variant. A tier the escalate ladder does not rank is re-asserted.
+        // A fresh dispatch gets back the agent it asked for (#319 item 1); a resume keeps the agent `route()` sent it to.
+        if (healthModel !== undefined && healthTier !== undefined && healthFrom !== undefined) {
+          const routedAgent = args.agent;
+          const routedRank = tierRankOf(cfg, routedAgent);
+          const healthRank = tierRankOf(cfg, healthTier);
+          const moved = routed.agent !== undefined || routed.model !== undefined;
+          const below = moved && (routedRank === null || healthRank === null || routedRank < healthRank);
+          if (below) {
+            if (!resumed) { args.agent = healthFrom; args.subagent_type = healthFrom; }
+            args.model = healthModel;
+          }
+          const escalation = `health: @${healthFrom}'s endpoint is down (escalated to @${healthTier})`;
+          dispatchRouter.noteReason(event.id, !moved
+            ? `${escalation}; the dispatch carries @${healthTier}'s model ${healthModel}`
+            : below
+              ? `${escalation}; @${routedAgent} ${routedRank === null || healthRank === null ? "has no rank on the escalate ladder" : `ranks below @${healthTier}`}, so @${healthTier}'s model ${healthModel} is re-asserted`
+              : `${escalation}; @${routedAgent} ranks at or above @${healthTier}, so the engine's dispatch is kept`);
+        }
       }
       // After routing: the prompt the legacy hook starts from is the one the engine left (a stripped route line is not "added" text).
       try {

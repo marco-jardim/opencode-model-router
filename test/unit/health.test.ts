@@ -90,6 +90,19 @@ describe("createHealthResolver — tierHealth", () => {
     expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
   });
 
+  it.each([
+    ["no data key", { object: "list" }],
+    ["data not an array", { data: { id: "Groot-19B" } }],
+    ["a null body", null],
+  ])("is unknown, not down, on a 200 whose body has no `data` array (%s): there is no model list to miss the id from", async (_label, body) => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: (async () => ({ ok: true, status: 200, json: async () => body }) as unknown as Response) as unknown as typeof fetch,
+    });
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
+  });
+
   it.each([404, 503])("stays down on HTTP %i (the auth/rate-limit exception does not swallow other non-2xx)", async (status) => {
     const r = createHealthResolver({
       cfg: cfgWith({ enabled: true }),
@@ -119,6 +132,15 @@ describe("createHealthResolver — resolveTier escalation", () => {
       cfg: cfgWith({ enabled: true }),
       listProviders: async () => endpoints,
       fetchImpl: fetchWithStatus(status),
+    });
+    expect(await r.resolveTier("fast", ladder, candidatesOf)).toEqual({ tier: "fast", changed: false });
+  });
+
+  it("keeps the requested tier on a 200 whose body has no `data` array (unknown, not down)", async () => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ object: "list" }) }) as unknown as Response) as unknown as typeof fetch,
     });
     expect(await r.resolveTier("fast", ladder, candidatesOf)).toEqual({ tier: "fast", changed: false });
   });

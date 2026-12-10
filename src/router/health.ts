@@ -36,7 +36,7 @@ interface ProbeResult {
   reachable: boolean;
   /** Set when a response was received (any status). */
   httpStatus?: number;
-  /** Model ids from an OpenAI-compatible `{ data: [{ id }] }` body. */
+  /** Model ids from an OpenAI-compatible `{ data: [{ id }] }` body; absent when the body has no `data` array. */
   modelIds?: Set<string>;
 }
 
@@ -47,7 +47,7 @@ export function splitModelRef(model: string): { providerId: string; modelId: str
 }
 
 /**
- * The model ref a resume carries when its tier escalated: the escalated tier's first candidate as
+ * The model ref a resume or a fresh dispatch carries when its tier escalated: the escalated tier's first candidate as
  * `provider/model[#variant]` (`""`/`"default"` variants say nothing, as in the dispatch refs).
  */
 export function resumeModelRef(
@@ -60,7 +60,7 @@ export function resumeModelRef(
 }
 
 export interface HealthResolver {
-  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 (which are "unknown"), or an absent model id. Concurrent probes for one model coalesce into a single fetch. */
+  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 (which are "unknown"), or a model id absent from the listed `data`; a 2xx without a `data` array is "unknown". Concurrent probes for one model coalesce into a single fetch. */
   tierHealth(model: string): Promise<TierHealth>;
   /**
    * The tier to dispatch on, starting at `requested` and escalating up `ladder`
@@ -112,13 +112,13 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
       } catch {
         return { reachable: true, httpStatus: res.status };
       }
-      const ids = new Set<string>();
       const data = (body as { data?: unknown } | null)?.data;
-      if (Array.isArray(data)) {
-        for (const m of data) {
-          const id = (m as { id?: unknown } | null)?.id;
-          if (typeof id === "string") ids.add(id);
-        }
+      // No `data` array: there is no model list to miss the id from (unknown, not an empty list).
+      if (!Array.isArray(data)) return { reachable: true, httpStatus: res.status };
+      const ids = new Set<string>();
+      for (const m of data) {
+        const id = (m as { id?: unknown } | null)?.id;
+        if (typeof id === "string") ids.add(id);
       }
       return { reachable: true, httpStatus: res.status, modelIds: ids };
     } catch (error) {
@@ -142,7 +142,9 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
     // RunPod and similar proxies answer 404 for every path when the pod is stopped.
     else if (result.httpStatus === 401 || result.httpStatus === 403 || result.httpStatus === 429) status = "unknown";
     else if (result.httpStatus !== undefined && (result.httpStatus < 200 || result.httpStatus >= 300)) status = "down";
-    else if (result.modelIds && !result.modelIds.has(modelId)) status = "down";
+    // A 2xx without a model list (no `data` array, or a body that is not JSON) cannot say the id is absent ⇒ "unknown".
+    else if (result.modelIds === undefined) status = "unknown";
+    else if (!result.modelIds.has(modelId)) status = "down";
     else status = "up";
     healthCache.set(model, { at: now(), status });
     return status;

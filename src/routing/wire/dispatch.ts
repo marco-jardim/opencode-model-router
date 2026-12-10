@@ -391,6 +391,11 @@ export interface DispatchRouter {
    * dispatch from it. A call `route()` did not act on is ignored. Never throws.
    */
   commit(callID: string, input: unknown): void;
+  /**
+   * Append `note` to the reason of the decision row `route()` left pending for `callID` (written at `commit`): the adapter's
+   * endpoint health preflight says what it did to the dispatch. Nothing for a call `route()` wrote no row for. Never throws.
+   */
+  noteReason(callID: string, note: string): void;
   /** A `session.created` event: claim the waiting dispatch of this child, if there is one. Never throws. */
   onSessionCreated(created: { readonly sessionID: unknown; readonly parentID: unknown; readonly agent: unknown; readonly title: unknown }): void;
   /** `execute.after`: the call's result names the child (or `null`). Registers/corrects, then forgets the call. Never throws. */
@@ -2640,6 +2645,12 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
       } catch (error) {
         deps.logger.warn("[router] routing: the dispatch could not be committed for ingestion", { error: describeError(error) });
       }
+    },
+
+    noteReason(callID, note): void {
+      const d = decided.get(callID);
+      if (d === undefined || d.row === null) return;
+      decided.set(callID, { ...d, row: { ...d.row, reason: `${d.row.reason}; ${note}` } });
     },
 
     onSessionCreated(created): void {
