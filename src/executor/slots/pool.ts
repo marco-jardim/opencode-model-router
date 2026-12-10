@@ -1160,20 +1160,33 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   }
 
   /**
-   * A special slot that is already `leased` when this pool first hands it out (a restarted process) is handed out without
-   * a stage, and nothing in this process has proved it since its install: what `clearInstallState` proves does not outlive
-   * the process, and a plan paused with an operation in progress in its integration slot, or one whose process died
-   * between the lease and that proof, must recover when it is next acquired. So on that first hand-out, and only then
-   * (`work`, `handedOut`), the one thing the queue's reset condition cannot see is read: an operation in progress that the
-   * reset ends, i.e. the entries of GIT_OPERATION_STATES in the worktree's git directory (the slot-pointer verification
-   * gives it, then one `lstat` per entry, no git process). A BISECT_LOG is not read: `checkoutDetach` does not end a
-   * bisect, so a reset for it would run again at every check, and a bisect does not stop the queue's fast-forward.
+   * A special slot that is already `leased` when this pool first hands it out is handed out without a stage, and nothing
+   * in this pool has proved it since its install. A pool is opened per plan per executor: a restarted process opens a new
+   * one, and so does a new executor in the same process (a plugin reload) or a plan id compiled again after a purge. What
+   * an earlier pool proved is not known here, and a plan paused with an operation in progress in its integration slot, or
+   * one whose process died between the lease and that proof, must recover when it is next acquired. So on that first
+   * hand-out, and only then (`work`, `handedOut`), the one thing the queue's reset condition cannot see is read: an
+   * operation in progress that the reset ends, i.e. the entries of GIT_OPERATION_STATES in the worktree's git directory
+   * (the slot-pointer verification gives it, then one `lstat` per entry, no git process). A BISECT_LOG is not read:
+   * `checkoutDetach` does not end a bisect, so a reset for it would run again at every check, and a bisect does not stop
+   * the queue's fast-forward.
    *
-   * Once per pool is enough. An install this pool runs in the slot is followed by the proof of the acquisition it ran in
-   * (`clearInstallState`) or by a reset (`reset`; the checks reset a slot before `cleanForChecks`, or after it when it
-   * reports a drift), and the plugin's own operations in the slot (a revert being built, a fast-forward) are finished or
-   * aborted by their holder. A later hand-out of the leased slot by the same pool reads and resets nothing, so it never
-   * touches a slot its holder may be running git in (a revert between `revert --no-commit` and `commit`, a suite).
+   * Once per pool is enough. An install this pool runs in a special slot is followed by the proof of the acquisition it
+   * ran in (`clearInstallState`) or, when it ran inside a reset (`reset`, this function), by a second reset; the checks
+   * run `cleanForChecks` in a special slot right after such a reset (`prepare`), so it finds no drift to install. The
+   * plugin's own operation in such a slot, a revert being built, is finished or aborted by its holder, or reset by the
+   * next step that uses the slot: a `commit` that fails after `revert --no-commit` leaves REVERT_HEAD, and a failing
+   * conflict listing throws before the abort; the retry's `prepare` then resets the slot, or the rollback of the entry
+   * aborts the revert and resets it. A later hand-out of the leased slot by the same pool reads and resets nothing, so it
+   * never touches a slot its holder may be running git in (a revert between `revert --no-commit` and `commit`, a suite).
+   *
+   * That holds per pool only. A new pool in the same process still checks on its first hand-out. When an executor is
+   * replaced while a lane of the old one outlives the bounded wait of its dispose (the runtime waits for the queue's
+   * dispose at most QUEUE_DISPOSE_MS, the queue for its lanes at most 30 s, then releases the repository lock), the new
+   * pool's check can find the REVERT_HEAD of a revert that lane is building and reset the slot under it. The lane's
+   * `commit` then fails (the reset left nothing to commit) or its commit is left unreferenced. It does not move the
+   * integration branch: the new pool exists only after the old executor's dispose, which aborted the lane's signal
+   * first, and the branch update is preceded by a check of that signal.
    *
    * - No entry: the slot is handed out as it is, nothing written.
    * - An entry: HEAD is read and the slot is reset there (the record's commit can lag HEAD in the integration slot, whose
@@ -1181,10 +1194,12 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
    * - The pointers, an entry or HEAD cannot be read: one warning, and the slot is reset at the record's commit. An
    *   unreadable slot is no proof (`cleanAt` says the same); the reset verifies the pointers first and either repairs the
    *   slot or fails closed and breaks it. That commit may be behind HEAD, which is safe: HEAD is detached in a special
-   *   slot (`worktreeAdd --detach`, `checkoutDetach`), the reset runs only a detached checkout and a clean there, so no
-   *   branch ref moves (the integration branch least of all), and every user of the slot brings it to the commit it needs
-   *   before it uses it (the queue resets it before its fast-forward unless HEAD is already the head it integrates onto
-   *   and `git status` is empty; the checks' `prepare` resets it before a revert build or a suite).
+   *   slot (`worktreeAdd --detach`, `checkoutDetach`). The reset quits the operation states (`<operation> --quit`, which
+   *   moves neither HEAD nor a ref), checks out detached and cleans, and after a drift install does all of it once more:
+   *   none of its git commands moves a branch ref (the integration branch least of all), and every user of the slot
+   *   brings it to the commit it needs before it uses it (the queue resets it before its fast-forward unless HEAD is
+   *   already the head it integrates onto and `git status` is empty; the checks' `prepare` resets it before a revert
+   *   build or a suite).
    */
   async function clearOperation(rec: SlotRecord): Promise<SlotRecord> {
     let head = need(rec.commit, "commit", rec.slot);

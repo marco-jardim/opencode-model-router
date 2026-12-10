@@ -1168,10 +1168,11 @@ describe("an install that leaves a git operation in progress in the integration 
   });
 });
 
-// A plan paused before the pool checked a leased special slot (or by a process that died before it did): its integration
-// slot is `leased`, has a MERGE_HEAD and an empty `git status`, and no pool holds a marker for it.
+// A plan paused with a merge in progress in its integration slot that its pool never checked for (a pool of an older
+// version, or a process that died before the check): the slot is `leased`, has a MERGE_HEAD and an empty `git status`.
+// The restart opens a new pool over the same markers and slot, as the next process does.
 describe("a plan paused by a merge in progress in its integration slot", SLOW, () => {
-  it("integrates after the unpause: the slot is repaired when the next queue acquires it, with one parent", async () => {
+  it("integrates after a restart and the unpause: the next process's pool hands the slot out and repairs it, with one parent", async () => {
     const s = await queueSetup({
       tag: "paused-merge", fixture: "node-basic", base: { "src/value.txt": "base\n" }, ownerFile: "src/value.txt", batchMax: 1, phaseSuite: "off",
       tasks: [{ id: "T1", files: { "src/t1.txt": "T1\n" } }],
