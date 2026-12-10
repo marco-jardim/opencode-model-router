@@ -188,6 +188,8 @@ export interface WireRequest {
   lastText: string;
   toolResult: boolean;
   reply: "tool" | "text" | "grader";
+  /** Set only when a reply rule scripted the usage of the reply (`ReplyOverride.usage`): what the provider reported for this request. */
+  reportedUsage?: { input: number; output: number };
 }
 const GRADER_MARK = "independent, skeptical verification grader";
 /** One scripted step of a child (`CHILD_SCRIPT64`, see RoutingProvider.childScript). */
@@ -202,7 +204,11 @@ export const inBandEfforts = (r: WireRequest): unknown[] => r.messages.map(m => 
 export const effectiveEffort = (r: WireRequest): unknown => inBandEfforts(r).at(-1) ?? obj(r.payload.output_config).effort;
 
 /** A rule's answer: held until `hold` resolves, then `text`, or one call of `tool` with `input` (the request must advertise it). */
-export interface ReplyOverride { readonly text?: string; readonly tool?: string; readonly input?: Obj; readonly hold?: Promise<void> }
+export interface ReplyOverride {
+  readonly text?: string; readonly tool?: string; readonly input?: Obj; readonly hold?: Promise<void>;
+  /** The usage the provider reports for this reply (Anthropic Messages only: `input_tokens`, `output_tokens`; no cache fields). Absent: body/4 input and 5 output, as for every other reply. */
+  readonly usage?: { readonly input: number; readonly output: number };
+}
 
 /** Anthropic Messages (and OpenAI Responses) fixture.
  *  - `SPIKE_CALL={json}` in the last user message: one `subagent` tool call with that input.
@@ -292,6 +298,10 @@ export class RoutingProvider {
       this.requests.push(request);
       // Opt-in (`replyRules`, empty by default): a rule may hold the reply, and answer with its own text or one tool call.
       const override = toolName || grader ? undefined : this.replyRules.reduce<ReplyOverride | undefined>((found, rule) => found ?? rule(request), undefined);
+      if (override?.usage !== undefined) {
+        if (responses) throw new Error("ReplyOverride.usage is supported on the Anthropic Messages protocol only");
+        request.reportedUsage = { input: override.usage.input, output: override.usage.output };
+      }
       if (override?.hold) await override.hold;
       const callName = toolName ?? override?.tool;
       const callInput = toolInput ?? (override?.tool !== undefined ? JSON.stringify(override.input ?? {}) : undefined);
@@ -312,7 +322,7 @@ export class RoutingProvider {
       const input = callInput ? JSON.parse(callInput) as Obj : undefined;
       if (grader && this.graderDelayMs > 0) await delay(this.graderDelayMs);
       if (responses) this.sendResponses(res, request, inputTokens, text, callName, input);
-      else this.sendAnthropic(res, request, inputTokens, text, callName, input, multi?.slice(1));
+      else this.sendAnthropic(res, request, request.reportedUsage?.input ?? inputTokens, text, callName, input, multi?.slice(1), request.reportedUsage?.output);
     } catch (error) {
       this.errors.push(String(error));
       res.writeHead(400, { "content-type": "application/json" });
@@ -390,13 +400,13 @@ export class RoutingProvider {
     if (typeof content === "string") return [{ type: "text", text: content }];
     return arr(content).map(obj);
   }
-  private sendAnthropic(res: ServerResponse, request: WireRequest, inputTokens: number, text: string, tool?: string, input?: Obj, more: Obj[] = []) {
+  private sendAnthropic(res: ServerResponse, request: WireRequest, inputTokens: number, text: string, tool?: string, input?: Obj, more: Obj[] = [], outputTokens = 5) {
     const n = request.seq;
     const calls = tool ? [input, ...more].map((callInput, i) => ({ id: i === 0 ? `toolu_smoke_${n}` : `toolu_smoke_${n}_${i}`, input: callInput })) : [];
     const message = { id: `msg_smoke_${n}`, type: "message", role: "assistant", model: request.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 0 } };
     if (!request.stream) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ...message, content: tool ? calls.map(call => ({ type: "tool_use", id: call.id, name: tool, input: call.input })) : [{ type: "text", text }], stop_reason: tool ? "tool_use" : "end_turn", usage: { input_tokens: inputTokens, output_tokens: 5 } }));
+      res.end(JSON.stringify({ ...message, content: tool ? calls.map(call => ({ type: "tool_use", id: call.id, name: tool, input: call.input })) : [{ type: "text", text }], stop_reason: tool ? "tool_use" : "end_turn", usage: { input_tokens: inputTokens, output_tokens: outputTokens } }));
       return;
     }
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -414,7 +424,7 @@ export class RoutingProvider {
       event("content_block_delta", { index: 0, delta: { type: "text_delta", text } });
       event("content_block_stop", { index: 0 });
     }
-    event("message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { input_tokens: inputTokens, output_tokens: 5 } });
+    event("message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { input_tokens: inputTokens, output_tokens: outputTokens } });
     event("message_stop", {});
     res.end();
   }

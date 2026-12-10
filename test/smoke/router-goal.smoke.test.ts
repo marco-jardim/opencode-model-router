@@ -32,6 +32,10 @@
  * while, then WAKE the session with one plain prompt, and record that they had to (`wakes` in the observations and in the failure
  * text): a notice the host only shows at the next wake is a host fact the evidence must state, not hide.
  *
+ * Tests 5 and 6 script the goal's two ends (`-t "goal completes when the hard gate"`, `-t "token cap stops the goal"`): the grader answers
+ * through a provider reply rule (the goal's grader prompt is plain text, no session), and the worker's replies report a scripted usage
+ * (`ReplyOverride.usage`) so that the host's real `session.step.ended` events cross the token cap in three turns.
+ *
  * Observations of each test are written (redacted) to <OMR_SMOKE_REAL_TMPDIR>/omr-goal-smoke/<test>.json; never into the repository.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -42,6 +46,7 @@ import path from "node:path";
 import { ROOT_MODEL, RoutingHost, clip, delay, obj, redact, stopAllHosts, str, waitFor, type Obj, type ReplyOverride, type WireRequest } from "./helpers/routing-host";
 import { builtinGoalRpc } from "../../src/goal/builtin-goal";
 import { FOREIGN_GOAL_REASON, goalStatusText } from "../../src/goal/loop";
+import { MAX_GOAL_TOKENS } from "../../src/goal/state";
 
 const RUN = process.env.RUN_OC_SMOKE_GOAL === "1";
 const d = RUN ? describe : describe.skip;
@@ -277,6 +282,58 @@ async function explain(host: RoutingHost, sessionID: string, error: unknown, con
 const FALLBACK_WARNING = "could not be read through its rpc";
 const fallbackWarnings = (host: RoutingHost): string[] => host.tail(Number.MAX_SAFE_INTEGER).split(/\r?\n/).filter(line => line.includes(FALLBACK_WARNING));
 
+// ---- the goal's two ends (tests 5 and 6) ----
+/** The goal grader's request: `generate.text` of the grader prompt (src/goal/grader.ts), which the worker's history never carries. */
+const isGoalGraderRequest = (request: WireRequest): boolean => JSON.stringify(request.messages).includes("You are an independent grader");
+/** The provider rule that answers the goal's grader: the n-th grader request gets `answers[n]` (`false` past the end) as a JSON verdict. Every grader request is pushed to `graded`. */
+function graderRule(root: string, answers: readonly boolean[], graded: WireRequest[]): (request: WireRequest) => ReplyOverride | undefined {
+  return request => {
+    if (request.session === root || !isGoalGraderRequest(request)) return undefined;
+    const pass = answers[graded.length] ?? false;
+    graded.push(request);
+    return { text: JSON.stringify({ pass, reasons: pass ? [] : [`scripted grader: not done yet (answer ${graded.length})`] }) };
+  };
+}
+/** The usage the provider reports for the n-th turn (1-based) of the worker: ~800k tokens, input and output, no cache fields; distinct per turn so a prefix sum names the turns counted. */
+const scriptedUsage = (turn: number): { readonly input: number; readonly output: number } => ({ input: 790_000 + 1_000 * turn, output: 10_000 + turn });
+const CONTINUATION_TEXT = /\[router goal \u00b7 round (\d+)\/\d+\] The hard gate (?:passed|failed)/;
+/** The rounds the session was given a continuation for: the host's synthetic messages and what the worker's requests carried, as distinct round numbers. */
+async function continuationRounds(host: RoutingHost, sessionID: string): Promise<number[]> {
+  const texts = [...(await notes(host, sessionID)).map(n => n.text), ...host.requestsOf(sessionID).map(r => strings(r.messages).join("\n"))];
+  const rounds = new Set<number>();
+  for (const text of texts) for (const found of text.matchAll(new RegExp(CONTINUATION_TEXT, "g"))) rounds.add(Number(found[1]));
+  return [...rounds].sort((a, b) => a - b);
+}
+const hostSteps = async (host: RoutingHost, sessionID: string) => (await host.events()).filter(e => e.type === "session.step.ended" && obj(e.data).sessionID === sessionID);
+/** input + output + reasoning of a `session.step.ended` event: what the goal counts (cache excluded). */
+const hostStepTokens = (e: { data?: Obj }): number => ["input", "output", "reasoning"].reduce((sum, key) => {
+  const value = obj(obj(e.data).tokens)[key];
+  return sum + (typeof value === "number" ? value : 0);
+}, 0);
+/** Waits until every worker request has its `step.ended`, and nothing else reached the provider or the session for `quietMs`: proof that nothing follows. */
+async function awaitQuiet(host: RoutingHost, sessionID: string, what: string, quietMs = 4000): Promise<void> {
+  let quietSince = Date.now();
+  let lastSeen = "";
+  await waitFor(what, async () => {
+    const asked = host.requestsOf(sessionID).filter(r => r.kind === "primary").length;
+    const ended = (await hostSteps(host, sessionID)).length;
+    const seen = `${asked}/${ended}/${host.provider.requests.length}/${(await notes(host, sessionID)).length}`;
+    if (seen !== lastSeen) { lastSeen = seen; quietSince = Date.now(); return undefined; }
+    return asked === ended && Date.now() - quietSince > quietMs ? true : undefined;
+  }, 60_000, 500).catch((error: unknown) => explain(host, sessionID, error, what));
+}
+/** Waits for the goal's end notice; an end other than `expected`, a provider error or `early` throwing fails at once (not after the timeout). */
+async function awaitGoalEnd(host: RoutingHost, sessionID: string, expected: RegExp, what: string, early?: () => Promise<void>): Promise<Note> {
+  return waitFor(what, async () => {
+    if (host.provider.errors.length > 0) throw new Error(`the scripted provider failed: ${JSON.stringify(host.provider.errors)}`);
+    if (early !== undefined) await early();
+    const end = (await notes(host, sessionID)).find(n => /Router goal (?:blocked|paused|complete)\b/.test(n.text));
+    if (end === undefined) return undefined;
+    if (!expected.test(end.text)) throw new Error(`the goal ended otherwise than ${expected}: ${oneLine(end.text)}`);
+    return end;
+  }, 300_000, 1000).catch((error: unknown) => explain(host, sessionID, error, what));
+}
+
 // --------------------------------------------------------------------------------------------------------- the tests ----
 d("/router-goal on the real OpenCode v2 host", () => {
   beforeAll(async () => {
@@ -454,6 +511,156 @@ d("/router-goal on the real OpenCode v2 host", () => {
       expect(gradeRequests.length, "the grader prompt reached the provider with no session").toBeGreaterThanOrEqual(1);
       for (const r of gradeRequests) expect(r.model, "the grader request ran on another model than the session's").not.toBe(ROOT_MODEL.id);
       expect(resumedWith.length, "the continuation resumed the session: a later turn of the root carries it").toBeGreaterThanOrEqual(1);
+      expect(host.provider.errors, "scripted provider errors").toEqual([]);
+    } finally { await finish(host); }
+  }, 900_000);
+
+  it("5: the goal completes when the hard gate and the independent grader agree (grader: not done, then done): one continuation, a separate grader, nothing posted after", async () => {
+    wakes.length = 0;
+    const host = await startHost("complete");
+    try {
+      const root = await host.newRoot("goal complete");
+      const graded: WireRequest[] = [];
+      host.provider.replyRules.push(graderRule(root, [false, true], graded));
+      const started = await routerGoal(host, root, "Write one sentence about smoke tests.", START_ANSWER, 90_000, false).catch((error: unknown) => explain(host, root, error, "start"));
+      await must(host, root, /Router goal started/.test(started), `the router goal did not start: ${oneLine(started)}`);
+      const graderModel = /Grader: (\S+) \(/.exec(started)?.[1];
+      await must(host, root, graderModel !== undefined, `the start notice names no grader: ${oneLine(started)}`);
+
+      // The project never changes, so the hard gate passes every round ("no files changed since the goal's base ref"); the grader decides.
+      // A second continuation means the loop did not take the grader's "done" (its second answer): fail at once, not after the timeout.
+      const endNotice = await awaitGoalEnd(host, root, /Router goal complete after 2 rounds: /, "the notice that the goal is complete after 2 rounds", async () => {
+        const rounds = await continuationRounds(host, root);
+        if (rounds.some(round => round >= 2)) throw new Error(`a continuation was posted for round ${rounds.at(-1)} (rounds continued: ${JSON.stringify(rounds)}) although the grader's second answer was "done" (grader requests so far: ${graded.length})`);
+      });
+      await awaitQuiet(host, root, "the session to stay quiet after the goal completed");
+
+      // Snapshot BEFORE any further command (the status answer may wake the session with one more turn).
+      const primaries = host.requestsOf(root).filter(r => r.kind === "primary");
+      const gradeRequests = host.provider.requests.filter(isGoalGraderRequest);
+      const rounds = await continuationRounds(host, root);
+      const continuations = (await notes(host, root)).filter(n => CONTINUATION_TEXT.test(n.text));
+      const eventNotes = (await notes(host, root)).filter(n => n.source === "event");
+      const endAt = eventNotes.findIndex(n => /Router goal complete after/.test(n.text));
+      const afterEnd = endAt < 0 ? [] : eventNotes.slice(endAt + 1).filter(n => CONTINUATION_TEXT.test(n.text) || /Router goal (?:blocked|paused|complete)\b/.test(n.text));
+      const finalText = await routerGoal(host, root, "status", STATUS_ANSWER, 90_000).catch((error: unknown) => explain(host, root, error, "status after the goal completed"));
+      const final = parseStatus(finalText);
+      await awaitQuiet(host, root, "the session to stay quiet after the status answer");
+      const roundsAfter = await continuationRounds(host, root);
+      const gradedAfter = host.provider.requests.filter(isGoalGraderRequest).length;
+      await save("5-complete", {
+        started: oneLine(started), endNotice: oneLine(endNotice.text), final, finalText: oneLine(finalText, 700), rounds, roundsAfter, wakes,
+        workerRequests: primaries.map(r => ({ seq: r.seq, model: r.model, agent: r.agent, lastText: oneLine(r.lastText, 120) })),
+        graderRequests: gradeRequests.map(r => ({ seq: r.seq, model: r.model, catalogModel: r.catalogModel, session: r.session, agent: r.agent, kind: r.kind })),
+        graderAnswers: graded.map(r => r.seq), continuations: continuations.map(n => oneLine(n.text, 300)), graderModel, afterEnd: afterEnd.map(n => oneLine(n.text, 200)),
+      });
+
+      // Agreement: complete after exactly two rounds, the first continued, the second not.
+      await must(host, root, JSON.stringify(rounds) === "[1]", `exactly one continuation, for round 1 only, was expected; rounds continued: ${JSON.stringify(rounds)}`);
+      await must(host, root, continuations.length >= 1, "the continuation of round 1 is not among the session's messages");
+      expect(primaries.length, `worker turns: the start prompt and the one continuation (requests: ${JSON.stringify(primaries.map(r => r.seq))})`).toBe(2);
+      expect(gradeRequests.length, "the grader judged twice: round 1 (not done) and round 2 (done)").toBe(2);
+      expect(graded.length, "both grader requests were answered by the scripted rule").toBe(2);
+      expect(final.status, `the status shows the goal complete: ${oneLine(finalText)}`).toBe("complete");
+      expect(final.rounds, `rounds run: ${oneLine(finalText)}`).toBe(2);
+      expect(final.gate ?? "", `the hard gate of the last round: ${oneLine(finalText)}`).toMatch(/^pass/);
+      expect(final.grader ?? "", `the grader line: ${oneLine(finalText)}`).toMatch(/: done$/);
+      expect(final.grader ?? "", "the status names the grader the start notice named").toContain(graderModel ?? "(no grader)");
+      // The grader is another session and another model than the worker's.
+      const graderId = (graderModel ?? "").split("/").slice(1).join("/");
+      for (const r of gradeRequests) {
+        expect(r.session, `the grader request #${r.seq} ran in the goal's own session`).not.toBe(root);
+        expect(r.model, `the grader request #${r.seq} ran on the session's model`).not.toBe(ROOT_MODEL.id);
+        expect(r.model, `the grader request #${r.seq} ran on another model than the one the start notice named (${graderModel})`).toBe(graderId);
+      }
+      expect(primaries.every(r => r.model === ROOT_MODEL.id), "the worker's turns ran on the session's model").toBe(true);
+      expect(primaries.some(r => isGoalGraderRequest(r)), "the grader prompt reached the worker's own session").toBe(false);
+      // Nothing after completion: no notice, continuation, turn or grader call (also not after the status answer).
+      expect(afterEnd.map(n => oneLine(n.text, 200)), "messages the goal posted after its completion notice").toEqual([]);
+      expect(roundsAfter, "a continuation appeared after the goal completed").toEqual([1]);
+      expect(gradedAfter, "the grader was asked again after the goal completed").toBe(2);
+      expect(host.provider.errors, "scripted provider errors").toEqual([]);
+    } finally { await finish(host); }
+  }, 900_000);
+
+  it("6: the token cap stops the goal: the usage of the host's step.ended events is counted, the cap notice names used and limit, nothing is continued after, the status shows the total", async () => {
+    wakes.length = 0;
+    const host = await startHost("cap");
+    try {
+      // The worker reports ~800k tokens per turn: 3 turns cross the 2M cap, and the stall cap (4th round) cannot come first. A host that
+      // compacts a session over its context window would answer a different request instead of continuing: refuse to run on such a catalog.
+      const catalog = (await host.client.model.list({ location: { directory: host.project } })).data.find(m => m.providerID === ROOT_MODEL.providerID && m.id === ROOT_MODEL.id);
+      const room = catalog === undefined ? undefined : (catalog.limit.input ?? catalog.limit.context - catalog.limit.output);
+      const biggest = scriptedUsage(6).input + scriptedUsage(6).output;
+      if (room !== undefined && room < biggest * 1.05) {
+        throw new Error(`the host's catalog gives ${ROOT_MODEL.providerID}/${ROOT_MODEL.id} a usable input of ${room} tokens (limit ${JSON.stringify(catalog?.limit)}): a scripted turn of ${biggest} tokens would make the host compact the session, so the cap cannot be reached by plain continuations here`);
+      }
+      const root = await host.newRoot("goal cap");
+      const graded: WireRequest[] = [];
+      host.provider.replyRules.push(graderRule(root, [false], graded));
+      let turn = 0;
+      host.provider.replyRules.push(request => (request.session === root && request.kind === "primary" ? { usage: scriptedUsage(turn += 1) } : undefined));
+      const started = await routerGoal(host, root, "Write one sentence about smoke tests.", START_ANSWER, 90_000, false).catch((error: unknown) => explain(host, root, error, "start"));
+      await must(host, root, /Router goal started/.test(started), `the router goal did not start: ${oneLine(started)}`);
+
+      // Fail at once when the host does not report what the provider scripted (a clamp, a compaction), or the goal ends otherwise than at the cap.
+      const reportedTotals = (): number[] => host.requestsOf(root).filter(r => r.kind === "primary").flatMap(r => (r.reportedUsage === undefined ? [] : [r.reportedUsage.input + r.reportedUsage.output]));
+      const endNotice = await awaitGoalEnd(host, root, /Router goal blocked: token cap reached \(\d+\/\d+ tokens\)/, "the notice that the goal is blocked at the token cap", async () => {
+        const sent = reportedTotals();
+        const seen = (await hostSteps(host, root)).map(hostStepTokens);
+        seen.forEach((tokens, index) => {
+          if (sent[index] !== undefined && tokens !== sent[index]) throw new Error(`the host's step.ended #${index + 1} reports ${tokens} tokens, the provider reported ${sent[index]}: the scripted usage does not reach the goal as it is (host steps ${JSON.stringify(seen)}, provider totals ${JSON.stringify(sent)})`);
+        });
+      });
+      await awaitQuiet(host, root, "the session to stay quiet after the goal was blocked");
+
+      // Snapshot BEFORE any further command.
+      const primaries = host.requestsOf(root).filter(r => r.kind === "primary");
+      const reported = primaries.map(r => r.reportedUsage);
+      const totals = reported.map(usage => (usage === undefined ? NaN : usage.input + usage.output));
+      const prefix = (k: number): number => totals.slice(0, k).reduce((sum, value) => sum + value, 0);
+      const steps = await hostSteps(host, root);
+      const stepTotals = steps.map(hostStepTokens);
+      const noticed = /token cap reached \((\d+)\/(\d+) tokens\)/.exec(endNotice.text);
+      const used = Number(noticed?.[1]);
+      const limit = Number(noticed?.[2]);
+      const counted = totals.map((_, i) => i + 1).find(k => prefix(k) === used) ?? 0;
+      const rounds = await continuationRounds(host, root);
+      const eventNotes = (await notes(host, root)).filter(n => n.source === "event");
+      const endAt = eventNotes.findIndex(n => /Router goal blocked: token cap reached/.test(n.text));
+      const afterEnd = endAt < 0 ? [] : eventNotes.slice(endAt + 1).filter(n => CONTINUATION_TEXT.test(n.text));
+      const gradedBefore = host.provider.requests.filter(isGoalGraderRequest).length;
+      const finalText = await routerGoal(host, root, "status", STATUS_ANSWER, 90_000).catch((error: unknown) => explain(host, root, error, "status after the goal stopped"));
+      const final = parseStatus(finalText);
+      await awaitQuiet(host, root, "the session to stay quiet after the status answer");
+      const roundsAfter = await continuationRounds(host, root);
+      const shownAt = totals.slice(0, steps.length).map((_, i) => i + 1).filter(k => showsTokens(final.shownTokens, prefix(k)));
+      await save("6-cap", {
+        started: oneLine(started), endNotice: oneLine(endNotice.text), used, limit, counted, final, finalText: oneLine(finalText, 700), rounds, roundsAfter, wakes, shownAt,
+        catalogLimit: catalog?.limit, reported, totals, stepTotals, graderRequests: gradedBefore, afterEnd: afterEnd.map(n => oneLine(n.text, 200)),
+        workerRequests: primaries.map(r => ({ seq: r.seq, model: r.model, kind: r.kind, lastText: oneLine(r.lastText, 120) })),
+      });
+
+      // The provider's scripted usage is what the host reports per step, and what the goal counted.
+      await must(host, root, reported.every(usage => usage !== undefined) && reported.length >= 3, `every worker turn must carry the scripted usage, and at least 3 turns were expected: ${JSON.stringify(reported)}`);
+      await must(host, root, JSON.stringify(stepTotals) === JSON.stringify(totals), `the host's step.ended tokens ${JSON.stringify(stepTotals)} are not the provider's scripted totals ${JSON.stringify(totals)}`);
+      // The stop: the cap notice names used and limit, used is the sum of the first `counted` reported usages, and it is at or over the cap.
+      expect(limit, `the notice's limit: ${oneLine(endNotice.text)}`).toBe(MAX_GOAL_TOKENS);
+      expect(used, `tokens used named by the notice: ${oneLine(endNotice.text)}`).toBeGreaterThanOrEqual(MAX_GOAL_TOKENS);
+      await must(host, root, counted >= 3, `the notice's used tokens (${used}) are not the sum of the first k>=3 reported totals ${JSON.stringify(totals)} (prefix sums ${JSON.stringify(totals.map((_, i) => prefix(i + 1)))}): the goal counted something else than the host's step.ended usage`);
+      // Not vacuous: the goal ran rounds and CONTINUED before the cap stopped it (the round before it was continued), and stopped at the cap, not at a stall.
+      expect(rounds.length, `continuations posted before the stop: ${JSON.stringify(rounds)}`).toBeGreaterThanOrEqual(2);
+      expect(rounds, "the continued rounds are 1..the goal's recorded rounds").toEqual(Array.from({ length: final.rounds }, (_, i) => i + 1));
+      expect(primaries.length, "one worker turn for the start and one per continuation").toBe(rounds.length + 1);
+      // The status: blocked at the token cap, with the total of the counted turns (a turn that ended after the stop is not counted).
+      expect(final.status, `the status shows the goal blocked: ${oneLine(finalText)}`).toBe("blocked");
+      expect(final.reason, `the status reason: ${oneLine(finalText)}`).toBe(`token cap reached (${used}/${MAX_GOAL_TOKENS} tokens)`);
+      expect(final.stalls, `the goal stopped at the cap, not at the stall cap: ${oneLine(finalText)}`).toBeLessThan(3);
+      expect(shownAt.some(k => k >= counted), `the status shows ${JSON.stringify(final.shownTokens)} tokens; the reported usage over the first ${steps.length} turn(s) sums to ${JSON.stringify(totals.slice(0, steps.length).map((_, i) => prefix(i + 1)))} (the first ${counted} are what the stop counted): ${oneLine(finalText)}`).toBe(true);
+      // Nothing continued after the stop: no continuation event after the notice, none later (also after the status answer), no grader call for the capped round.
+      expect(afterEnd.map(n => oneLine(n.text, 200)), "continuations posted after the cap notice").toEqual([]);
+      expect(roundsAfter, "a continuation appeared after the goal was blocked").toEqual(rounds);
+      expect(gradedBefore, "the capped round must not run the grader: one grader call per continued round").toBe(rounds.length);
       expect(host.provider.errors, "scripted provider errors").toEqual([]);
     } finally { await finish(host); }
   }, 900_000);
