@@ -1271,7 +1271,10 @@ describe("QA-PDF21 round 2", () => {
     s.fail = true;
     await h.runtime.abort(PLAN, ORCH);
     await until(async () => { expect(await holdOf(h)).toBeDefined(); });
-    await h.pause(200);
+    // The hold's item is journaled inside the abort's background release (`abort cancel`), which ends only after it: the plan
+    // is not idle until then, and a `gc` in that window skips it (nothing removed, nothing refused). Wait for the release
+    // itself, not for a fixed pause that a loaded runner outlasts (master cba94aa1: gc resolved `{ removed: [], reported: [] }`).
+    await bounded("abort release settled", h.runtime.settled(), WAIT_MS);
     expect(h.pool.gc).not.toHaveBeenCalled();
     await expect(h.runtime.gc()).rejects.toMatchObject({ code: "E_PLAN_STATE", message: expect.stringContaining("slot-1") });
     await expect(h.runtime.purge(PLAN, ORCH)).rejects.toMatchObject({ code: "E_PLAN_STATE", message: expect.stringContaining("slot-1") });
@@ -1282,6 +1285,33 @@ describe("QA-PDF21 round 2", () => {
     h.runtime.onLeaseReleased();
     await until(() => { expect(h.pool.gc).toHaveBeenCalled(); });
     expect(await sh(h.r.top, "show", `refs/heads/${wipRef}:b.txt`)).toBe("aborted work\n");
+  }, TEST_MS);
+
+  it("-15. a gc while the abort's save is still running skips the plan; once the save failed, the next gc refuses (the window the test above waits out)", async () => {
+    let blocked = false;
+    let entered = false;
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const h = await rig({ inFlight: true, git: faultyGit(
+      (args) => blocked && args[0] === "add" ? "fail" : null,
+      async (args) => { if (blocked && args[0] === "add") { entered = true; await gate; } },
+    ) });
+    await h.start();
+    const first = await h.launched(1);
+    await h.child(first, "ses-1");
+    await writeFile(join(h.r.slot, "b.txt"), "aborted work\n");
+    blocked = true;
+    try {
+      await h.runtime.abort(PLAN, ORCH);
+      await until(() => { expect(entered).toBe(true); });
+      // The plan is not idle (its abort release has not ended): the gc neither deletes nor refuses, it passes the plan by.
+      expect(await h.runtime.gc()).toMatchObject({ removed: [] });
+      expect(await readFile(join(h.r.slot, "b.txt"), "utf8")).toBe("aborted work\n");
+    } finally { release(); }
+    await until(async () => { expect(await holdOf(h)).toBeDefined(); });
+    await bounded("abort release settled", h.runtime.settled(), WAIT_MS);
+    await expect(h.runtime.gc()).rejects.toMatchObject({ code: "E_PLAN_STATE", message: expect.stringContaining("slot-1") });
+    expect(await readFile(join(h.r.slot, "b.txt"), "utf8")).toBe("aborted work\n");
   }, TEST_MS);
 
   it.each(["gc", "purge"] as const)("R3-1. %s retries durable holds in a plan never attached by this runtime", async (action) => {
