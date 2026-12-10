@@ -912,6 +912,41 @@ export function selectGitExecutable(candidates: readonly string[], guarded: read
   throw new Error(`Refusing git executable inside the session repository: ${candidates[0]}`);
 }
 
+/** Where Git for Windows keeps the git.exe its `cmd\git.exe` redirector starts: one layout per install (x64, ARM64, 32-bit). */
+const GIT_FOR_WINDOWS_LAYOUTS = ["mingw64", "clangarm64", "mingw32"] as const;
+
+/**
+ * The git.exe a Git for Windows redirector starts. `selected` (what {@link gitExecutable} chose, a real path that already passed
+ * the work-root guards) is replaced only when it is `<install>\cmd\git.exe` and exactly one of
+ * `<install>\{mingw64,clangarm64,mingw32}\bin\git.exe` exists as a regular file whose real path is that very path (no link on
+ * the way: the redirector's own path is a real path, so the install directory is) and lies outside every guard, the same checks
+ * as the redirector's. Nothing else is looked at (never PATH). Anything else (another platform, a scoop shim, `bin\git.exe`,
+ * a missing, ambiguous, linked or guarded sibling) keeps `selected`. The redirector costs a second process per git call
+ * (about 15 ms on Windows). The real executable gets the caller's environment unchanged. Probed against the redirector (with
+ * and without MSYSTEM, HOME and a minimal PATH inherited): the environment of the shell git starts for an alias or a filter
+ * is the same in every variable but one, the order of PATH, where git.exe puts `$HOME/bin` before `mingw64\bin` and
+ * `usr\bin` and the redirector after them. Prefixing PATH like the redirector does not reproduce its order (it duplicates
+ * them), so the difference stays. `sh`, `git`, `git-lfs` and the exec path resolve to the same files either way.
+ */
+export function realGitExecutable(selected: string, guards: readonly string[], platform: NodeJS.Platform = process.platform,
+  host: { real?: (path: string) => string | undefined; outside?: (real: string, guards: readonly string[]) => boolean } = {}): string {
+  if (platform !== "win32" || !win32.isAbsolute(selected)) return selected;
+  const [file, directory] = [win32.basename(selected).toLowerCase(), win32.basename(win32.dirname(selected)).toLowerCase()];
+  if (file !== "git.exe" || directory !== "cmd") return selected;
+  const real = host.real ?? realFile;
+  const outside = host.outside ?? ((path, dirs) => firstOutside([path], dirs) !== undefined);
+  const install = win32.dirname(win32.dirname(selected));
+  const found: { path: string; real: string }[] = [];
+  for (const layout of GIT_FOR_WINDOWS_LAYOUTS) {
+    const path = win32.join(install, layout, "bin", "git.exe");
+    const resolved = real(path);
+    if (resolved !== undefined) found.push({ path, real: resolved });
+  }
+  const [only] = found;
+  if (found.length !== 1 || only === undefined || only.real.toLowerCase() !== only.path.toLowerCase() || !outside(only.real, guards)) return selected;
+  return only.real;
+}
+
 /** `path` is `root` or below it (lexical; callers pass real paths). */
 export function isInside(root: string, path: string): boolean { return inside(root, path); }
 

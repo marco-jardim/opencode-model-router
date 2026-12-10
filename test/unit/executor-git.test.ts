@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { hardenedEnvironment } from "../../src/executor/git";
+import { executorGitExecutable, hardenedEnvironment, withRepositoryDrivers } from "../../src/executor/git";
 import {
   COMMIT_SUBJECT_PATTERN, SLOT_EXCLUDES_CONTENT, STALE_INDEX_LOCK_PATTERN, commitTypeFor, createGitOps, createGitRunner, encodeRefId, executorGitArgs,
   formatCommitMessage, gitCallLocation, staleIndexLockPath,
@@ -899,6 +899,65 @@ describe("GitOps repository reads", () => {
 // ---------------------------------------------------------------------------------------------------------------
 // In-slot operations: a real directory layout for the `.git` pointers, a fake runner for git
 // ---------------------------------------------------------------------------------------------------------------
+
+describe("the executor's git executable (Git for Windows: the real git.exe, not the redirector)", () => {
+  const WIN = process.platform === "win32";
+  it("a call and the driver listing before it start one executable, resolved once; the child's environment is the runner's, nothing added", async () => {
+    const top = mkdtempSync(join(tmpdir(), "omr-gfw-"));
+    const repo = join(top, "repo");
+    mkdirSync(repo);
+    mkdirSync(join(top, "Git", "cmd"), { recursive: true });
+    mkdirSync(join(top, "Git", "mingw64", "bin"), { recursive: true });
+    writeFileSync(join(top, "Git", "cmd", "git.exe"), "");
+    writeFileSync(join(top, "Git", "mingw64", "bin", "git.exe"), "");
+    const redirector = realpathSync.native(join(top, "Git", "cmd", "git.exe"));
+    const real = realpathSync.native(join(top, "Git", "mingw64", "bin", "git.exe"));
+    const guards = vi.spyOn(gitTools, "workRootGuards").mockReturnValue([repo]);
+    const executable = vi.spyOn(gitTools, "gitExecutable").mockReturnValue(redirector);
+    const spawned: { file: string; env: NodeJS.ProcessEnv | undefined }[] = [];
+    vi.mocked(spawn).mockImplementation((file, _args, options) => {
+      spawned.push({ file: String(file), env: options?.env });
+      return completedServiceProcess(() => undefined, "", 1); // the listing: nothing configured; the call: exit 1
+    });
+    try {
+      const shared = executorGitExecutable(repo);
+      const git = withRepositoryDrivers(createGitRunner({ mode: "hardened", toplevel: repo, executable: shared }), repo, shared);
+      await git.run(["status"], { cwd: repo, timeoutMs: 5_000 });
+      await git.run(["status"], { cwd: repo, timeoutMs: 5_000 });
+      expect(spawned).toHaveLength(4); // a listing and its call, twice
+      const expected = WIN ? real : redirector; // the redirector is replaced on Windows only
+      expect(spawned.map(({ file }) => file)).toEqual([expected, expected, expected, expected]);
+      expect(executable).toHaveBeenCalledOnce(); // once per runner pair, not per call
+      // The environment: what the runner builds, and no more (the redirector's PATH additions are not reproducible, see git-tools).
+      const [listing, call] = spawned;
+      expect(call?.env).toEqual(hardenedEnvironment({ GIT_LFS_SKIP_SMUDGE: "1" }));
+      const pathOf = (env: NodeJS.ProcessEnv | undefined) => Object.entries(env ?? {}).find(([key]) => key.toUpperCase() === "PATH")?.[1];
+      expect(pathOf(call?.env)).toBe(pathOf(process.env));
+      expect(pathOf(listing?.env)).toBe(pathOf(process.env));
+    } finally {
+      guards.mockRestore();
+      executable.mockRestore();
+      vi.mocked(spawn).mockReset();
+      rmSync(top, { recursive: true, force: true });
+    }
+  });
+  it("without a shared resolution each runner resolves the same executable from the same inputs", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "omr-gfw-repo-"));
+    const guards = vi.spyOn(gitTools, "workRootGuards").mockReturnValue([repo]);
+    const executable = vi.spyOn(gitTools, "gitExecutable").mockReturnValue("git");
+    const files: string[] = [];
+    vi.mocked(spawn).mockImplementation(file => { files.push(String(file)); return completedServiceProcess(() => undefined, "", 1); });
+    try {
+      await withRepositoryDrivers(createGitRunner({ mode: "hardened", toplevel: repo }), repo).run(["status"], { cwd: repo, timeoutMs: 5_000 });
+      expect(files).toEqual(["git", "git"]); // not an install's redirector: left as selected
+    } finally {
+      guards.mockRestore();
+      executable.mockRestore();
+      vi.mocked(spawn).mockReset();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("GitOps in a slot", () => {
   let root = "";

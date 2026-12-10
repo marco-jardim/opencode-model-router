@@ -11,7 +11,7 @@ import {
   dropPartialCredential, errorMessage, quoteGitPath, GIT_OPERATIONS, gitArgv, gitCandidates, gitEnvironment, gitExecutable, gitTools, hardeningArgs, inspectGit,
   linkedTrackedDirectories, numstatNames, parseInheritedConfig, PROTOCOL_HARDENING, repositoryDriverArgs, repositoryOnlyDriverArgs, runBoundedProcess,
   selectGitExecutable, stripUrlUserinfo, validatePath, validateRef, workRootReadArgs, driverListingEnvironment, collectRepositoryDriverArgs,
-  DRIVER_SCOPE_ARGS, HOOK_SCOPE_ARGS, type DriverQuery, type GitInput, type GitInspectOptions, type GitOperation,
+  DRIVER_SCOPE_ARGS, HOOK_SCOPE_ARGS, realGitExecutable, type DriverQuery, type GitInput, type GitInspectOptions, type GitOperation,
 } from "../../src/router/git-tools";
 import { sensitiveGitPathspecs, SENSITIVE_PATH_PATTERNS } from "../../src/router/sensitive-paths";
 import { createGitRunner, withRepositoryDrivers } from "../../src/executor/git";
@@ -155,6 +155,14 @@ const HAS_GIT_LFS = (() => {
   } catch {
     return false;
   }
+})();
+
+/** On Windows with a Git for Windows redirector selected: the git.exe it starts (the executor's runner uses it); else undefined. */
+const REAL_GIT_EXE = (() => {
+  if (!WIN) return undefined;
+  const selected = gitExecutable();
+  const real = realGitExecutable(selected, []);
+  return real === selected ? undefined : real;
 })();
 
 /** Deterministic transport faults without executing a replacement Git binary. */
@@ -1634,6 +1642,110 @@ describe("shell-free git inspection", () => {
     if (!WIN) expect(registry).toEqual([]);
     else for (const candidate of registry) expect(candidate).toMatch(/git\.exe$/i);
   });
+  describe("realGitExecutable: Git for Windows' redirector to the git.exe it starts", () => {
+    const root = "C:\\Program Files\\Git";
+    const redirector = `${root}\\cmd\\git.exe`;
+    const sibling = (layout: string) => `${root}\\${layout}\\bin\\git.exe`;
+    const guards = ["D:\\work\\repo"];
+    /** A file system of exactly `present` (each its own real path), recording which paths were asked about. */
+    const system = (present: readonly string[], overrides: Record<string, string> = {}) => {
+      const asked: string[] = [];
+      return { asked, real: (path: string) => { asked.push(path); return overrides[path] ?? (present.includes(path) ? path : undefined); } };
+    };
+    const outsideGuards = (real: string, dirs: readonly string[]) => !dirs.some(dir => real.toLowerCase().startsWith(`${dir.toLowerCase()}\\`));
+    const resolveWith = (selected: string, present: readonly string[], overrides: Record<string, string> = {}, dirs: readonly string[] = guards, platform: NodeJS.Platform = "win32") => {
+      const fs = system(present, overrides);
+      return { result: realGitExecutable(selected, dirs, platform, { real: fs.real, outside: outsideGuards }), asked: fs.asked };
+    };
+    it("a redirector with the one git.exe of its install's layout resolves to it (mingw64, clangarm64, mingw32)", () => {
+      for (const layout of ["mingw64", "clangarm64", "mingw32"]) {
+        expect(resolveWith(redirector, [redirector, sibling(layout)]).result, layout).toBe(sibling(layout));
+      }
+      // Windows paths are case-insensitive; the real path git.exe has on disk is what runs.
+      expect(resolveWith(redirector.toUpperCase(), [], { [`${root.toUpperCase()}\\mingw64\\bin\\git.exe`]: sibling("mingw64") }).result).toBe(sibling("mingw64"));
+    });
+    it("looks only at the three siblings of the redirector's own install: never PATH, never another directory", () => {
+      const { asked, result } = resolveWith(redirector, [sibling("mingw64")]);
+      expect(result).toBe(sibling("mingw64"));
+      expect(asked).toEqual([sibling("mingw64"), sibling("clangarm64"), sibling("mingw32")]);
+    });
+    it("keeps the redirector when the sibling is missing, ambiguous, a link or a directory the work root guards", () => {
+      expect(resolveWith(redirector, []).result).toBe(redirector);
+      // A sibling that is not a file is not found by realFile either: the same answer.
+      expect(resolveWith(redirector, [redirector]).result).toBe(redirector);
+      // Two layouts: which one the redirector would start is its own choice: keep it.
+      expect(resolveWith(redirector, [sibling("mingw64"), sibling("clangarm64")]).result).toBe(redirector);
+      // A link anywhere on the sibling's path (its real path differs from the path itself) is not trusted.
+      expect(resolveWith(redirector, [sibling("mingw64")], { [sibling("mingw64")]: "D:\\elsewhere\\git.exe" }).result).toBe(redirector);
+      expect(resolveWith(redirector, [sibling("mingw64")], { [sibling("mingw64")]: `${root}\\other\\bin\\git.exe` }).result).toBe(redirector);
+      // The same trust check as the redirector's: outside every work-root guard.
+      expect(resolveWith(redirector, [sibling("mingw64")], {}, [`${root}\\mingw64`]).result).toBe(redirector);
+      expect(resolveWith(redirector, [sibling("mingw64")], {}, [root]).result).toBe(redirector);
+    });
+    it("is a redirector only as <install>\\cmd\\git.exe: a shim, a bin\\git.exe, another name, a relative path or no path keeps what was selected", () => {
+      const present = [sibling("mingw64"), "C:\\Users\\u\\scoop\\apps\\git\\current\\mingw64\\bin\\git.exe", `${root}\\mingw64\\git.exe`];
+      for (const selected of ["C:\\Users\\u\\scoop\\shims\\git.exe", `${root}\\bin\\git.exe`, `${root}\\mingw64\\bin\\git.exe`, `${root}\\cmd\\git.cmd`,
+        `${root}\\cmd\\git-lfs.exe`, `${root}\\other\\git.exe`, "cmd\\git.exe", "git", "C:\\git.exe", ""]) {
+        const { result, asked } = resolveWith(selected, present);
+        expect(result, selected).toBe(selected);
+        expect(asked, selected).toEqual([]);
+      }
+    });
+    it("only on win32: another platform keeps what was selected, with no file system call", () => {
+      for (const platform of ["linux", "darwin", "freebsd"] as const) {
+        const { result, asked } = resolveWith(redirector, [sibling("mingw64")], {}, guards, platform);
+        expect(result).toBe(redirector);
+        expect(asked).toEqual([]);
+      }
+    });
+    it.runIf(WIN)("on this machine's file system: a real layout resolves to the sibling, outside the work root only, and a link is not followed", () => {
+      const install = join(outside, "Git");
+      mkdirSync(join(install, "cmd"), { recursive: true });
+      mkdirSync(join(install, "mingw64", "bin"), { recursive: true });
+      writeFileSync(join(install, "cmd", "git.exe"), "");
+      writeFileSync(join(install, "mingw64", "bin", "git.exe"), "");
+      const selected = realpathSync.native(join(install, "cmd", "git.exe"));
+      const real = realpathSync.native(join(install, "mingw64", "bin", "git.exe"));
+      expect(realGitExecutable(selected, [root])).toBe(real);
+      expect(realGitExecutable(selected, [install])).toBe(selected); // the install is a guarded directory
+      expect(realGitExecutable(selected, [join(install, "mingw64")])).toBe(selected);
+      // The sibling's directory is a junction to somewhere else: its real path is not under the install.
+      rmSync(join(install, "mingw64"), { recursive: true });
+      const target = join(outside, "elsewhere", "bin");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, "git.exe"), "");
+      symlinkSync(join(outside, "elsewhere"), join(install, "mingw64"), "junction");
+      expect(realGitExecutable(selected, [root])).toBe(selected);
+    });
+  });
+  it.runIf(WIN && REAL_GIT_EXE !== undefined)("the executor's runner starts the install's real git.exe, and a checkout, a rebase, a filter and git-lfs work through it", async () => {
+    repository();
+    git("checkout", "-q", "-b", "feature"); writeFileSync(join(root, "feature.txt"), "f\n"); git("add", "feature.txt"); git("commit", "-qm", "feature");
+    git("checkout", "-q", "main"); writeFileSync(join(root, "main.txt"), "m\n"); git("add", "main.txt"); git("commit", "-qm", "main");
+    // The user's own filter (global configuration, forwarded by the driver listing) runs through git's sh and its coreutils.
+    writeFileSync(process.env.GIT_CONFIG_GLOBAL ?? "", "[filter \"up\"]\n\tclean = tr a-z A-Z\n");
+    const calls = vi.mocked(childProcess.spawn);
+    calls.mockClear();
+    const runner = withRepositoryDrivers(createGitRunner({ mode: "hardened", toplevel: root }), root);
+    const run = async (...args: string[]) => {
+      const result = await runner.run([...hardeningArgs(), "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "core.editor=:", ...args],
+        { cwd: root, timeoutMs: 60_000 });
+      expect(result.code, `${args.join(" ")}: ${result.stderr}`).toBe(0);
+      return result.stdout;
+    };
+    await run("checkout", "-q", "feature");
+    await run("rebase", "main");
+    expect((await run("log", "--format=%s", "-3")).trim().split(/\r?\n/)).toEqual(["feature", "main", "initial"]);
+    expect(existsSync(join(root, "main.txt"))).toBe(true);
+    writeFileSync(join(root, ".gitattributes"), "*.up filter=up\n");
+    writeFileSync(join(root, "a.up"), "hello\n");
+    await run("add", ".gitattributes", "a.up");
+    expect(await run("show", ":a.up")).toBe("HELLO\n");
+    if (HAS_GIT_LFS) expect(await run("lfs", "version")).toMatch(/^git-lfs\//);
+    const started = calls.mock.calls.map(([file]) => String(file));
+    expect(started.length).toBeGreaterThanOrEqual(8); // each call and the listing before it
+    expect(new Set(started)).toEqual(new Set([REAL_GIT_EXE]));
+  }, 120_000);
   it("rejects a failed spawn and an aborted directory scan", async () => {
     await expect(runBoundedProcess(join(outside, "no-such-git.exe"), [], root)).rejects.toThrow();
     const aborted = new AbortController(); aborted.abort();

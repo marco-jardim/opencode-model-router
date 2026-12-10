@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The plan executor starts Git for Windows' real `git.exe`, not its `cmd\git.exe` redirector.** On Windows with a
+  standard Git for Windows install, every executor git call and the driver listing before it went through
+  `cmd\git.exe`, which starts `mingw64\bin\git.exe` as a child: a second process, about 15 ms, per call. The runners
+  now start the real file when `cmd\git.exe` is the selected git and exactly one of `mingw64`, `clangarm64` or
+  `mingw32` has a regular `bin\git.exe` outside every work-root guard and without a link on its path. Anything else
+  (a scoop shim, a portable or MSYS2 git, a missing, ambiguous or linked sibling, any other platform) keeps today's
+  executable. A call and its listing share one resolution. Measured with a global git-lfs, medians of 6:
+  `pool.reset` 1.83 s to 1.25 s, `cleanForChecks` 1.60 s to 1.24 s, a reused acquire 1.78 s to 1.35 s, a clean WIP
+  snapshot 0.58 s to 0.42 s (3 runs), one listing 122 ms to 100 ms (9 runs). The environment is unchanged. The only
+  difference seen in the shells git starts (aliases, filters) is the order of `PATH`: `$HOME/bin` comes before
+  `mingw64\bin` and `usr\bin` instead of after them.
 - **The plan executor's driver listing reads the `.lfsconfig` of a repository with a filter or merge program in one
   step, not three.** When a filter or merge program is configured (for example a global git-lfs), each git call's
   listing started `git rev-parse --show-toplevel` and the two `.lfsconfig` blob queries one after the other, three more

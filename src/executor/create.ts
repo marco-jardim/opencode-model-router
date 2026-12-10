@@ -16,7 +16,7 @@ import { hardeningArgs, spawnBounded, workRootGuards } from "../router/git-tools
 import { onDrvfs, UNKNOWN_DRVFS_ROOT, wslDrvfsRoot, type CommonDirDeps } from "../router/common-dir";
 import { createCapacityController } from "./capacity";
 import { createPlanCompiler, type CompilerDeps } from "./compile";
-import { createGitOps, createGitRunner, readCommitIdentity, withRepositoryDrivers } from "./git";
+import { createGitOps, createGitRunner, executorGitExecutable, readCommitIdentity, withRepositoryDrivers } from "./git";
 import { BackgroundRuns, createIntegrateGit, createIntegrationChecks, createWriteGuard } from "./integrate/checks";
 import { createLander } from "./integrate/land";
 import { createPhaseSuiteRunner } from "./integrate/phase-suite";
@@ -442,12 +442,15 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
   let pools: PlanSlotPools | null = null;
   let launcher: ReturnType<typeof createTaskLauncher> | null = null;
   try {
-    const rawGit = createGitRunner({ mode: "hardened", toplevel });
+    // One resolution of the git executable for the calls, their driver listings and the identity read: a listing runs the binary
+    // of the call it protects.
+    const executable = executorGitExecutable(toplevel);
+    const rawGit = createGitRunner({ mode: "hardened", toplevel, executable });
     // Every executor git call (GitOps, the runtime's commits/WIP/reset/clean, igit, the lander's probes, the compiler): the
     // hardening, then the repository-only driver blanking read afresh for that call (required=true: git refuses rather than
     // writing unfiltered content).
-    const git: RuntimeDeps["git"] = withRepositoryDrivers({ run: (args, opts) => rawGit.run([...hardeningArgs(), ...args], opts) }, toplevel);
-    const userGit = createGitRunner({ mode: "user", toplevel });
+    const git: RuntimeDeps["git"] = withRepositoryDrivers({ run: (args, opts) => rawGit.run([...hardeningArgs(), ...args], opts) }, toplevel, executable);
+    const userGit = createGitRunner({ mode: "user", toplevel, executable });
     const store = createLedgerStore({ home, observations: options.observations });
     const opsOf = (planId: PlanId) => createGitOps({ git, userGit, fs, planId, toplevel, executorHome: home });
     pools = new PlanSlotPools({
