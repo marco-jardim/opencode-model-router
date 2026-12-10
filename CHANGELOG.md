@@ -84,13 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   untouched CRLF file as a change of the task). The save and the commit now carry the same conversion, and those blobs
   are normalised as the user's own git would do. A restored work-in-progress file is written as the rest of the slot
   is (CRLF under `core.autocrlf=true`). The lander's and the compiler's git reads use the same conversion. The
-  conversion is read once and shared with the executor's own calls; if it cannot be read, the call fails with the
-  read's error and the next call reads again.
-- **Plan executor: the task commit and the work-in-progress save no longer stage what the slot excludes keep out.**
-  They ran `status` and `add -A` without the executor's `core.excludesFile`, so they could stage the `.omr-lfs-*`
-  leftovers of the local LFS restore and dependency directories (`node_modules/`, `.venv/`) in a repository that does
-  not ignore them itself. The runtime's git calls now carry what the executor's own calls see of a slot: the slot
-  excludes, `core.longpaths=true` and `submodule.recurse=false`.
+  conversion is read once and shared with the executor's own calls. If it cannot be read, a git call fails with that
+  error and the next call reads again, so a slot release that needs a work-in-progress save keeps the slot leased and
+  raises a blocking item until the configuration can be read.
 
 ## [2.15.1] - 2026-12-09
 

@@ -160,33 +160,6 @@ export function executorGitArgs(c: GitContext): string[] {
   return args;
 }
 
-/** `<home>\git\slot-excludes`: the file GitOps writes ({@link SLOT_EXCLUDES_CONTENT}) and names as `core.excludesFile`. */
-export function slotExcludesPath(executorHome: string): string {
-  return join(executorHome, "git", "slot-excludes");
-}
-
-/**
- * What {@link executorGitArgs} carries that decides which files a call reads or sees in a slot, for the runner of the runtime's
- * own slot work (the WIP save, the task commit, a reset): long paths, the slot excludes (`add -A` must not stage the `.omr-lfs-*`
- * leftovers or the dependency directories a repository does not ignore itself) and no recursion into submodules. A test pins
- * that each pair is also in `executorGitArgs`. The rest of that prefix (hooks, editors, signing, rebase, merge, rerere, advice,
- * identity) does not change what a call reads, and stays with GitOps.
- */
-export function slotViewArgs(excludesFile: string): string[] {
-  return ["-c", "core.longpaths=true", "-c", `core.excludesFile=${excludesFile}`, "-c", "submodule.recurse=false"];
-}
-
-/**
- * The prefix of every call on the shared runner (the runtime's slot work, the lander, the compiler, GitOps): the hardening, what
- * GitOps sees of a slot ({@link slotViewArgs}) and the user's line-ending conversion ({@link lineEndingArgs}, one read shared
- * with GitOps). It rejects when the conversion cannot be read.
- */
-export function sharedRunnerPrefix(userGit: GitRunner, toplevel: string, executorHome: string): () => Promise<string[]> {
-  const view = slotViewArgs(slotExcludesPath(executorHome));
-  const lineEndings = lineEndingArgs(userGit, toplevel);
-  return async () => [...hardeningArgs(), ...view, ...await lineEndings()];
-}
-
 /** Bound of one driver listing (its include reads included) before an executor git call. */
 const DRIVER_LISTING_TIMEOUT_MS = 15_000;
 
@@ -452,8 +425,8 @@ function readConversion(userGit: GitRunner, toplevel: string): Promise<GitContex
     return { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") };
   })();
   perRunner.set(key, pending);
-  // The callers see the rejection; this handler only forgets the failed read.
-  pending.catch(() => { if (perRunner.get(key) === pending) perRunner.delete(key); });
+  // The callers see the rejection; this handler only forgets the failed read (nothing replaces the entry before it runs).
+  pending.catch(() => { perRunner.delete(key); });
   return pending;
 }
 
@@ -925,7 +898,7 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   const gitHome = join(d.executorHome, "git");
   // #215: a regular file, not the former `no-hooks` directory (an old home keeps that one, unused).
   const hooksPath = join(gitHome, "hooks-off");
-  const excludesFile = slotExcludesPath(d.executorHome);
+  const excludesFile = join(gitHome, "slot-excludes");
   const refFormatCache = new Map<string, boolean>();
   let versionCache: string | undefined;
   let contextPromise: Promise<OpsContext> | undefined;

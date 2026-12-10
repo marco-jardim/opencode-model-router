@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { executorGitArgs, lineEndingArgs, readCommitIdentity, sharedRunnerPrefix, slotExcludesPath, slotViewArgs } from "../../src/executor/git";
-import { hardeningArgs } from "../../src/router/git-tools";
+import { executorGitArgs, lineEndingArgs, readCommitIdentity } from "../../src/executor/git";
 import type { GitRunner, ProcessResult } from "../../src/executor/types";
 
 /** A user-mode runner that answers `config --includes --get <key>` from `values` (absent: exit 1) and counts its calls. */
@@ -60,23 +59,6 @@ describe("lineEndingArgs: the user's line-ending conversion for the runner of th
     expect(flaky.calls).toHaveLength(4);
     expect(await args()).toEqual(["-c", "core.autocrlf=true"]);
     expect(flaky.calls).toHaveLength(4);
-  });
-
-  it("the shared runner's prefix is the hardening, what GitOps sees of a slot, then the conversion; each pair is also GitOps'", async () => {
-    const git = configRunner({ "core.autocrlf": "true" });
-    const prefix = await sharedRunnerPrefix(git, "/repo", "/home")();
-    const view = slotViewArgs(slotExcludesPath("/home"));
-    expect(prefix).toEqual([...hardeningArgs(), ...view, "-c", "core.autocrlf=true"]);
-    expect(view).toEqual(["-c", "core.longpaths=true", "-c", `core.excludesFile=${slotExcludesPath("/home")}`, "-c", "submodule.recurse=false"]);
-    const gitops = executorGitArgs({ hooksPath: "h", excludesFile: slotExcludesPath("/home"), conversion: { autocrlf: "true", eol: null } });
-    for (let n = 0; n < view.length; n += 2) expect(gitops.join("\0")).toContain(view.slice(n, n + 2).join("\0"));
-  });
-
-  it("rejects when the conversion cannot be read, as every caller of the shared runner then fails", async () => {
-    const flaky = configRunner({}, { failFirst: true });
-    const prefix = sharedRunnerPrefix(flaky, "/repo", "/home");
-    await expect(prefix()).rejects.toMatchObject({ code: "E_GIT" });
-    expect(await prefix()).toEqual([...hardeningArgs(), ...slotViewArgs(slotExcludesPath("/home"))]);
   });
 
   // One snapshot for GitOps (readCommitIdentity) and the shared runner (lineEndingArgs), whichever reads first.

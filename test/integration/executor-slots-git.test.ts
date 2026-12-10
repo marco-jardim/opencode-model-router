@@ -21,7 +21,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createGitOps, createGitRunner, formatCommitMessage, readCommitIdentity, sharedRunnerPrefix, snapshotSlotWork, withRepositoryDrivers, type GitOps } from "../../src/executor/git";
+import { createGitOps, createGitRunner, formatCommitMessage, lineEndingArgs, readCommitIdentity, snapshotSlotWork, withRepositoryDrivers, type GitOps } from "../../src/executor/git";
 import { commitTaskInSlot } from "../../src/executor/runtime";
 import { hardeningArgs } from "../../src/router/git-tools";
 import { createSlotPool, markerPath, slotLockReason } from "../../src/executor/slots/pool";
@@ -677,10 +677,10 @@ describe("slot work under the user's global core.autocrlf=true", () => {
     const userGit = createGitRunner({ mode: "user", toplevel: repo });
     const rawGit = createGitRunner({ mode: "hardened", toplevel: repo });
     const home = join(base, `home-${name}`);
-    const prefix = sharedRunnerPrefix(userGit, repo, home);
+    const lineEndings = lineEndingArgs(userGit, repo);
     // The shared runner as create.ts builds it, and the same with only the hardening (what the runtime ran on before).
     const runner = (withConversion: boolean) => withRepositoryDrivers(
-      { run: async (args, opts) => rawGit.run([...(withConversion ? await prefix() : hardeningArgs()), ...args], opts) }, repo);
+      { run: async (args, opts) => rawGit.run([...hardeningArgs(), ...(withConversion ? await lineEndings() : []), ...args], opts) }, repo);
     const ops = createGitOps({ git: runner(true), userGit, fs: nodeFs(), planId: PLAN, toplevel: repo, executorHome: home });
     const path = join(base, `slots-${name}`, slotName);
     await ops.worktreeAdd(path, c1, slotLockReason(PLAN, slotName));
@@ -720,34 +720,6 @@ describe("slot work under the user's global core.autocrlf=true", () => {
       expect(unconverted.numstat).toBe("3\t3\ta.txt");
     });
   }
-});
-
-describe("the slot excludes (core.excludesFile) on the runtime's slot work", () => {
-  it("the task commit stages only what GitOps' own view of the slot shows: no dependency directory, no .omr-lfs-* leftover", async () => {
-    const repo = newRepo("excludes-fact", []);
-    git(repo, "config", "user.name", "Slot Tester");
-    git(repo, "config", "user.email", "slot.tester@example.test");
-    git(repo, "config", "core.autocrlf", "false");
-    writeFileSync(join(repo, "a.txt"), "one\n");
-    const c1 = commitAll(repo, "c1");
-    const userGit = createGitRunner({ mode: "user", toplevel: repo });
-    const rawGit = createGitRunner({ mode: "hardened", toplevel: repo });
-    const home = join(base, "home-excludes-fact");
-    const prefix = sharedRunnerPrefix(userGit, repo, home);
-    const shared = withRepositoryDrivers({ run: async (args, opts) => rawGit.run([...await prefix(), ...args], opts) }, repo);
-    const ops = createGitOps({ git: shared, userGit, fs: nodeFs(), planId: PLAN, toplevel: repo, executorHome: home });
-    const path = join(base, "slots-excludes-fact", "slot-1");
-    await ops.worktreeAdd(path, c1, slotLockReason(PLAN, "slot-1"));
-    mkdirSync(join(path, "node_modules", "dep"), { recursive: true });
-    writeFileSync(join(path, "node_modules", "dep", "index.js"), "// installed\n");
-    writeFileSync(join(path, ".omr-lfs-leftover"), "x\n");
-    writeFileSync(join(path, "a.txt"), "one\ntwo\n");
-    expect((await ops.statusPorcelain(path)).map(e => e.path), "GitOps' own view").toEqual(["a.txt"]);
-    const done = await commitTaskInSlot(shared, { slot: { slot: "slot-1", path, planId: PLAN, owner: "task-1", commit: c1 }, branch: "task-excludes",
-      message: "chore(test): edit a.txt", timeoutMs: 30_000, identity: () => readCommitIdentity(userGit, repo) });
-    expect(done.changed).toBe(true);
-    expect(git(repo, "diff", "--name-only", c1, "task-excludes").split("\n")).toEqual(["a.txt"]);
-  });
 });
 
 describe("uv slots", () => {

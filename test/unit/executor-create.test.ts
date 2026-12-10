@@ -528,8 +528,6 @@ describe("createExecutor assembly seams", () => {
   // The scripted repository has no configuration to list: the driver listing of every executor git call (executor/git.ts
   // withRepositoryDrivers) finds nothing. The test below pins that the assembled runner applies it.
   beforeEach(() => { vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue([]); });
-  /** The head of every call on the shared runner: the hardening, then what GitOps sees of a slot (excludes, long paths, submodules). */
-  const sharedHead = (): string[] => [...gitToolsModule.hardeningArgs(), ...gitModule.slotViewArgs(gitModule.slotExcludesPath(prepared.home))];
 
   it("every assembled executor git call carries the repository-only driver blanking, read for that call (required, the call's location and environment)", async () => {
     // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
@@ -543,7 +541,7 @@ describe("createExecutor assembly seams", () => {
     // The runner also reads the user's line-ending configuration (`config --includes --get`) before its first call; that is
     // not one of the calls under test.
     const commands = run.mock.calls.filter(([args]) => !args.includes("--includes"));
-    expect(commands[0]).toEqual([[...sharedHead(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
+    expect(commands[0]).toEqual([[...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
       "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } }]);
     expect(listing).toHaveBeenCalledTimes(2); // read again for every call
     expect(listing.mock.calls[0]?.[0]).toBe(prepared.toplevel);
@@ -839,8 +837,8 @@ describe("createExecutor assembly seams", () => {
     await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
     await h.compiler.git.run(["status"], prepared.toplevel);
     expect(run.mock.calls.filter(([args]) => !args.includes("--includes")).map(([args]) => args)).toEqual([
-      [...sharedHead(), "-c", "core.autocrlf=true", "rev-parse", "HEAD"],
-      [...sharedHead(), "-c", "core.autocrlf=true", "status"],
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "rev-parse", "HEAD"],
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "status"],
     ]);
     expect(run.mock.calls.filter(([args]) => args.includes("--includes")).map(([args]) => args.at(-1))).toEqual(["core.autocrlf", "core.eol"]);
   });
@@ -866,7 +864,7 @@ describe("createExecutor assembly seams", () => {
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
     expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
-    expect(run).toHaveBeenCalledWith([...sharedHead(), "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
+    expect(run).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     run.mockResolvedValue({ code: null, signal: "SIGTERM", stdout: "", stderr: "", truncated: false, durationMs: 0 });
     expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: -1, stdout: "", stderr: "" });
   }, 15_000);
@@ -905,7 +903,7 @@ describe("createExecutor assembly seams", () => {
       code: "E_STALE_BASE",
       message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; commit the plan file before compile, then recompile`,
     });
-    expect(h.raw).toHaveBeenCalledWith([...sharedHead(), "rev-parse", "--verify", `refs/heads/${h.value.repo.baseBranch}^{commit}`],
+    expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "--verify", `refs/heads/${h.value.repo.baseBranch}^{commit}`],
       { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     expect(h.raw.mock.calls.some(([args]) => args.includes("update-ref"))).toBe(false);
     expect(h.poolFactory).not.toHaveBeenCalled();
@@ -945,7 +943,7 @@ describe("createExecutor assembly seams", () => {
         "commit the plan file before compile, then recompile",
       detail: { baseBranch: h.value.repo.baseBranch, old, new: moved, changed: paths.slice(0, 10) },
     });
-    expect(h.raw).toHaveBeenCalledWith([...sharedHead(), "diff", "--name-only", old, moved],
+    expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "diff", "--name-only", old, moved],
       { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     expect(h.raw.mock.calls.some(([args]) => args.includes("update-ref"))).toBe(false);
     expect(h.poolFactory).not.toHaveBeenCalled();
@@ -1254,7 +1252,7 @@ describe("createExecutor assembly seams", () => {
     h.raw.mockImplementation(async args => ({ code: args.includes("rev-parse") ? 1 : 0, signal: null,
       stdout: "", stderr: "", truncated: false, durationMs: 0 }));
     await h.collab.queue.resume();
-    expect(h.raw).toHaveBeenCalledWith([...sharedHead(), "update-ref", `refs/heads/${h.value.integration.branch}`,
+    expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "update-ref", `refs/heads/${h.value.integration.branch}`,
       h.value.integration.head, "0".repeat(40)], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     expect(await h.poolFactory.mock.calls[0]?.[0].integrationHead?.()).toBe(h.value.integration.head);
   }, 15_000);
