@@ -914,21 +914,24 @@ describe("QA-1 M2: bounds the reading cannot bypass", () => {
   }, 30_000);
 
   it("the growth measure of that bound tells linear work from quadratic work", () => {
-    // A deliberately quadratic stand-in, sized like the real inputs: if the measure could not see it, the bound above would
-    // pass a quadratic finder too. (The regular expressions the finder replaced take minutes on these inputs.)
+    // A deliberately quadratic stand-in: if the measure could not see it, the bound above would pass a quadratic finder too.
+    // Sized for the loops, not for the real inputs: v8 coverage counts every iteration, and at the former size (about 10x
+    // the work) this test took 45 s under coverage on CI. work(1) takes ~3.5 ms (quadratic) and ~2.5 ms (linear)
+    // uninstrumented, well above the 1 ms floor of growthOf. Five runs instead of seven: the best of five filters noise as
+    // well here (measured 16.8 to 20 against the bound of 8, and 3.5 to 4.0 against it), and each run costs real time.
     let sink = 0;
     const quadratic = (k: number): void => {
-      const n = 3_000 * k;
+      const n = 1_200 * k;
       for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) sink = (sink + i * j) | 0;
     };
     const linear = (k: number): void => {
-      const n = 9_000_000 * k;
+      const n = 1_000_000 * k;
       for (let i = 0; i < n; i++) sink = (sink + i) | 0;
     };
     quadratic(1);
     linear(1);
-    expect(growthOf(quadratic)).toBeGreaterThan(LINEAR_GROWTH_BOUND);
-    expect(growthOf(linear)).toBeLessThan(LINEAR_GROWTH_BOUND);
+    expect(growthOf(quadratic, 5)).toBeGreaterThan(LINEAR_GROWTH_BOUND);
+    expect(growthOf(linear, 5)).toBeLessThan(LINEAR_GROWTH_BOUND);
     expect(typeof sink).toBe("number");
   }, 30_000);
 });
