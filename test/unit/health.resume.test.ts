@@ -103,6 +103,7 @@ async function host(directory: string, fetchImpl: typeof fetch, override: Record
       list: vi.fn(async () => ({
         data: [
           { id: "custom-gpu", settings: { baseURL: "https://gw.example/v1", apiKey: "k" } },
+          { id: "gpu-b", settings: { baseURL: "https://gpu-b.example/v1", apiKey: "k" } }, // a second box, unused unless a tier names it
           { id: "opencode-go", settings: {} }, // no baseURL ⇒ never probed
         ],
       })),
@@ -220,16 +221,35 @@ function gatewayWithGroot() {
 /** A routed implementation task: the route line gives the engine a trusted class to read evidence under. */
 const ROUTED = "[route class=implement risk=low scope=single]\nchange the parser in src/parser.ts";
 
-/** `enforce` over `tiers`, its decision rows written to `outcomes`; health preflight on, @heavy never probed. */
-function enforced(outcomes: string, tiers: Record<string, unknown>, floorTier?: string): Record<string, unknown> {
+/** `enforce` over `tiers`, its decision rows written to `outcomes`; health preflight on, by default with @heavy never probed. */
+function enforced(
+  outcomes: string,
+  tiers: Record<string, unknown>,
+  floorTier?: string,
+  probe: Record<string, boolean> = { heavy: false },
+): Record<string, unknown> {
   return {
     activePreset: "local",
     presets: { local: tiers },
-    healthCheck: { enabled: true, ttlMs: 45_000, timeoutMs: 1_500, probe: { heavy: false } },
+    healthCheck: { enabled: true, ttlMs: 45_000, timeoutMs: 1_500, probe },
     routing: { engine: "enforce", outcomes: { path: outcomes } },
     ...(floorTier === undefined ? {} : { enforcement: { escalate: { floorTier } } }),
   };
 }
+
+/** The box's gateway lists `ids` (never the box's groot); `gpu-b` answers HTTP `gpuB` when given, else the same list. */
+function gateways(ids: readonly string[], gpuB?: number) {
+  return vi.fn(async (url: string | URL) => (gpuB !== undefined && String(url).startsWith("https://gpu-b.example/")
+    ? { ok: false, status: gpuB, json: async () => ({}) }
+    : { ok: true, status: 200, json: async () => ({ data: ids.map((id) => ({ id })) }) }) as unknown as Response) as unknown as typeof fetch;
+}
+
+/** @fast on the box (gone), @medium on an unprobed remote (the walk stops there), @heavy on `heavy` with a variant. */
+const liftTiers = (heavy: string) => ({
+  fast: { model: GROOT, costRatio: 1, steps: 30, readOnly: true },
+  medium: { model: KIMI, costRatio: 3, steps: 50 },
+  heavy: { model: heavy, variant: "high", costRatio: 9, steps: 120 },
+});
 
 /** The decision rows the engine wrote to `dir`, flushed through the process-wide outcomes bundle of that directory. */
 async function decisionRows(dir: string): Promise<Array<Record<string, unknown>>> {
@@ -267,32 +287,82 @@ async function seedFastEvidence(outcomes: string): Promise<void> {
   for (let i = 0; i < 2; i++) bundle.store.recordVerdict(key, "fail", { attemptID: `${key}:f${i}`, step: "dispatch" });
 }
 
-describe("health preflight under `enforce`: the re-assert after route() only undoes a move below the health-resolved tier (#319 item 3)", () => {
-  it("a floorTier lift above the health-resolved tier is not undone: the engine's agent, model and variant are kept", async () => {
+describe("health preflight under `enforce`: after route() only the model is re-asserted, and only when the routed tier's model is down or off the escalate ladder (#319 item 3)", () => {
+  it("a floorTier lift whose model is up is kept: the engine's agent, model and variant (the variant is not part of the probed id)", async () => {
     const outcomes = join(home, "outcomes");
-    // @fast on the box (gone); @medium on an unprobed remote, so the walk stops there; @heavy on another remote, with a variant.
-    const call = await host(home, gatewayWithoutGroot(), enforced(outcomes, {
-      fast: { model: GROOT, costRatio: 1, steps: 30, readOnly: true },
-      medium: { model: KIMI, costRatio: 3, steps: 50 },
-      heavy: { model: DEEPSEEK, variant: "high", costRatio: 9, steps: 120 },
-    }, "heavy"), ALLOW_ALL);
+    // @heavy on the box too, and the box lists its model: the lift lands on a live model.
+    const call = await host(home, gateways(["qwen-72b"]), enforced(outcomes, liftTiers("custom-gpu/qwen-72b"), "heavy", {}), ALLOW_ALL);
     const input = await call({ agent: "fast", prompt: ROUTED, description: "task" });
     expect(input.agent).toBe("heavy");
-    expect(input.model).toBe(`${DEEPSEEK}#high`);
+    expect(input.model).toBe("custom-gpu/qwen-72b#high");
     const row = (await decisionRows(outcomes)).at(-1);
     expect(String(row?.reason)).toMatch(/^lift:floor: /);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @heavy's endpoint is not down for custom-gpu\/qwen-72b#high, so the engine's dispatch is kept$/);
   });
 
-  it("a floorTier lift below the health-resolved tier is undone: the requested agent and the escalated model are re-asserted, and the row says why", async () => {
+  it("a floorTier lift onto a tier below the health-resolved one, on the dead box: the lifted agent stays, the escalated model is carried, and the row says why", async () => {
     const outcomes = join(home, "outcomes");
     // @fast and @medium both on the box (gone) ⇒ escalated to @heavy; the floor lifts @fast to @medium, back onto the box.
     const call = await host(home, gatewayWithoutGroot(), enforced(outcomes, OVERRIDE.presets.local, "medium"), ALLOW_ALL);
     const input = await call({ agent: "fast", prompt: ROUTED, description: "task" });
-    expect(input.agent).toBe("fast");
+    expect(input.agent).toBe("medium"); // the floor's agent: the preflight never writes the agent
     expect(input.model).toBe(DEEPSEEK);
     const row = (await decisionRows(outcomes)).at(-1);
     expect(String(row?.reason)).toMatch(/^lift:floor: dispatch lifted from @fast to @medium/); // the engine really moved it down
-    expect(String(row?.reason)).toMatch(/health: .*@medium ranks below @heavy/);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @heavy\); @medium's endpoint is down for custom-gpu\/groot-19b, so @heavy's model opencode-go\/deepseek-v4\.1-flash is re-asserted$/);
+  });
+
+  it("a floorTier lift ABOVE the health-resolved tier onto the same dead box: the lifted agent stays, the health-resolved tier's model is carried", async () => {
+    const outcomes = join(home, "outcomes");
+    // @fast and @heavy on the box (neither listed), @medium remote: health stops at @medium, the floor lifts to @heavy on the box.
+    const call = await host(home, gatewayWithoutGroot(), enforced(outcomes, liftTiers("custom-gpu/llama-70b"), "heavy", {}), ALLOW_ALL);
+    const input = await call({ agent: "fast", prompt: ROUTED, description: "task" });
+    expect(input.agent).toBe("heavy");
+    expect(input.model).toBe(KIMI);
+    const row = (await decisionRows(outcomes)).at(-1);
+    expect(String(row?.reason)).toMatch(/^lift:floor: /);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @heavy's endpoint is down for custom-gpu\/llama-70b#high, so @medium's model opencode-go\/kimi-k3 is re-asserted$/);
+  });
+
+  it("a floorTier lift onto a `probe: false` tier is kept, even on the dead box: that tier is never probed", async () => {
+    const outcomes = join(home, "outcomes");
+    const call = await host(home, gatewayWithoutGroot(), enforced(outcomes, liftTiers("custom-gpu/llama-70b"), "heavy", { heavy: false }), ALLOW_ALL);
+    const input = await call({ agent: "fast", prompt: ROUTED, description: "task" });
+    expect(input.agent).toBe("heavy");
+    expect(input.model).toBe("custom-gpu/llama-70b#high");
+    const row = (await decisionRows(outcomes)).at(-1);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @heavy's endpoint is not down for custom-gpu\/llama-70b#high, so the engine's dispatch is kept$/);
+  });
+
+  it("a floorTier lift onto a tier whose probe is unknown (HTTP 401) is kept: unknown is not down", async () => {
+    const outcomes = join(home, "outcomes");
+    const call = await host(home, gateways(["some-other-model"], 401), enforced(outcomes, liftTiers("gpu-b/llama-70b"), "heavy", {}), ALLOW_ALL);
+    const input = await call({ agent: "fast", prompt: ROUTED, description: "task" });
+    expect(input.agent).toBe("heavy");
+    expect(input.model).toBe("gpu-b/llama-70b#high");
+    const row = (await decisionRows(outcomes)).at(-1);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @heavy's endpoint is not down for gpu-b\/llama-70b#high, so the engine's dispatch is kept$/);
+  });
+
+  it("a resume `enforce` sends to a child agent off the escalate ladder gets the escalated model re-asserted, whatever that model's health", async () => {
+    // The escalate ladder skips @medium; the child runs @medium on a model that is not down (unprobed remote).
+    resetDispatchRegistry();
+    rememberDispatch("child-9", {
+      facts: { class: "implement", risk: "low", scope: "single", needs: [], confidence: 0.5, source: "test" },
+      agent: "medium", model: "opencode-go/glm-5", picked: "fast", parentSessionID: "root",
+    });
+    const outcomes = join(home, "outcomes");
+    const call = await host(home, gatewayWithoutGroot(), {
+      ...enforced(outcomes, { ...liftTiers(DEEPSEEK), heavy: { model: DEEPSEEK, costRatio: 9, steps: 120 } }),
+      enforcement: { escalate: { ladder: ["fast", "heavy"] } },
+    }, ALLOW_ALL);
+    const input = await call({ agent: "fast", prompt: ROUTED, sessionID: "child-9" });
+    expect(input.agent).toBe("medium"); // A30: sent to where the child runs
+    expect(input.model).toBe(KIMI);
+    const row = (await decisionRows(outcomes)).at(-1);
+    expect(String(row?.reason)).toMatch(/^kept:resume:running: /);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @medium is not on the escalate ladder, so @medium's model opencode-go\/kimi-k3 is re-asserted$/);
+    resetDispatchRegistry();
   });
 
   it("a resume that `enforce` sends back to the child's agent on the box gets the escalated model re-asserted, and the row says why", async () => {
@@ -308,7 +378,7 @@ describe("health preflight under `enforce`: the re-assert after route() only und
     expect(input.model).toBe(DEEPSEEK);
     const row = (await decisionRows(outcomes)).at(-1);
     expect(String(row?.reason)).toMatch(/^kept:resume:running: /);
-    expect(String(row?.reason)).toMatch(/health: .*@medium ranks below @heavy/);
+    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @heavy\); @medium's endpoint is down for custom-gpu\/groot-19b, so @heavy's model opencode-go\/deepseek-v4\.1-flash is re-asserted$/);
     resetDispatchRegistry();
   });
 
@@ -323,14 +393,16 @@ describe("health preflight under `enforce`: the re-assert after route() only und
     expect(input.model).toBe(KIMI);
   });
 
-  it("with the same evidence and the box down, the escalated @medium dispatch stays on the escalated model and its row notes health", async () => {
+  it("with the same evidence and the box down, `enforce` does not move the escalated @medium dispatch: it keeps the escalated model and its row notes health", async () => {
     const outcomes = join(home, "outcomes");
     await seedFastEvidence(outcomes);
     const call = await host(home, gatewayWithoutGroot(), enforced(outcomes, EVIDENCE_TIERS), ALLOW_ALL);
     const input = await call({ agent: "medium", prompt: ROUTED, description: "task" });
     expect(input.agent).toBe("medium");
-    expect(input.model).toBe(DEEPSEEK); // never back onto the box, never down to @fast
+    // @medium on @heavy's model is no rung of the engine's ladder, so the evidence cannot move it: no switch, no re-assert.
+    expect(input.model).toBe(DEEPSEEK);
     const row = (await decisionRows(outcomes)).at(-1);
-    expect(String(row?.reason)).toMatch(/health: @medium's endpoint is down/);
+    expect(String(row?.reason)).toMatch(/^kept:chosen-not-candidate: /);
+    expect(String(row?.reason)).toMatch(/; health: @medium's endpoint is down \(escalated to @heavy\); the dispatch carries @heavy's model opencode-go\/deepseek-v4\.1-flash$/);
   });
 });

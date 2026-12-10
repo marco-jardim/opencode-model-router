@@ -4057,8 +4057,8 @@ export async function registerV2Hooks(
         const resumed = typeof args.sessionID === "string" && args.sessionID !== "";
         // The model this block chose: the escalated tier's first candidate (`provider/model[#variant]`).
         let healthModel: string | undefined;
-        // The tier the preflight escalated to, and the one it escalated from: the re-assert after `route()` compares the
-        // tier `route()` moved the dispatch to with `healthTier`.
+        // The tier the preflight escalated to, and the one it escalated from (the re-assert after `route()` and the decision
+        // row's reason name them).
         let healthTier: string | undefined;
         let healthFrom: string | undefined;
         if (health !== undefined && !roles.has(args.agent)) {
@@ -4115,27 +4115,28 @@ export async function registerV2Hooks(
         if (routed.agent !== undefined) { args.agent = routed.agent; args.subagent_type = routed.agent; }
         if (routed.model !== undefined) args.model = routed.model;
         if (args.model === undefined && tierModel !== undefined) args.model = tierModel;
-        // #319 item 3: the escalated model is re-asserted only when `route()` moved the dispatch to a tier ranked below the
-        // health-resolved one (an `enforce` floor lift onto the dead box, a resume sent back to where the child runs on it):
-        // that turn must not land back on the dead box. A move to or above the health-resolved tier (an up-switch, a higher
-        // floor lift) keeps the engine's agent, model and variant. A tier the escalate ladder does not rank is re-asserted.
-        // A fresh dispatch gets back the agent it asked for (#319 item 1); a resume keeps the agent `route()` sent it to.
-        if (healthModel !== undefined && healthTier !== undefined && healthFrom !== undefined) {
+        // #319 item 3: when the preflight escalated and `route()` moved the dispatch (agent or model), the escalated model is
+        // re-asserted iff the routed agent is not a tier of the escalate ladder, or the model the dispatch now carries is down
+        // (its tier probed, its `#variant` stripped, TTL-cached): the turn must not land on a dead box. The walk stopped at
+        // the first live tier, so a tier above it was never probed and its rank says nothing about its health. Otherwise the
+        // engine's agent, model and variant are kept ("unknown" keeps, as "up" does). The preflight never writes the agent:
+        // it is whatever `route()` left (a floor lift stays lifted), for a fresh dispatch and a resume alike.
+        if (health !== undefined && healthModel !== undefined && healthTier !== undefined && healthFrom !== undefined) {
           const routedAgent = args.agent;
-          const routedRank = tierRankOf(cfg, routedAgent);
-          const healthRank = tierRankOf(cfg, healthTier);
+          const routedModel = typeof args.model === "string" ? args.model : healthModel;
           const moved = routed.agent !== undefined || routed.model !== undefined;
-          const below = moved && (routedRank === null || healthRank === null || routedRank < healthRank);
-          if (below) {
-            if (!resumed) { args.agent = healthFrom; args.subagent_type = healthFrom; }
-            args.model = healthModel;
-          }
+          const offLadder = moved && tierRankOf(cfg, routedAgent) === null;
+          const down = moved && !offLadder && await health.modelDown(routedAgent, routedModel);
+          if (offLadder || down) args.model = healthModel;
           const escalation = `health: @${healthFrom}'s endpoint is down (escalated to @${healthTier})`;
+          const reasserted = `so @${healthTier}'s model ${healthModel} is re-asserted`;
           dispatchRouter.noteReason(event.id, !moved
             ? `${escalation}; the dispatch carries @${healthTier}'s model ${healthModel}`
-            : below
-              ? `${escalation}; @${routedAgent} ${routedRank === null || healthRank === null ? "has no rank on the escalate ladder" : `ranks below @${healthTier}`}, so @${healthTier}'s model ${healthModel} is re-asserted`
-              : `${escalation}; @${routedAgent} ranks at or above @${healthTier}, so the engine's dispatch is kept`);
+            : offLadder
+              ? `${escalation}; @${routedAgent} is not on the escalate ladder, ${reasserted}`
+              : down
+                ? `${escalation}; @${routedAgent}'s endpoint is down for ${routedModel}, ${reasserted}`
+                : `${escalation}; @${routedAgent}'s endpoint is not down for ${routedModel}, so the engine's dispatch is kept`);
         }
       }
       // After routing: the prompt the legacy hook starts from is the one the engine left (a stripped route line is not "added" text).

@@ -36,7 +36,7 @@ interface ProbeResult {
   reachable: boolean;
   /** Set when a response was received (any status). */
   httpStatus?: number;
-  /** Model ids from an OpenAI-compatible `{ data: [{ id }] }` body; absent when the body has no `data` array. */
+  /** Model ids from an OpenAI-compatible `{ data: [{ id }] }` body; absent when the body has no `data` array or a malformed one. */
   modelIds?: Set<string>;
 }
 
@@ -60,8 +60,14 @@ export function resumeModelRef(
 }
 
 export interface HealthResolver {
-  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 (which are "unknown"), or a model id absent from the listed `data`; a 2xx without a `data` array is "unknown". Concurrent probes for one model coalesce into a single fetch. */
+  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 (which are "unknown"), or a model id absent from the listed `data` (an empty list included); a 2xx without a model list (no JSON, no `data` array, a non-empty `data` without a string `id`) is "unknown". Concurrent probes for one model coalesce into a single fetch. */
   tierHealth(model: string): Promise<TierHealth>;
+  /**
+   * Whether a dispatch on `tier` carrying `model` (a dispatch ref, `provider/model[#variant]`) lands on a dead endpoint: never
+   * for a `probe: false` tier; otherwise the TTL-cached {@link tierHealth} of the model WITHOUT its `#variant` is "down"
+   * ("unknown" is not down).
+   */
+  modelDown(tier: string, model: string): Promise<boolean>;
   /**
    * The tier to dispatch on, starting at `requested` and escalating up `ladder`
    * while a tier's primary candidate is down. A tier with `probe: false` is
@@ -120,6 +126,9 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
         const id = (m as { id?: unknown } | null)?.id;
         if (typeof id === "string") ids.add(id);
       }
+      // A non-empty list without a single string `id` is malformed, not a list that lacks the model (unknown). An empty
+      // `data` stays a list: the endpoint serves no model, so the id is absent.
+      if (data.length > 0 && ids.size === 0) return { reachable: true, httpStatus: res.status };
       return { reachable: true, httpStatus: res.status, modelIds: ids };
     } catch (error) {
       return { reachable: false };
@@ -186,5 +195,12 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
     return { tier: requested, changed: false }; // everything probed is down; let it fail naturally
   }
 
-  return { tierHealth, resolveTier };
+  async function modelDown(tier: string, model: string): Promise<boolean> {
+    if (deps.cfg.healthCheck?.probe?.[tier] === false) return false; // never probed ⇒ never down
+    // The endpoint lists bare ids: `model#high` would read as an absent id.
+    const hash = model.lastIndexOf("#");
+    return (await tierHealth(hash > 0 ? model.slice(0, hash) : model)) === "down";
+  }
+
+  return { tierHealth, resolveTier, modelDown };
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createHealthResolver, resumeModelRef, splitModelRef, type ProviderEndpoint } from "../../src/router/health";
 import type { RouterConfig } from "../../src/router/config";
 
@@ -103,6 +103,37 @@ describe("createHealthResolver — tierHealth", () => {
     expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
   });
 
+  it("is unknown on a 200 whose body is not JSON: there is no model list to read", async () => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => { throw new SyntaxError("Unexpected token '<'"); },
+      }) as unknown as Response) as unknown as typeof fetch,
+    });
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
+  });
+
+  it("is unknown on a 200 whose non-empty `data` has no string `id`: a malformed list, not one that lacks the model", async () => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ name: "Groot-19B" }, { id: 7 }, null] }),
+      }) as unknown as Response) as unknown as typeof fetch,
+    });
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
+  });
+
+  it("stays down on a 200 with an empty `data` list: the endpoint serves no model, so not this one", async () => {
+    const r = resolver({ enabled: true }, []);
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("down");
+  });
+
   it.each([404, 503])("stays down on HTTP %i (the auth/rate-limit exception does not swallow other non-2xx)", async (status) => {
     const r = createHealthResolver({
       cfg: cfgWith({ enabled: true }),
@@ -162,6 +193,56 @@ describe("createHealthResolver — resolveTier escalation", () => {
     // all three on the pod ⇒ all down ⇒ keep fast, let it fail naturally.
     const allPod = (tier: string) => [tier === "heavy" ? "pod/deepseek" : candidates[tier][0]];
     expect(await r.resolveTier("fast", ladder, allPod)).toEqual({ tier: "fast", changed: false });
+  });
+});
+
+describe("createHealthResolver — modelDown (the model a routed dispatch carries)", () => {
+  it("probes the model without its #variant: a listed model is not down whatever variant the dispatch names", async () => {
+    const r = resolver({ enabled: true }, ["Groot-19B"]);
+    expect(await r.modelDown("fast", "pod/Groot-19B#high")).toBe(false);
+  });
+
+  it("is down when the model, its variant stripped, is absent from the list", async () => {
+    const r = resolver({ enabled: true }, ["Groot-19B"]);
+    expect(await r.modelDown("heavy", "pod/llama-70b#high")).toBe(true);
+  });
+
+  it("is never down on a `probe: false` tier, and probes nothing for it", async () => {
+    const fetchImpl = vi.fn(fetchWith("error"));
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true, probe: { heavy: false } }),
+      listProviders: async () => endpoints,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(await r.modelDown("heavy", "pod/Groot-19B")).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 429])("is not down when the probe is unknown (HTTP %i)", async (status) => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: fetchWithStatus(status),
+    });
+    expect(await r.modelDown("heavy", "pod/Groot-19B#high")).toBe(false);
+  });
+
+  it("is not down on a provider without a baseURL (unknown)", async () => {
+    const r = resolver({ enabled: true }, "error");
+    expect(await r.modelDown("heavy", "remote/deepseek#high")).toBe(false);
+  });
+
+  it("answers from the probe resolveTier already cached, the variant stripped: no second fetch", async () => {
+    const fetchImpl = vi.fn(fetchWith(["nope"]));
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    await r.resolveTier("fast", ["fast", "medium", "heavy"], (tier) => ({ fast: ["pod/groot"], medium: ["pod/qwen"], heavy: ["remote/deepseek"] })[tier] ?? []);
+    const probes = fetchImpl.mock.calls.length;
+    expect(await r.modelDown("medium", "pod/qwen#high")).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(probes);
   });
 });
 
