@@ -11,13 +11,14 @@
  *    src/executor/create.ts): `core.autocrlf=true` at USER level, not in the repository.
  * 3. Launch resets a new slot that an install left in the middle of a merge (src/executor/slots/pool.ts cleanAt, and the launch
  *    path in src/executor/runtime.ts), with a control that a clean install skips the reset.
- * 4. `router_plan action=gc` after an abort removes the slot the abort's own collection left behind (win32: a process holds its
- *    directory), with a control that gc removes none of a running plan's slots (src/executor/runtime.ts gc, src/executor/slots/pool.ts).
+ * 4. `router_plan action=gc` removes none of a RUNNING, idle plan's slots (src/executor/runtime.ts gc predicate), and, (win32 only: a
+ *    process holds the slot's directory) finishes the removal of a slot that an abort's own collection began and could not complete
+ *    (src/executor/slots/pool.ts retireSlot).
  * 5. `compile` with a structured `tasks` list uses the list and not the plan file, and refuses an invalid list whole
  *    (src/executor/compile/structured.ts); the call goes through the host's tool schema.
  * 6. `compile` refuses a prose plan of 21 id-less items with the grammar hint, and compiles the same file at 20 (src/executor/compile/index.ts).
- * 7. `status` without a plan id answers the session's own plan, and a second root session of the host gets E_LEDGER_NOT_FOUND
- *    (src/executor/runtime.ts status).
+ * 7. `status` without a plan id answers the session's own plan (awaiting approval, then running), and a second root session of the
+ *    host gets E_LEDGER_NOT_FOUND for both (src/executor/runtime.ts status and planLine).
  *
  * Every wait fails fast, naming its cause: a paused or aborted plan, an open critical inbox item, an attempt that ended badly, a
  * scripted-provider error, a hook of the scripted child that threw (a precondition that did not hold), or no progress for
@@ -33,7 +34,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { CpxReply, CpxRequest } from "./helpers/cpx-scripted-provider";
-import { RoutingHost, ROOT, arr, obj, redact, stopAllHosts, str, waitFor, type HookRecord, type Obj } from "./helpers/routing-host";
+import { RoutingHost, ROOT, arr, delay, obj, redact, stopAllHosts, str, waitFor, type HookRecord, type Obj } from "./helpers/routing-host";
 import { createLedgerStore } from "../../src/executor/ledger";
 import type { LedgerV1 } from "../../src/executor/types";
 import { spawnSyncFailure } from "../helpers/spawn-failure";
@@ -636,58 +637,88 @@ describe.skipIf(!RUN)("cpx executor safety smoke (real host)", () => {
   }, 420_000);
 
   // --------------------------------------------------------------------------------- 4. ----
-  // An abort collects the plan's slots by itself (runtime.ts abortAttachedOnce -> collectFinished), so a plain abort leaves nothing
-  // for `gc`. What it can leave is a slot it could not remove: on Windows a process whose working directory is the slot's keeps the
-  // directory from being deleted; the collection retries COLLECT_GC_ATTEMPTS times, gives up ("the next gc or purge retries"), and
-  // `gc` removes the slot once the process is gone.
-  it.runIf(WIN)("gc after an abort removes the slot the abort's own collection left behind; gc while the plan runs removes none", async () => {
-    // A second, manual task (an unrouted `Orchestrator ...` title) keeps the plan RUNNING and idle once the first task is integrated.
-    const plan = planFor("Create result.txt.", "Create `result.txt`.", "result.txt")
-      + "- **1.1.2** Orchestrator sign-off: confirm result.txt exists (you do this one, no child does).\n";
-    await drive({
-      label: "gc-after-abort",
-      files: { "PLAN.md": plan },
-      steps: [({ slotPath }) => ({ tool: "write", input: { path: path.join(slotPath, "result.txt"), content: "done\n" } })],
-    }, async run => {
-      await run.begin(path.join(run.project, "PLAN.md"));
-      await run.integrated();
-      const planId = run.planId;
-      const slotName = run.start?.ledger.tasks[TASK]?.slot; // the ledger clears task.slot on release: read it as of the child's start
-      const slotPath = run.start?.slotPath;
-      if (planId === undefined || !slotName || slotPath === undefined) throw new Error("the child never started, or the task had no slot at its start");
+  // A plan that stays RUNNING with no child: task 1.1.1 runs and is integrated, task 1.1.2 is manual (an unrouted `Orchestrator ...`
+  // title) and stays open, so nothing is left to launch. Its slot is released to the pool (marker `ready`), still on disk.
+  const idlePlanScenario = (label: string): Scenario => ({
+    label,
+    files: { "PLAN.md": `${planFor("Create result.txt.", "Create `result.txt`.", "result.txt")}- **1.1.2** Orchestrator sign-off: confirm result.txt exists (you do this one, no child does).\n` },
+    steps: [({ slotPath }) => ({ tool: "write", input: { path: path.join(slotPath, "result.txt"), content: "done\n" } })],
+  });
+  /**
+   * Runs the plan to the point above and waits until nothing of it writes its slot. The runtime's own `idle` (runtime.ts) is not
+   * exposed by the host, so this waits for what is: task 1.1.1 integrated or done, no task of the ledger dispatched, running or
+   * integrating, the first task's slot marker `ready` (its release ended), and all of that again after a pause of IDLE_SETTLE_MS.
+   */
+  const IDLE_SETTLE_MS = 1_500;
+  const startIdlePlan = async (run: Run): Promise<{ planId: string; slotName: string; slotPath: string }> => {
+    await run.begin(path.join(run.project, "PLAN.md"));
+    await run.integrated();
+    const planId = run.planId;
+    const slotName = run.start?.ledger.tasks[TASK]?.slot; // the ledger clears task.slot on release: read it as of the child's start
+    const slotPath = run.start?.slotPath;
+    if (planId === undefined || !slotName || slotPath === undefined) throw new Error("the child never started, or the task had no slot at its start");
+    const quiet = async (): Promise<string | undefined> => {
+      const ledger = await run.store.read(planId);
+      const busy = Object.values(ledger.tasks).filter(task => task.state === "dispatched" || task.state === "running" || task.state === "integrating").map(task => `${task.id}:${task.state}`);
+      const marker = obj(await markerOf(run.project, planId, slotName)).state;
+      if (ledger.status !== "running") return `the plan is ${ledger.status}`;
+      if (ledger.tasks[TASK]?.state !== "integrated" && ledger.tasks[TASK]?.state !== "done") return `task ${TASK} is ${ledger.tasks[TASK]?.state}`;
+      if (busy.length > 0) return `tasks in flight: ${busy.join(", ")}`;
+      return marker === "ready" ? undefined : `slot ${slotName} is ${String(marker)}`;
+    };
+    await run.until(`plan ${planId} idle: ${TASK} integrated, nothing in flight, slot ${slotName} released`, async () => (await quiet()) === undefined ? true : undefined);
+    await delay(IDLE_SETTLE_MS);
+    const after = await quiet();
+    if (after !== undefined) throw new Error(`precondition: the plan was idle and is not ${IDLE_SETTLE_MS} ms later (${after}); a busy plan would be protected by gc's idle guard and not by its status check`);
+    const ledger = await run.store.read(planId);
+    expect(ledger.tasks["1.1.2"]?.kind, `task 1.1.2 did not compile as a manual task: ${json(ledger.tasks["1.1.2"]?.kind)}`).toBe("manual");
+    expect(ledger.tasks["1.1.2"]?.state, "the manual task is not open").not.toBe("done");
+    expect(existsSync(slotPath), `precondition: the slot directory ${slotPath} does not exist while the plan runs`).toBe(true);
+    expect(worktreeNames(run.project, slotPath), `precondition: git worktree list does not name ${slotPath}: ${worktreeList(run.project).join(", ")}`).toBe(true);
+    return { planId, slotName, slotPath };
+  };
 
-      // Preconditions of the control: the plan is running with its first task integrated, the second one manual and open, the slot released to the pool.
-      const running = await run.store.read(planId);
-      expect(running.status, "the plan must still be running (its second task is manual and open)").toBe("running");
-      expect(running.tasks["1.1.2"]?.kind, `task 1.1.2 did not compile as a manual task: ${json(running.tasks["1.1.2"]?.kind)}`).toBe("manual");
-      expect(running.tasks["1.1.2"]?.state, "the manual task is not open").not.toBe("done");
-      await run.until(`slot ${slotName} released to the pool`, async () => (obj(await markerOf(run.project, planId, slotName)).state === "ready" ? true : undefined));
-      expect(existsSync(slotPath), `precondition: the slot directory ${slotPath} does not exist while the plan runs`).toBe(true);
-      expect(worktreeNames(run.project, slotPath), `precondition: git worktree list does not name ${slotPath}: ${worktreeList(run.project).join(", ")}`).toBe(true);
-
-      // Control: gc while the plan is running removes none of its slots.
+  it("gc while the plan is running removes none of its slots (the plan is idle, so only its status protects them)", async () => {
+    await drive(idlePlanScenario("gc-running-plan"), async run => {
+      const { planId, slotName, slotPath } = await startIdlePlan(run);
       const whileRunning = plainText((await run.planCommand("gc", { action: "gc" })).hook);
       expect(whileRunning, "gc of a running plan must report no removal").toMatch(/gc: removed 0 \(none\)/);
       expect(existsSync(slotPath), `gc of a RUNNING plan removed its slot directory ${slotPath}: ${whileRunning}`).toBe(true);
       expect(await markerOf(run.project, planId, slotName), `gc of a running plan deleted the marker of ${slotName}`).toBeDefined();
       expect(worktreeNames(run.project, slotPath), `gc of a running plan removed the worktree ${slotPath}`).toBe(true);
       expect((await run.store.read(planId)).status, "the plan is still running after gc").toBe("running");
+    });
+  }, 420_000);
 
-      // Abort with the slot's directory held.
+  // An abort collects the plan's slots by itself (runtime.ts abortAttachedOnce -> collectFinished -> pool retireSlot), so a plain
+  // abort leaves nothing for `gc`. On Windows a process whose working directory is the slot's directory keeps that directory from
+  // being deleted: the abort's collection marks the slot `retired` with `removing`, deletes its `.git` link and its files, cannot
+  // remove the directory, never reaches `git worktree remove`, retries COLLECT_GC_ATTEMPTS times and gives up ("the next gc or
+  // purge retries"). The slot is then a half-removed one, not an intact one; `gc` finishes the removal once the process is gone.
+  it.runIf(WIN)("(win32 only) gc finishes the removal of a slot that the abort's own collection began and could not complete", async () => {
+    await drive(idlePlanScenario("gc-after-abort"), async run => {
+      const { planId, slotName, slotPath } = await startIdlePlan(run);
       const holder = await holdDirectory(slotPath);
+      let failure: unknown;
       try {
         const aborted = plainText((await run.planCommand(`abort ${planId}`, { action: "abort", planId })).hook);
         expect(aborted, "the abort was not answered as done").toContain(`plan ${planId} aborted.`);
         expect((await run.store.read(planId)).status, "the plan is aborted").toBe("aborted");
-        await run.until("the abort's own collection to give up on the held slot", async () => {
+        const gaveUp = new RegExp(`executor: plan ${planId}: \\d+ slot\\(s\\) could not be collected; the next gc or purge retries`);
+        await run.until(`the abort's own collection of plan ${planId} to give up on the held slot`, async () => {
           if (!existsSync(slotPath)) throw new Error(`precondition: the abort's own collection removed ${slotPath} although process ${holder.pid} holds it, so nothing is left for gc and the test would prove nothing`);
-          return /slot\(s\) could not be collected; the next gc or purge retries/.test(run.host.tail(500_000)) ? true : undefined;
+          return gaveUp.test(run.host.tail(500_000)) ? true : undefined;
         }, 60_000, true);
 
-        // Before gc: the slot is really there, on disk, in git and in the executor's markers.
+        // Before gc: what the abort's collection left. The removal began (marker retired + removing, files and `.git` link gone),
+        // the directory is held and empty, and git still lists the worktree because `git worktree remove` never ran.
+        const marker = obj(await markerOf(run.project, planId, slotName));
+        expect(marker.state, `the marker of ${slotName} before gc: ${json(marker)}`).toBe("retired");
+        expect(marker.removing, `the marker of ${slotName} does not say the removal began: ${json(marker)}`).toBe(true);
         expect(existsSync(slotPath), `the slot directory ${slotPath} is gone before gc`).toBe(true);
+        const left = await readdir(slotPath);
+        expect(left, `the held slot directory is not empty before gc (the abort's collection should have deleted its files and .git link): ${left.join(", ")}`).toEqual([]);
         expect(worktreeNames(run.project, slotPath), `git worktree list does not name ${slotPath} before gc: ${worktreeList(run.project).join(", ")}`).toBe(true);
-        expect(await markerOf(run.project, planId, slotName), `the marker of ${slotName} is gone before gc`).toBeDefined();
 
         await holder.release();
         const collected = plainText((await run.planCommand("gc", { action: "gc" })).hook);
@@ -696,8 +727,17 @@ describe.skipIf(!RUN)("cpx executor safety smoke (real host)", () => {
         expect(existsSync(slotPath), `the slot directory ${slotPath} still exists after gc: ${collected}`).toBe(false);
         expect(worktreeNames(run.project, slotPath), `git worktree list still names ${slotPath} after gc: ${worktreeList(run.project).join(", ")}`).toBe(false);
         expect(await markerOf(run.project, planId, slotName), `the marker of ${slotName} is still there after gc`).toBeUndefined();
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
-        await holder.release();
+        try {
+          await holder.release();
+        } catch (releaseError) {
+          // The original assertion error is the one that propagates; a release that failed too is reported next to it.
+          if (failure === undefined) throw releaseError;
+          console.error(`[cpx-executor-safety] the process holding ${slotPath} could not be stopped either: ${String(releaseError)}`);
+        }
       }
     });
   }, 420_000);
@@ -718,6 +758,9 @@ describe.skipIf(!RUN)("cpx executor safety smoke (real host)", () => {
         { id: "2.1", title: "Create gamma.txt with one line", files: ["gamma.txt"], dependsOn: ["1.2"], phase: "2" },
       ];
       const compiled = plainText((await run.planCommand(`run "${planFile}"`, { action: "compile", path: planFile, tasks: list })).hook);
+      // Precondition of the valid call: the host's tool schema drops the extra `note` key. A host that stops doing so reaches the core,
+      // which refuses `tasks[0].note: unknown field`; that is a change of the host's schema handling, not of this test's subject.
+      expect(compiled, `the host's tool schema no longer strips an unknown key of a task (the core refused it as unknown field): ${clipped(compiled, 1_200)}`).not.toContain("unknown field");
       const summary = /(?:^|\n)plan (\S+): 3 tasks, 2 phases, (\d+) edges;/.exec(compiled);
       if (summary === null) throw new Error(`the compile answer has no summary line of 3 tasks and 2 phases (the list's counts): ${clipped(compiled, 1_200)}`);
       const planId = summary[1]!;
@@ -784,29 +827,54 @@ describe.skipIf(!RUN)("cpx executor safety smoke (real host)", () => {
   }, 420_000);
 
   // --------------------------------------------------------------------------------- 7. ----
-  it("status without a plan id shows the session's own plan; a second root session of the host gets E_LEDGER_NOT_FOUND, not that plan", async () => {
+  // `status` without a plan id takes two paths (tool.ts): `sessionPlanId` -> `runtime.planLine` for the session's RUNNING or PAUSED
+  // plan (then `runtime.status(<id>)`, which checks no owner), else `runtime.status(null)`, which ranks the session's own plans.
+  // The plan is first awaiting approval (second path), then approved and running (first path); each half has its own owner check.
+  it("status without a plan id shows the session's own plan, awaiting approval and running; a second root session of the host gets E_LEDGER_NOT_FOUND for both", async () => {
     await drive({
       label: "status-session-boundary",
-      files: { "PLAN.md": planFor("Create result.txt.", "Create `result.txt`.", "result.txt") },
+      // A fixture name whose plan id (`boundary-fixture`) is no word of the refusal text. Its only task is manual: approved, the plan
+      // stays running with no child.
+      files: { "boundary-fixture.md": ["# Executor safety smoke", "", "## Wave 1", "", "### Phase 1.1 Work", "", "**Tasks**", `- **${TASK}** Orchestrator sign-off: confirm the notes (you do this one, no child does).`, ""].join("\n") },
     }, async run => {
-      const planFile = path.join(run.project, "PLAN.md");
+      const planFile = path.join(run.project, "boundary-fixture.md");
       const compiled = plainText((await run.planCommand(`run "${planFile}"`, { action: "compile", path: planFile })).hook);
       const listed = await run.store.list();
       if (listed.length !== 1) throw new Error(`compile did not create exactly one ledger (${listed.length}): ${clipped(compiled, 1_200)}`);
       const planId = listed[0]!.planId;
       run.planId = planId;
-      expect((await run.store.read(planId)).orchestrator.sessionID, "precondition: the plan belongs to the first root session").toBe(run.root);
-
-      const own = plainText((await run.planCommand("status", { action: "status" })).hook);
-      expect(own, `status without a plan id did not answer the session's plan ${planId}: ${clipped(own, 800)}`).toContain(`Plan ${planId} [awaiting-approval] `);
+      const draft = await run.store.read(planId);
+      expect(draft.orchestrator.sessionID, "precondition: the plan belongs to the first root session").toBe(run.root);
+      expect(draft.status, "precondition: the compiled plan awaits approval").toBe("awaiting-approval");
+      expect(draft.tasks[TASK]?.kind, `precondition: ${TASK} did not compile as a manual task: ${json(draft.tasks[TASK]?.kind)}`).toBe("manual");
+      // The board head the tool builds (`Plan <id> [<status>] <path>`): what a session shown the plan would read first.
+      const head = (status: string): string => `Plan ${planId} [${status}] `;
+      const refusal = "action=status refused (E_LEDGER_NOT_FOUND): no plan for this session";
 
       // The session boundary, which only a real host has: a second root session that owns no plan.
       const second = await run.host.newRoot("executor safety smoke: second root session");
       expect(second, "the second session is the first").not.toBe(run.root);
-      const other = plainText((await run.planCommand("status", { action: "status" }, second)).hook);
-      console.info(`[cpx-executor-safety] status without a plan id, second root session: ${other}`);
-      expect(other, "the second session must be refused: it owns no plan").toContain("action=status refused (E_LEDGER_NOT_FOUND): no plan for this session");
-      expect(other, `the second session was shown the first session's plan ${planId}`).not.toContain(planId);
+      const refusedFor = async (when: string): Promise<void> => {
+        const other = plainText((await run.planCommand("status", { action: "status" }, second)).hook);
+        console.info(`[cpx-executor-safety] status without a plan id, second root session, ${when}: ${other}`);
+        expect(other, `the second session must be refused while the plan is ${when}: it owns no plan`).toContain(refusal);
+        expect(other, `the second session was shown the first session's board (${when})`).not.toContain(`Plan ${planId} [`);
+        expect(other, `the second session's answer names the first session's plan ${planId} (${when})`).not.toContain(planId);
+      };
+
+      // Half 1, awaiting approval: only `runtime.status(null)` and its owner filter answer.
+      const own = plainText((await run.planCommand("status", { action: "status" })).hook);
+      expect(own, `status without a plan id did not answer the session's plan ${planId}: ${clipped(own, 800)}`).toContain(head("awaiting-approval"));
+      await refusedFor("awaiting approval");
+
+      // Half 2, running: `planLine` finds the session's running plan, and its owner comparison alone keeps it from the second session.
+      const approved = plainText((await run.planCommand(`approve ${planId}`, { action: "approve", planId })).hook);
+      expect(approved, `the approval was refused: ${clipped(approved, 800)}`).not.toMatch(/refused \(E_|activation failed/);
+      const running = await run.store.read(planId);
+      expect(running.status, `precondition: the approved plan must be running (it has no child to launch), not ${running.status}`).toBe("running");
+      const ownRunning = plainText((await run.planCommand("status", { action: "status" })).hook);
+      expect(ownRunning, `status without a plan id did not answer the session's running plan ${planId}: ${clipped(ownRunning, 800)}`).toContain(head("running"));
+      await refusedFor("running");
     });
   }, 420_000);
 });
