@@ -100,6 +100,11 @@ export interface GoalLoop<B = unknown> {
    * nothing). Goal state is left as it is: the next copy of the plugin in this process continues an active goal.
    */
   dispose(): void;
+  /**
+   * Posts every end notice still waiting for its run's end, now (the plugin is unloading and the pending notices live only in
+   * memory). Call it before `dispose`, which drops what is left. The caller bounds how long it waits.
+   */
+  flushNotices(): Promise<void>;
 }
 
 /** The answer of a command to a loop that was disposed. */
@@ -250,35 +255,56 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     readonly timer: ReturnType<typeof setTimeout>;
   }
   const pendingNotices = new Map<string, PendingNotice>();
+  /** Sessions this copy deferred a notice for (bounded): only their terminal events are traced. */
+  const noticeSessions = new Set<string>();
+  /** Names this copy in the notice trace: the host may run several copies of the plugin, each with its own loop. */
+  const copy = Math.random().toString(36).slice(2, 8);
+  /**
+   * The notice's trace, one info line per step (defer, terminal event, release with its outcome, drop). It exists because the
+   * notice depends on host events the unit tests only model: a missing notice must be explainable from the host's log.
+   */
+  const trace = (message: string): void => {
+    logger.info?.(`router goal notice [copy ${copy}, ${new Date(ports.clock()).toISOString()}]: ${message}`);
+  };
 
-  function dropNotice(sessionID: string): void {
+  function dropNotice(sessionID: string, why?: string): void {
     const pending = pendingNotices.get(sessionID);
     if (pending === undefined) return;
     clearTimeout(pending.timer);
     pendingNotices.delete(sessionID);
+    if (why !== undefined) trace(`dropped for session ${sessionID} (${pending.state.status}): ${why}`);
   }
 
-  /** Posts the session's pending end notice, once, if the stored goal is still the one the notice describes. */
-  async function releaseNotice(sessionID: string): Promise<void> {
+  /** Posts the session's pending end notice, once, if the stored goal is still the one the notice describes. `via` names what released it. */
+  async function releaseNotice(sessionID: string, via: string): Promise<void> {
     const pending = pendingNotices.get(sessionID);
     if (pending === undefined) return;
     dropNotice(sessionID);
-    if (disposed) return;
+    if (disposed) return trace(`not posted for session ${sessionID} (${via}): the plugin copy was disposed`);
     const current = await exclusive(sessionID, () => store.load(sessionID));
     // A restart, resume, clear or deleted session in between: the notice is stale.
-    if (disposed || current === null || current.status !== pending.state.status || current.startedAt !== pending.state.startedAt || current.rounds !== pending.state.rounds) return;
+    const expected = pending.state;
+    if (disposed || current === null || current.status !== expected.status || current.startedAt !== expected.startedAt || current.rounds !== expected.rounds) {
+      const stored = current === null ? "no goal" : `${current.status}, round ${current.rounds}, started ${current.startedAt}`;
+      return trace(`stale for session ${sessionID} (${via}): stored ${stored}; the notice described ${expected.status}, round ${expected.rounds}, started ${expected.startedAt}`);
+    }
+    trace(`posting for session ${sessionID} (${via})`);
     await post(sessionID, pending.text, pending.state, false);
+    trace(`posted for session ${sessionID} (${via})`);
   }
 
   function deferNotice(sessionID: string, text: string, state: GoalState): void {
     dropNotice(sessionID);
     const timer = setTimeout(() => {
-      releaseNotice(sessionID).catch((error: unknown) => {
+      releaseNotice(sessionID, `the ${GOAL_NOTICE_FALLBACK_MS} ms fallback`).catch((error: unknown) => {
         logger.warn(`router goal: posting the end notice to session ${sessionID} failed: ${errorText(error)}`);
       });
     }, GOAL_NOTICE_FALLBACK_MS);
     timer.unref?.();
     pendingNotices.set(sessionID, { text, state, timer });
+    noticeSessions.add(sessionID);
+    while (noticeSessions.size > 100) noticeSessions.delete(noticeSessions.values().next().value!);
+    trace(`deferred for session ${sessionID} (${state.status}, round ${state.rounds}): posted at the run's end or after ${GOAL_NOTICE_FALLBACK_MS} ms`);
   }
 
   /**
@@ -426,7 +452,7 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     }
     abortRound(sessionID, "a new goal started");
     supersede(sessionID);
-    dropNotice(sessionID);
+    dropNotice(sessionID, "a new goal started");
     const now = ports.clock();
     const next = start(objective, baseRef, store.bootId, now);
     const previous = await exclusive(sessionID, async () => {
@@ -460,13 +486,13 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
   async function clearGoal(sessionID: string): Promise<GoalCommandResult> {
     abortRound(sessionID, "cleared");
     supersede(sessionID);
-    dropNotice(sessionID);
+    dropNotice(sessionID, "the goal was cleared");
     await exclusive(sessionID, () => store.remove(sessionID));
     return { text: "Router goal cleared." };
   }
 
   async function resumeGoal(sessionID: string): Promise<GoalCommandResult> {
-    dropNotice(sessionID);
+    dropNotice(sessionID, "the goal was resumed");
     return exclusive(sessionID, async () => {
       const state = await store.load(sessionID);
       if (state === null) return { text: NO_GOAL };
@@ -509,16 +535,18 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
             const state = await store.load(sessionID);
             if (state !== null && state.status === "active") await store.save(sessionID, pause(state, "interrupted", ports.clock()));
           });
-          await releaseNotice(sessionID);
+          if (noticeSessions.has(sessionID)) trace(`${type} for session ${sessionID}; notice pending: ${pendingNotices.has(sessionID)}`);
+          await releaseNotice(sessionID, type);
         } else if (type === "session.deleted") {
           abortRound(sessionID, "session deleted");
           supersede(sessionID);
-          dropNotice(sessionID);
+          dropNotice(sessionID, "the session was deleted");
           await exclusive(sessionID, () => store.remove(sessionID));
           epochs.delete(sessionID);
         } else if (type === "session.execution.succeeded" || type === "session.execution.failed") {
           // The run that ran the round ended: the session is idle, so the end notice starts no turn.
-          await releaseNotice(sessionID);
+          if (noticeSessions.has(sessionID)) trace(`${type} for session ${sessionID}; notice pending: ${pendingNotices.has(sessionID)}`);
+          await releaseNotice(sessionID, type);
         }
       } catch (error) {
         logger.warn(`router goal: handling ${type} for session ${sessionID} failed: ${errorText(error)}`);
@@ -557,10 +585,21 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
       }
     },
 
+    async flushNotices() {
+      if (disposed) return;
+      for (const sessionID of [...pendingNotices.keys()]) {
+        try {
+          await releaseNotice(sessionID, "the plugin is unloading");
+        } catch (error) {
+          logger.warn(`router goal: posting the end notice to session ${sessionID} at unload failed: ${errorText(error)}`);
+        }
+      }
+    },
+
     dispose() {
       disposed = true;
       for (const sessionID of [...inFlight.keys()]) abortRound(sessionID, "the plugin was unloaded");
-      for (const sessionID of [...pendingNotices.keys()]) dropNotice(sessionID);
+      for (const sessionID of [...pendingNotices.keys()]) dropNotice(sessionID, "the plugin copy was disposed");
     },
   };
 }

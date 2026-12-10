@@ -20,7 +20,7 @@ export interface GoalStorage {
   remove(key: string): unknown;
 }
 
-export type GoalLogger = Pick<PluginLogger, "warn">;
+export type GoalLogger = Pick<PluginLogger, "warn" | "info">;
 
 export interface GoalStoreDeps {
   readonly storage: GoalStorage;

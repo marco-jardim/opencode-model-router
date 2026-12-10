@@ -1702,6 +1702,18 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
       expect(g.turns).toEqual([]);
     });
 
+    it("a plugin copy unloaded while the notice waits for the run's end posts it first (it lives in memory only)", async () => {
+      const g = await goalHost();
+      await g.run("ship the feature");
+      g.f.emit(stepEnded("cap4", "root", { input: 2_000_000, output: 0, reasoning: 0 }, 1));
+      await settle();
+      g.f.ctx.session.synthetic.mockClear();
+      await g.idleHook();
+      expect(g.posted()).toEqual([]);
+      await g.cleanup();
+      expect(g.posted()).toEqual([expect.objectContaining({ sessionID: "root", resume: false, text: expect.stringContaining("token cap reached") })]);
+    });
+
     it("a goal resumed before the run ended gets no stale notice; a terminal event of another session releases nothing", async () => {
       const g = await goalHost();
       await g.run("ship the feature");

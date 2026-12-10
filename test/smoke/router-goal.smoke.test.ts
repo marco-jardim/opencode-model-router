@@ -259,13 +259,20 @@ function judgeRule(hold: Promise<void>, seen: JudgeSeen[]): (request: WireReques
 async function diag(host: RoutingHost, sessionID: string, judged: readonly JudgeSeen[] = []): Promise<string> {
   const rpc = (await rpcRecords(host, sessionID)).slice(-6).map(rpcLine);
   const all = await notes(host, sessionID);
-  const goalNotes = all.filter(n => n.source === "event" && /router goal|\/goal/i.test(n.text)).slice(-6).map(n => oneLine(n.text, 260));
+  // Both kinds of entry: the host records the router's notices in the session's context, not as `session.synthetic` events.
+  const goalNotes = all.filter(n => /router goal|\/goal/i.test(n.text)).slice(-6).map(n => `${n.source}: ${oneLine(n.text, 260)}`);
+  // What the router logged about its end notice (defer, terminal event, release, drop) and the terminal events the probe plugin saw.
+  const noticeLog = host.tail(Number.MAX_SAFE_INTEGER).split(/\r?\n/).filter(line => line.includes("router goal notice")).slice(-12).map(line => oneLine(line, 320));
+  const executionEvents = (await host.rawEvents()).filter(e => /^session\.execution\./.test(e.type) && obj(e.data).sessionID === sessionID)
+    .map(e => `${e.type} ${e.__t === undefined ? "?" : new Date(e.__t).toISOString()}`);
   const unavailable = (await host.rawEvents()).filter(e => e.type === "goalprobe.rpc.unavailable" || e.type === "goalprobe.subscription.failed").map(e => JSON.stringify(e));
   const requests = host.requestsOf(sessionID);
   return [
     "", `  rpc answers (last 6, as logged by the probe plugin): ${JSON.stringify(rpc)}`,
     `  probe plugin problems: ${JSON.stringify(unavailable)}`, `  goal-related session messages (last 6): ${JSON.stringify(goalNotes)}`,
     `  synthetic events of the session: ${all.filter(n => n.source === "event").length}; context entries: ${all.filter(n => n.source === "context").length}`,
+    `  router's end-notice trace (last 12 log lines with "router goal notice"): ${JSON.stringify(noticeLog)}`,
+    `  terminal session.execution.* events the probe saw for the session: ${JSON.stringify(executionEvents)}`,
     `  provider requests of the session: ${requests.length} (kinds ${JSON.stringify([...new Set(requests.map(r => r.kind))])}); sessions seen by the provider: ${JSON.stringify([...new Set(host.provider.requests.map(r => r.session))])}`,
     `  built-in goal judge requests recognised by the rule: ${JSON.stringify(judged)}`, `  sessions woken because an answer was not visible: ${JSON.stringify(wakes)}`,
     `  router log (warn/error): ${JSON.stringify(host.routerLogLines().slice(-5))}`, `  host log tail: ${JSON.stringify(host.tail(1200))}`,
@@ -339,7 +346,11 @@ async function awaitGoalEnd(host: RoutingHost, sessionID: string, expected: RegE
     if (end === undefined) return undefined;
     if (!expected.test(end.text)) throw new Error(`the goal ended otherwise than ${expected}: ${oneLine(end.text)}`);
     return end;
-  }, 300_000, 1000).catch((error: unknown) => explain(host, sessionID, error, what));
+  }, 300_000, 1000).catch(async (error: unknown) => {
+    // The goal's own state tells a goal that never ended from one that ended without its notice (asked only on failure: it posts an answer).
+    const status = await routerGoal(host, sessionID, "status", STATUS_ANSWER, 30_000, false).then(text => oneLine(text, 500), (failure: unknown) => `no status answer: ${String(failure)}`);
+    return explain(host, sessionID, error, `${what} (the goal's status after the wait: ${status})`);
+  });
 }
 
 // --------------------------------------------------------------------------------------------------------- the tests ----
@@ -665,6 +676,8 @@ d("/router-goal on the real OpenCode v2 host", () => {
       // The cap notice starts no model turn: the stop must not buy one more turn (805k tokens here) that the goal does not count.
       expect(host.requestsOf(root).filter(r => r.kind === "primary" && END_NOTICE_TEXT.test(r.lastText)).map(r => r.seq), `worker requests that answer the goal's cap notice${await turnTrace(host, root)}`).toEqual([]);
       expect(primaries.length, `one worker turn for the start and one per continuation (continued rounds ${JSON.stringify(rounds)})${await turnTrace(host, root)}`).toBe(rounds.length + 1);
+      // 3 turns when every turn's usage reached the goal before the round that crosses the cap, 4 when the third's arrived after it (the real host's run): never a 5th.
+      expect([3, 4], `worker turns ${primaries.length}${await turnTrace(host, root)}`).toContain(primaries.length);
       // The status: blocked at the token cap, with the total of the counted turns (a turn that ended after the stop is not counted).
       expect(final.status, `the status shows the goal blocked: ${oneLine(finalText)}`).toBe("blocked");
       expect(final.reason, `the status reason: ${oneLine(finalText)}`).toBe(`token cap reached (${used}/${MAX_GOAL_TOKENS} tokens)`);

@@ -62,7 +62,8 @@ function harness(opts: { bootId?: string } = {}) {
     },
   };
   const warnings: string[] = [];
-  const logger = { warn: (m: string) => void warnings.push(m) };
+  const infos: string[] = [];
+  const logger = { warn: (m: string) => void warnings.push(m), info: (m: string) => void infos.push(m) };
   const store = createGoalStore({ storage, bootId: opts.bootId ?? "boot-1", logger });
   const clock = { now: T0 };
   const posts: Post[] = [];
@@ -79,6 +80,7 @@ function harness(opts: { bootId?: string } = {}) {
     data,
     writes,
     warnings,
+    infos,
     store,
     clock,
     posts,
@@ -852,6 +854,73 @@ describe("goal loop: the end notice is posted after the idle hook returned, once
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("a terminal event that arrives BEFORE the hook returned releases nothing: the fallback posts the notice, once", async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, idleHook, runEnds } = await started();
+      h.verify = async () => PASS;
+      h.generate = async () => {
+        await runEnds(); // the host ended the run while the round was still grading
+        return '{"pass":true,"reasons":[]}';
+      };
+      await idleHook();
+      expect(h.posts).toEqual([]);
+      await vi.advanceTimersByTimeAsync(GOAL_NOTICE_FALLBACK_MS);
+      expect(h.posts.map((p) => p.resume)).toEqual([false]);
+      expect(h.turns).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a plugin copy unloaded with a notice pending posts it (bounded by the caller) before dispose; nothing is posted twice", async () => {
+    const { h, idleHook, runEnds, loop } = await started();
+    h.verify = async () => PASS;
+    h.generate = async () => '{"pass":true,"reasons":[]}';
+    await idleHook();
+    expect(h.posts).toEqual([]);
+    await loop.flushNotices();
+    expect(h.posts.map((p) => p.resume)).toEqual([false]);
+    expect(h.posts[0]?.text).toMatch(/Router goal complete/);
+    await loop.flushNotices();
+    await runEnds();
+    loop.dispose();
+    await loop.flushNotices();
+    expect(h.posts).toHaveLength(1);
+  });
+
+  it("the notice leaves a trace: defer, the terminal event, the release and its outcome; a stale one says why", async () => {
+    const { h, idleHook, runEnds } = await started();
+    h.verify = async () => PASS;
+    h.generate = async () => '{"pass":true,"reasons":[]}';
+    await idleHook();
+    expect(h.infos.filter((line) => line.includes("router goal notice"))).toEqual([expect.stringMatching(/deferred for session ses_root \(complete, round 1\)/)]);
+    await runEnds();
+    expect(h.infos.join("\n")).toMatch(/session\.execution\.succeeded for session ses_root; notice pending: true/);
+    expect(h.infos.join("\n")).toMatch(/posting for session ses_root \(session\.execution\.succeeded\)/);
+    expect(h.infos.join("\n")).toMatch(/posted for session ses_root \(session\.execution\.succeeded\)/);
+  });
+
+  it("a goal replaced before the release: the drop names its reason in the trace", async () => {
+    const { h, idleHook, loop } = await started();
+    h.verify = async () => PASS;
+    h.generate = async () => '{"pass":true,"reasons":[]}';
+    await idleHook();
+    await loop.command(SID, "another objective");
+    expect(h.infos.join("\n")).toMatch(/dropped for session ses_root \(complete\): a new goal started/);
+  });
+
+  it("a notice whose goal changed behind the loop's back is dropped as stale, with the stored state in the trace", async () => {
+    const { h, idleHook, runEnds, state } = await started();
+    h.verify = async () => PASS;
+    h.generate = async () => '{"pass":true,"reasons":[]}';
+    await idleHook();
+    await h.store.save(SID, { ...(await state() as GoalState), status: "active", rounds: 0 });
+    await runEnds();
+    expect(h.posts).toEqual([]);
+    expect(h.infos.join("\n")).toMatch(/stale for session ses_root \(session\.execution\.succeeded\): stored active, round 0/);
   });
 
   it("the run's end releases the notice before the fallback would, and cancels it", async () => {

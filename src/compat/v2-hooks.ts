@@ -1055,6 +1055,8 @@ export const GOAL_COMMAND_DESCRIPTION =
   "Router goal: work toward an objective until the hard gate and an independent grader pass (status | pause | resume | clear)";
 /** The description of the goal's notices (command answers, end notices); a continuation carries none. */
 const GOAL_DESCRIPTION = "Model router goal";
+/** The most unloading a plugin copy waits for its goal's pending end notice to be posted. */
+const GOAL_UNLOAD_FLUSH_MS = 2_000;
 /** Every `/router-goal` answer when the host refused the `experimental.idle` hook (or has no plugin storage). */
 export const GOAL_UNSUPPORTED = "router goal needs OpenCode ≥ 2.2.1 (experimental.idle)";
 const GOAL_VERIFY_DISABLED =
@@ -3273,7 +3275,18 @@ export async function registerV2Hooks(
     });
     // Unloading this copy aborts the round in flight and turns the loop off; the goal's state stays, and the copy that replaces
     // this one (same process, same boot id) continues an active goal on its next idle.
-    registrations.push({ dispose: async () => { goalLoop.dispose(); } });
+    registrations.push({
+      dispose: async () => {
+        // An end notice that waits for its run's end lives in memory only: post it now (bounded), so unloading never loses it.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([goalLoop.flushNotices(), new Promise<void>((resolve) => { timer = setTimeout(resolve, GOAL_UNLOAD_FLUSH_MS); })]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+          goalLoop.dispose();
+        }
+      },
+    });
     /** The host accepted the idle hook (OpenCode ≥ 2.2.1) and has plugin storage: only then does a goal run. */
     let goalSupported = false;
     if (ctx.storage !== undefined) {
