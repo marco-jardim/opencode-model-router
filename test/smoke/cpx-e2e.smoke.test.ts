@@ -2,12 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, mkdtemp, open, readFile, writeFile, readdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { RoutingHost, ROOT, arr, obj, jsonl, redact, stopAllHosts, waitFor as waitForHost, type HostOptions, type Obj } from "./helpers/routing-host";
 import { CpxTimings, collectTimingJournal, timedWrapperSource, timingJournalSource, timingObserverSource, TIMING_DIRECTORY, type TimingRecord } from "./helpers/cpx-timing";
 import { assertG8IdleEpisodes, collectObservationFiles, G8_IDLE_CEILING_MS, reconstructIdleEpisodes, type IdleEpisode } from "./helpers/cpx-idle-oracle";
+import { buildVerifyTimeline, firstWaveRows } from "./helpers/cpx-verify-timeline";
 import { freezeG8Plan, reconstructG8, workGraph, type GraphEdge, type PhaseGraph } from "./helpers/cpx-g8-oracle";
 import { assertRecoveryWakeSession, captureRestartAttempts, normalizedCommitSubjects, type RestartAttempt } from "./helpers/cpx-g9-oracle";
 import type { CpxReply, CpxRequest } from "./helpers/cpx-scripted-provider";
@@ -941,6 +942,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     observations.stages = [...reached];
     hooks.stage?.(stage);
   };
+  /** Evidence only (no assertion reads it): the per-attempt verification timeline of this run's captured streams. */
+  const verifyTimeline = (files: unknown, timings: unknown, ledgerEvents: unknown) => buildVerifyTimeline({ planId: planId ?? name,
+    observationFiles: arr(files), outcomeTimings: arr(timings), ledgerEvents: arr(ledgerEvents), logicalCores: availableParallelism() });
   let stopRequested = false;
   // Like the watchdog: abort the waits, then stop the host so a pending SDK call cannot hold the drive.
   const onStop = (): void => {
@@ -1906,7 +1910,20 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       expect(event.metric.free, "G8: reported free capacity cannot exceed configured p").toBeLessThanOrEqual(script.executor.maxParallel);
       expect(Date.parse(event.metric.toAt) - Date.parse(event.metric.fromAt), "G8: idle duration matches ledger endpoints").toBe(event.metric.ms);
     }
-    if (name === "throughput") assertIdleFragments(idle);
+    if (name === "throughput") {
+      try {
+        assertIdleFragments(idle);
+      } catch (error) {
+        // Evidence only: the first-wave verification rows go to the log, then the G8 error is rethrown unchanged.
+        try {
+          const files = await collectObservationFiles(activeHost.observationDirectory).catch(() => []);
+          const rows = await jsonl<Obj>(path.join(activeHost.outcomes, "timings.jsonl")).catch(() => []);
+          const wave = firstWaveRows(verifyTimeline(files, rows, events), script.executor.maxParallel);
+          console.log(`[cpx-e2e] G8 first-wave verification timeline:\n${wave.map(row => json(row)).join("\n")}`);
+        } catch (timelineError) { console.log(`[cpx-e2e] G8 first-wave verification timeline unavailable: ${String(timelineError)}`); }
+        throw error;
+      }
+    }
     // Retain the legacy per-fragment assertion as an additional check, never the episode oracle.
     const idleEpisodes: IdleEpisode[] = [];
     const metrics = { makespan, rawCP: bounds.cp, W_auth: bounds.work, p: script.executor.maxParallel, rawΣI: serialIntegration, idle, idleEpisodes,
@@ -2090,6 +2107,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     controller.abort();
     releaseVerdict = true;
     g1Released = true;
+    // Verification timeline (evidence only): export the attempt verdicts before stop() removes the host root.
+    let timelineEvents: unknown = observations.events ?? obj(observations.failureEvents).events;
+    if (timelineEvents === undefined && diagnosticStore && planId) timelineEvents = obj(await diagnosticStore.exportPlan(planId).catch(() => undefined)).events;
     if (host) {
       observations.teardown = await host.stop();
       const teardown = obj(observations.teardown);
@@ -2100,7 +2120,12 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     observations.driverElapsedMs = Date.now() - driverStartedAt;
     timing.mark("driver.end", { failed: failure !== undefined && !(failure instanceof DriveStopped) });
     const kind = restart ? (checkpointAt === "verifying" ? "restart-verifying" : "restart") : "baseline";
-    await writeEvidence(`${name}-${repository}-${kind}${stopRequested ? `-stopped-after-${reached.at(-1) ?? "setup"}` : ""}`, observations);
+    const evidenceName = `${name}-${repository}-${kind}${stopRequested ? `-stopped-after-${reached.at(-1) ?? "setup"}` : ""}`;
+    await writeEvidence(evidenceName, observations);
+    // Evidence only, next to the baseline JSON; it never replaces the run's own failure.
+    try {
+      await writeEvidence(`${evidenceName}-verify-timeline`, verifyTimeline(observations.v2Observations, diagnostics.outcomeTimings, timelineEvents));
+    } catch (error) { console.log(`[cpx-e2e] verify timeline unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   }
   if (failure) throw failure;
   if (!result) throw new Error("Driver produced no result");
