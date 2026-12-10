@@ -1158,6 +1158,8 @@ export class RoutingHost {
     // A resume continues a stored conversation: the new run is the one that grows it past this many messages.
     const resumeOf = str(input.sessionID);
     const baseline = this.awaitBackgroundChildren && resumeOf !== undefined ? (await this.client.session.context({ sessionID: resumeOf })).length : 0;
+    // The root's history keeps the reports of the child's earlier runs: only a report past these is the new run's.
+    const knownReports = this.awaitBackgroundChildren && resumeOf !== undefined ? reportBlocksIn(this.requestsOf(rootID), resumeOf) : [];
     const requestsBefore = this.requestsOf(rootID).length;
     await this.client.session.prompt({ sessionID: rootID, text: `${tool === "subagent" ? "SPIKE_CALL" : "SPIKE_DELEGATE"}=${JSON.stringify(input)}` });
     // A scripted-provider error (a 400 to the host) fails the wait at once with its text, as `callMany` does; only errors that arrived since THIS call count.
@@ -1191,7 +1193,7 @@ export class RoutingHost {
     const failed = /sessionID: (ses_[A-Za-z0-9]+)/.exec(String(obj(after.error).string ?? ""))?.[1];
     const childID = str(output.sessionID) ?? failed;
     if (this.awaitBackgroundChildren && tool === "subagent" && output.status === "running" && childID !== undefined) {
-      await this.awaitBackground(rootID, [{ childID, baseline }]);
+      await this.awaitBackground(rootID, [{ childID, baseline, reports: childID === resumeOf ? knownReports : [] }]);
     }
     return { before, after, callID: after.callID, childID };
   }
@@ -1206,11 +1208,11 @@ export class RoutingHost {
   readonly backgroundNotes: string[] = [];
   /**
    * Waits for each child's NEW run to finish (it has left the active set and its stored conversation grew past `baseline` messages and ends with
-   * `idle`), then — best effort, never failing — for the report about it to reach the root, then for the root to settle. A child that never
-   * finishes fails with that message.
+   * `idle`), then — best effort, never failing — for the report about that run to reach the root (a report past `reports`, the ones the root
+   * held before a resume; see {@link newReportsIn}), then for the root to settle. A child that never finishes fails with that message.
    */
-  async awaitBackground(rootID: string, children: readonly { childID: string; baseline: number }[], timeoutMs = 90_000, deliveryMs = 45_000): Promise<void> {
-    for (const { childID, baseline } of children) {
+  async awaitBackground(rootID: string, children: readonly { childID: string; baseline: number; reports?: readonly string[] }[], timeoutMs = 90_000, deliveryMs = 45_000): Promise<void> {
+    for (const { childID, baseline, reports = [] } of children) {
       const started = Date.now();
       // The last state seen, for the timeout message; a run that ENDED failed or interrupted since the call fails at once with its event.
       let last = "not polled yet";
@@ -1228,7 +1230,7 @@ export class RoutingHost {
         throw error;
       });
       const ran = Date.now() - started;
-      const delivered = await waitFor(`the report about ${childID} in ${rootID}`, () => (this.reportsAbout(rootID, childID).length > 0 ? true : undefined), deliveryMs, 250).then(() => true, () => false);
+      const delivered = await waitFor(`the report about ${childID} in ${rootID}`, () => (newReportsIn(this.requestsOf(rootID), childID, reports).length > 0 ? true : undefined), deliveryMs, 250).then(() => true, () => false);
       this.backgroundNotes.push(`${childID}: run finished after ${ran} ms; report to the root ${delivered ? `seen after ${Date.now() - started} ms` : `NOT seen within ${deliveryMs} ms`}`);
     }
     await this.settle(rootID);
@@ -1399,13 +1401,33 @@ export class RoutingHost {
  * in prose ("…will receive a <background-result …> message…") and is not a report.
  */
 export function reportsIn(requests: readonly WireRequest[], childID: string): string[] {
+  return [...new Set(reportBlocksIn(requests, childID))];
+}
+
+/** The report blocks {@link reportsIn} selects, in order and with repeats (one block per report the root's history holds). */
+export function reportBlocksIn(requests: readonly WireRequest[], childID: string): string[] {
   const texts = (content: unknown): string[] => (typeof content === "string" ? [content] : arr(content).map(obj).flatMap(b => (typeof b.text === "string" ? [b.text] : typeof b.content === "string" ? [b.content] : [])));
   for (const request of [...requests].reverse()) {
     const found = request.messages.flatMap(m => texts(m.content))
       .filter(text => text.includes(childID) && /<(?:background-result|router-verdict)\b/.test(text) && !text.includes("is working in the background"));
-    if (found.length > 0) return [...new Set(found)];
+    if (found.length > 0) return found;
   }
   return [];
+}
+
+/**
+ * The report blocks about `childID` beyond `known` (the blocks the root held before a resume), as a multiset difference. A resumed
+ * child's earlier reports stay in the root's history, so they never report the new run. Counted per text, not just compared, because
+ * two runs with the same reply can give the same report text; a known block missing from the newest request is simply ignored.
+ */
+export function newReportsIn(requests: readonly WireRequest[], childID: string, known: readonly string[]): string[] {
+  const left = new Map<string, number>();
+  for (const text of known) left.set(text, (left.get(text) ?? 0) + 1);
+  return reportBlocksIn(requests, childID).filter(text => {
+    const n = left.get(text) ?? 0;
+    if (n > 0) left.set(text, n - 1);
+    return n === 0;
+  });
 }
 
 /**
