@@ -67,6 +67,8 @@ export interface BgHost {
   synthetic: SyntheticCall[];
   /** Count of `resume: true` entries delivered as a steer / as a wake. */
   deliveries: { steer: number; wake: number };
+  /** From now on a `synthetic` call is recorded at once but answers only when the returned function is called. */
+  holdSynthetic(): () => void;
   /** Marks a session as mid-turn (busy) or idle for the delivery of `synthetic` entries. */
   setBusy(sessionID: string, busy: boolean): void;
   /** The held store the plugin's gate posts verdicts through (the sink the adapter attached). */
@@ -173,6 +175,7 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   const sessions = new Map<string, SessionSpec>(Object.entries(options.sessions ?? {}));
   const childContext = new Map<string, unknown[]>();
   const synthetic: SyntheticCall[] = [];
+  let syntheticGate: Promise<void> | undefined;
   const busy = new Set<string>();
   const deliveries = { steer: 0, wake: 0 };
   const sessionHooks: Record<string, (event: never) => Promise<void>> = {};
@@ -217,6 +220,7 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
       const delivery = busy.has(input.sessionID) ? "steer" : "wake";
       if (input.resume === true) deliveries[delivery] += 1;
       synthetic.push({ ...input, delivery });
+      if (syntheticGate !== undefined) await syntheticGate;
     };
   }
 
@@ -350,6 +354,14 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
     childContext,
     synthetic,
     deliveries,
+    holdSynthetic() {
+      let open: () => void = () => undefined;
+      syntheticGate = new Promise<void>((resolve) => { open = resolve; });
+      return () => {
+        syntheticGate = undefined;
+        open();
+      };
+    },
     setBusy(sessionID, isBusy) {
       if (isBusy) busy.add(sessionID);
       else busy.delete(sessionID);

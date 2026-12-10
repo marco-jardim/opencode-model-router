@@ -279,8 +279,10 @@ of the three is rendered, unless a call with verification or a role call ran in 
 anyway (#191, see **`off` and v1** above). Like the rest of the state they exist only on a root
 orchestrator session and are never written to its history. One exception: when the parent's
 turn ends while a child's line still says `router guarantees pending`, the router posts that
-child's annotation once, as an entry that resumes the parent, when its processing ends (not
-if a request already showed the annotation, and not if the pending line was never shown).
+child's annotation once, as an entry that resumes the parent, when its processing ends (at the
+turn's end if processing ended first). A turn that was stopped or failed posts nothing: the next
+request shows the annotation. Nothing is posted if a request already showed the annotation, or
+if the pending line was never shown.
 
 ## Child sessions, cancellation and verification
 

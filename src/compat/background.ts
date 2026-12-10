@@ -450,6 +450,8 @@ export interface Attempt extends CallRecord {
   shownInTurn?: number;
   /** The parent's turn ended while the pending line was shown: the annotation is posted once, as a resume entry, when processing ends. */
   owedWake?: boolean;
+  /** The late annotation is being posted: the attempt stays `annotated`, shows no line and is not woken a second time. */
+  waking?: boolean;
 }
 
 export interface EndFact {
@@ -1546,7 +1548,7 @@ export interface CompletionDeps {
    */
   restoredDispatch?(a: Attempt): RestoredDispatch | undefined;
   /**
-   * Posts `text` (the rendered `Completed since your last turn` block) to the attempt's parent as an entry that resumes it. Rejects
+   * Posts `text` (the rendered `renderLateAnnotation` block) to the attempt's parent as an entry that resumes it. Rejects
    * when the post failed; the processor logs that and keeps the annotation for the parent's next request.
    */
   wakeParent?(a: Attempt, text: string): Promise<void>;
@@ -1566,8 +1568,11 @@ export interface CompletionProcessor {
   settled(childSessionID: string, timeoutMs: number): Promise<boolean>;
   /** Synchronous, for the "completed" provider. */
   completedFor(parent: string): readonly CompletedLine[];
-  /** A root execution end: drops the lines already shown. */
-  endTurn(parent: string): void;
+  /**
+   * A root execution end: drops the lines already shown. Only a turn that `succeeded` owes or posts a late-annotation wake (see
+   * `CompletionDeps.wakeParent`); for `failed` and `interrupted` an owed wake is dropped.
+   */
+  endTurn(parent: string, outcome: EndFact["outcome"]): void;
   forgetSession(sessionID: string): void;
   /**
    * Closes an attempt the registry gave up on (`onClosed`: superseded by a resume, or swept after
@@ -1704,25 +1709,26 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
   }
 
   /**
-   * An attempt whose pending line was shown and whose parent's turn ended before it saw the annotation: the annotation is posted
-   * once, as an entry that resumes the parent. True when it was posted (the attempt is then released). Never throws: a failed post is
-   * logged and the attempt keeps its state, so the next request still shows the line.
+   * An annotated attempt whose pending line was shown and whose parent's turn (that succeeded) ended before it saw the annotation: the
+   * annotation is posted once, as an entry that resumes the parent. The attempt stays `annotated` while the post is in flight (`waking`
+   * hides its line and blocks a second wake). A posted attempt is released if nothing closed it meanwhile; a failed post changes no
+   * state, so the next request still shows the line. True when posted. Never throws.
    */
   async function wakeLate(a: Attempt): Promise<boolean> {
-    if (deps.wakeParent === undefined || a.annotations.length === 0) return false;
-    a.owedWake = false;
-    const text = renderCompleted([{ child: a.childSessionID, label: attemptLabel(a), text: annotationText(a) }]);
+    if (deps.wakeParent === undefined || a.state !== "annotated" || a.waking === true || a.annotations.length === 0) return false;
+    const text = renderLateAnnotation([{ child: a.childSessionID, label: attemptLabel(a), text: annotationText(a) }]);
     if (text === undefined) return false;
-    const prior = a.state;
-    a.state = "processing"; // a request that arrives meanwhile shows no second copy of the line
+    a.owedWake = false;
+    a.waking = true;
     try {
       await deps.wakeParent(a, text);
-      a.state = "released";
+      if (a.state === "annotated") a.state = "released";
       return true;
     } catch (error) {
-      a.state = prior;
       warnSafe(deps.logger, "[router] late annotation not posted to the parent", { callID: a.callID, child: a.childSessionID, error: errorText(error) });
       return false;
+    } finally {
+      a.waking = false;
     }
   }
 
@@ -1825,7 +1831,6 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
 
     if (handle === undefined) {
       a.state = "annotated";
-      if (a.owedWake === true) await wakeLate(a);
       return;
     }
     if (holdForGate !== undefined && result.verification.kind === "held") {
@@ -1868,7 +1873,6 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       releaseHandleSafe(handle);
     }
     a.state = deps.held.isHeld(a.childSessionID) ? "held" : handle !== undefined ? "released" : "annotated";
-    if (a.state === "annotated" && a.owedWake === true) await wakeLate(a);
   }
 
   async function run(child: string, trigger: Trigger): Promise<void> {
@@ -1915,6 +1919,8 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       settling.delete(a.key);
       done();
     }
+    // Outside the gate: the context hook's `settled(child)` never waits for the host's `synthetic` call.
+    if (a.owedWake === true) await wakeLate(a);
   }
 
   return {
@@ -1947,6 +1953,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       const lines: Array<{ at: number; line: CompletedLine; attempt: Attempt; annotated: boolean }> = [];
       for (const a of reg.listForParent(parent)) {
         refresh(a);
+        if (a.waking === true) continue;
         const at = a.endedAt ?? a.at;
         const line = (text: string): CompletedLine => ({ child: a.childSessionID, label: attemptLabel(a), text });
         if (a.state === "child-ended" || a.state === "processing") {
@@ -1969,11 +1976,15 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       });
     },
 
-    endTurn(parent) {
+    endTurn(parent, outcome) {
       for (const a of reg.listForParent(parent)) {
+        if (a.waking === true) continue;
         if (a.state === "annotated" && a.shownInTurn !== undefined) a.state = "released";
         else if (a.hold === undefined && a.pendingShown) {
-          if (a.state === "child-ended" || a.state === "processing") a.owedWake = true;
+          // Only a turn that succeeded leads to a wake: after a stop or a failure the next request shows the annotation, and an
+          // owed wake of an earlier turn is dropped.
+          if (outcome !== "succeeded") a.owedWake = false;
+          else if (a.state === "child-ended" || a.state === "processing") a.owedWake = true;
           else if (a.state === "annotated" && a.shownInTurn === undefined && a.owedWake !== false) void wakeLate(a);
         }
         refresh(a);
@@ -2018,6 +2029,17 @@ export function renderCompleted(lines: readonly CompletedLine[]): string | undef
     "[router] Completed since your last turn:",
     ...lines.map((l) => `- ${l.label} (${l.child}): ${l.text}`),
   ].join("\n");
+}
+
+/**
+ * The late entry (`CompletionDeps.wakeParent`): the router's annotation for a background child that finished processing after the
+ * parent's turn ended. It stays in the parent's history, so its heading says what it is; the lines are those of `renderCompleted`.
+ */
+export const LATE_ANNOTATION_HEADING = "[router] Annotation for a background child that finished processing after your turn ended:";
+
+export function renderLateAnnotation(lines: readonly CompletedLine[]): string | undefined {
+  if (lines.length === 0) return undefined;
+  return [LATE_ANNOTATION_HEADING, ...lines.map((l) => `- ${l.label} (${l.child}): ${l.text}`)].join("\n");
 }
 
 /** `held` (order 40): results the orchestrator may not use before their verdict. */

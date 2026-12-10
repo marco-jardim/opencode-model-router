@@ -4379,13 +4379,19 @@ export async function registerV2Hooks(
         // The parent's turn ended on the pending line: the annotation resumes it once. A failed post rejects; the processor logs it.
         ...(typeof syntheticRaw !== "function" ? {} : {
           wakeParent: async (attempt: Attempt, text: string): Promise<void> => {
-            await Reflect.apply(syntheticRaw, ctx.session, [{
-              sessionID: attempt.parentSessionID,
-              text,
-              description: "Model router notice",
-              metadata: { router: { kind: "late-annotation", child: attempt.childSessionID, callID: attempt.callID } },
-              resume: true,
-            }]);
+            const post = (async (): Promise<void> => {
+              await Reflect.apply(syntheticRaw, ctx.session, [{
+                sessionID: attempt.parentSessionID,
+                text,
+                description: "Model router notice",
+                metadata: { router: { kind: "late-annotation", child: attempt.childSessionID, callID: attempt.callID } },
+                resume: true,
+              }]);
+            })();
+            // QA-2.1-8: the post outlives the hook that started it (a turn end), so `dispose` and the settled seam wait for it. The
+            // tracked copy never rejects; the caller gets the rejection and logs it once.
+            trackBackground(post.then(() => undefined, () => undefined));
+            await post;
           },
         }),
       });
@@ -5105,7 +5111,7 @@ export async function registerV2Hooks(
                   // A session whose kind is not yet known may be a child whose acknowledgement is still to come (bounded, TTL).
                   inflight.noteEarlyEnd(sid, { outcome, eventID: event.id, at });
                 }
-                if (sessionKinds.get(sid) === "root") processor.endTurn(sid);
+                if (sessionKinds.get(sid) === "root") processor.endTurn(sid, outcome);
               }
             }
           }
