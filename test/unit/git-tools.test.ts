@@ -858,28 +858,43 @@ describe("shell-free git inspection", () => {
     expect(await collectRepositoryDriverArgs(fake("local\0file:.git/config\0lfs.storage\nx\0"), root, { forwardUser: true }))
       .toEqual(["-c", "lfs.storage="]);
     expect(asked.map(({ args }) => args[0])).toEqual(["config"]);
-    // The work tree's .lfsconfig (where rev-parse puts the work tree): read with --file, and nothing else.
+    // With a program configured the three follow-ups (rev-parse and both blobs) start together, in this order, before it is known
+    // whether the work tree has the file: the listing is the only query started alone, and what a result is used for is decided
+    // afterwards, in the order git-lfs picks the file.
+    const top = { args: ["rev-parse", "--show-toplevel"], anyExit: true };
+    const index = { args: ["config", "--blob", ":.lfsconfig", "-z", "--list"], anyExit: true };
+    const headBlob = { args: ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"], anyExit: true };
+    const indexReply = { code: 0, stdout: "lfs.storage\nx\0" };
+    const headReply = { code: 0, stdout: "lfs.customtransfer.u.args\nevil\0" };
+    // The work tree's .lfsconfig (where rev-parse puts the work tree): read with --file; the blobs, asked anyway, are not used.
     asked.length = 0;
     writeFileSync(lfsconfig, "");
-    expect(await collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "lfs.customtransfer.t.path.access\nevil\0lfs.url\nhttps://h\0" } }),
-      root, { forwardUser: true })).toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
-    expect(asked.slice(1)).toEqual([{ args: ["rev-parse", "--show-toplevel"], anyExit: true },
-      { args: ["config", "--file", lfsconfig, "-z", "--list"], anyExit: false }]);
-    // Without it: the index's; when git cannot read that blob, HEAD's (keeping what git printed before failing).
+    expect(await collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "lfs.customtransfer.t.path.access\nevil\0lfs.url\nhttps://h\0" },
+      blobs: { ":.lfsconfig": indexReply, "HEAD:.lfsconfig": headReply } }), root, { forwardUser: true }))
+      .toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob, { args: ["config", "--file", lfsconfig, "-z", "--list"], anyExit: false }]);
+    // Without it: the index's (HEAD's, asked together with it, is not used); when git cannot read that blob, HEAD's
+    // (keeping what git printed before failing).
     rmSync(lfsconfig);
     asked.length = 0;
-    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } } }), root, { forwardUser: true }))
+    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": indexReply, "HEAD:.lfsconfig": headReply } }), root, { forwardUser: true }))
       .toEqual([...forwarded, "-c", "lfs.storage="]);
-    expect(asked.slice(2)).toEqual([{ args: ["config", "--blob", ":.lfsconfig", "-z", "--list"], anyExit: true }]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
     asked.length = 0;
-    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 128, stdout: "lfs.storage\nx\0" },
-      "HEAD:.lfsconfig": { code: 0, stdout: "lfs.customtransfer.u.args\nevil\0" } } }), root, { forwardUser: true }))
+    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 128, stdout: "lfs.storage\nx\0" }, "HEAD:.lfsconfig": headReply } }),
+      root, { forwardUser: true }))
       .toEqual([...forwarded, "-c", "lfs.storage=", "-c", "lfs.customtransfer.u.args="]);
-    expect(asked.slice(3)).toEqual([{ args: ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"], anyExit: true }]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
+    // Neither blob: nothing more is read.
+    asked.length = 0;
+    expect(await collectRepositoryDriverArgs(fake(program), root, { forwardUser: true })).toEqual(forwarded);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
     // No work tree (rev-parse fails): the blobs. A merge driver opens the gate as a filter does.
+    asked.length = 0;
     expect(await collectRepositoryDriverArgs(fake("global\0file:x\0merge.lfs.driver\ngit lfs merge-driver\0", { top: { code: 128, stdout: "" },
       blobs: { ":.lfsconfig": { code: 0, stdout: "core.askpass\nevil\0" } } }), root, { forwardUser: true }))
       .toEqual(["-c", "merge.lfs.driver=git lfs merge-driver", "-c", "core.askpass="]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
     // Finding 4: an include directive in the file git-lfs reads refuses the call (git would open the included file).
     writeFileSync(lfsconfig, "");
     await expect(collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "include.path\n//host/share/x\0" } }), root, { forwardUser: true }))
@@ -894,6 +909,178 @@ describe("shell-free git inspection", () => {
     };
     writeFileSync(lfsconfig, "[");
     await expect(collectRepositoryDriverArgs(failing, root, { forwardUser: true })).rejects.toThrow(/exit 128/);
+  });
+  describe("collectRepositoryDriverArgs forwardUser (#184): the .lfsconfig follow-ups start together", () => {
+    const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
+    const forwarded = ["-c", "filter.lfs.process=git-lfs filter-process"];
+    type Reply = { code: number; stdout: string };
+    const NO_BLOB: Reply = { code: 128, stdout: "" };
+    const idle = (milliseconds = 20) => new Promise<void>(done => setTimeout(done, milliseconds));
+    /** What a query asks: the listing, the toplevel, the work tree's file or one of the two blobs (named as git is asked for it). */
+    const keyOf = (args: readonly string[]): string => args.includes("--show-scope") ? "listing" : args[0] === "rev-parse" ? "top"
+      : args.includes("--file") ? "file" : (args[args.indexOf("--blob") + 1] ?? "?");
+    /** The listing and the file read answer at once; each follow-up answers (or rejects) when its gate is released. */
+    function gated(replies: Record<string, Reply | Error> = {}, signal?: AbortSignal) {
+      const started: string[] = [];
+      const finished: string[] = [];
+      const gates = new Map<string, () => void>();
+      const query: DriverQuery = args => {
+        const key = keyOf(args);
+        started.push(key);
+        const reply = replies[key] ?? (key === "listing" ? { code: 0, stdout: program } : key === "top" ? { code: 0, stdout: `${slash(root)}\n` } : key === "file" ? { code: 0, stdout: "" } : NO_BLOB);
+        if (key === "listing" || key === "file") return Promise.resolve(reply as Reply);
+        return new Promise<Reply>((resolve, reject) => {
+          const answer = () => { finished.push(key); if (reply instanceof Error) reject(reply); else resolve(reply); };
+          gates.set(key, answer);
+          signal?.addEventListener("abort", () => { setTimeout(() => { finished.push(key); reject(new Error("Git inspection aborted")); }, 5); }, { once: true });
+        });
+      };
+      const release = (...keys: string[]) => {
+        for (const key of keys) {
+          const gate = gates.get(key);
+          if (gate === undefined) throw new Error(`${key} was never started`);
+          gate();
+        }
+      };
+      return { query, started, finished, release };
+    }
+    const settledWithin = async (result: Promise<unknown>, milliseconds = 30) => {
+      let done = false;
+      void result.then(() => { done = true; }, () => { done = true; });
+      await idle(milliseconds);
+      return done;
+    };
+
+    it("the toplevel and both blobs start together once the listing names a program; none waits for another", async () => {
+      const g = gated({ ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" }, top: NO_BLOB });
+      const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+      await vi.waitFor(() => expect(g.started).toEqual(["listing", "top", ":.lfsconfig", "HEAD:.lfsconfig"]));
+      expect(g.finished).toEqual([]); // all three are in flight at once: none has answered
+      g.release("HEAD:.lfsconfig", "top");
+      expect(await settledWithin(result)).toBe(false); // the index's answer, first in precedence, is still outstanding
+      g.release(":.lfsconfig");
+      expect(await result).toEqual([...forwarded, "-c", "lfs.storage="]);
+      expect(g.started).toEqual(["listing", "top", ":.lfsconfig", "HEAD:.lfsconfig"]);
+    });
+    it("a blob still in flight is awaited before the work tree's file is used, whatever order they answer in", async () => {
+      writeFileSync(join(root, ".lfsconfig"), "");
+      const g = gated({ file: { code: 0, stdout: "lfs.url\nhttps://h\0" }, ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } });
+      const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+      await vi.waitFor(() => expect(g.started).toEqual(["listing", "top", ":.lfsconfig", "HEAD:.lfsconfig"]));
+      g.release("top");
+      expect(await settledWithin(result)).toBe(false);
+      g.release("HEAD:.lfsconfig");
+      expect(await settledWithin(result)).toBe(false);
+      g.release(":.lfsconfig");
+      expect(await result).toEqual(forwarded); // the file's, not the index's lfs.storage
+      expect(g.started.at(-1)).toBe("file");
+    });
+    it("a follow-up that fails fails the listing only after the others have answered, with no unhandled rejection", async () => {
+      const unhandled: unknown[] = [];
+      const watch = (reason: unknown) => { unhandled.push(reason); };
+      process.on("unhandledRejection", watch);
+      try {
+        const g = gated({ ":.lfsconfig": new Error("index query failed"), "HEAD:.lfsconfig": new Error("head query failed"), top: new Error("top query failed") });
+        const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+        const rejected = expect(result).rejects.toThrow("top query failed"); // the serial order: the toplevel first
+        await vi.waitFor(() => expect(g.started).toHaveLength(4));
+        g.release(":.lfsconfig");
+        expect(await settledWithin(result)).toBe(false);
+        g.release("HEAD:.lfsconfig");
+        expect(await settledWithin(result)).toBe(false);
+        g.release("top");
+        await rejected;
+        expect(g.finished).toEqual([":.lfsconfig", "HEAD:.lfsconfig", "top"]); // nothing was still running
+        await idle(50);
+        expect(unhandled).toEqual([]);
+      } finally { process.off("unhandledRejection", watch); }
+    });
+    it("an abort while the follow-ups are in flight reaches all three, and the listing fails once each has stopped", async () => {
+      const controller = new AbortController();
+      const g = gated({}, controller.signal);
+      const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+      const rejected = expect(result).rejects.toThrow("aborted");
+      await vi.waitFor(() => expect(g.started).toHaveLength(4));
+      controller.abort();
+      await rejected;
+      expect([...g.finished].sort()).toEqual([":.lfsconfig", "HEAD:.lfsconfig", "top"]);
+    });
+    it.each([
+      ["the work tree's file, blobs that fail are not read", true, { ":.lfsconfig": new Error("index failed"), "HEAD:.lfsconfig": new Error("head failed") }, forwarded],
+      ["the work tree's file, no blob", true, {}, forwarded],
+      ["the index blob, HEAD's failing query is not read", false, { ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" }, "HEAD:.lfsconfig": new Error("head failed") },
+        [...forwarded, "-c", "lfs.storage="]],
+      ["the index blob failing: that failure", false, { ":.lfsconfig": new Error("index failed"), "HEAD:.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } }, /index failed/],
+      ["the index blob timing out: that failure", false, { ":.lfsconfig": new Error("Git driver configuration query timed out") }, /query timed out/],
+      ["HEAD's blob failing after the index's was not found: that failure", false, { "HEAD:.lfsconfig": new Error("head failed") }, /head failed/],
+      ["the toplevel failing: that failure, before the blobs'", false, { top: new Error("top failed"), ":.lfsconfig": new Error("index failed") }, /top failed/],
+      ["the toplevel failing, blobs fine: that failure", false, { top: new Error("top failed"), ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } }, /top failed/],
+      ["the toplevel not answered with a work tree: the blobs", false, { top: { code: 128, stdout: "" }, ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } },
+        [...forwarded, "-c", "lfs.storage="]],
+      ["no .lfsconfig anywhere", false, {}, forwarded],
+    ] as const)("the outcome is the serial one: %s", async (_name, file, replies, expected) => {
+      if (file) writeFileSync(join(root, ".lfsconfig"), "");
+      const unhandled: unknown[] = [];
+      const watch = (reason: unknown) => { unhandled.push(reason); };
+      process.on("unhandledRejection", watch);
+      try {
+        const query: DriverQuery = async args => {
+          const key = keyOf(args);
+          const reply: Reply | Error | undefined = (replies as Record<string, Reply | Error>)[key];
+          await Promise.resolve();
+          if (reply instanceof Error) throw reply;
+          if (reply !== undefined) return reply;
+          return key === "listing" ? { code: 0, stdout: program } : key === "top" ? { code: 0, stdout: `${slash(root)}\n` } : key === "file" ? { code: 0, stdout: "" } : NO_BLOB;
+        };
+        const result = collectRepositoryDriverArgs(query, root, { forwardUser: true });
+        if (expected instanceof RegExp) await expect(result).rejects.toThrow(expected); else expect(await result).toEqual(expected);
+        await idle(30);
+        expect(unhandled).toEqual([]);
+      } finally { process.off("unhandledRejection", watch); }
+    });
+    it("repositoryDriverArgs: one process with no program; with one, three more start together through spawnBounded, with the listing's argv, environment and cwd", async () => {
+      const spawned: { args: readonly string[]; env: unknown; cwd: unknown; child: childProcess.ChildProcess & { stdout: PassThrough } }[] = [];
+      vi.mocked(childProcess.spawn).mockImplementation((_executable, args, options) => {
+        const child = Object.assign(new childProcess.ChildProcess(), { pid: undefined, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
+        spawned.push({ args: Array.isArray(args) ? args : [], env: options?.env, cwd: options?.cwd, child });
+        return child;
+      });
+      const finish = (index: number, code: number, stdout = "") => {
+        const child = spawned[index]?.child;
+        if (child === undefined) throw new Error(`process ${index} was never started`);
+        if (stdout !== "") child.stdout.emit("data", Buffer.from(stdout));
+        child.emit("exit", code);
+        child.emit("close", code);
+      };
+      const tail = (index: number) => spawned[index]?.args.slice(hardeningArgs().length);
+      const options = { executable: "git-under-test", forwardUser: true, required: true, env: { PATH: "x" } };
+      // No program configured: the listing is the only process.
+      const plainResult = repositoryDriverArgs(root, options);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      finish(0, 0, "local\0file:.git/config\0lfs.storage\nx\0");
+      expect(await plainResult).toEqual(["-c", "lfs.storage="]);
+      await idle(30);
+      expect(spawned).toHaveLength(1);
+      expect(tail(0)).toEqual(["config", "-z", "--show-scope", "--show-origin", "--list"]);
+      // A program configured: the listing, then the toplevel and both blobs with none finished.
+      spawned.length = 0;
+      const result = repositoryDriverArgs(root, options);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      finish(0, 0, program);
+      await vi.waitFor(() => expect(spawned).toHaveLength(4));
+      expect(spawned.map((_, index) => tail(index))).toEqual([["config", "-z", "--show-scope", "--show-origin", "--list"], ["rev-parse", "--show-toplevel"],
+        ["config", "--blob", ":.lfsconfig", "-z", "--list"], ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"]]);
+      for (const { args, env, cwd } of spawned) {
+        expect(args.slice(0, hardeningArgs().length)).toEqual(hardeningArgs());
+        expect(env).toBe(spawned[0]?.env);
+        expect(cwd).toBe(root);
+      }
+      finish(3, 128);
+      finish(2, 0, "lfs.storage\nx\0");
+      finish(1, 128);
+      expect(await result).toEqual([...forwarded, "-c", "lfs.storage="]);
+      expect(spawned).toHaveLength(4);
+    });
   });
   it("collectRepositoryDriverArgs (#184): a config-based hook (hook.<name>.command|event) of the repository refuses the call", async () => {
     const entry = (scope: string, key: string, value: string) => `${scope}\0file:.git/config\0${key}\n${value}\0`;

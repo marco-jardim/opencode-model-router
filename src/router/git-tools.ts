@@ -675,17 +675,43 @@ function enclosingWorktree(roots: readonly string[], path: string): string | und
   return roots.find(root => inside(root, target) && foldCase(relative(root, target).split(/[\\/]/)[0] ?? "") !== ".git");
 }
 
+/** The two blobs git-lfs reads `.lfsconfig` from when the work tree has no such file, in its order. */
+const LFSCONFIG_BLOBS = [":.lfsconfig", "HEAD:.lfsconfig"] as const;
+
+/** A query's outcome, kept apart from its promise so that a result nobody reads cannot become an unhandled rejection. */
+type Settled<T> = { readonly value: T } | { readonly error: unknown };
+
+/** Runs `run` now (a query's process starts before the first await) and never rejects: the outcome is the value. */
+async function settled<T>(run: () => Promise<T>): Promise<Settled<T>> {
+  try { return { value: await run() }; } catch (error) { return { error }; }
+}
+
+/** The value of a {@link Settled}, or its error thrown now: the failure serial code would have raised at this point. */
+function unsettled<T>(outcome: Settled<T>): T {
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
+}
+
 /**
  * #184: the `.lfsconfig` entries git-lfs would read where the protected command runs, picked as git-lfs picks the file: the
  * work tree's `.lfsconfig` when it exists, else the index's (`:.lfsconfig`), else `HEAD:.lfsconfig` (a bare repository, or a
  * call outside a work tree, starts at the index). The work tree's file must be a regular file git reads with exit 0 (else
  * this fails closed); a blob git cannot read is skipped, as git-lfs skips it, keeping whatever git printed before it failed.
+ * `rev-parse` and both blob queries start together (see the body): only what the precedence reads can fail the call.
  * Throws for a work-tree `.lfsconfig` that is a link, and for an include directive in the file read: git-lfs has git read `.lfsconfig` with
  * `--includes`, so git would open the included file (on Windows a network path there sends the user's credentials).
  * `deadline` bounds the work tree's lstat as it bounds the include checks.
  */
 async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined): Promise<ConfigEntry[]> {
-  const top = await query(["rev-parse", "--show-toplevel"], { anyExit: true });
+  // The toplevel and both blobs are started together, before it is known whether the work tree holds the file (each is a git
+  // process, so asking one after the other costs three process times). All three are awaited, so none is left running and
+  // none rejects unobserved; their results are then taken in the order git-lfs picks the file, and a failure of one that is
+  // not read (the blobs, when the work tree's file is) is not raised, as when they were not asked at all.
+  const [topProbe, ...blobProbes] = await Promise.all([
+    settled(() => query(["rev-parse", "--show-toplevel"], { anyExit: true })),
+    ...LFSCONFIG_BLOBS.map(blob => settled(() => query(["config", "--blob", blob, "-z", "--list"], { anyExit: true }))),
+  ]);
+  const top = unsettled(topProbe);
   const worktree = top.code === 0 ? top.stdout.replace(/\r?\n$/, "") : "";
   const file = worktree === "" ? undefined : join(worktree, ".lfsconfig");
   const stats = file === undefined ? undefined : await statWithin(file, deadline, false);
@@ -697,8 +723,8 @@ async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined
     if (read.code !== 0) throw new Error(`Cannot read the work tree's .lfsconfig (exit ${read.code})`);
     entries.push(...configEntries(read.stdout));
   } else {
-    for (const blob of [":.lfsconfig", "HEAD:.lfsconfig"]) {
-      const read = await query(["config", "--blob", blob, "-z", "--list"], { anyExit: true });
+    for (const probe of blobProbes) {
+      const read = unsettled(probe);
       entries.push(...configEntries(read.stdout));
       if (read.code === 0) break;
     }

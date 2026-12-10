@@ -190,7 +190,8 @@ export function gitCallLocation(args: readonly string[], cwd: string): { cwd: st
  * A hardened `GitRunner` (`createGitRunner({ mode: "hardened" })`, possibly with a hardening prefix) whose every call first
  * blanks the filter/merge drivers only the repository's own configuration names and sets its own `protocol.<name>.allow` to
  * `never` (git-tools `repositoryDriverArgs`, include targets of any condition included), placed before the call's own
- * arguments. The configuration is read again for every call (one `git config` process, plus one per include target): a
+ * arguments. The configuration is read again for every call (one `git config` process, plus one per include target, plus, with a filter
+ * or merge program configured, the `.lfsconfig` reads, started together: `rev-parse` and two blob queries): a
  * driver added or changed mid-plan (a hook-less `git config` in a slot, a checkout that switches an `onbranch:` include) is
  * never missed, and it costs far less than the call it protects. The listing runs where the call runs (its `-C`, `--git-dir`,
  * `--work-tree`) in the call's own environment with the user's system/global configuration visible, so a global LFS filter

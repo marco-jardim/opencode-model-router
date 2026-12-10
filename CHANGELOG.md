@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The plan executor's driver listing reads the `.lfsconfig` of a repository with a filter or merge program in one
+  step, not three.** When a filter or merge program is configured (for example a global git-lfs), each git call's
+  listing started `git rev-parse --show-toplevel` and the two `.lfsconfig` blob queries one after the other, three more
+  git processes in series on top of the `git config` listing. They now start together, so the three cost the wall time
+  of one. On Windows with a global git-lfs, one listing went from about 185 ms (median of 9) to about 102 ms, a slot
+  `reset` from about 2.4 s to 1.7 s, `cleanForChecks` from about 2.1 s to 1.5 s, and a clean WIP snapshot from about
+  0.74 s to 0.46 s. A listing still reads the configuration afresh before every git process and still picks the
+  `.lfsconfig` in the same order (the work tree's file, else the index's blob, else `HEAD`'s); its result and its errors
+  are the same. A repository with no program configured still starts one process per listing. When the work tree has
+  the `.lfsconfig` file, or the index has the blob, the queries that order would not have read are now also started
+  (and their result ignored): up to two extra short `git config`/`rev-parse` processes, running beside the others.
+
 ### Fixed
 
 - **OpenCode 2.3+: a background child's verification annotation reaches a parent whose turn ended on
