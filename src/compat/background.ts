@@ -855,6 +855,12 @@ export interface HeldResults extends HeldSink {
   hold(rec: HeldRecord): Promise<void>;
   /** Persists the child's final text with an active hold (`hold-text`), so a restart can re-run the gate (QA-2.1-6). */
   noteText(handle: string, text: string): Promise<void>;
+  /**
+   * Router notices for the parent about a held child (a role's authority request, a budget stop): they are appended to the verdict text of
+   * `handle`, whoever posts it (the gate or the processor). On a background host the parent's `subagent` call already ended with a
+   * `running` acknowledgement, so the verdict is the only report the parent gets (OpenCode 2.3+). Bounded; consumed by the post.
+   */
+  annotate(handle: string, notices: readonly string[]): void;
   /** True until the verdict entry is posted. */
   isHeld(child: string): boolean;
   /** Pure (§7.1). */
@@ -1158,6 +1164,9 @@ export function createHeldResults(deps: {
     }
   }
 
+  /** Notices waiting for the verdict of a handle ({@link HeldResults.annotate}). */
+  const noticesByHandle = new Map<string, string[]>();
+
   return {
     available: deps.available,
 
@@ -1279,7 +1288,19 @@ export function createHeldResults(deps: {
         .map((e) => ({ handle: e.handle, child: e.childSessionID, label: e.label ?? `session ${e.childSessionID}`, status: e.status }));
     },
 
-    async verdict(handle, v) {
+    annotate(handle, notices) {
+      const kept = notices.map((n) => n.trim()).filter((n) => n.length > 0);
+      if (kept.length === 0) return;
+      noticesByHandle.delete(handle);
+      noticesByHandle.set(handle, [...(noticesByHandle.get(handle) ?? []), ...kept]);
+      trimMap(noticesByHandle, MAX_EARLY_VERDICTS, () => false);
+    },
+
+    async verdict(handle, posted) {
+      // The router's notices for this child ride on its verdict (see `annotate`): taken once, here, before any path posts it.
+      const notices = noticesByHandle.get(handle);
+      noticesByHandle.delete(handle);
+      const v: HeldVerdict = notices === undefined ? posted : { ...posted, text: `${posted.text}\n\n${notices.join("\n")}` };
       const entry = byHandle.get(handle);
       if (entry === undefined) {
         // QA-2.1-24: its hold failed: the verdict that settles after the failure is posted as a plain notice too.
@@ -1704,6 +1725,10 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       }
     }
     const notices = await deps.roleCompletion(a, text);
+    // A held child reaches the parent only through its verdict, and the parent's call already ended with the running acknowledgement:
+    // the router's notices (authority request, budget stop, catalog failure) ride on that verdict. They are computed (and consumed) once,
+    // before the gate can post, so no path drops them. An unheld attempt shows them through the `completed` turn-state provider.
+    if (handle !== undefined) deps.held.annotate(handle, notices);
     const holdForGate = status === "succeeded" ? handle : undefined;
     // QA-2.1-17: a recovery runs after a restart: the plugin rebuilds the gate inputs from the journaled dispatch (`{}` when none).
     // An adopted dispatch whose child kept running (QA-DF1-21: a location the host evicted) ends by its end event instead, and its

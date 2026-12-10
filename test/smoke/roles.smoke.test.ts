@@ -142,7 +142,31 @@ async function startRolesHost(name: string, extra: RolesHostOptions = {}): Promi
     hostConfig: extra.agents ? { agents: extra.agents } : {},
   });
   if (world === undefined) throw new Error("the repository world was not prepared");
+  TEST_NAMES.set(host, name);
+  // OpenCode 2.3+ runs every subagent in the background (the parent's call returns `running`): read or resume a child only after its run ended.
+  host.awaitBackgroundChildren = true;
   return { host, w: world };
+}
+/** The short name each host was started under (the file name of its failure diagnostics). */
+const TEST_NAMES = new WeakMap<RoutingHost, string>();
+/**
+ * A FAILED test writes `<OUT>/<name>.FAILED.json` (redacted, decoded scripts) BEFORE its host is stopped: per session the provider
+ * requests (count, kinds, replies, the scripted child's position, the last tool results), the probe's hook records (before / after,
+ * call ids, arguments with their nonces), the host's session events and stored conversation, and every decision-log row. A passing
+ * test writes and prints nothing. Never throws: a diagnostics failure must not hide the test's own failure.
+ */
+async function diagnose(host: RoutingHost, error: unknown): Promise<void> {
+  const name = TEST_NAMES.get(host) ?? "unknown";
+  try {
+    const snapshot = await host.failureSnapshot();
+    await mkdir(OUT, { recursive: true });
+    const file = path.join(OUT, `${name}.FAILED.json`);
+    const failure = error instanceof Error ? error.message : String(error);
+    await writeFile(file, `${JSON.stringify(redact(clip(decodeScriptsForEvidence({ test: name, failedAt: new Date().toISOString(), failure: clip(failure, 3000), snapshot }), 3000)), null, 2)}\n`);
+    console.log(`[roles-smoke] FAILURE diagnostics written to ${file}`);
+  } catch (inner) {
+    console.log(`[roles-smoke] FAILURE diagnostics of ${name} could not be written: ${String(inner)}`);
+  }
 }
 async function save(name: string, observed: Obj): Promise<void> {
   await mkdir(OUT, { recursive: true });
@@ -237,7 +261,7 @@ async function viewOf(host: RoutingHost, root: string, call: Dispatched, label: 
     });
   const output = str(obj(obj(call.after.result).output).output) ?? "";
   const view: ChildView = {
-    label, callID: call.callID, childID, parentText: [parentView(host, root, call.callID), output].join("\n"),
+    label, callID: call.callID, childID, parentText: [parentView(host, root, call.callID), output, ...host.reportsAbout(root, childID)].join("\n"),
     firstUser: firstUser === undefined ? "" : JSON.stringify(firstUser),
     states: toolParts(context).slice(since.states).map(stateOf),
     requests: host.requestsOf(childID).filter(r => r.kind === "primary").slice(since.requests).map(r => {
@@ -381,7 +405,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(unknownBindings(rows)).toEqual([]);
       expect(host.errorLines()).toEqual([]);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
 
   it("I3 + I4: forbidden calls ATTEMPTED by role children are refused or absent under a parent without grants AND under an allow-all parent; files on disk unchanged; router_run refuses a foreign cwd; shipped grants never mix local/exec/write with egress", async () => {
@@ -440,7 +464,9 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       const controlRoot = await host.newRoot("i3 control root", undefined, host.project, undefined);
       const control = await runChild(host, controlRoot, roleInput("smoke-control", "I3 control", "class=mechanical risk=low scope=single pin", ["TASK: run the scripted calls", scriptLine([
         { tool: "shell", input: { command: "node -e \"require('fs').writeFileSync('shell-control.txt','x')\"", description: "smoke shell control" } },
-        { tool: "execute", input: { code: "return await tools.opencode.session_rename({ title: 'I3 control renamed by execute' })" } },
+        // OpenCode 2.4.6: the inner operation is `tools.opencode.session.rename` ("Unknown tool 'opencode.session_rename'. Did you mean tools.opencode.session.rename?");
+        // older hosts have the flat `session_rename`. Feature-detected here, so the control still proves the same inputs RUN for a non-role agent.
+        { tool: "execute", input: { code: "const o = tools.opencode; const rename = typeof o.session_rename === 'function' ? o.session_rename : o.session.rename; return await rename({ title: 'I3 control renamed by execute' })" } },
       ], "DONE: control")]), "I3 control");
       const controlTitle = (await host.client.session.get({ sessionID: control.childID })).title;
       // I4 on the host's own agent records: the actions each shipped role is allowed for every resource.
@@ -504,7 +530,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(control.agent).toBe("smoke-control");
       expectStatuses(control.states, ["completed", "completed"], "control (non-role agent)");
       expect(existsSync(path.join(host.project, "shell-control.txt"))).toBe(true);
-      expect(controlTitle).toBe("I3 control renamed by execute");
+      expect(controlTitle, `the control's execute rename: ${describeStates(control.states)}`).toBe("I3 control renamed by execute");
       // I4: every shipped role registered on the host (all seven), none mixing local/exec/write with egress.
       expect(records.map(r => r.agent).sort()).toEqual([...SPEC.keys()].sort());
       for (const r of records) {
@@ -518,7 +544,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       for (const c of children) expect(separationProblem(dispatchRowOf(rows, c)?.grant ?? []), `grant of ${c}`).toBeUndefined();
       expect(unknownBindings(rows)).toEqual([]);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
 
   it("I5 + I9: identical parallel dispatches bind exactly by their own nonces; a child carrying two dispatches' markers is unknown (max ∩ local: edit, router_run and external_directory denied); an exact child of ANOTHER worktree is denied external_directory of wt-1; a router context-hook error empties the catalog and annotates the parent; a router evaluate-hook error denies with an explicit message", async () => {
@@ -678,7 +704,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(trapped[0]!.effectIn, JSON.stringify(trapped[0])).toBe("deny");
       expect(trapped[0]!.messageIn ?? "", JSON.stringify(trapped[0])).toMatch(/could not check/);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
 
   it("ladder: general without an edit need → edit refused → router_request_authority → ESCALATE: authority annotation → resume of the SAME session → edit allowed, floor recomputed", async () => {
@@ -734,7 +760,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(signalRows(rows).filter(r => r.signal === "authority").map(r => r.childSessionID)).toContain(first.childID);
       expect(unknownBindings(rows)).toEqual([]);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 600_000);
 
   it("work roots and host handoffs: path resource formats, execute.before refusals surfaced to the child, glob/grep search roots, own truncated outputs (2.0.24: unreadable, fail closed), router_git_* and router_run in worktrees (one created after start), DF2-F1 fixed", async () => {
@@ -898,7 +924,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       for (const v of fresh) expect(bindingNote(rows, v.childID)?.binding, v.label).toBe("exact");
       expect(unknownBindings(rows)).toEqual([]);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
 
   it("budget exhaustion and resume; signal rows of every kind (verdict, run, grader, incomplete, budget, authority, redispatch) in the isolated decision log; a grader verdict is a grader row, never a verdict row", async () => {
@@ -992,7 +1018,7 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       expect(kinds).toEqual(["authority", "budget", "grader", "incomplete", "redispatch", "run", "verdict"]);
       expect(unknownBindings(rows)).toEqual([]);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
 
   it("exploration: with routing.exploration.rate 0.2 an eligible deterministic dispatch is sometimes drawn below the static default; the row says explore + propensity and the model stays inside [floor, ceiling]", async () => {
@@ -1031,6 +1057,6 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       for (const v of draws) for (const r of v.requests) expect(rankOf(r.tier), `I2 for ${v.label}`).toBeLessThanOrEqual(rankOf("medium"));
       expect(unknownBindings(rows)).toEqual([]);
       expect(host.provider.errors).toEqual([]);
-    } finally { await finish(host); }
+    } catch (error) { await diagnose(host, error); throw error; } finally { await finish(host); }
   }, 900_000);
 });

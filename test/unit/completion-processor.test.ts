@@ -785,6 +785,46 @@ describe("completion processor: finish, delta, notices", () => {
     expect(a.state).toBe("released");
   });
 
+  // OpenCode 2.3+: the parent's call ended with a `running` acknowledgement, so a held child reaches the parent only through its verdict.
+  it("role notices of a held attempt ride on its verdict when no gate runs (the processor posts it)", async () => {
+    const r = rig();
+    r.behavior.notices = ["[router] @explorer stopped on its tool-call budget", "  "];
+    r.behavior.finish = async () => finishResult({ verification: { kind: "required", verdict: "PASS" } });
+    await launch(r, "c1", "ses_c1", { handle: "vrf_h1" });
+    await r.proc.process("ses_c1", completion());
+    expect(r.posts).toHaveLength(1);
+    expect(r.posts[0]?.text).toContain('verdict="PASS"');
+    expect(r.posts[0]?.text).toContain("[router] @explorer stopped on its tool-call budget");
+  });
+
+  it("role notices of a held attempt ride on the verdict the GATE posts later, once", async () => {
+    const r = rig();
+    r.behavior.notices = ["[router] @general asked for more authority: edit."];
+    r.behavior.finish = async () => finishResult({ verification: { kind: "held", handle: "vrf_h1" } });
+    await launch(r, "c1", "ses_c1", { handle: "vrf_h1" });
+    await r.proc.process("ses_c1", completion());
+    expect(r.posts).toHaveLength(0); // the gate has not answered yet
+    await r.held.verdict("vrf_h1", { verdict: "UNVERIFIABLE", text: "ESCALATE: authority\n[router] UNVERIFIABLE", reason: "read-only" });
+    expect(r.posts).toHaveLength(1);
+    expect(r.posts[0]?.text).toContain("ESCALATE: authority\n[router] UNVERIFIABLE\n\n[router] @general asked for more authority: edit.");
+    // The notice was consumed by that post: a verdict of a later round on the same handle carries none.
+    expect(r.held.isHeld("ses_c1")).toBe(false);
+  });
+
+  it("held.annotate: nothing without notices, blank notices dropped, the text kept intact for another handle", async () => {
+    const r = rig();
+    await r.held.hold({ handle: "vrf_a", parentSessionID: PARENT, childSessionID: "ses_a", callID: "ca" });
+    await r.held.hold({ handle: "vrf_b", parentSessionID: PARENT, childSessionID: "ses_b", callID: "cb" });
+    r.held.annotate("vrf_a", ["  "]);
+    r.held.annotate("vrf_b", ["[router] note for b"]);
+    await r.held.verdict("vrf_a", { verdict: "PASS", text: "plain a" });
+    await r.held.verdict("vrf_b", { verdict: "PASS", text: "plain b" });
+    expect(r.posts.map((p) => String(p.text))).toEqual([
+      verdictText("vrf_a", "ses_a", { verdict: "PASS", text: "plain a" }),
+      verdictText("vrf_b", "ses_b", { verdict: "PASS", text: "plain b\n\n[router] note for b" }),
+    ]);
+  });
+
   it("a journal that throws does not fail the processing", async () => {
     const r = rig();
     const warns: string[] = [];
