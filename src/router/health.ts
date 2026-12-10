@@ -2,9 +2,10 @@
  * src/router/health.ts — opt-in endpoint health preflight (v2 only).
  *
  * Before a tier subagent is dispatched, the router may probe the tier model's
- * provider `/models` endpoint (OpenAI-compatible). If the endpoint is
- * unreachable or the model id is absent, the caller escalates the dispatch to
- * the next tier up (fast→medium→heavy). Results are TTL-cached so the probe
+ * provider `/models` endpoint (OpenAI-compatible). If the tier is down (the
+ * endpoint is unreachable or the model id is absent), the dispatch keeps its
+ * agent and carries the model of the next tier up that is not down, in the
+ * preset's tier order (`healthLadder`). Results are TTL-cached so the probe
  * adds no perceptible latency and a pod that flaps is re-checked within one
  * TTL window. No network/SDK beyond a single `fetch`; the live provider list
  * and clock are injected so the resolver is unit-testable.

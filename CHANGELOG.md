@@ -14,11 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tier's model. When the tier is down, the dispatch keeps the agent it named, with its permissions and its prompt,
   and carries the model, and variant, of the next tier up that is not down; it changes neither tier nor agent. The
   walk follows the preset's tier order (by `costRatio` when every tier has one, otherwise as listed). A tier is down
-  when its endpoint is unreachable or times out, answers a non-2xx status other than 401, 403 and 429, or does not
-  list the model (an empty `data` included). Unknown, and never escalated: 401, 403 and 429, a redirect (never
-  followed), a 2xx without a usable model list, a provider without a `baseURL`, a provider listing that fails. A tier
-  set to `probe: false` is never probed and stops the walk. A model the caller pins on a fresh dispatch skips the
-  preflight. A config reload is honoured. Inert unless `healthCheck.enabled` is `true`, and on OpenCode v1. Config:
+  when its endpoint is unreachable or does not respond within `timeoutMs`, answers a status other than 2xx, 3xx, 401,
+  403 and 429, or does not list the model (an empty `data` included). Unknown, and never escalated: 401, 403 and
+  429, a redirect (never followed), a 2xx without a usable model list, a provider without a `baseURL`, a provider
+  listing that fails (for `ttlMs`). A tier set to `probe: false` is never probed and stops the walk. A model the
+  caller pins on a fresh dispatch skips the preflight. A config reload is honoured by the next dispatch, and by the
+  grader once the plugin re-reads it. Inert on OpenCode v1, and on v2 unless `healthCheck.enabled` is `true`. Config:
   `healthCheck: { enabled, ttlMs (default 45000), timeoutMs (default 1500), probe: { <tier>: boolean } }`.
 - **OpenCode v2: under `routing.engine: "enforce"` the health preflight keeps the engine's choice unless it is down.**
   The agent the engine routes an escalated dispatch to is always kept; the escalated model replaces the engine's only

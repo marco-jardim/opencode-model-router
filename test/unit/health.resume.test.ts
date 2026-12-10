@@ -388,7 +388,6 @@ describe("health preflight under `enforce`: after route() only the model is re-a
     expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @heavy's endpoint is not down for gpu-b\/llama-70b#high, so the engine's dispatch is kept$/);
   });
 
-  /** A resume naming @fast of a child that runs @medium on `model`, with an escalate ladder that skips @medium. */
   it("a resume `enforce` sends to a child that already runs the escalated model: nothing to re-assert, no second probe, the engine's variant kept", async () => {
     // @fast and @medium on the box (gone); @heavy, never probed, on another model of the box: the walk resolves @heavy. The
     // child runs @medium on @heavy's model with its own variant, so `enforce` sends the resume there (A30): only the agent moved.
@@ -412,6 +411,7 @@ describe("health preflight under `enforce`: after route() only the model is re-a
     expect(fetchImpl).toHaveBeenCalledOnce(); // the walk's probe of groot; llama-70b is never probed
   });
 
+  /** A resume naming @fast of a child that runs @medium on `model`, with an escalate ladder that skips @medium. */
   async function resumeOffEscalateLadder(model: string) {
     resetDispatchRegistry();
     rememberDispatch("child-9", {
