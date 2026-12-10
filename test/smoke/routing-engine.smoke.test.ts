@@ -57,13 +57,28 @@ const V1_ENV_ISOLATION_COMMIT = "2a14ded";
  * elsewhere. It now gets an allow-listed environment with private XDG/APPDATA/LOCALAPPDATA/TEMP from the new v1 helper
  * `helpers/v1-isolated-env.ts` (guarded from now on) and reads the log from the isolated XDG_DATA_HOME. An earlier, narrower
  * fix of the same leak (`46dac26`, QA-0.P-17) was reverted in `9943abe` because this file is pinned.
+ *
+ * `6ec8d11` (test-only, keeps the v1 suite green, no v1 plugin behaviour): opencode-ai 1.19.x sends an effort on its own title
+ * request, so depth-effort compares the title request's effort with the same host run without the router instead of expecting
+ * none. Grader and orchestrator requests must still carry no effort, and an effort the router adds still fails the check.
  */
 const V1_REVIEWED_BASES: Readonly<Record<string, { base: string; reason: string }>> = {
   "test/smoke/deferred-catalog.smoke.test.ts": { base: V1_ENV_ISOLATION_COMMIT, reason: "#68/#95: allow-listed host env, private XDG/APPDATA/LOCALAPPDATA/TEMP, log read from the isolated XDG_DATA_HOME" },
   "test/smoke/helpers/v1-isolated-env.ts": { base: V1_ENV_ISOLATION_COMMIT, reason: "#68/#95: new v1 helper, the env builder of that fix" },
+  "test/smoke/depth-effort.smoke.test.ts": { base: "6ec8d11", reason: "keeps the v1 suite green on opencode-ai 1.19.x: the title request's effort is compared with a router-less baseline of the same host" },
 };
 /** `RESUME_END_WAIT_MS` of `src/index.ts`: the longest the delegate runner waits for a child's execution end after the child returned. */
 const RUNNER_END_WAIT_MS = 1_000;
+/**
+ * A host whose `call` / `dispatch` return only after the child's run ended and its report reached the root. OpenCode 2.3+ runs every
+ * subagent in the background (the call returns `running`), and the router holds a verified child's result until its verdict and refuses
+ * a resume of that child meanwhile: a scenario that reads a child's tool states or resumes a child waits for that, as the roles smoke does.
+ */
+async function startBackgroundHost(...args: Parameters<typeof RoutingHost.start>): Promise<RoutingHost> {
+  const host = await RoutingHost.start(...args);
+  host.awaitBackgroundChildren = true;
+  return host;
+}
 const d = RUN ? describe : describe.skip;
 
 const SONNET = { providerID: "anthropic", id: "claude-sonnet-5-5" } as const;
@@ -109,7 +124,7 @@ const inputOf = (h: HookRecord | undefined) => obj(h?.input);
 
 d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
   it("77 fast read-only: host refuses shell edit execute subagent and permits inspection", async () => {
-    const host = await RoutingHost.start("fast-readonly", { routing: null, hostConfig: {
+    const host = await startBackgroundHost("fast-readonly", { routing: null, hostConfig: {
       agents: { fast: { permissions: [{ action: "read", resource: "*readonly-blocked.txt", effect: "deny" }] } },
     } });
     const evidence: Obj[] = [];
@@ -658,7 +673,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
     });
   }, 60_000);
   it("7 openai responses: effort delivery of a same-model variant change on the OpenAI Responses route (A7 / QA-0P-26)", async () => {
-    const host = await RoutingHost.start("responses", {
+    const host = await startBackgroundHost("responses", {
       routing: { engine: "shadow" },
       providers: { openai: { settings: { baseURL: "$BASE_URL", apiKey: "keyless-smoke-fake" } } },
     });
@@ -722,7 +737,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
     }
   }, 300_000);
   it("H6 resume: floor lift, kept:resume:running, an honoured agent switch, a pinned resume, a non-child resume and a denied agent (A30 amended)", async () => {
-    const host = await RoutingHost.start("resume", { routing: { engine: "enforce" }, overrides: { enforcement: { escalate: { floorTier: "medium" } } } });
+    const host = await startBackgroundHost("resume", { routing: { engine: "enforce" }, overrides: { enforcement: { escalate: { floorTier: "medium" } } } });
     try {
       await runScenario("H6-resume-rules-on-the-host", "On a real host with escalate.floorTier=medium in enforce: (1) a fast dispatch is lifted to medium and the host's child runs medium/sonnet#medium; (2) a resume naming the original pick `fast` is rewritten to `medium` (row reason kept:resume:running) and the host's child STAYS medium; (3) a resume naming `heavy` on purpose is honoured: the host's switchAgent moves the child to heavy AND to heavy's model; (4) a resume naming `fast` is lifted to the floor (medium), never below it; (5) a resume of another root's child is rejected by the host AFTER the plugin's hooks ran, and the next resume naming the pick is still corrected (R2-1: the rejected call did not take the registration); a PINNED resume naming `fast` is not rewritten and the host moves the child to fast/sonnet#low (the behaviour the rule protects against); (6) an agent the session's permissions deny is refused by the host (`Subagent denied`) and the child stays where it was.", async s => {
         const rootID = await host.newRoot("resume root");
@@ -811,7 +826,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
       medium: { ...SMOKE_PRESET.medium, effort: "medium" },
       heavy: { ...SMOKE_PRESET.heavy, effort: "xhigh" },
     };
-    const host = await RoutingHost.start("effort", { routing: null, overrides: { presets: { smoke: effortPreset } } });
+    const host = await startBackgroundHost("effort", { routing: null, overrides: { presets: { smoke: effortPreset } } });
     try {
       await runScenario("H7-effort-r1-qa1522-f9", "Effort-configured tiers (variant AND effort per tier, like the shipped anthropic preset), no routing block: (QA-1.5-22) after a resume that switches the agent fast -> medium -> heavy -> fast the request carries the TARGET agent's effort once and not the previous agent's: on a same-model switch the previous agent's effort stays at the top level and the target's goes in-band (one entry), taking effect only if the provider honours in-band effort; on a model change the top level carries it and nothing is in-band; (R1) a bare-model resume after a variant stores what the host stores and sends what it sends; (F9) a default (bare) start resumed at #high delivers high. All recorded as a table; the verdict asserts the two safety properties that let the runner stop starting fresh (target effort once; effective effort equals the stored variant's).", async s => {
         const rootID = await host.newRoot("effort root");
@@ -865,7 +880,7 @@ d("routing engine on the real OpenCode v2 host (Phase 3.2)", () => {
       });
 
       // QA-1.5-22, distinguishing: the tier's `effort` differs from its `variant`, so the wire shows which of the two the request follows.
-      const distinct = await RoutingHost.start("effort-distinct", { routing: null, overrides: { presets: { smoke: {
+      const distinct = await startBackgroundHost("effort-distinct", { routing: null, overrides: { presets: { smoke: {
         fast: { ...SMOKE_PRESET.fast, effort: "low" },
         medium: { ...SMOKE_PRESET.medium, variant: "medium", effort: "xhigh" },
         heavy: { ...SMOKE_PRESET.heavy, effort: "xhigh" },
