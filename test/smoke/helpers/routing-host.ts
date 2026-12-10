@@ -189,6 +189,23 @@ export interface WireRequest {
   toolResult: boolean;
   reply: "tool" | "text" | "grader";
 }
+/** The fake key the smoke hosts' providers are configured with (`settings.apiKey`); a bearer carrying it is what the router's health probe should send. */
+export const SMOKE_API_KEY = "keyless-smoke-fake";
+/**
+ * One `GET <baseURL>/models` the provider answered (the router's opt-in `healthCheck` probe). The `Authorization` header's VALUE is never
+ * kept, only its kind, so evidence can name a probe without carrying a credential.
+ */
+export interface ModelsRequest {
+  /** Arrival order, in the same sequence as {@link WireRequest.seq} (a probe and a model request can be ordered against each other). */
+  seq: number;
+  path: string;
+  /** `absent`: no Authorization header; `bearer`: `Bearer <something>`; `other`: any other scheme. */
+  authorization: "absent" | "bearer" | "other";
+  /** The bearer is exactly {@link SMOKE_API_KEY} (the key the host's provider config holds). */
+  configuredKey: boolean;
+  /** The request carries the probe plugin's `x-proof-*` tags, which only the host's own model requests get (the router's probe is a plain fetch). */
+  taggedAsHostRequest: boolean;
+}
 const GRADER_MARK = "independent, skeptical verification grader";
 /** One scripted step of a child (`CHILD_SCRIPT64`, see RoutingProvider.childScript). */
 export interface ScriptStep { readonly tool: string; readonly input: Obj }
@@ -212,6 +229,13 @@ export interface ReplyOverride { readonly text?: string; readonly tool?: string;
  * Reported input tokens are body-length/4 so the context growth of a resumed child is visible in the host's own totals. */
 export class RoutingProvider {
   readonly requests: WireRequest[] = [];
+  /** Every `GET …/models` answered (see {@link listedModelIds}); empty unless something lists models (the router's `healthCheck` probe). */
+  readonly modelListings: ModelsRequest[] = [];
+  /**
+   * The model ids `GET …/models` lists, as the provider's own ids (no `provider/` prefix: `claude-sonnet-5-5`). Default: every model of
+   * {@link MODELS}, so a router whose `healthCheck` is on finds every tier up. A test removes ids to make the tiers on them look down.
+   */
+  listedModelIds: string[] = Object.values(MODELS).map(model => model.slice(model.indexOf("/") + 1));
   readonly errors: string[] = [];
   readonly graderVerdicts: boolean[] = [];
   graders = 0;
@@ -245,6 +269,20 @@ export class RoutingProvider {
       const raw = Buffer.concat(chunks).toString();
       const header = (key: string) => { const value = req.headers[key]; return Array.isArray(value) ? value[0] : value; };
       const url = req.url ?? "";
+      // The router's opt-in `healthCheck` probe: GET <baseURL>/models (baseURL ends in /v1, see `start`). Any other non-POST stays a 404.
+      const pathname = url.split("?")[0] ?? "";
+      if (req.method === "GET" && /\/models\/?$/.test(pathname)) {
+        const authorization = header("authorization");
+        this.modelListings.push({
+          seq: ++this.sequence, path: pathname,
+          authorization: authorization === undefined ? "absent" : /^Bearer\s+\S+/i.test(authorization) ? "bearer" : "other",
+          configuredKey: authorization === `Bearer ${SMOKE_API_KEY}`,
+          taggedAsHostRequest: header("x-proof-session") !== undefined,
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: this.listedModelIds.map(id => ({ id, object: "model" })) }));
+        return;
+      }
       if (req.method !== "POST") { res.writeHead(404).end(); return; }
       const body = obj(JSON.parse(raw));
       const responses = /\/responses(\?|$)/.test(url);
@@ -689,7 +727,7 @@ export const SMOKE_PRESET = {
 };
 
 /** A second scripted provider: the same server answers `/v1/responses` (OpenAI Responses). Pass as `providers` of `HostOptions`. */
-export const OPENAI_PROVIDER: Obj = { openai: { settings: { baseURL: "$BASE_URL", apiKey: "keyless-smoke-fake" } } };
+export const OPENAI_PROVIDER: Obj = { openai: { settings: { baseURL: "$BASE_URL", apiKey: SMOKE_API_KEY } } };
 /** A host agent entry (`hostConfig.agents[name]`) with NO `model` key: the caller's fields are copied, a `model` / `variant` is refused. */
 export function agentWithoutModel(fields: Obj = {}): Obj {
   if ("model" in fields || "variant" in fields) throw new Error("agentWithoutModel: the entry must not carry a model or variant");
@@ -906,7 +944,7 @@ export class RoutingHost {
       model: ref(root),
       plugins: [...(preProbe ? [preProbe] : []), ...(this.options.prePlugins ?? []), ...(this.options.withoutRouter ? [] : [ROOT]), ...(this.options.extraPlugins ?? []), probe],
       // #189 keyed lane: no apiKey, so the host authenticates from its own credential store (keyedDataHome).
-      providers: { anthropic: { settings: this.options.keyedDataHome !== undefined ? { baseURL } : { baseURL, apiKey: "keyless-smoke-fake" } }, ...this.resolveProviders(baseURL) },
+      providers: { anthropic: { settings: this.options.keyedDataHome !== undefined ? { baseURL } : { baseURL, apiKey: SMOKE_API_KEY } }, ...this.resolveProviders(baseURL) },
       ...obj(typeof this.options.hostConfig === "function" ? this.options.hostConfig(this.root) : this.options.hostConfig),
     }));
     this.plan = { executable, env, probeConfig, preProbe, preProbeConfig };
