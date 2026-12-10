@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, stat, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -380,6 +380,36 @@ describe("PlanSlotPools lazy facades", () => {
     await expect(pool.of("finished").acquire("finished", "plan:finished:T1", "c".repeat(40))).rejects.toMatchObject({ code: "E_PLAN_STATE" });
   }, 15_000);
 
+  it("a complete gc of a finished plan removes its empty plan directory, through the live pool and a gc-only handle", async () => {
+    const { pool, factory, made, log } = await rig();
+    const removeEmptyDir = vi.fn(async () => true);
+    const make = factory.getMockImplementation()!;
+    factory.mockImplementation(ledger => Object.assign(make(ledger), { removeEmptyDir }));
+    const view = pool.of("finished");
+    await view.list();
+    const live = made.get("finished")!;
+    // A partial collection (a slot left behind) keeps the directory and the live pool.
+    live.gc.mockResolvedValueOnce({ removed: [], reported: ["C:/slots/finished/slot-1: EBUSY: resource busy or locked, rmdir"] });
+    await view.gc(async () => true);
+    expect(removeEmptyDir).not.toHaveBeenCalled();
+    expect(live.close).not.toHaveBeenCalled();
+    // A plan that is not finished keeps it too.
+    expect(await view.gc(async () => false)).toEqual({ removed: [], reported: [] });
+    expect(removeEmptyDir).not.toHaveBeenCalled();
+    // The complete collection: the pool closes, then the empty directory goes.
+    expect(await view.gc(async () => true)).toEqual({ removed: ["finished"], reported: [] });
+    expect(live.close).toHaveBeenCalledOnce();
+    expect(removeEmptyDir).toHaveBeenCalledOnce();
+    // A later gc of the closed view runs through a gc-only handle and removes the directory as well.
+    expect(await view.gc(async () => true)).toEqual({ removed: ["finished"], reported: [] });
+    expect(made.get("finished")).not.toBe(live);
+    expect(removeEmptyDir).toHaveBeenCalledTimes(2);
+    // A directory that cannot be read is logged, never the gc's failure.
+    removeEmptyDir.mockRejectedValueOnce(new Error("EACCES: permission denied"));
+    expect(await view.gc(async () => true)).toEqual({ removed: ["finished"], reported: [] });
+    expect(log).toHaveBeenCalledWith("warn", "the empty plan slots directory could not be removed", { planId: "finished", error: "EACCES: permission denied" });
+  }, 15_000);
+
   it("recreating a purged plan gets fresh slots while old views stay fenced", async () => {
     const { pool, store, made } = await rig();
     const old = pool.of("finished");
@@ -500,14 +530,19 @@ describe("createExecutor assembly seams", () => {
   beforeEach(() => { vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue([]); });
 
   it("every assembled executor git call carries the repository-only driver blanking, read for that call (required, the call's location and environment)", async () => {
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      { code: args.includes("--includes") ? 1 : 0, signal: null, stdout: args.includes("--includes") ? "" : "output", stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const listing = vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue(["-c", "filter.evil.clean=", "-c", "filter.evil.required=true"]);
     const h = capture();
     await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
     await h.compiler.git.run(["status"], prepared.toplevel);
-    expect(run).toHaveBeenNthCalledWith(1, [...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
-      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } });
+    // The runner also reads the user's line-ending configuration (`config --includes --get`) before its first call; that is
+    // not one of the calls under test.
+    const commands = run.mock.calls.filter(([args]) => !args.includes("--includes"));
+    expect(commands[0]).toEqual([[...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
+      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } }]);
     expect(listing).toHaveBeenCalledTimes(2); // read again for every call
     expect(listing.mock.calls[0]?.[0]).toBe(prepared.toplevel);
     expect(listing.mock.calls[0]?.[1]).toMatchObject({ required: true, location: [], env: gitModule.hardenedEnvironment({ GIT_LFS_SKIP_SMUDGE: "1" }) });
@@ -625,6 +660,17 @@ describe("createExecutor assembly seams", () => {
     return { executor, host, deps: captured.runtime, compiler: captured.compiler, inner: captured.inner };
   }
 
+  it("resolves the git executable once and hands that resolution to the hardened runner, the listing wrapper and the user runner", () => {
+    const shared = () => "git-shared";
+    const resolution = vi.spyOn(gitModule, "executorGitExecutable").mockReturnValue(shared);
+    const runners = vi.spyOn(gitModule, "createGitRunner");
+    const wrappers = vi.spyOn(gitModule, "withRepositoryDrivers");
+    capture();
+    expect(resolution).toHaveBeenCalledOnce();
+    expect(runners.mock.calls.map(([options]) => [options.mode, options.executable])).toEqual([["hardened", shared], ["user", shared]]);
+    expect(wrappers.mock.calls.map(([, , executable]) => executable)).toEqual([shared]);
+  });
+
   it("wires the user-mode identity resolver into assembled runtime commits without weakening hardening", async () => {
     const raw = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => ({
       code: 0, signal: null, stdout: args.includes("status") ? " M a.ts\n" : args.includes("rev-parse") ? "c".repeat(40) : "",
@@ -664,7 +710,9 @@ describe("createExecutor assembly seams", () => {
       clearTimer: handle => { timers.delete(handle.id); } };
     vi.spyOn(ledgerModule, "createNodeClock").mockReturnValue(clock);
     const raw = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "c".repeat(40), stderr: "", truncated: false, durationMs: 0 }));
-    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run: raw });
+    // `raw` is every call the tests inspect; the user's line-ending configuration read (`config --includes --get`) answers "not set".
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run: (args, opts) => args.includes("--includes")
+      ? Promise.resolve({ code: 1, signal: null, stdout: "", stderr: "", truncated: false, durationMs: 0 }) : raw(args, opts) });
     vi.spyOn(configModule, "validateSlotsDir").mockReturnValue({ ok: true });
     const pool = slotsDouble(), poolFactory = vi.spyOn(poolModule, "createSlotPool").mockReturnValue(pool);
     const provisioner = vi.spyOn(provisionModule, "createProvisioner").mockReturnValue({
@@ -779,24 +827,81 @@ describe("createExecutor assembly seams", () => {
     await expect(h.deps.checkSlotsDir?.(expected, prepared.toplevel, value.planId)).rejects.toThrow("slots point into repo");
   }, 15_000);
 
-  it("compiler git is hardened and bounded; missing exit codes fail closed", async () => {
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+  it("every assembled executor git call carries the user's line-ending conversion, read once (the WIP save and the commit see the checkout as GitOps made it)", async () => {
+    const answer = (args: readonly string[]) => args.includes("--includes")
+      ? { code: args.at(-1) === "core.autocrlf" ? 0 : 1, stdout: args.at(-1) === "core.autocrlf" ? "true\n" : "" }
+      : { code: 0, stdout: "output" };
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => ({ ...answer(args), signal: null, stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
-    expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output" });
+    await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
+    await h.compiler.git.run(["status"], prepared.toplevel);
+    expect(run.mock.calls.filter(([args]) => !args.includes("--includes")).map(([args]) => args)).toEqual([
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "rev-parse", "HEAD"],
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "status"],
+    ]);
+    expect(run.mock.calls.filter(([args]) => args.includes("--includes")).map(([args]) => args.at(-1))).toEqual(["core.autocrlf", "core.eol"]);
+  });
+
+  it("an executor git call whose line-ending configuration cannot be read fails with the read's error, and the next call reads again", async () => {
+    let broken = true;
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      args.includes("--includes")
+        ? { code: broken ? 128 : 1, signal: null, stdout: "", stderr: broken ? "fatal: bad config" : "", truncated: false, durationMs: 0 }
+        : { code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    await expect(h.compiler.git.run(["status"], prepared.toplevel)).rejects.toMatchObject({ code: "E_GIT", message: expect.stringContaining("config core.autocrlf") });
+    expect(run.mock.calls.filter(([args]) => !args.includes("--includes"))).toHaveLength(0); // the call itself never ran
+    broken = false;
+    expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
+  });
+
+  it("compiler git is hardened and bounded; missing exit codes fail closed", async () => {
+    // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      { code: args.includes("--includes") ? 1 : 0, signal: null, stdout: args.includes("--includes") ? "" : "output", stderr: "", truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
     expect(run).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
     run.mockResolvedValue({ code: null, signal: "SIGTERM", stdout: "", stderr: "", truncated: false, durationMs: 0 });
-    expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: -1, stdout: "" });
+    expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: -1, stdout: "", stderr: "" });
+  }, 15_000);
+
+  it("#288: the compiler git seam forwards stderr, so git's ownership refusal fails compile with the safe.directory advice", async () => {
+    const refusal = "fatal: detected dubious ownership in repository at 'D:/x'\nTo add an exception for this directory, call:\n\n"
+      + "\tgit config --global --add safe.directory D:/x\n";
+    // The ownership refusal answers every call but the line-ending configuration read (`config --includes --get`, "not set").
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (args.includes("--includes")
+      ? { code: 1, signal: null, stdout: "", stderr: "", truncated: false, durationMs: 0 }
+      : { code: 128, signal: null, stdout: "", stderr: refusal, truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    expect(await h.compiler.git.run(["rev-parse", "--show-toplevel"], prepared.toplevel)).toEqual({ code: 128, stdout: "", stderr: refusal });
+    const dir = realpathSync.native(await mkdtemp(join(tmpdir(), "omr-compile-ownership-"))); roots.push(dir);
+    const plan = join(dir, "PLAN.md");
+    await writeFile(plan, "# Plan\n\n## Phase 1\n\n- Implement src/a.ts\n");
+    const options = { orchestratorSessionID: "root", config: buildDraft(0, "plan-a").config, now: h.deps.clock.iso() };
+    const failure = h.deps.compiler.compile(plan, options);
+    await expect(failure).rejects.toBeInstanceOf(ExecutorError);
+    await expect(failure).rejects.toMatchObject({ code: "E_INVALID_INPUT",
+      message: expect.stringContaining("dubious ownership") });
+    await expect(failure).rejects.toThrow("`git config --global --add safe.directory \"D:/x\"`");
+    await expect(failure).rejects.not.toThrow("is not inside a git repository");
   }, 15_000);
 
   it("approval validation re-reads the base branch tip before any integration worktree is created", async () => {
     const h = await queueRig();
     const validate = h.deps.checkSlotsDir as (slotsDir: string, toplevel: string, planId: string) => Promise<void>;
     const old = h.value.repo.baseCommit, moved = "d".repeat(40);
-    h.raw.mockResolvedValue({ code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 });
+    // The changed-path list is best effort: a failing `git diff` leaves it out.
+    h.raw.mockImplementation(async args => args.includes("diff")
+      ? { code: 128, signal: null, stdout: "", stderr: "bad object", truncated: false, durationMs: 0 }
+      : { code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 });
     await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({
       code: "E_STALE_BASE",
-      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; recompile`,
+      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; commit the plan file before compile, then recompile`,
     });
     expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "rev-parse", "--verify", `refs/heads/${h.value.repo.baseBranch}^{commit}`],
       { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
@@ -807,6 +912,41 @@ describe("createExecutor assembly seams", () => {
     await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).resolves.toBeUndefined();
     h.raw.mockResolvedValue({ code: 1, signal: null, stdout: "", stderr: "missing branch", truncated: false, durationMs: 0 });
     await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({ code: "E_GIT" });
+  }, 15_000);
+
+  it("E_STALE_BASE survives a `git diff` that throws: the list is left out", async () => {
+    const h = await queueRig();
+    const validate = h.deps.checkSlotsDir as (slotsDir: string, toplevel: string, planId: string) => Promise<void>;
+    const old = h.value.repo.baseCommit, moved = "d".repeat(40);
+    h.raw.mockImplementation(async args => {
+      if (args.includes("diff")) throw new Error("spawn EAGAIN");
+      return { code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 };
+    });
+    await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({
+      code: "E_STALE_BASE",
+      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; commit the plan file before compile, then recompile`,
+      detail: { baseBranch: h.value.repo.baseBranch, old, new: moved, changed: [] },
+    });
+  }, 15_000);
+
+  it("E_STALE_BASE lists the changed paths", async () => {
+    const h = await queueRig();
+    const validate = h.deps.checkSlotsDir as (slotsDir: string, toplevel: string, planId: string) => Promise<void>;
+    const old = h.value.repo.baseCommit, moved = "d".repeat(40);
+    const paths = Array.from({ length: 12 }, (_, i) => `docs/plans/p${i}.md`);
+    h.raw.mockImplementation(async args => args.includes("diff")
+      ? { code: 0, signal: null, stdout: `${paths.join("\n")}\n`, stderr: "", truncated: false, durationMs: 0 }
+      : { code: 0, signal: null, stdout: `${moved}\n`, stderr: "", truncated: false, durationMs: 0 });
+    await expect(validate(h.value.config.slotsDir!, prepared.toplevel, h.value.planId)).rejects.toMatchObject({
+      code: "E_STALE_BASE",
+      message: `base branch ${h.value.repo.baseBranch} moved ${old}→${moved} since compile; changed: ${paths.slice(0, 10).join(", ")} (+2 more); ` +
+        "commit the plan file before compile, then recompile",
+      detail: { baseBranch: h.value.repo.baseBranch, old, new: moved, changed: paths.slice(0, 10) },
+    });
+    expect(h.raw).toHaveBeenCalledWith([...gitToolsModule.hardeningArgs(), "diff", "--name-only", old, moved],
+      { cwd: prepared.toplevel, timeoutMs: 5_000, env: gitModule.EXECUTOR_GIT_ENV });
+    expect(h.raw.mock.calls.some(([args]) => args.includes("update-ref"))).toBe(false);
+    expect(h.poolFactory).not.toHaveBeenCalled();
   }, 15_000);
 
   it("QA-PDF21-10: approval uses the plan id, never the slots directory basename", async () => {

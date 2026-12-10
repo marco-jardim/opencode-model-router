@@ -294,10 +294,18 @@ For a local checkout, replace the package name with its absolute directory path.
 V2 loads the package's `server.ts` definition; v1 continues to load the original
 function from `src/index.ts`. Existing v1 configuration does not need to change.
 
-> **OpenCode v1: feature freeze.** Since 2026-10-09, v1 support gets fixes for
-> regressions and security issues only. Every new feature targets OpenCode v2 and
-> stays inert on v1 (at most one notice, no behaviour), as roles mode already does.
-> See the [changelog entry](CHANGELOG.md#250---2026-10-09).
+> **OpenCode v1: deprecated, removed in 3.0.0.** OpenCode moved to 2.0, where 1.0
+> plugins do not work ([release note](https://anoma.ly/notes/opencode-2-0)), and
+> upstream no longer fixes 1.x. On v1 the plugin works as before and logs one
+> deprecation notice per process. opencode-model-router 3.0.0 removes v1 support;
+> the 2.x line then gets security fixes only, until 2027-03-31. Upgrade OpenCode
+> with `opencode upgrade --major`. Decision record:
+> [ADR 0009](docs/adr/0009-opencode-v1-sunset.md).
+>
+> **OpenCode v1: feature freeze.** Since 2026-10-09, and until the removal, v1
+> support gets fixes for regressions and security issues only. Every new feature
+> targets OpenCode v2 and stays inert on v1 (at most one notice, no behaviour), as
+> roles mode already does. See the [changelog entry](CHANGELOG.md#250---2026-10-09).
 
 Routing, tool guards and verification use the same engine on both versions. V2
 uses its native `subagent` tool to create real child sessions, preserving the
@@ -1169,11 +1177,13 @@ forever. All are integers in milliseconds and live under `enforcement.verify`. T
 | Key | Bundled `tiers.json` | Code default (key unset) | Bounds |
 |-----|----------------------|--------------------------|--------|
 | `delegateTimeoutMs` | `600000` (10 min) | `600000` | One producer turn. |
-| `graderTimeoutMs` | `60000` (1 min), every tier | fast `60000` / medium `180000` / heavy `600000` | One grader turn. |
-| `gateBudgetMs` | not shipped | `90000` (90 s) | The whole acceptance gate. |
+| `graderTimeoutMs` | `120000` (2 min), every tier | fast `60000` / medium `180000` / heavy `600000` | One grader turn. |
+| `gateBudgetMs` | not shipped | `300000` (5 min) | The whole acceptance gate. |
 
 A set `graderTimeoutMs` replaces the per-tier grader defaults for every grader tier, so with
-the bundled file a medium or heavy grader also gets 60 s. To give slower graders longer, set a
+the bundled file a medium or heavy grader also gets 120 s. A grader turn that times out is
+retried once on the next tier, bounded by what is left of the gate budget, so the 300 s budget
+leaves that retry a usable share after a full first turn. To give slower graders longer, set a
 larger value in an overrides file, and raise `gateBudgetMs` with it: the gate budget bounds
 the whole gate, graders included ([`verify` keys](docs/CONFIG_REFERENCE.md#verify)).
 
@@ -1213,6 +1223,7 @@ Full field notes are in [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md).
 - `docs/TUI_STATUS.md` — the OpenCode v2 TUI status: what it shows, `cli.json` options, the effort channel, limitations
 - `docs/EXECUTOR.md` — the plan executor: `/plan`, `router_plan`, configuration, safety model, recovery, platform notes, troubleshooting
 - `docs/adr/0007-critical-path-execution.md` — the decisions behind the plan executor
+- `docs/GOAL.md` — the router goal (`/router-goal`, OpenCode v2): commands, rounds (hard gate, then grader), caps, restart, exclusivity with the built-in `/goal`
 
 > These files are not included in the npm tarball. This section is the self-contained summary; the docs are available in the repository for contributors and advanced users.
 
@@ -1258,7 +1269,7 @@ With `routing.delegation: "roles"` the orchestrator stops picking tiers: it disp
 | `general` | anything else; authority follows the task's needs | fast–heavy |
 
 - **Least privilege.** Each role has a fixed maximum authority, and no role holds the web together with reads, runs or edits. Commands run through `router_run` (allowlisted scripts and commands, fixed argv, no shell controlled by the caller; npm script bodies still run in npm's pinned script shell); raw shell stays with the tier agents.
-- **Scoped test runs.** Use `router_run` with `script: "test-files"` and `args: ["test/unit/x.test.ts"]` (plus the dispatch's `cwd`). Package-script calls with arguments are refused with configured command names and patterns, same-script commands first; argument acceptance is unchanged.
+- **Scoped test runs.** Use `router_run` with `script: "test-files"` and `args: ["test/unit/x.test.ts"]` (plus the dispatch's `cwd`). Package-script calls with arguments are refused with configured command names and patterns, same-script commands first; argument acceptance is unchanged. `cwd` may also be another linked worktree of the same repository (a clean baseline for an A/B run) that is not locked, not the orchestrator's checkout, not held by another dispatch, and that a `root=` could bind; other repositories stay refused ([`router_run`](docs/ROLES.md#router_run)).
 - **Authority sets the floor.** Reading may use the cheapest tier; an edit goes below `medium` only when the router itself runs the acceptance checks on a low-risk, single-file change, and edit + run never goes below `medium` (`heavy` without those checks).
 - **Budgets per role.** A role that runs out of calls returns `NEED MORE: budget` and is resumed in the same session; that is never counted as a failure.
 - **Evidence from verification only.** Only verdicts move the routing evidence: the router's deterministic checks, and an independent LLM grader at half weight. Router-observed runs, incomplete returns and re-dispatches are recorded as routing statistics; a bare `DONE` counts for nothing.
@@ -1383,6 +1394,7 @@ Turn it off with `"options": { "enabled": false }`, or with the selector `"-open
 | `/plan pause\|resume\|abort <planId>` | Pause, resume or abort a plan (integrated work stays) |
 | `/plan land <planId>` | Land a finished plan (fast-forward, clean checkout only) |
 | `/plan adopt <planId>` | Adopt a running or paused plan whose owning session is gone |
+| `/router-goal <objective>\|status\|pause\|resume\|clear` | OpenCode v2 (≥ 2.2.1): work toward an objective until the router's `testsPass` hard gate on the changed files and a grader on another model both pass; 30 rounds / 3 stalls / 2 h / 2M tokens caps ([Router goal](docs/GOAL.md)) |
 | `/bypass [on\|off]` | Toggle the router off/on for the session |
 
 **Work roots and cross-repo (OpenCode v2, roles mode).** A role dispatch works in one work root: the session
@@ -1432,7 +1444,11 @@ These are character counts of the prompts the shipped config actually produces, 
 
 ## Requirements
 
-- [OpenCode](https://opencode.ai) v1 (`>=1.0.0 <2.0.0`) or v2 **2.0.20+** (TUI status: 2.0.24+)
+- [OpenCode](https://opencode.ai) v1 (`>=1.0.0 <2.0.0`) or v2 **2.0.20+** (TUI status: 2.0.24+). OpenCode v1 is
+  **deprecated**: opencode-model-router 3.0.0 removes v1 support, and the 2.x line then gets security fixes only, until
+  2027-03-31. Upgrade OpenCode with `opencode upgrade --major`
+  ([OpenCode 2.0 release note](https://anoma.ly/notes/opencode-2-0); decision record:
+  [ADR 0009](docs/adr/0009-opencode-v1-sunset.md)).
 - Node.js 22+ (developing the plugin itself needs Node 22.18+, see [CONTRIBUTING.md](CONTRIBUTING.md#node-versions))
 - Provider API keys configured in OpenCode
 

@@ -624,7 +624,8 @@ export interface RunResolver {                       // V6: wired by 5.1 to rout
 }
 export interface TestComponent { framework: "node" | "pytest"; full: ResolvedCommand }
 export interface CheckSelection { typecheck: ResolvedCommand | null; tests: TestComponent[]; extras: ResolvedCommand[] }
-export type CheckErrorReason = "prepare" | "slot-lost" | "spawn" | "resolve" | "preempted" | "interrupted";
+export type CheckErrorReason = "prepare" | "slot-lost" | "spawn" | "resolve" | "preempted" | "interrupted"
+  | "timeout";                                       // #288 D8: killed at routing.run.timeoutMs; never retried
 export interface ComponentResult { name: "typecheck" | "tests" | "extra" | "regression"; label: string;
   exitCode: number | null; timedOut: boolean; durationMs: number; scope: "spec" | "no-affected" | "full" | "rerun"; flakyIds: string[] }
 export type CheckResult =

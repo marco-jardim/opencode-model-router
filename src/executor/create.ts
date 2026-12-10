@@ -16,7 +16,7 @@ import { hardeningArgs, spawnBounded, workRootGuards } from "../router/git-tools
 import { onDrvfs, UNKNOWN_DRVFS_ROOT, wslDrvfsRoot, type CommonDirDeps } from "../router/common-dir";
 import { createCapacityController } from "./capacity";
 import { createPlanCompiler, type CompilerDeps } from "./compile";
-import { createGitOps, createGitRunner, readCommitIdentity, withRepositoryDrivers } from "./git";
+import { createGitOps, createGitRunner, executorGitExecutable, lineEndingArgs, readCommitIdentity, withRepositoryDrivers } from "./git";
 import { BackgroundRuns, createIntegrateGit, createIntegrationChecks, createWriteGuard } from "./integrate/checks";
 import { createLander } from "./integrate/land";
 import { createPhaseSuiteRunner } from "./integrate/phase-suite";
@@ -129,14 +129,24 @@ export class PlanSlotPools {
         if (entry.closed) {
           // QA-5.1-22: the gc-only handle creates no directory.
           const pool = this.deps.makePool(await this.deps.store.read(planId));
-          try { await pool.open({ create: false }); return await pool.gc(finished, opts); }
-          finally { pool.close(); }
+          try {
+            await pool.open({ create: false });
+            const result = await pool.gc(finished, opts);
+            // A complete collection of a finished plan also removes its empty `<root>\<planId>` (as purge does).
+            if (result.reported.length === 0 && await finished(planId)) await this.removePlanDir(planId, pool);
+            return result;
+          } finally { pool.close(); }
         }
         const pool = await get();
         const result = await pool.gc(finished, opts);
         // A partial collection must keep its markers readable for the next save preflight, even though the pool
-        // itself already fences writes. A successful collection has nothing left to inspect.
-        if (await finished(planId) && result.reported.length === 0) { entry.closed = true; pool.close(); }
+        // itself already fences writes. A successful collection has nothing left to inspect, and its empty
+        // `<root>\<planId>` goes with it (as purge does), so an aborted plan that is never purged leaves no folder.
+        if (await finished(planId) && result.reported.length === 0) {
+          entry.closed = true;
+          pool.close();
+          await this.removePlanDir(planId, pool);
+        }
         return result;
       },
     };
@@ -144,6 +154,15 @@ export class PlanSlotPools {
     // Keep the memoized promise and closed flag in the same cell as the facade.
     this.entries.set(planId, Object.assign(entry, { view }));
     return view;
+  }
+
+  /** The empty plan directory after a complete gc; a failure to read it is logged, never the gc's failure. */
+  private async removePlanDir(planId: PlanId, pool: OpenPool): Promise<void> {
+    try {
+      await pool.removeEmptyDir?.();
+    } catch (error) {
+      this.deps.log?.("warn", "the empty plan slots directory could not be removed", { planId, error: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   /** A newly created plan may reuse an id; old views retain their own closed entry and stay fenced. */
@@ -231,14 +250,35 @@ function checkSlotsDir(slotsDir: string, toplevel: string): void {
   if (!result.ok) throw new ExecutorError("E_INVALID_INPUT", result.reason);
 }
 
-/** Approval must still target the branch tip captured by compile, before any integration worktree is created. */
+/** Most changed paths an E_STALE_BASE message names. */
+const STALE_BASE_PATHS = 10;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+/**
+ * Approval must still target the branch tip captured by compile, before any integration worktree is created. A moved
+ * base names what changed (best effort: a failing `git diff` leaves the list out); the usual cause is a plan file
+ * committed after compile. The base is never moved for the user.
+ */
 async function checkBase(git: RuntimeDeps["git"], repo: LedgerV1["repo"]): Promise<void> {
   const result = await git.run(["rev-parse", "--verify", `refs/heads/${repo.baseBranch}^{commit}`], { cwd: repo.toplevel, timeoutMs: 5_000 });
   if (result.code !== 0) throw new ExecutorError("E_GIT", `could not read base branch ${repo.baseBranch}`);
   const head = result.stdout.trim();
   if (head !== repo.baseCommit) {
-    throw new ExecutorError("E_STALE_BASE", `base branch ${repo.baseBranch} moved ${repo.baseCommit}→${head} since compile; recompile`,
-      { baseBranch: repo.baseBranch, old: repo.baseCommit, new: head });
+    let changed: string[] = [];
+    if (COMMIT_SHA_RE.test(repo.baseCommit) && COMMIT_SHA_RE.test(head)) {
+      try {
+        const diff = await git.run(["diff", "--name-only", repo.baseCommit, head], { cwd: repo.toplevel, timeoutMs: 5_000 });
+        if (diff.code === 0) changed = diff.stdout.split(/\r?\n/).filter((line) => line !== "");
+      } catch {
+        changed = []; // best effort: a git that cannot run leaves the list out, never replaces E_STALE_BASE
+      }
+    }
+    const shown = changed.slice(0, STALE_BASE_PATHS);
+    const more = changed.length - shown.length;
+    const list = shown.length === 0 ? "" : `; changed: ${shown.join(", ")}${more > 0 ? ` (+${more} more)` : ""}`;
+    throw new ExecutorError("E_STALE_BASE",
+      `base branch ${repo.baseBranch} moved ${repo.baseCommit}→${head} since compile${list}; commit the plan file before compile, then recompile`,
+      { baseBranch: repo.baseBranch, old: repo.baseCommit, new: head, changed: shown });
   }
 }
 
@@ -402,12 +442,19 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
   let pools: PlanSlotPools | null = null;
   let launcher: ReturnType<typeof createTaskLauncher> | null = null;
   try {
-    const rawGit = createGitRunner({ mode: "hardened", toplevel });
+    // One resolution of the git executable for the calls, their driver listings and the identity read: a listing runs the binary
+    // of the call it protects.
+    const executable = executorGitExecutable(toplevel);
+    const rawGit = createGitRunner({ mode: "hardened", toplevel, executable });
     // Every executor git call (GitOps, the runtime's commits/WIP/reset/clean, igit, the lander's probes, the compiler): the
     // hardening, then the repository-only driver blanking read afresh for that call (required=true: git refuses rather than
     // writing unfiltered content).
-    const git: RuntimeDeps["git"] = withRepositoryDrivers({ run: (args, opts) => rawGit.run([...hardeningArgs(), ...args], opts) }, toplevel);
-    const userGit = createGitRunner({ mode: "user", toplevel });
+    const userGit = createGitRunner({ mode: "user", toplevel, executable });
+    // The user's line-ending conversion goes to every call too, not only to GitOps: a checkout GitOps made with
+    // `core.autocrlf=true` must read the same to the runtime's WIP save and commit (lineEndingArgs).
+    const lineEndings = lineEndingArgs(userGit, toplevel);
+    const git: RuntimeDeps["git"] = withRepositoryDrivers(
+      { run: async (args, opts) => rawGit.run([...hardeningArgs(), ...await lineEndings(), ...args], opts) }, toplevel, executable);
     const store = createLedgerStore({ home, observations: options.observations });
     const opsOf = (planId: PlanId) => createGitOps({ git, userGit, fs, planId, toplevel, executorHome: home });
     pools = new PlanSlotPools({
@@ -456,7 +503,7 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
     };
     const innerCompiler = createPlanCompiler({
       fs,
-      git: { async run(args, cwd) { const r = await git.run(args, { cwd, timeoutMs: 5_000 }); return { code: r.code ?? -1, stdout: r.stdout }; } },
+      git: { async run(args, cwd) { const r = await git.run(args, { cwd, timeoutMs: 5_000 }); return { code: r.code ?? -1, stdout: r.stdout, stderr: r.stderr }; } },
       durations: host.durations ?? staticTierDurations(cfg),
       annotate: options.annotate ?? (async (steps) => {
         const current = loadConfig(directory), routing = resolveRouting(current, "v2");
@@ -577,6 +624,8 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
       holder, capacity: createCapacityController, collaborators: realCollaborators({ queue: buildQueue, clock, log }),
       pinOrchestrator: host.pinOrchestrator, log,
       config: () => ({ ...resolveRouting(loadConfig(directory), "v2").executor, slotsDir: null }), toplevel,
+      // #288 D15: the board names the limit a running phase-suite command is killed at (the spawner's own timeout above).
+      runTimeoutMs: () => resolveRolesRouting(loadConfig(directory), "v2").run.timeoutMs,
       async checkSlotsDir(slotsDir, repoToplevel, planId?: PlanId) {
         checkSlotsDir(slotsDir, repoToplevel);
         if (planId === undefined) throw new ExecutorError("E_PLAN_STATE", "approval validation requires the plan id");

@@ -45,6 +45,8 @@ import { createLedgerStore } from "../../src/executor/ledger.js";
 import {
   PREEMPT_LIMIT,
   createIntegrationQueue,
+  type LandCheckRequest,
+  type LandCheckVerdict,
   type LandInspection,
   type LandOutcome,
   type LandRefusal,
@@ -91,6 +93,7 @@ import type {
   LeaseService,
   LedgerV1,
   LedgerWriter,
+  PhaseId,
   RunCommandRef,
   SlotLease,
   SlotPool,
@@ -1512,7 +1515,19 @@ class SuiteDouble implements PhaseSuiteRunner {
   readonly runs: SuiteRunRequest[] = [];
   readonly reverts: RevertRequest[] = [];
   constructor(private readonly w: World) {}
-  async resolve(): Promise<SuiteResolution> { return this.resolution; }
+  /** The `base` argument of every resolve (undefined: no scoping decision asked for). */
+  readonly resolveBases: Array<string | null | undefined> = [];
+  async resolve(_l: Readonly<LedgerV1>, _p: PhaseId, _commit: string, base?: string | null): Promise<SuiteResolution> {
+    this.resolveBases.push(base);
+    return this.resolution;
+  }
+  /** The verdicts of the full suite before landing, in order (default: passed). */
+  landScript: LandCheckVerdict[] = [];
+  readonly landChecks: LandCheckRequest[] = [];
+  async landCheck(req: LandCheckRequest): Promise<LandCheckVerdict> {
+    this.landChecks.push(req);
+    return this.landScript.shift() ?? { kind: "passed" };
+  }
   /** When set, every run waits for it before returning its verdict. */
   runGate: Promise<void> | null = null;
   async run(req: SuiteRunRequest, _j: StepJournal): Promise<SuiteVerdict> {
@@ -2731,6 +2746,14 @@ function culpritOf(taskId: string, ids: string[] = [`test:${taskId}`]): (req: Su
   };
 }
 
+/**
+ * A non-qa task of `phase` that integrated a change (from != to). A phase whose tasks integrated no change skips its suite
+ * (#288 D7), so a hand-made suite gate needs one for the suite to have something to run.
+ */
+function changedTask(l: LedgerV1, id = "C", phase = "p1"): void {
+  l.tasks[id] = taskNode(id, { phase, state: "integrated", integrated: { from: hex(1), to: hex(2) } });
+}
+
 async function suiteEnv(tasks: number, onRun: (req: SuiteRunRequest) => SuiteVerdict): Promise<Env> {
   const env = await setup({ tasks, batchMax: 1 });
   env.suite.resolution = RUNS;
@@ -3101,6 +3124,132 @@ describe("land (4.7)", () => {
   });
 });
 
+describe("phase suites scoped to the affected tests, and the full suite once before land", () => {
+  const A_TS: NameStatus = { status: "M", path: "src/a.ts" };
+  const npmTest: ResolvedCommand = { label: "npm test", file: "npm", args: ["test"], source: "package-script", ref: { script: "test", args: [] } };
+  const completed = (l: LedgerV1): void => { l.status = "completed"; l.config.land = "ff-when-clean"; };
+
+  /** A completed plan whose history holds one closed phase suite that opened with `scope` (null: no suite ran). */
+  async function landEnv(scope: "affected" | "full" | null, mutate: (l: LedgerV1) => void = completed): Promise<Env> {
+    const env = await setup({ tasks: 0, mutate, resume: false });
+    if (scope !== null) {
+      const e = entry({ id: "i-1", kind: "phase-suite", phaseId: "p1", taskIds: [], slot: "ci", baseHead: env.w.base, candidate: env.w.base });
+      env.historyExtra = [
+        stepEvent(e, { step: "phase-suite", detail: JSON.stringify({ v: 1, commit: env.w.base, base: env.w.base, commands: [], scope }) }),
+        stepEvent(e, { edge: "end", step: "phase-suite", result: "ok", detail: "{}", closes: true }),
+      ];
+    }
+    await env.queue.resume();
+    return env;
+  }
+
+  async function landDetails(env: Env): Promise<Array<Record<string, unknown> | null>> {
+    return (await env.events()).filter(isStep).filter(e => e.entry.kind === "land").map(e => parseDetail(e.detail));
+  }
+
+  it("the gate resolves the suite against the phase base and journals how it is scoped", async () => {
+    const env = await setup({ tasks: 1 });
+    env.suite.resolution = { kind: "runs", commands: [npmTest], scope: { kind: "affected", changes: [A_TS] } };
+    // The planner found no test mapping for a command at run time: it ran in full.
+    env.suite.onRun = () => ({ kind: "passed", scope: "full" });
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase("p1").gate === "awaiting-qa" && env.quiet(), "suite passed");
+    expect(env.suite.resolveBases).toContain(env.w.base);
+    expect(env.suite.runs.map(r => r.scope)).toEqual([{ kind: "affected", changes: [A_TS] }]);
+    const steps = (await env.events()).filter(isStep).filter(e => e.entry.kind === "phase-suite");
+    expect(parseDetail(steps[0]?.detail)).toMatchObject({ scope: "affected", changed: 1 });
+    expect(parseDetail(steps[steps.length - 1]?.detail)).toMatchObject({ scope: "full", scopeNote: "no test mapping" });
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("a suite that falls back to the full suite names the reason in its opening detail", async () => {
+    const env = await setup({ tasks: 1 });
+    env.suite.resolution = { kind: "runs", commands: [npmTest], scope: { kind: "full", reason: "package.json changed (test or build configuration)" } };
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase("p1").gate === "awaiting-qa" && env.quiet(), "suite passed");
+    const opening = (await env.events()).filter(isStep).find(e => e.entry.kind === "phase-suite");
+    expect(parseDetail(opening?.detail)).toMatchObject({ scope: "full", scopeNote: "package.json changed (test or build configuration)" });
+    await env.queue.dispose();
+  });
+
+  it("after an affected phase suite, land runs the whole suite once at the head, then fast-forwards", async () => {
+    const env = await landEnv("affected");
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks.map(r => ({ commit: r.commit, slot: r.slot.slot }))).toEqual([{ commit: env.ledger.integration.head, slot: "ci" }]);
+    expect(env.lander.landCalls).toHaveLength(1);
+    expect(await env.steps("land")).toEqual(["land:land:start", "land:land:end/ok"]);
+    // The head is landed: a second land() runs nothing.
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks).toHaveLength(1);
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("a failing full suite stops the landing with a blocking item; nothing moves and land() can be retried", async () => {
+    const env = await landEnv("affected");
+    env.suite.landScript.push({ kind: "failed", ids: ["t/b.test.ts > b"], output: "red" });
+    const mainBefore = env.w.branches.get(MAIN_REF);
+    const r = await env.queue.land();
+    expect(r.landed).toBe(false);
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "blocking" });
+    expect(r.inbox?.text).toContain("t/b.test.ts > b");
+    expect(r.inbox?.text).toContain("Nothing was landed");
+    expect(env.lander.landCalls).toHaveLength(0);
+    expect(env.w.branches.get(MAIN_REF)).toBe(mainBefore);
+    expect(await env.steps("land")).toEqual(["land:land:start", "land:land:end/refused"]);
+    expect((await landDetails(env))[1]).toMatchObject({ reason: "land-suite-failed" });
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks).toHaveLength(2);
+    env.assertInvariants();
+    await env.queue.dispose();
+  });
+
+  it("a timed-out full suite refuses the landing after one run (#288: a timeout is an error)", async () => {
+    const env = await landEnv("affected");
+    const message = "npm test exceeded routing.run.timeoutMs (1800000 ms) and was killed; raise run.timeoutMs or narrow the phase suite";
+    env.suite.landScript.push({ kind: "error", reason: "timeout", message });
+    const r = await env.queue.land();
+    expect(r.landed).toBe(false);
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "blocking" });
+    expect(r.inbox?.text).toContain(`timeout: ${message}`);
+    expect(r.inbox?.text).toContain("the suite is not run again");
+    expect(env.suite.landChecks).toHaveLength(1);
+    expect(env.lander.landCalls).toHaveLength(0);
+    expect((await landDetails(env))[1]).toMatchObject({ reason: "land-suite-error" });
+    await env.queue.dispose();
+  });
+
+  it.each([
+    { name: "the explicit full option", scope: "affected" as const, phaseSuite: "full" as const },
+    { name: "phases that ran the full suite", scope: "full" as const, phaseSuite: "auto" as const },
+    { name: "no phase suite", scope: null, phaseSuite: "auto" as const },
+  ])("$name: land runs no suite of its own", async ({ scope, phaseSuite }) => {
+    const env = await landEnv(scope, l => { completed(l); l.config.phaseSuite = phaseSuite; });
+    expect(await env.queue.land()).toEqual({ landed: true, inbox: null });
+    expect(env.suite.landChecks).toEqual([]);
+    await env.queue.dispose();
+  });
+
+  it("a base branch already at the head lands as a no-op without a suite", async () => {
+    const env = await landEnv("affected");
+    env.lander.inspectResult = { ok: true, baseTip: env.w.base, noop: true };
+    expect((await env.queue.land()).landed).toBe(true);
+    expect(env.suite.landChecks).toEqual([]);
+    await env.queue.dispose();
+  });
+
+  it("manual mode runs nothing but tells the owner to run the full suite before landing", async () => {
+    const env = await landEnv("affected", l => { l.status = "completed"; l.config.land = "manual"; });
+    const r = await env.queue.land();
+    expect(r.inbox).toMatchObject({ kind: "landing", severity: "info" });
+    expect(r.inbox?.text).toContain("run the full suite before you land");
+    expect(r.inbox?.text).toContain("merge --ff-only");
+    expect(env.suite.landChecks).toEqual([]);
+    await env.queue.dispose();
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // resume() (4.8) and abort() (4.9)
 // ---------------------------------------------------------------------------------------------------------------
@@ -3324,10 +3473,11 @@ describe("lanes (M4): no lost wake-up", () => {
 
   it("background: a suite queued after the loop found no suite, before it cleared its running flag, still runs", async () => {
     const env = await setup({ tasks: 0, resume: false, mutate: l => {
-      // p1's only task is settled (cancelled), so it is integrated and resume starts its suite (a phase with no task of its
-      // own skips the suite, QA-3.2-19). p2 is `suite-running` with no open entry (the A2-1 recovery row) but paused, so
-      // resume leaves it alone until the test unpauses it.
-      l.tasks.D = taskNode("D", { state: "cancelled" });
+      // p1's only task integrated a change, so resume starts its suite (a phase whose tasks integrated no change skips the
+      // suite, QA-3.2-19, #288 D7). p2 (a change of its own too) is `suite-running` with no open entry (the A2-1 recovery
+      // row) but paused, so resume leaves it alone until the test unpauses it.
+      changedTask(l, "D");
+      changedTask(l, "E", "p2");
       l.phases.push({ id: "p2", title: "Phase 2", wave: "w1", dependsOn: [], gate: "suite-running", qaRound: 1, paused: true, tag: null });
       l.waves[0]?.phases.push("p2");
     } });
@@ -4277,8 +4427,102 @@ describe("resume of open tag, land and suite entries", () => {
 // checkPhase gates (4.3), culprit bookkeeping, dependents of a reverted task
 // ---------------------------------------------------------------------------------------------------------------
 
+describe("#288 D7/D15: a phase whose tasks integrated no change runs no suite", () => {
+  /** p1's own tasks changed nothing: a read-only task ended `done` (no-changes), and one integrated with from = to. */
+  const unchanged = (l: LedgerV1): void => {
+    l.tasks.R = taskNode("R", { state: "done" });
+    l.tasks.E = taskNode("E", { state: "integrated", integrated: { from: hex(1), to: hex(1) } });
+  };
+  const gateLog = async (env: Env): Promise<string[]> =>
+    (await env.events()).flatMap(e => e.type === "gate-changed" ? [`${e.from}>${e.to}:${e.trigger}`] : []);
+  const suiteCounters = (env: Env): string[] => env.w.journal.flatMap(e =>
+    e.type === "metric" && e.metric.name === "counter" && e.metric.key === "integration.suite"
+      ? [`${e.metric.value}:${e.metric.labels.verdict ?? ""}`] : []);
+
+  it("a phase whose tasks integrated no commits skips the suite", async () => {
+    // T1's commit became empty on the integration head: the rebase drops it (git's default), so T1 integrates from = to.
+    const env = await setup({ tasks: 1, batchMax: 1, mutate: l => { l.tasks.R = taskNode("R", { state: "done" }); } });
+    env.git.rebaseOnto = async (slot: string, onto: string) => {
+      env.w.write("rebaseOnto", slot);
+      return { ok: true, head: onto };
+    };
+    let resolves = 0;
+    env.suite.resolve = async () => { resolves++; return RUNS; };
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), "the gate to open");
+    await env.settle();
+    expect(env.state("T1")).toBe("integrated");
+    expect(env.ledger.tasks.T1?.integrated).toEqual({ from: env.w.base, to: env.w.base });
+    expect(resolves).toBe(0);
+    expect(env.suite.runs).toEqual([]);
+    expect(await env.steps("phase-suite")).toEqual([]);
+    expect(await gateLog(env)).toEqual(["pending>awaiting-qa:phase-integrated"]);
+    expect(suiteCounters(env)).toEqual(["0:none"]);
+    expect(env.listener.calls.filter(c => c.startsWith("gate:"))).toEqual(["gate:p1:awaiting-qa"]);
+    env.assertInvariants();
+  });
+
+  it("a phase whose tasks integrated no commits skips the suite on resume (read-only task done, empty task from = to)", async () => {
+    const env = await setup({ tasks: 0, resume: false, mutate: unchanged });
+    let resolves = 0;
+    env.suite.resolve = async () => { resolves++; return RUNS; };
+    await env.queue.resume();
+    await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), "the gate to open");
+    await env.settle();
+    expect(resolves).toBe(0);
+    expect(env.suite.runs).toEqual([]);
+    expect(await env.steps()).toEqual([]);
+    expect(await gateLog(env)).toEqual(["pending>awaiting-qa:phase-integrated"]);
+    env.assertInvariants();
+  });
+
+  for (const gate of ["suite-running", "suite-failed"] as const) {
+    it(`a phase stuck at ${gate} with no changes leaves the gate on resume without a run`, async () => {
+      const env = await setup({ tasks: 0, resume: false, mutate: l => {
+        unchanged(l);
+        const p = l.phases[0];
+        if (p !== undefined) p.gate = gate;
+      } });
+      let resolves = 0;
+      env.suite.resolve = async () => { resolves++; return RUNS; };
+      await env.queue.resume();
+      await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), `the gate to leave ${gate}`);
+      await env.settle();
+      expect(resolves).toBe(0);
+      expect(env.suite.runs).toEqual([]);
+      expect(env.suite.reverts).toEqual([]);
+      expect(await env.steps()).toEqual([]);
+      expect(env.phase().paused).toBe(false);
+      expect(env.ledger.inbox).toEqual([]);
+      expect(await gateLog(env)).toEqual(gate === "suite-running"
+        ? ["suite-running>awaiting-qa:suite-passed"]
+        : ["suite-failed>suite-running:suite-rerun", "suite-running>awaiting-qa:suite-passed"]);
+      expect(suiteCounters(env)).toEqual(["0:none"]);
+      expect(env.listener.calls.filter(c => c.startsWith("gate:"))).toEqual(["gate:p1:awaiting-qa"]);
+      env.assertInvariants();
+    });
+  }
+
+  it("a phase with one changing task still runs the suite", async () => {
+    const env = await setup({ tasks: 1, batchMax: 1, mutate: l => { l.tasks.R = taskNode("R", { state: "done" }); } });
+    let resolves = 0;
+    env.suite.resolve = async () => { resolves++; return RUNS; };
+    env.queue.enqueue(["T1"]);
+    await env.until(() => env.phase().gate === "awaiting-qa" && env.quiet(), "the suite");
+    await env.settle();
+    expect(resolves).toBeGreaterThan(0);
+    expect(env.suite.runs).toHaveLength(1);
+    expect(env.suite.runs[0]?.ranges.map(r => r.taskId)).toEqual(["T1"]);
+    expect(await env.steps("phase-suite")).toEqual(["phase-suite:phase-suite:start", "phase-suite:phase-suite:end/ok"]);
+    expect(await gateLog(env)).toEqual(["pending>suite-running:phase-integrated", "suite-running>awaiting-qa:suite-passed"]);
+    expect(env.listener.calls.filter(c => c.startsWith("gate:"))).toEqual(["gate:p1:suite-running", "gate:p1:awaiting-qa"]);
+    env.assertInvariants();
+  });
+});
+
 describe("checkPhase and suite gates", () => {
   const gateAt = (gate: "suite-running" | "suite-failed") => (l: LedgerV1): void => {
+    changedTask(l);
     const p = l.phases[0];
     if (p !== undefined) p.gate = gate;
   };
@@ -5194,8 +5438,8 @@ describe("concurrent checkPhase calls", () => {
   });
 
   it("two calls on an integrated phase with a suite queue it twice; the second run is skipped by the gate guard", async () => {
-    // The phase needs a task of its own (settled), or it skips the suite (QA-3.2-19).
-    const env = await setup({ tasks: 0, resume: false, mutate: l => { l.tasks.D = taskNode("D", { state: "cancelled" }); } });
+    // The phase needs a task of its own that integrated a change, or it skips the suite (QA-3.2-19, #288 D7).
+    const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l, "D"); } });
     env.suite.resolution = RUNS;
     await Promise.all([env.queue.checkPhase("p1"), env.queue.checkPhase("p1")]);
     await env.queue.resume();
@@ -5207,7 +5451,7 @@ describe("concurrent checkPhase calls", () => {
   });
 
   it("two calls on a suite-failed phase without history queue two reruns; only one runs", async () => {
-    const env = await setup({ tasks: 0, resume: false, mutate: l => { const p = l.phases[0]; if (p !== undefined) p.gate = "suite-failed"; } });
+    const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l); const p = l.phases[0]; if (p !== undefined) p.gate = "suite-failed"; } });
     env.suite.resolution = RUNS;
     await Promise.all([env.queue.checkPhase("p1"), env.queue.checkPhase("p1")]);
     await env.queue.resume();
@@ -5724,7 +5968,7 @@ describe("QA-3.2 round 2", () => {
   });
 
   it("nit: a suite that is off on a suite-running gate points to phaseSuite", async () => {
-    const env = await setup({ tasks: 0, resume: false, mutate: l => { const p = l.phases[0]; if (p !== undefined) p.gate = "suite-running"; } });
+    const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l); const p = l.phases[0]; if (p !== undefined) p.gate = "suite-running"; } });
     env.suite.resolution = { kind: "off" };
     await env.queue.resume();
     await env.until(() => env.phase().paused && env.quiet(), "phase paused");
@@ -5822,7 +6066,7 @@ describe("QA-3.2-10: re-integrating a reverted task", () => {
 describe("QA-3.2-2: a suite state is never left without a run", () => {
   for (const gate of ["suite-running", "suite-failed"] as const) {
     it(`gate ${gate} while the suite resolves to none: phase paused, critical item, gate unchanged; restored tests + unpause run it`, async () => {
-      const env = await setup({ tasks: 0, resume: false, mutate: l => { const p = l.phases[0]; if (p !== undefined) p.gate = gate; } });
+      const env = await setup({ tasks: 0, resume: false, mutate: l => { changedTask(l); const p = l.phases[0]; if (p !== undefined) p.gate = gate; } });
       env.suite.resolution = { kind: "none" };
       await env.queue.resume();
       await env.until(() => env.phase().paused && env.quiet(), "phase paused");
@@ -6407,6 +6651,7 @@ describe("fast-forward: read errors, abort windows, lock re-check (round 2)", ()
 
 describe("suite states that cannot run, abort at suite close, revert lock errors (round 2)", () => {
   const gateAt = (gate: "suite-running" | "suite-failed") => (l: LedgerV1): void => {
+    changedTask(l);
     const p = l.phases[0];
     if (p !== undefined) p.gate = gate;
   };
@@ -6998,7 +7243,7 @@ function errRes(reason: "spawn" | "preempted" | "interrupted" | "prepare"): Comm
   return { verdict: "error", ids: [], files: [], idsUnparsed: false, scope: "full", output: "", durationMs: 1, error: { reason, message: `${reason} (scripted)` } };
 }
 
-type Mode = "full" | string[];
+type Mode = "full" | string[] | { affected: string[] };
 class RunnerChecks extends ChecksDouble {
   journal: JournalSpy | null = null;
   script: (commit: string, mode: Mode, n: number) => CommandRunResult = () => passRes;
@@ -7013,7 +7258,7 @@ class RunnerChecks extends ChecksDouble {
   }
   override async runCommands(req: CommandRunRequest): Promise<CommandRunResult> {
     if (this.journal !== null && this.journal.open === null) this.world.violations.push("I4: runCommands outside a journaled step");
-    const mode: Mode = req.mode === "full" ? "full" : [...req.mode.rerun];
+    const mode: Mode = req.mode === "full" ? "full" : "rerun" in req.mode ? [...req.mode.rerun] : { affected: req.mode.affected.map(n => n.path) };
     this.calls.push({ commit: req.commit, mode, prepare: req.prepare, priority: req.priority, slot: req.slot.slot });
     const result = this.script(req.commit, mode, this.calls.length);
     return req.mode === "full" ? { ...result, scope: "full" } : result;
@@ -7051,6 +7296,14 @@ class ResolverDouble implements RunResolver {
 
 const SUITE_CMD: ResolvedCommand = { label: "tests", file: "node", args: ["t/run.js"], source: "package-script", ref: null };
 
+/** #288 D13: the runner backs off 2 s and 10 s before retrying a transient refusal; this clock ends every wait at once. */
+class BackoffClock extends FakeClock {
+  override setTimer(ms: number, fn: () => void): { readonly id: number } {
+    this.advance(ms);
+    return super.setTimer(0, fn);
+  }
+}
+
 function runnerEnv() {
   const w = new World();
   const checks = new RunnerChecks(w);
@@ -7058,7 +7311,7 @@ function runnerEnv() {
   const resolver = new ResolverDouble();
   const background = new BackgroundRuns();
   const runner = createPhaseSuiteRunner({ checks, igit: new IntegrateGitDouble(w), git, pool: new PoolDouble(w), resolver, background,
-    clock: new FakeClock(), logger: new LoggerSpy() });
+    clock: new BackoffClock(), logger: new LoggerSpy() });
   /** n sequential single-commit tasks on top of the base. */
   const chain = (n: number): { ranges: TaskRange[]; tip: string } => {
     const ranges: TaskRange[] = [];
@@ -7170,7 +7423,7 @@ describe("phase-suite runner: run (M21-M24)", () => {
     e.checks.script = (commit, mode) => {
       const ids = [oldId];
       if (e.w.tasksAt(commit).includes("T3")) ids.push(newId);
-      const ran = mode === "full" ? ids : ids.filter(i => mode.includes(fileOf(i)));
+      const ran = mode === "full" || !Array.isArray(mode) ? ids : ids.filter(i => mode.includes(fileOf(i)));
       return ran.length === 0 ? passRes : failRes(ran, ran.map(fileOf));
     };
     const j = new JournalSpy("phase-suite");

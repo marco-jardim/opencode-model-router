@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 import { PENDING_RELOAD_RETRY_MS, reloadFailedResumeText, RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import { currentBinding, resetBindingRegistryForTests } from "../../src/routing/roles/binding";
 import { bootBgHost, restoreEnv, type BgHost, type NativeSubagentStub, type ToolEvent } from "../helpers/v2-bg-host";
+import { ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 
 let host: BgHost | undefined;
 
@@ -93,6 +94,14 @@ function tail(event: { messages: Array<{ role: string; content: Array<{ text?: s
   const text = last?.content[0]?.text;
   if (text === undefined || !text.startsWith("<router-state>")) throw new Error("no turn-state tail");
   return text;
+}
+
+/** The plugin's FinishApi the adapter attached to: attaching again with the adapter's own inputs answers the same object. */
+function finishApiOf(h: BgHost): FinishApi {
+  const attach = (h.hooks as unknown as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH];
+  const api = attach?.(h.attachInput as unknown as Parameters<FinishAttach>[0]);
+  if (api === undefined) throw new Error("the plugin attached no finish API");
+  return api;
 }
 
 function created(child: string, parent: string): unknown {
@@ -350,6 +359,29 @@ describe("#191: off on a host that backgrounds every child", () => {
       expect(text).toContain("[router] untouched"); // not a role child: off leaves its report as the host sent it
     });
 
+    // Round 3 of the 2.4.6 roles smoke: the return and run signals were written by the legacy after-hook only, which a running
+    // acknowledgement never reaches; a backgrounded role child's answer now reaches them through FinishApi.observeReturn.
+    for (const outcome of ["succeeded", "failed"] as const) {
+      it(`its answer reaches the plugin's role observations when the child ends (${outcome}: ${outcome === "succeeded" ? "once, with the child's own text" : "never, as an errored call in the foreground"})`, async () => {
+        const { h } = await roleCallAcked();
+        const observeReturn = vi.spyOn(finishApiOf(h), "observeReturn");
+        // The running acknowledgement made no observation: the legacy after-hook never sees it.
+        expect(observeReturn).not.toHaveBeenCalled();
+        childSays(h, CHILD, "NEED MORE: the tokenizer module is outside this task");
+        h.emit(ended(CHILD, outcome));
+        await h.settled();
+        // A repeated end event processes nothing again.
+        h.emit({ type: `session.execution.${outcome}`, id: `ev-end-${CHILD}-again`, created: 3, data: { sessionID: CHILD } });
+        await h.settled();
+        if (outcome === "failed") {
+          expect(observeReturn).not.toHaveBeenCalled();
+          return;
+        }
+        expect(observeReturn).toHaveBeenCalledTimes(1);
+        expect(observeReturn.mock.calls[0]?.[0]).toEqual({ callID: expect.stringMatching(/^call-role-off-/), childSessionID: CHILD, text: "NEED MORE: the tokenizer module is outside this task" });
+      });
+    }
+
     it("its role notices reach the Completed section when the child ends", async () => {
       const { h } = await roleCallAcked();
       // The child's tool catalog cannot be built (its binding lookup fails): the router annotates the role call for its parent.
@@ -368,6 +400,49 @@ describe("#191: off on a host that backgrounds every child", () => {
         expect(state).toContain(`@explorer had no tools for at least one step`);
       }, { timeout: 10_000, interval: 50 });
     });
+  });
+});
+
+describe("one-shot runs: MODEL_ROUTER_BACKGROUND and background dispatches lost on exit", () => {
+  it("MODEL_ROUTER_BACKGROUND=off wins over routing.background.mode auto: an explicit true stays foreground", async () => {
+    process.env.MODEL_ROUTER_BACKGROUND = "off";
+    const h = await boot("auto");
+    h.emit(created(CHILD, ORCH));
+    const call = await h.before(dispatch({ background: true }));
+    expect(inputOf(call).background).toBe(false);
+    const ack = await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    // #191: a 2.3+ host backgrounds the child anyway; the verifying call is then held, not lost silently.
+    expect(JSON.stringify(ack.result)).toContain("Its result is held until verification finishes.");
+  });
+
+  it("a background child still running at dispose is reported as lost, with the fix", async () => {
+    const warn = vi.spyOn(console, "warn");
+    const h = await boot("auto");
+    h.emit(created(CHILD, ORCH));
+    const call = await h.before(dispatch({ background: true }));
+    await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    await h.dispose();
+    host = undefined;
+    const lost = warn.mock.calls.map((args) => args.map(String).join(" ")).filter((line) => line.includes("still running ended with the process"));
+    expect(lost).toHaveLength(1);
+    expect(lost[0]).toContain("1 dispatch still running ended with the process and was lost");
+    expect(lost[0]).toContain("MODEL_ROUTER_BACKGROUND=off");
+    warn.mockRestore();
+  });
+
+  it("no warning when the background child ended before dispose", async () => {
+    const warn = vi.spyOn(console, "warn");
+    const h = await boot("auto");
+    h.emit(created(CHILD, ORCH));
+    const call = await h.before(dispatch({ background: true }));
+    await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    childSays(h, CHILD, "all done");
+    h.emit(ended(CHILD));
+    await h.settled();
+    await h.dispose();
+    host = undefined;
+    expect(warn.mock.calls.some((args) => args.map(String).join(" ").includes("still running ended with the process"))).toBe(false);
+    warn.mockRestore();
   });
 });
 
@@ -1100,6 +1175,145 @@ describe("static engine: timing rows feed the background decision", () => {
   }, 30_000);
 });
 
+/**
+ * The pending line (`router guarantees pending`) is what a request shows while a finished child's processing outlasts the context
+ * hook's settle wait. A parent whose turn ends on that line gets the annotation once, as an entry that resumes it.
+ */
+describe("late annotation wake: a deferred child whose finish outlasts the settle wait", () => {
+  const deferred = { background: true, prompt: "VERIFY:deferred\nChange the code.\n[acceptance]\ncheck: testsPass command=\"npm test\"\n[/acceptance]" };
+  const lateWakes = (h: BgHost) => h.synthetic.filter((s) => s.resume === true && s.sessionID === ORCH && s.text.includes("[router] unverified · vrf_"));
+  const rootEnds = (h: BgHost, id: string, kind: "succeeded" | "failed" | "interrupted" = "succeeded"): void =>
+    h.emit({ type: `session.execution.${kind}`, id, created: 5, data: { sessionID: ORCH } });
+  /** The child's finish waits for the returned `open`. */
+  function gateFinish(h: BgHost): () => void {
+    const api = finishApiOf(h);
+    const original = api.finish.bind(api);
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    vi.spyOn(api, "finish").mockImplementation(async (...args: Parameters<typeof original>) => {
+      await gate;
+      return original(...args);
+    });
+    return open;
+  }
+  const untilPending = (h: BgHost): Promise<void> => vi.waitFor(async () => {
+    expect(allText(await request(h, [user("continue")]))).toContain("router guarantees pending");
+  }, { timeout: 15_000, interval: 50 });
+
+  async function launched(h: BgHost): Promise<void> {
+    h.emit(created(CHILD, ORCH));
+    const call = await h.before(dispatch(deferred));
+    await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    await request(h, [user("continue")]); // the root request that teaches the adapter the parent is a root
+    childSays(h, CHILD, "the child's answer");
+  }
+
+  it("the pending line was shown and the parent's turn ended: one resume entry carries the annotation", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    const open = gateFinish(h);
+    h.emit(ended(CHILD));
+    await untilPending(h);
+    rootEnds(h, "ev-end-orch-late");
+    await h.drain();
+    expect(lateWakes(h)).toEqual([]);
+    open();
+    await h.settled();
+    const wakes = lateWakes(h);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.text.split("\n")[0]).toBe("[router] Annotation for a background child that your last turn did not see:");
+    expect(wakes[0]?.text).not.toContain("Completed since your last turn");
+    expect(wakes[0]?.text).toContain(`(${CHILD})`);
+    expect(wakes[0]?.metadata).toMatchObject({ router: { kind: "late-annotation" } });
+    // The annotation was handed over: the next request does not show it again.
+    const next = allText(await request(h, [user("continue")]));
+    expect(next).not.toContain("[router] unverified · vrf_");
+    expect(next).not.toContain("router guarantees pending");
+    expect(lateWakes(h)).toHaveLength(1);
+  }, 60_000);
+
+  it("the parent's turn was interrupted: no entry resumes it, the next request shows the annotation", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    const open = gateFinish(h);
+    h.emit(ended(CHILD));
+    await untilPending(h);
+    rootEnds(h, "ev-end-orch-esc", "interrupted");
+    await h.drain();
+    open();
+    await h.settled();
+    expect(lateWakes(h)).toEqual([]);
+    expect(allText(await request(h, [user("continue")]))).toContain("[router] unverified · vrf_");
+    expect(lateWakes(h)).toEqual([]);
+  }, 60_000);
+
+  it("a late post in flight is waited for by settled(), as the other background work (QA-2.1-8)", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    const open = gateFinish(h);
+    h.emit(ended(CHILD));
+    await untilPending(h);
+    // The finish ends before the parent's turn does: the post is started by the turn's end.
+    open();
+    await h.settled();
+    expect(lateWakes(h)).toEqual([]);
+    const release = h.holdSynthetic();
+    rootEnds(h, "ev-end-orch-inflight");
+    let settled = false;
+    const waiting = h.settled().then(() => { settled = true; });
+    await vi.waitFor(() => expect(lateWakes(h)).toHaveLength(1), { timeout: 15_000, interval: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).toBe(false);
+    release();
+    await waiting;
+    expect(settled).toBe(true);
+    expect(lateWakes(h)).toHaveLength(1);
+  }, 60_000);
+
+  it("a late post the host rejects: one warning, no unhandled rejection, the seam settles, the next request shows the annotation", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    const open = gateFinish(h);
+    h.emit(ended(CHILD));
+    await untilPending(h);
+    rootEnds(h, "ev-end-orch-refused");
+    await h.drain();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      h.failSynthetic();
+      open();
+      await h.settled();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(lateWakes(h)).toHaveLength(1);
+      expect(warn.mock.calls.map((c) => String(c[0])).filter((line) => line.includes("late annotation not posted to the parent"))).toHaveLength(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      warn.mockRestore();
+    }
+    expect(allText(await request(h, [user("continue")]))).toContain("[router] unverified · vrf_");
+    rootEnds(h, "ev-end-orch-refused-2");
+    await h.settled();
+    expect(lateWakes(h)).toHaveLength(1);
+  }, 60_000);
+
+  it("the finish is fast: the annotation is in the request, the parent's turn end posts nothing", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    h.emit(ended(CHILD));
+    await h.settled();
+    const state = allText(await request(h, [user("continue")]));
+    expect(state).toContain("[router] unverified · vrf_");
+    expect(state).not.toContain("router guarantees pending");
+    rootEnds(h, "ev-end-orch-fast");
+    await h.settled();
+    expect(lateWakes(h)).toEqual([]);
+  }, 60_000);
+});
+
 describe("a restart between the ack and the end (R18)", () => {
   it("an inflight record without processed is recovered when its parent is seen: finished -> processed", async () => {
     const journal = `${JSON.stringify({ v: 1, kind: "inflight", key: `${CHILD}\u0000call-old`, callID: "call-old", parentSessionID: ORCH, childSessionID: CHILD, label: "fast \"x\"", agent: "fast", description: "x", verifying: false, verificationMode: "none", hold: null, at: Date.now() })}\n`;
@@ -1109,6 +1323,21 @@ describe("a restart between the ack and the end (R18)", () => {
     await h.drain();
     const state = tail(await request(h, [user("hello")]));
     expect(state).toContain("[router] Completed since your last turn:");
+  });
+
+  // PR #306 review L3: the role observations run before `processed` is journaled, so a recovery after a crash between the two would
+  // write the attempt's return signals twice: a recovered attempt makes none (the plugin's `finish` treats a recovery alike).
+  it("L3: a recovered role attempt is processed, but its answer makes no role observation", async () => {
+    const callID = "call-recover-observe";
+    const journal = `${JSON.stringify({ v: 1, kind: "inflight", key: `${CHILD}\u0000${callID}`, callID, parentSessionID: ORCH, childSessionID: CHILD, label: "explorer \"x\"", agent: "explorer", role: "explorer", description: "x", verifying: false, verificationMode: "none", hold: null, at: Date.now() })}\n`;
+    const h = await boot("auto", { journalText: journal });
+    const observeReturn = vi.spyOn(finishApiOf(h), "observeReturn");
+    childSays(h, CHILD, "NEED MORE: the tokenizer module is outside this task");
+    await request(h, [user("hello")]);
+    await h.drain();
+    await h.settled();
+    expect(tail(await request(h, [user("hello")]))).toContain("[router] Completed since your last turn:");
+    expect(observeReturn).not.toHaveBeenCalled();
   });
 
   // D5: an adopted `inflight` record whose child has an EMPTY history (lost, R18) ends annotated "[router] the dispatch was lost

@@ -75,11 +75,15 @@ export function oneLine(text: string): string {
   return stripUrlUserinfo(text.replace(ANSI_RE, "").replace(CONTROL_RE, " ")).trim();
 }
 
-/** One failing test (or a file-level error) and the first block of its error message. */
-export interface VitestFailure { readonly name: string; readonly error?: string }
+/** One failing test, or a file-level error (`fileError`, named "(file error)"), and the first block of its error message. */
+export interface VitestFailure { readonly name: string; readonly error?: string; readonly fileError?: true }
 /** The failures of one test file, in report order. */
 export interface VitestFileFailures { readonly file: string; readonly failures: readonly VitestFailure[] }
-/** What a summary needs from a vitest (jest-compatible) JSON report. Counts the report does not carry are undefined. */
+/**
+ * What a summary needs from a vitest (jest-compatible) JSON report. Counts the report does not carry are undefined. `files` and
+ * `failedFiles` count its `testResults` entries (one per test file, as vitest's `Test Files` line does), never its
+ * `numTotalTestSuites` / `numFailedTestSuites`: vitest counts every describe block there as a suite too.
+ */
 export interface VitestReportSummary {
   readonly total?: number;
   readonly passed?: number;
@@ -127,7 +131,8 @@ export function parseVitestReport(text: string, cwd: string): VitestReportSummar
   try { report = JSON.parse(text); } catch { return undefined; }
   if (!isRecord(report) || !Array.isArray(report.testResults)) return undefined;
   const groups: VitestFileFailures[] = [];
-  for (const suite of report.testResults.filter(isRecord)) {
+  const entries = report.testResults.filter(isRecord);
+  for (const suite of entries) {
     if (typeof suite.name !== "string") continue;
     const results = Array.isArray(suite.assertionResults) ? suite.assertionResults.filter(isRecord) : [];
     const failures: VitestFailure[] = [];
@@ -141,7 +146,7 @@ export function parseVitestReport(text: string, cwd: string): VitestReportSummar
       failures.push({ name, ...(error === undefined ? {} : { error }) });
     }
     if (fileError !== undefined || (suite.status === "failed" && failures.length === 0)) {
-      failures.unshift({ name: "(file error)", ...(fileError === undefined ? {} : { error: fileError }) });
+      failures.unshift({ name: "(file error)", ...(fileError === undefined ? {} : { error: fileError }), fileError: true });
     }
     if (failures.length > 0) groups.push({ file: oneLine(shownFile(cwd, suite.name)), failures });
   }
@@ -151,17 +156,34 @@ export function parseVitestReport(text: string, cwd: string): VitestReportSummar
   const passed = count(report.numPassedTests);
   const failed = count(report.numFailedTests);
   const skipped = pending === undefined && todo === undefined ? undefined : (pending ?? 0) + (todo ?? 0);
-  const files = count(report.numTotalTestSuites);
-  const failedFiles = count(report.numFailedTestSuites);
   return {
     ...(total === undefined ? {} : { total }), ...(passed === undefined ? {} : { passed }), ...(failed === undefined ? {} : { failed }),
-    ...(skipped === undefined ? {} : { skipped }), ...(files === undefined ? {} : { files }), ...(failedFiles === undefined ? {} : { failedFiles }),
+    ...(skipped === undefined ? {} : { skipped }),
+    files: entries.length, failedFiles: entries.filter(entry => entry.status === "failed").length,
     groups,
   };
 }
 
 const bytes = (text: string) => Buffer.byteLength(text);
 const known = (value: number | undefined) => value === undefined ? "?" : String(value);
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * `status`, then the counts: the tests' as the report carries them ("unavailable" when it carries none), the test files' from its
+ * entries; a report that lists no test file (vitest printed no `Test Files` line) has no totals. When the report counts another
+ * number of failed tests than it names by file, a mismatch line says so, so a shorter list is never passed off as the whole.
+ */
+function summaryHead(status: string, report: VitestReportSummary): string {
+  if (report.files === 0) return `${status}\n[router_run] vitest: totals unavailable (the report lists no test file)\n`;
+  const tests = [report.failed, report.passed, report.skipped, report.total].every(value => value === undefined)
+    ? "test totals unavailable (the report carries none)"
+    : `${known(report.failed)} failed, ${known(report.passed)} passed, ${known(report.skipped)} skipped of ${known(report.total)} tests`;
+  const head = `${status}\n[router_run] vitest: ${tests}; ${known(report.failedFiles)} of ${known(report.files)} test files failed\n`;
+  const named = report.groups.reduce((sum, group) => sum + group.failures.filter(failure => failure.fileError !== true).length, 0);
+  if (report.failed === undefined || named === report.failed) return head;
+  return `${head}[router_run] mismatch: the report counts ${plural(report.failed, "failed test")} but names ${named} by file`
+    + `${named < report.failed ? `; ${report.failed - named} cannot be listed here` : ""}. Run without summary for the full output.\n`;
+}
 
 /** The last lines of `output` within `max` bytes (whole lines only; the first, possibly cut, line is dropped). */
 function outputTail(output: string, max: number): string {
@@ -188,21 +210,22 @@ function fitBytes(text: string, max: number): string {
  * 1. Failure names first, in report order (a file's `FAIL <file>` line with its first shown failure); the first one that does
  *    not fit ends the list.
  * 2. Then the first error block of each listed failure, in order, as long as it fits (one that does not is skipped).
- * 3. A last line gives the exact number of failures (and files) not listed and of error blocks left out.
+ * 3. A last line gives the exact number of failing tests (and file errors) not listed, `… and K more failing tests in J files
+ *    not shown`, J counting every file with one left out, and of error blocks left out.
  * A run that exited non-zero although the report lists no failure gets the output's last lines instead.
  */
 export function renderFailureSummary(status: string, report: VitestReportSummary, exitCode: number | null, output: string,
   max = RUN_SUMMARY_MAX_BYTES): string {
-  const head = `${status}\n[router_run] vitest: ${known(report.failed)} failed, ${known(report.passed)} passed, ${known(report.skipped)} skipped `
-    + `of ${known(report.total)} tests; ${known(report.failedFiles)} of ${known(report.files)} test files failed\n`;
+  const head = summaryHead(status, report);
   if (report.groups.length === 0) {
     if (exitCode === 0) return fitBytes(head, max);
     const label = `[router_run] the run ended with exit code ${exitCode ?? "none"} but its report lists no failing test; the last lines of its output:\n`;
     return fitBytes(`${head}${label}${outputTail(output, max - bytes(head) - bytes(label))}`, max);
   }
-  type Item = { group: number; name: string; error: string | undefined };
+  type Item = { group: number; name: string; error: string | undefined; fileError: boolean };
   const items: Item[] = report.groups.flatMap((group, index) => group.failures.map(failure => ({
     group: index, name: `  × ${clip(failure.name, NAME_MAX_CHARS)}\n`, error: failure.error === undefined ? undefined : `${failure.error.split("\n").map(line => `    ${line}`).join("\n")}\n`,
+    fileError: failure.fileError === true,
   })));
   const fileLine = (group: number) => `FAIL ${clip(report.groups[group]!.file, NAME_MAX_CHARS)}\n`;
   const room = max - bytes(head) - OMITTED_RESERVE_BYTES;
@@ -237,12 +260,16 @@ export function renderFailureSummary(status: string, report: VitestReportSummary
   // 3. What was left out, exactly.
   const rest = items.slice(listed);
   const restFiles = new Set(rest.map(item => item.group)).size;
+  const restErrors = rest.filter(item => item.fileError).length;
+  const restTests = rest.length - restErrors;
+  const what = [restTests > 0 ? plural(restTests, "more failing test") : "", restErrors > 0 ? plural(restErrors, restTests > 0 ? "file error" : "more file error") : ""]
+    .filter(Boolean).join(" and ");
   const parts = [
-    rest.length > 0 ? `${rest.length} more ${rest.length === 1 ? "failure" : "failures"} in ${restFiles} ${restFiles === 1 ? "file" : "files"}` : "",
-    missingErrors > 0 ? `the error ${missingErrors === 1 ? "block" : "blocks"} of ${missingErrors} listed ${missingErrors === 1 ? "failure" : "failures"}` : "",
+    rest.length > 0 ? `… and ${what} in ${plural(restFiles, "file")} not shown` : "",
+    missingErrors > 0 ? `the error ${missingErrors === 1 ? "block" : "blocks"} of ${plural(missingErrors, "listed failure")} not shown` : "",
   ].filter(Boolean);
   const omitted = parts.length === 0 ? ""
-    : `[router_run] not shown, to keep this summary within ${max} bytes: ${parts.join("; ")}. Run without summary for the full output.\n`;
+    : `[router_run] ${parts.join("; ")} (to keep this summary within ${max} bytes). Run without summary for the full output.\n`;
   return fitBytes(`${head}${body}${omitted}`, max);
 }
 

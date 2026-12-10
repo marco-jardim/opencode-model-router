@@ -4,6 +4,7 @@
 // ownership refusal mapped to text, and the compile -> residue -> approve round trip. Nothing here touches disk or time.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { tool } from "@opencode-ai/plugin";
 import { describe, expect, it } from "vitest";
 import {
   ROUTER_PLAN_ACTIONS,
@@ -16,8 +17,10 @@ import {
   type RouterPlanAction,
   type RouterPlanToolOptions,
 } from "../../src/executor/tool.js";
+import { structuredPlan, type StructuredTask } from "../../src/executor/compile/structured.js";
 import {
   ExecutorError,
+  type AbortOutcome,
   type CompileSummary,
   type ExecutorRuntime,
   type HostSessionEvent,
@@ -64,7 +67,7 @@ class FakeRuntime implements ExecutorRuntime {
   readonly throwOn = new Map<string, unknown>();
   readonly deletedRefs: string[] = [];
   readonly liveSessions = new Set<string>([OWNER, OTHER]);
-  lastCompile: { path: string; phases?: string[]; doneBefore?: string; sessionID: string } | null = null;
+  lastCompile: { path: string; phases?: string[]; doneBefore?: string; tasks?: readonly StructuredTask[]; sessionID: string } | null = null;
   statusText: string | null = null;
   private seq = 0;
 
@@ -102,15 +105,17 @@ class FakeRuntime implements ExecutorRuntime {
     }
   }
 
-  async compile(i: { path: string; phases?: string[]; doneBefore?: string; sessionID: string }) {
+  async compile(i: { path: string; phases?: string[]; doneBefore?: string; tasks?: readonly StructuredTask[]; sessionID: string }) {
     this.enter("compile");
     this.lastCompile = i;
     if (!i.path.endsWith(".md")) throw new ExecutorError("E_COMPILE", `line 1: ${i.path} is not a plan file`);
     for (const id of [...(i.phases ?? []), ...(i.doneBefore !== undefined ? [i.doneBefore] : [])]) {
       if (!KNOWN_PHASES.includes(id)) throw new ExecutorError("E_INVALID_INPUT", `unknown phase ${id}`);
     }
+    // P1b: the compiler validates a structured task list strictly (every problem in one E_COMPILE) and never asks for a residue.
+    if (i.tasks !== undefined) structuredPlan(i.tasks, false);
     const planId = `plan-${++this.seq}`;
-    const residue = i.path.includes("residue");
+    const residue = i.tasks === undefined && i.path.includes("residue");
     const p = this.seed(planId, i.sessionID, residue ? "awaiting-residue" : "awaiting-approval", { "1.1.1": {}, "1.1.2": { kind: "manual" } });
     p.slots = [];
     const tasks = i.phases !== undefined ? i.phases.length * 2 : 4;
@@ -134,8 +139,15 @@ class FakeRuntime implements ExecutorRuntime {
     this.enter("approve");
     const p = this.owned(planId, sessionID);
     this.expect(p, "awaiting-approval");
+    if (this.activationFailure !== null) {
+      p.status = "paused";
+      return { activationFailed: this.activationFailure };
+    }
     p.status = "running";
   }
+
+  /** Set: `approve` and `resume` end with the plan paused because its activation threw this text (the runtime's report). */
+  activationFailure: string | null = null;
 
   async status(planId: PlanId | null, sessionID: string) {
     this.enter("status");
@@ -246,14 +258,19 @@ class FakeRuntime implements ExecutorRuntime {
     this.enter("resume");
     const p = this.owned(planId, sessionID);
     this.expect(p, "paused");
+    if (this.activationFailure !== null) return { activationFailed: this.activationFailure };
     p.status = "running";
   }
 
-  async abort(planId: PlanId, sessionID: string) {
+  /** P1a: what the next abort answers; `requested` leaves the plan as it is (the holder of the lock aborts it). */
+  abortOutcome: AbortOutcome = { kind: "aborted" };
+
+  async abort(planId: PlanId, sessionID: string): Promise<AbortOutcome> {
     this.enter("abort");
     const p = this.owned(planId, sessionID);
     this.expect(p, "awaiting-residue", "awaiting-approval", "running", "paused");
-    p.status = "aborted";
+    if (this.abortOutcome.kind === "aborted") p.status = "aborted";
+    return this.abortOutcome;
   }
 
   async land(planId: PlanId, sessionID: string) {
@@ -269,6 +286,7 @@ class FakeRuntime implements ExecutorRuntime {
     if (p.owner !== sessionID && this.liveSessions.has(p.owner)) throw new ExecutorError("E_LOCK_HELD", `plan ${planId} is locked by a live session`);
     this.expect(p, "running", "paused");
     p.owner = sessionID;
+    return { kind: "adopted" as const };
   }
 
   async gc() {
@@ -486,6 +504,35 @@ describe("router_plan: round trip compile -> residue -> approve", () => {
     expect(rt.plans.get("plan-1")?.status).toBe("awaiting-approval");
     expect(await call(rt, { action: "approve", planId: "plan-1" })).toContain("approved and running");
     expect(rt.plans.get("plan-1")?.status).toBe("running");
+  });
+});
+
+describe("router_plan: an activation that failed is reported, never as running", () => {
+  it("approve says the plan is paused, with the error and the next step", async () => {
+    const rt = new FakeRuntime();
+    await call(rt, { action: "compile", path: PLAN_FILE });
+    rt.activationFailure = "pin boom";
+    const out = await call(rt, { action: "approve", planId: "plan-1" });
+    expect(out).toBe("plan plan-1: approved, but activation failed and the plan is paused: pin boom; see the inbox, then resume");
+    expect(out).not.toContain("and running");
+    expect(rt.plans.get("plan-1")?.status).toBe("paused");
+  });
+
+  it("resume says the activation failed again and the plan stays paused", async () => {
+    const rt = new FakeRuntime();
+    rt.seed("p1", OWNER, "paused", {});
+    rt.activationFailure = "queue refuses enqueue";
+    const out = await call(rt, { action: "resume", planId: "p1" });
+    expect(out).toBe("plan p1: resume did not finish, activation failed and the plan is paused: queue refuses enqueue; see the inbox, then resume");
+    expect(out).not.toContain("resumed.");
+  });
+
+  it("approve: auto reports it too and never prints the running text", async () => {
+    const rt = new FakeRuntime();
+    rt.activationFailure = "pin boom";
+    const out = await call(rt, { action: "compile", path: PLAN_FILE }, OWNER, { approve: () => "auto" });
+    expect(out).toContain("status: approved, but activation failed and the plan is paused: pin boom; see the inbox, then resume");
+    expect(out).not.toContain("approved and running");
   });
 });
 
@@ -789,7 +836,10 @@ describe("router_plan: wrong types and strictness", () => {
     ["task boolean", { action: "done", planId: "p1", task: true }, "task must be a string; got boolean"],
     ["unknown key", { action: "pause", planId: "p1", force: true }, "force unknown for action=pause (it takes: planId)"],
     ["key of another action", { action: "pause", planId: "p1", text: "x" }, "text not used by action=pause"],
-    ["compile with planId", { action: "compile", path: PLAN_FILE, planId: "p1" }, "planId not used by action=compile (it takes: path, phases, doneBefore)"],
+    ["compile with planId", { action: "compile", path: PLAN_FILE, planId: "p1" }, "planId not used by action=compile (it takes: path, phases, doneBefore, tasks)"],
+    ["tasks on residue", { action: "residue", planId: "p1", text: "{}", tasks: [] }, "tasks not used by action=residue (it takes: planId, text)"],
+    ["tasks on add-tasks", { action: "add-tasks", planId: "p1", text: "{}", tasks: [{ id: "N1", title: "x" }] }, "tasks not used by action=add-tasks (it takes: planId, text)"],
+    ["tasks on status", { action: "status", tasks: [{ id: "N1", title: "x" }] }, "tasks not used by action=status (it takes: planId, inbox)"],
     ["gc with argument", { action: "gc", planId: "p1" }, "planId not used by action=gc (it takes no arguments)"],
     ["status with text", { action: "status", text: "x" }, "text not used by action=status (it takes: planId, inbox)"],
     ["inbox string", { action: "status", inbox: "yes" }, "inbox must be a boolean; got string"],
@@ -827,6 +877,77 @@ describe("router_plan: wrong types and strictness", () => {
     const rt = new FakeRuntime();
     seedFor(rt, "running");
     expect(await call(rt, { action: "pause", planId: "p1", text: undefined })).toContain("paused");
+  });
+});
+
+describe("router_plan: compile with tasks (P1b structured compile)", () => {
+  const TASKS: StructuredTask[] = [
+    { id: "1.1", title: "Add the widget", files: ["src/widget.ts"], phase: "1", acceptance: "check: testsPass" },
+    { id: "1.2", title: "Use the widget", dependsOn: ["1.1"], files: [], phase: "1" },
+    { id: "2.1", title: "Ship the widget", dependsOn: ["1.2"] },
+  ];
+
+  it("passes the tasks through to the runtime with the path; the answer is the summary, never a residue prompt", async () => {
+    const rt = new FakeRuntime();
+    const out = await call(rt, { action: "compile", path: PLAN_FILE, tasks: TASKS });
+    expect(out).toContain("plan plan-1: 4 tasks");
+    expect(out).toContain("status: awaiting-approval. Stop here.");
+    expect(out).not.toContain("residue");
+    expect(out).not.toContain("[router_plan]");
+    expect(rt.lastCompile).toEqual({ path: PLAN_FILE, tasks: TASKS, sessionID: OWNER });
+    expect(rt.lastCompile?.tasks).toBe(TASKS);
+  });
+
+  it("passes tasks together with phases and doneBefore", async () => {
+    const rt = new FakeRuntime();
+    await call(rt, { action: "compile", path: PLAN_FILE, phases: ["1.1"], doneBefore: "1.1", tasks: TASKS });
+    expect(rt.lastCompile).toEqual({ path: PLAN_FILE, phases: ["1.1"], doneBefore: "1.1", tasks: TASKS, sessionID: OWNER });
+  });
+
+  it("a compile without tasks passes none", async () => {
+    const rt = new FakeRuntime();
+    await call(rt, { action: "compile", path: PLAN_FILE });
+    expect(rt.lastCompile !== null && "tasks" in rt.lastCompile).toBe(false);
+  });
+
+  it("still needs the path", async () => {
+    const rt = new FakeRuntime();
+    expect(await call(rt, { action: "compile", tasks: TASKS })).toBe("[router_plan] action=compile needs path.");
+    expect(rt.calls).toEqual([]);
+  });
+
+  it("refuses tasks that are not an array of objects, before the runtime", async () => {
+    const BAD_TASKS: Array<[unknown, string]> = [
+      ["1.1", "tasks must be an array of task objects; got string."],
+      [3, "tasks must be an array of task objects; got number."],
+      [{ id: "1.1", title: "x" }, "tasks must be an array of task objects; got object."],
+      [[1], "tasks[0] must be an object with id and title; got number."],
+      [[{ id: "1.1", title: "x" }, "1.2"], "tasks[1] must be an object with id and title; got string."],
+      [[["1.1", "x"]], "tasks[0] must be an object with id and title; got array."],
+      [[null], "tasks[0] must be an object with id and title; got null."],
+    ];
+    for (const [tasks, expected] of BAD_TASKS) {
+      const rt = new FakeRuntime();
+      const out = await call(rt, { action: "compile", path: PLAN_FILE, tasks });
+      expect(out, JSON.stringify(tasks)).toBe(`[router_plan] ${expected}`);
+      expect(rt.calls).toEqual([]);
+    }
+  });
+
+  it("refuses unknown keys inside a task with the compiler's strict validation, every problem at once", async () => {
+    const rt = new FakeRuntime();
+    const out = await call(rt, {
+      action: "compile",
+      path: PLAN_FILE,
+      tasks: [{ id: "1.1", title: "Add the widget", owner: "me" }, { id: "1.2", title: "Use it", deps: ["1.1"] }],
+    });
+    expect(out).toContain("[router_plan] action=compile refused (E_COMPILE): structured plan rejected (2 problems):");
+    expect(out).toContain("tasks[0].owner: unknown field");
+    expect(out).toContain("tasks[1].deps: unknown field");
+    // The hint names the tasks, not a line of the plan file.
+    expect(out).toContain("Fix the tasks named and call action=compile again.");
+    expect(out).not.toContain("plan file");
+    expect(rt.plans.size).toBe(0);
   });
 });
 
@@ -1211,6 +1332,44 @@ describe("router_plan: pause, resume, abort, land, answer state errors", () => {
     expect(aborted).toContain("action=purge planId=p1");
     expect(await call(rt, { action: "pause", planId: "p1" })).toContain("E_PLAN_STATE");
   });
+
+  // P1a: a live process of another pid holds the plan's lock, so the abort became a request to that holder.
+  it("an abort that was only requested says who aborts it, when, and what to do if it does not", async () => {
+    const rt = new FakeRuntime();
+    seedFor(rt, "running");
+    rt.abortOutcome = { kind: "requested", holder: { pid: 4242, hostname: "host-b", sessionID: "ses_holder" }, at: "2026-12-08T10:00:00.000Z", already: false };
+    const out = await call(rt, { action: "abort", planId: "p1" });
+    expect(out).toBe(
+      "plan p1: abort requested; the holder (pid 4242 on host-b, session ses_holder) will abort within ~10 s. " +
+        "If it has not aborted within 60 s, call abort again: a holder that stopped beating is taken over and aborted here. " +
+        "If that process runs an older router that does not read abort requests, nothing happens until it is stopped.",
+    );
+    expect(out).not.toContain("aborted. Integrated work stays");
+    expect(rt.plans.get("p1")?.status).toBe("running");
+  });
+
+  it("an abort that was requested before says when", async () => {
+    const rt = new FakeRuntime();
+    seedFor(rt, "running");
+    rt.abortOutcome = { kind: "requested", holder: { pid: 4242, hostname: "host-b", sessionID: "ses_holder" }, at: "2026-12-08T10:00:00.000Z", already: true };
+    const out = await call(rt, { action: "abort", planId: "p1" });
+    expect(out).toContain("plan p1: abort already requested at 2026-12-08T10:00:00.000Z; the holder (pid 4242 on host-b, session ses_holder) will abort within ~10 s.");
+    expect(out).toContain("If it has not aborted within 60 s, call abort again");
+    expect(out).toContain("an older router that does not read abort requests, nothing happens until it is stopped");
+  });
+
+  it("the lock-held hint no longer tells an abort to retry later", async () => {
+    const rt = new FakeRuntime();
+    seedFor(rt, "running");
+    rt.throwOn.set("abort", new ExecutorError("E_LOCK_HELD", "ledger writer lock is held by pid 1 on host-b"));
+    const out = await call(rt, { action: "abort", planId: "p1" });
+    expect(out).toContain("action=abort refused (E_LOCK_HELD)");
+    expect(out).not.toContain("retry later");
+    expect(out).toContain("abort");
+    rt.throwOn.clear();
+    rt.throwOn.set("pause", new ExecutorError("E_LOCK_HELD", "ledger writer lock is held by pid 1 on host-b"));
+    expect(await call(rt, { action: "pause", planId: "p1" })).toContain("retry later");
+  });
 });
 
 describe("router_plan: output shape", () => {
@@ -1272,7 +1431,7 @@ describe("createRouterPlanTool", () => {
     const rt = new FakeRuntime();
     seedFor(rt, "running");
     const def = createRouterPlanTool(rt);
-    expect(Object.keys(def.args).sort()).toEqual(["action", "doneBefore", "inbox", "inboxId", "path", "phases", "planId", "task", "text"]);
+    expect(Object.keys(def.args).sort()).toEqual(["action", "doneBefore", "inbox", "inboxId", "path", "phases", "planId", "task", "tasks", "text"]);
     expect(def.description).toContain("compile");
     expect(def.description).toContain("purge");
     const ctx = { sessionID: OWNER } as never;
@@ -1311,6 +1470,48 @@ describe("createRouterPlanTool", () => {
     expect(def.description).not.toMatch(/unless/);
     expect(def.description).toContain("A plan owned by another session is refused.");
     expect(def.description).not.toContain("another live session");
+  });
+
+  it("states the plan grammar compile reads (#288)", () => {
+    const def = createRouterPlanTool(new FakeRuntime());
+    for (const part of ["`1.1`", "`P2.1`", "`T1.2`", "`## Phase 1`", "`Depends on: 1.1`", "`after 1.1`", "`T1`", "`[id:T1]`", "`{#T2}`", "`A5`"]) {
+      expect(def.description).toContain(part);
+    }
+  });
+
+  it("describes compile with tasks: no grammar parse, no residue, the path still required (P1b)", () => {
+    const def = createRouterPlanTool(new FakeRuntime());
+    expect(def.description).toContain("compile (path, phases?, doneBefore?, tasks?)");
+    expect(def.description).toContain(
+      "compile also accepts `tasks: [{id,title,dependsOn?,files?,phase?,acceptance?}]` instead of parsing the file: " +
+        "explicit edges, no residue; the path is still required (it anchors the repository and the plan id)",
+    );
+  });
+
+  it("declares tasks with the field types of a structured task (P1b)", () => {
+    const tasks = createRouterPlanTool(new FakeRuntime()).args.tasks;
+    if (tasks === undefined) throw new Error("router_plan declares no tasks argument");
+    const accepts = (v: unknown): boolean => tool.schema.safeParse(tasks, v).success;
+    const full = { id: "1.1", title: "Add it", dependsOn: ["1.0"], files: ["src/a.ts"], phase: "1", acceptance: "check: testsPass" };
+    expect(accepts(undefined)).toBe(true);
+    expect(accepts([full, { id: "1.2", title: "Use it" }])).toBe(true);
+    for (const bad of [{ ...full, id: 1 }, { id: "1.1" }, { ...full, dependsOn: "1.0" }, { ...full, files: [1] }, { ...full, phase: 1 }, { ...full, acceptance: [] }]) {
+      expect(accepts([bad]), JSON.stringify(bad)).toBe(false);
+    }
+    expect(accepts({ id: "1.1", title: "x" })).toBe(false);
+  });
+
+  it("shares one validId with the structured compiler (P1b)", async () => {
+    const src = readFileSync(join(process.cwd(), "src", "executor", "tool.ts"), "utf8");
+    expect(src).not.toMatch(/function validId\(/);
+    expect(src).toMatch(/import \{[^}]*\bvalidId\b[^}]*\} from "\.\/compile\/structured\.js";/);
+    // The behaviour stays: ids with whitespace, separators or wildcards, or over 200 characters, are refused.
+    const rt = new FakeRuntime();
+    seedFor(rt, "running");
+    for (const planId of ["a b", "a/b", "a\\b", "a*", "a?", "x".repeat(201), "a\u007fb"]) {
+      expect(await call(rt, { action: "pause", planId }), planId).toContain("planId must be 1-200 characters");
+    }
+    expect(await call(rt, { action: "pause", planId: "p1" })).toContain("paused");
   });
 });
 

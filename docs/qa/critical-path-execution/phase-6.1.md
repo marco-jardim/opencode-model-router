@@ -591,6 +591,15 @@ no acceptance criterion changes. Mirrored in the plan's amendment log.
   (`docs\plans\critical-path-execution-plan.md:322–323`) for Phase 6.1. The ratified wording and dispositions are
   recorded under Deferred findings. Both amendments are in the plan's amendment log.
 
+## Owner amendment A-6.1-8 — 2026-12-07
+
+The ≥5-working-day window of A-6.1-3 is replaced by a **directed real-use soak** that ends when `npm run soak:analyze`
+reports **at least 3 observed occurrences and zero violations for every observable subcase of G1, G2, G6, G8 and G9**.
+The workload is real work run through `/plan` with `MODEL_ROUTER_V2_OBSERVATIONS` enabled, varied so that each
+observable subcase occurs. Everything else stands: real use only, the analyzer, the per-criterion threshold, the
+not-observable G6/G9 subcases and G3/G11 as **DECLARED GAPS**, and missing evidence is not a pass. The five
+observation-accuracy findings folded into #140 are settled before the soak is analysed; the DF-1-6 cache re-measure is
+split from #140. Plan amendment log: A-6.1-8.
 ## Findings
 
 Final Phase 6.1 heavy QA: **accept after fixes (MA-1, MA-2)**; both are now closed below. Acceptance retains the
@@ -689,8 +698,8 @@ in the prior docs round, and **MA-2** as fixed in `6e643fd`, not as a major defe
 - **6.2 validation:** run the full suite with coverage, goldens, `smoke:v1`, all smokes and `router_verify pending:true`
   at the delivery head. Follow the plan's unavailable-v1-host rule if needed; absent evidence is not a pass. Add a
   deterministic restart-while-verifying smoke point for `2b2cb58`'s recovery path (m-B).
-- **Soak pending, A-6.1-3 narrowed by A-6.1-6:** collect at least 5 working days of real plans with
-  `MODEL_ROUTER_V2_OBSERVATIONS` enabled; analyse offline with `scripts/soak-analyze.mjs`. Only observable subcases
+- **Soak pending, A-6.1-3 narrowed by A-6.1-6 and amended by A-6.1-8 (2026-12-07):** run real plans
+  until each observable criterion is met, with `MODEL_ROUTER_V2_OBSERVATIONS` enabled; analyse offline with `scripts/soak-analyze.mjs`. Only observable subcases
   of G1/G2/G6/G8/G9 are in scope; each observable criterion needs ≥3 occurrences and zero violations. G6 shared-tree
   read/search/run and deferred plugin verification, and G9 non-held deferred pending verification across restart, are
   `not-observable` **DECLARED GAPS**, disclosed alongside G3/G11, G13 and G8's bound, never reported as passing.

@@ -378,7 +378,9 @@ describe("delegate ladder: resume on v2 (Phase 2.3, D10/D11)", { timeout: 20_000
       const second = await ceiling.run();
       expect(second).toContain("cost ceiling exceeded");
       expect(waits()).toBe(2); // one more wait in total: attempt 1 only (cost 1 is not above 1x); attempt 2 (cost 2) is over the ceiling
-    });
+      // Two plugins and two real 1 s end waits (RESUME_END_WAIT_MS, never answered here): 2.6 s alone, past the 5 s default
+      // with the whole suite at 15 workers. The bound only delays a genuine hang.
+    }, 30_000);
     it("starts fresh when the producer's context is unknown (no step event reached the registry)", async () => {
       const t = await setup({ tiers: OWNER, routing: {}, verdicts: [false, true], contextTokens: () => Number.NaN });
       await t.run();

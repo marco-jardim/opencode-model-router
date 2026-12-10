@@ -62,8 +62,11 @@ const PROBE_SOURCE = path.join(ROOT, "test", "smoke", "probe", "cpx-probe-plugin
 const RUN_ID = randomUUID().slice(0, 8);
 const CHILD = "cpx-child";
 const SONNET = "anthropic/claude-sonnet-5-5";
-/** Completion envelope of a background child as the host writes it (`<subagent sessionID="..." state="...">`); the probe uses the same pattern. */
-const ENVELOPE = /<subagent\s+sessionID=/;
+/** Completion envelope of a background child as the host writes it; the probe uses the same pattern. Two shapes (the router matches both, src/compat/child-report.ts):
+ *  OpenCode 2.0.x `<subagent sessionID="..." state="...">`; OpenCode 2.3+ (observed on 2.4.6, stored as a `synthetic` message with metadata.source=subagent)
+ *  `<background-result kind="subagent" sessionID="..." state="..." description="...">`. The 2.3+ acknowledgement text names `<background-result kind="subagent">` without a
+ *  sessionID attribute, so it never matches. */
+const ENVELOPE = /<subagent\s+sessionID=|<background-result\s+kind=\\?"subagent\\?"\s+sessionID=/;
 /** Text the probe's `rewrite-completion` mode puts in place of the envelope. */
 const PLACEHOLDER = "held \u2014 verdict pending (probe)";
 const MARKER = /CPX_TAIL_MARKER/;
@@ -173,12 +176,79 @@ async function waitForProbe<T>(file: string, label: string, predicate: (lines: P
   return waitFor(label, async () => predicate(await probeLines(file)), timeoutMs, 100);
 }
 
-/** `waitFor` that answers `undefined` on timeout (observation mode: "it did not happen" is a result); any other error propagates. */
-async function tryWait<T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs: number): Promise<T | undefined> {
-  try { return await waitFor(label, probe, timeoutMs, 100); } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Timed out waiting for")) return undefined;
+/** Why a wait that did not get its value ended: `timeout` (the whole budget ran out) or `stopped` (a terminal / contradictory state was seen, so the wait ended at once). */
+interface WaitNote { label: string; outcome: "timeout" | "stopped"; reason: string; waitedMs: number; lastState: unknown }
+/** Notes of the waits that did not succeed in the running contract; written into the contract file (`observed.waits`) by {@link observeContract}. */
+const waitNotes: WaitNote[] = [];
+interface WaitOptions {
+  /** A reason the wait can no longer succeed (a terminal or contradictory state: a child ended with an unexpected state, a session / provider error). The wait ends at once and answers `undefined`. */
+  stop?: () => Promise<string | undefined> | string | undefined;
+  /** The last observed state of what is waited for; named in the note of a wait that timed out or was stopped. */
+  state?: () => Promise<unknown> | unknown;
+}
+const STOPPED: unique symbol = Symbol("stopped");
+/** `waitFor` that answers `undefined` on timeout or when `options.stop` names a reason (observation mode: "it did not happen" is a result); any other error propagates.
+ *  Every unsuccessful wait is logged at once and recorded in {@link waitNotes} with its label, the reason and the last observed state. */
+async function tryWait<T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs: number, options: WaitOptions = {}): Promise<T | undefined> {
+  const startedAt = Date.now();
+  let stopReason = "";
+  const note = async (outcome: WaitNote["outcome"], reason: string): Promise<void> => {
+    let lastState: unknown;
+    try { lastState = clip(await options.state?.(), 600); } catch (error) { lastState = `state unreadable: ${String(error)}`; }
+    waitNotes.push({ label, outcome, reason, waitedMs: Date.now() - startedAt, lastState });
+    console.log(`[cpx-host-contract] wait for ${label} ${outcome === "stopped" ? "stopped" : "timed out"} after ${Date.now() - startedAt} ms: ${reason}; last state: ${json(lastState).slice(0, 400)}`);
+  };
+  try {
+    const value = await waitFor<T | typeof STOPPED>(label, async () => {
+      const found = await probe();
+      if (found !== undefined) return found;
+      const reason = await options.stop?.();
+      if (reason === undefined) return undefined;
+      stopReason = reason;
+      return STOPPED;
+    }, timeoutMs, 100);
+    if (value !== STOPPED) return value;
+    await note("stopped", stopReason);
+    return undefined;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Timed out waiting for")) { await note("timeout", `no value within ${timeoutMs} ms`); return undefined; }
     throw error;
   }
+}
+/** Stop reasons shared by the waits on a host's children: a probe-plugin error, a scripted-provider error or an error inside the CPX front never heals by waiting. */
+async function hostFault(s: Scenario): Promise<string | undefined> {
+  const probeError = (await probeLines(s.probeFile)).find(l => l.kind === "probe-error");
+  if (probeError) return `probe error: ${json(clip(probeError, 300))}`;
+  if (s.host.provider.errors.length > 0) return `scripted provider error: ${s.host.provider.errors[0]?.slice(0, 300)}`;
+  const front = s.host.front;
+  if (front && front.frontErrors.length > 0) return `front error: ${front.frontErrors[0]?.slice(0, 300)}`;
+  return undefined;
+}
+/** Stop reason of the waits on a compaction: a compaction record of `session` that failed or carries an error never reaches `completed`; else the host-fault reasons. */
+async function compactionFault(s: Scenario, session: string): Promise<string | undefined> {
+  const records = (await s.host.client.session.context({ sessionID: session })).filter(m => m.type === "compaction");
+  const bad = records.find(m => m.error !== undefined || m.status === "failed");
+  return bad ? `compaction record failed: ${json(clip({ status: bad.status, error: bad.error }, 300))}` : await hostFault(s);
+}
+/** State of the compaction waits: the statuses of the session's compaction records and the probe's compaction lines so far. */
+async function compactionState(s: Scenario, session: string): Promise<unknown> {
+  return { records: (await s.host.client.session.context({ sessionID: session })).filter(m => m.type === "compaction").map(m => str(m.status) ?? null), probeCompactionLines: (await probeLines(s.probeFile)).filter(l => l.kind === "compaction" && l.sessionID === session).length };
+}
+/** The unexpected terminal event among `ids` (a child that ended with a kind other than `expected`), described; `undefined` when none. */
+function unexpectedEnd(lines: readonly ProbeLine[], ids: readonly string[], expected: string, since = 0): string | undefined {
+  for (const id of ids) {
+    const end = lines.find(l => CHILD_ENDED.has(l.kind) && l.sessionID === id && l.t >= since);
+    if (end && end.kind !== expected) return `child ${id} ended ${end.kind} (expected ${expected})${end.error ? `: ${json(end.error).slice(0, 200)}` : ""}`;
+  }
+  return undefined;
+}
+/** Waits for every child of `ids` to reach a terminal event; fails fast on the first child that ends with a kind other than `expected` or on a host fault. Answers the terminal lines, or `undefined`. */
+function awaitChildrenEnd(s: Scenario, label: string, ids: readonly string[], expected: string, timeoutMs: number, since = 0): Promise<ProbeLine[] | undefined> {
+  const ends = (lines: readonly ProbeLine[]): (ProbeLine | undefined)[] => ids.map(id => lines.find(l => CHILD_ENDED.has(l.kind) && l.sessionID === id && l.t >= since));
+  return tryWait(label, async () => { const found = ends(await probeLines(s.probeFile)); return found.every(l => l !== undefined) ? found.filter((l): l is ProbeLine => l !== undefined) : undefined; }, timeoutMs, {
+    stop: async () => unexpectedEnd(await probeLines(s.probeFile), ids, expected, since) ?? await hostFault(s),
+    state: async () => ({ ended: ends(await probeLines(s.probeFile)).map((l, i) => ({ child: ids[i], kind: l?.kind ?? null })) }),
+  });
 }
 
 /** Everything one contract records; written to `<OBS_DIR>/<id>.json` by {@link observeContract}. */
@@ -224,10 +294,13 @@ async function observeContract(id: string, body: (o: Observation) => Promise<voi
   const startedAt = Date.now();
   const o: Observation = { observed: {}, relied: [], hosts: [], checks: [] };
   let failure: unknown;
+  waitNotes.length = 0;
   try { await body(o); } catch (error) {
     failure = error;
     o.observed.scenarioError = error instanceof Error ? (error.stack ?? error.message) : String(error);
   }
+  // Every wait that ended without its value (timed out, or stopped at once by a terminal / contradictory state): what was waited for, why it ended and the last observed state.
+  if (waitNotes.length > 0) o.observed.waits = waitNotes.splice(0);
   if (failure === undefined) {
     try { decide(o); } catch (error) { check(o, `${id}/checks`, false, `the decided-branch check code itself failed (an observation key is missing or malformed): ${String(error)}`); }
   }
@@ -329,7 +402,10 @@ async function launchBackground(s: Scenario, marker: string, holdMs: number, onR
 /** Waits for the terminal execution event of the child (probe line); falls back to `session.wait` and says so. */
 async function awaitChildEnd(s: Scenario, childID: string | undefined, o: Observation): Promise<Obj> {
   if (!childID) return { source: "none", reason: "the acknowledgement carries no child sessionID" };
-  const line = await tryWait(`terminal execution event of ${childID}`, async () => (await probeLines(s.probeFile)).find(l => CHILD_ENDED.has(l.kind) && l.sessionID === childID), 60_000);
+  const line = await tryWait(`terminal execution event of background child ${childID}`, async () => (await probeLines(s.probeFile)).find(l => CHILD_ENDED.has(l.kind) && l.sessionID === childID), 60_000, {
+    stop: () => hostFault(s),
+    state: async () => ({ childLines: linesOf(await probeLines(s.probeFile), childID).map(l => l.kind), active: await isActive(s.host, childID) }),
+  });
   if (line) { o.relied.push(line); return { source: "probe", kind: line.kind, at: line.t }; }
   await s.host.settle(childID);
   return { source: "settle-fallback", at: Date.now() };
@@ -337,7 +413,9 @@ async function awaitChildEnd(s: Scenario, childID: string | undefined, o: Observ
 
 /** After the child ended: did a NEW parent provider request arrive although nobody prompted the parent? Waits for that root to be idle again. */
 async function observeWake(s: Scenario, bg: Bg, ms: number): Promise<CpxRequest | undefined> {
-  const woke = await tryWait("a parent provider request after the background child ended", () => parentRequests(s.host, bg.root)[bg.parentCountAtIdle], ms);
+  const woke = await tryWait(`a parent provider request after background child ${String(bg.childID)} ended`, () => parentRequests(s.host, bg.root)[bg.parentCountAtIdle], ms, {
+    stop: () => hostFault(s), state: async () => ({ parentRequests: parentRequests(s.host, bg.root).length, parentRequestsAtIdle: bg.parentCountAtIdle, rootActive: await isActive(s.host, bg.root) }),
+  });
   if (woke) await s.host.settle(bg.root);
   return woke;
 }
@@ -413,7 +491,9 @@ d("C3 background completion while the parent is mid-turn", () => {
         // The parent's request that carries the ack's tool result is held 8 s; the child (first request held 1.5 s) ends during it.
         const bg = await launchBackground(s, "C3_HOLD", 1_500, root => { Object.assign(slow, { session: root, ms: 8_000, armed: true }); });
         const childEnd = await awaitChildEnd(s, bg.childID, o);
-        const delivered = await tryWait("a parent request carrying the completion", () => parentRequests(s.host, bg.root).find(r => ENVELOPE.test(json(bodyMessages(r)))), 30_000);
+        const delivered = await tryWait(`a parent request carrying the completion of child ${String(bg.childID)}`, () => parentRequests(s.host, bg.root).find(r => ENVELOPE.test(json(bodyMessages(r)))), 30_000, {
+          stop: () => hostFault(s), state: async () => ({ parentRequests: parentRequests(s.host, bg.root).length, childEnd, rootActive: await isActive(s.host, bg.root) }),
+        });
         await s.host.settle(bg.root);
         const requests = parentRequests(s.host, bg.root);
         const slowRequest = requests.find(r => r.index === slow.firedIndex);
@@ -676,8 +756,9 @@ d("C6 one-hour cache hint set by a plugin in the context hook", () => {
 });
 
 // ---------------------------------------------------------------------------- C7 ----
-/** `<subagent sessionID="…" state="…">` pairs found in the JSON text of stored messages (quotes may be JSON-escaped). */
-const envelopeStates = (value: unknown): Obj[] => [...json(value).matchAll(/<subagent\s+sessionID=\\?"([^"\\]+)\\?"\s+state=\\?"([^"\\]+)\\?"/g)].map(m => ({ sessionID: m[1], state: m[2] }));
+/** `sessionID` / `state` pairs of the completion envelopes found in the JSON text of stored messages (quotes may be JSON-escaped): `<subagent sessionID="…" state="…">` (2.0.x)
+ *  and `<background-result kind="subagent" sessionID="…" state="…" …>` (2.3+). */
+const envelopeStates = (value: unknown): Obj[] => [...json(value).matchAll(/<(?:subagent|background-result\s+kind=\\?"subagent\\?")\s+sessionID=\\?"([^"\\]+)\\?"\s+state=\\?"([^"\\]+)\\?"/g)].map(m => ({ sessionID: m[1], state: m[2] }));
 /** `JSON.parse` of a probe `error` field (a JSON string cut to 1000 characters); `{ unparsed }` when it is not complete JSON. */
 function parseJsonObject(value: unknown): Obj {
   if (typeof value !== "string") return { unparsed: value };
@@ -706,7 +787,9 @@ d("C7 child terminal events carry the child id; the context reads back the final
         o.observed.children = ids;
         const intID = ids.C7_INT;
         if (!intID) throw new Error("no child sessionID for C7_INT in the acknowledgement");
-        const held = await tryWait("the interrupt child's held provider request", () => host.provider.holds.find(h => h.session === intID && h.releasedAt === undefined), 30_000);
+        const held = await tryWait(`the held provider request of the C7_INT child ${intID}`, () => host.provider.holds.find(h => h.session === intID && h.releasedAt === undefined), 30_000, {
+          stop: () => hostFault(s), state: () => ({ holds: host.provider.holds.map(h => [h.session, h.releasedAt !== undefined]) }),
+        });
         const interruptAt = Date.now();
         let interruptResult: unknown;
         let interruptError: string | undefined;
@@ -715,7 +798,9 @@ d("C7 child terminal events carry the child id; the context reads back the final
         const perChild: Obj = {};
         for (const [token, id] of Object.entries(ids)) {
           if (!id) { perChild[token] = { error: "no sessionID" }; continue; }
-          const end = await tryWait(`terminal execution event of ${token}`, async () => terminalOf(await probeLines(s.probeFile), id), 90_000);
+          const end = await tryWait(`terminal execution event of C7 child ${token} (${id}, expected ${token === "C7_OK" ? TERMINAL.ok : token === "C7_FAIL" ? TERMINAL.fail : TERMINAL.interrupted})`, async () => terminalOf(await probeLines(s.probeFile), id), 90_000, {
+            stop: () => hostFault(s), state: async () => ({ childLines: linesOf(await probeLines(s.probeFile), id).map(l => l.kind), active: await isActive(host, id) }),
+          });
           if (end) o.relied.push(end);
           const lines = linesOf(await probeLines(s.probeFile), id);
           const context = await host.client.session.context({ sessionID: id });
@@ -743,7 +828,9 @@ d("C7 child terminal events carry the child id; the context reads back the final
         };
         front(host).clearFaults();
         // The parent: which completion envelopes (and states) did it get?
-        const stored = await tryWait("three completion envelopes in the parent", async () => { const v = await storedView(host, root); return envelopeStates(v.envelopes).length >= 3 ? v : undefined; }, 30_000);
+        const stored = await tryWait("three completion envelopes (completed / error / cancelled) in the C7 parent", async () => { const v = await storedView(host, root); return envelopeStates(v.envelopes).length >= 3 ? v : undefined; }, 30_000, {
+          stop: () => hostFault(s), state: async () => ({ envelopes: envelopeStates((await storedView(host, root)).envelopes), childEnds: Object.entries(obj(o.observed.perChild)).map(([t, c]) => [t, at(c, "terminal", "kind") ?? null]) }),
+        });
         const view = stored ?? await storedView(host, root);
         o.observed.parentCompletions = { allThreeStored: stored !== undefined, states: envelopeStates(view.envelopes), envelopes: view.envelopes };
         o.observed.rootIdle = (await waitIdle(host, root, 30_000)) === true;
@@ -945,14 +1032,22 @@ d("C10 provider errors: 429, 529 and usage limit", () => {
           const outcome = (lines: readonly ProbeLine[]) => lines.find(l => l.sessionID === root && l.t >= promptedAt && CHILD_ENDED.has(l.kind));
           const terminal = await tryWait(`terminal execution event of the ${c.name} root`, async () => outcome(await probeLines(s.probeFile)), c.capMs);
           let stillRetrying = false;
+          // OpenCode 2.4 answers the test's own interrupt of a step that is in provider retry with `session.step.failed {type: "aborted", message: "Step interrupted"}` (then
+          // `session.execution.interrupted`). That event is the INTERRUPT's, not the host giving up on the fault: only step.failed lines before `interruptedAt` are the host's
+          // (`stepFailed`); the interrupt's own are recorded apart (`stepFailedByInterrupt`) and never counted against "a persistent fault produces no step.failed in the window".
+          let interruptedAt: number | undefined;
           if (!terminal) {
             stillRetrying = true;
             front(host).clearFaults();
+            interruptedAt = Date.now();
             await host.client.session.interrupt({ sessionID: root });
           }
           const idle = await waitIdle(host, root, 60_000);
-          const lines = (await probeLines(s.probeFile)).filter(l => l.sessionID === root && l.t >= promptedAt && l.kind.startsWith("session."));
-          o.relied.push(...lines.filter(l => l.kind === "session.step.failed" || CHILD_ENDED.has(l.kind)));
+          const allLines = (await probeLines(s.probeFile)).filter(l => l.sessionID === root && l.t >= promptedAt && l.kind.startsWith("session."));
+          const byInterrupt = (l: ProbeLine): boolean => interruptedAt !== undefined && l.t >= interruptedAt;
+          const lines = allLines.filter(l => !(l.kind === "session.step.failed" && byInterrupt(l)));
+          const stepFailedByInterrupt = allLines.filter(l => l.kind === "session.step.failed" && byInterrupt(l));
+          o.relied.push(...allLines.filter(l => l.kind === "session.step.failed" || CHILD_ENDED.has(l.kind)));
           const requests = front(host).requests.filter(mine);
           const stored = await host.client.session.context({ sessionID: root });
           const events = (await host.events()).filter(e => obj(e.data).sessionID === root && !/(delta|streamed)/.test(e.type));
@@ -1003,7 +1098,8 @@ d("C10 provider errors: 429, 529 and usage limit", () => {
             requestCount: requests.length, faultsServed: requests.filter(r => r.served !== "forwarded" && r.served !== undefined).length,
             succeededAfterReset: c.kind === "usage-limit" ? requests.some(r => r.served === "forwarded" && (arrivals.get(r.index) ?? 0) >= resetAtMs) : undefined,
             stepFailed: lines.filter(l => l.kind === "session.step.failed").map(lineBrief),
-            probeSessionLines: lines.map(l => ({ kind: l.kind, t: l.t, error: l.error })),
+            stepFailedByInterrupt: stepFailedByInterrupt.map(lineBrief), interruptedAt,
+            probeSessionLines: allLines.map(l => ({ kind: l.kind, t: l.t, error: l.error })),
             // O2: the retry event's error (type / status / message) and the parsed step.failed error, as the host emitted them.
             retryScheduled: events.filter(e => e.type === "session.retry.scheduled").map(e => ({ attempt: obj(e.data).attempt, at: obj(e.data).at, error: { type: obj(obj(e.data).error).type, status: obj(obj(e.data).error).status, message: str(obj(obj(e.data).error).message)?.slice(0, 300), keys: Object.keys(obj(obj(e.data).error)) } })),
             stepFailedParsed: lines.filter(l => l.kind === "session.step.failed").map(l => parseJsonObject(l.error)),
@@ -1138,7 +1234,9 @@ d("C12 background children in flight across a host restart", () => {
         const gates = new Gates(host, root, ["C12_A", "C12_B"]);
         const calls = await host.callMany(root, gates.tokens.map(t => childInput(t, true)));
         const ids = Object.fromEntries(gates.tokens.map(t => [t, calls.find(c => str(obj(c.before.input).prompt)?.includes(t))?.childID]));
-        await tryWait("both children's held requests", () => (gates.tokens.every(t => gates.arrived(t)) ? true : undefined), 30_000);
+        await tryWait("both C12 children's held provider requests", () => (gates.tokens.every(t => gates.arrived(t)) ? true : undefined), 30_000, {
+          stop: () => hostFault(s), state: () => ({ arrived: gates.tokens.map(t => [t, gates.arrived(t)]) }),
+        });
         const parentRequestsBefore = parentRequests(host, root).length;
         const storedBefore = await storedView(host, root);
         o.observed.before = { children: ids, heldAt: gates.arrivals.map(a => ({ token: a.token, index: a.index, at: a.at })), parentRequests: parentRequestsBefore, parentMessages: storedBefore.messages.length, active: await Promise.all(Object.entries(ids).map(async ([t, id]) => [t, id ? await isActive(host, id) : null])) };
@@ -1150,9 +1248,13 @@ d("C12 background children in flight across a host restart", () => {
         const forwarded = await tryWait("A's request to be forwarded to the fixture", () => (aRequest?.served === "forwarded" ? true : undefined), 15_000);
         // QA-0.1-6: A is only "finished just before the restart" once its terminal probe line AND its completion envelope in the parent's stored history exist; wait for both.
         const aID = ids.C12_A;
-        const aTerminalBefore = aID ? await tryWait("child A's terminal probe line before the restart", async () => terminalOf(await probeLines(s.probeFile), aID), 45_000) : undefined;
+        const aTerminalBefore = aID ? await tryWait(`child A's (${aID}) terminal probe line before the restart (expected ${TERMINAL.ok})`, async () => terminalOf(await probeLines(s.probeFile), aID), 45_000, {
+          stop: async () => unexpectedEnd(await probeLines(s.probeFile), [aID], TERMINAL.ok) ?? await hostFault(s), state: async () => ({ forwarded, childLines: linesOf(await probeLines(s.probeFile), aID).map(l => l.kind), active: await isActive(host, aID) }),
+        }) : undefined;
         if (aTerminalBefore) o.relied.push(aTerminalBefore);
-        const aEnvelopeBefore = aID ? await tryWait("child A's completion envelope stored in the parent before the restart", async () => { const v = await storedView(host, root); return envelopeStates(v.envelopes).some(e => e.sessionID === aID) ? v : undefined; }, 45_000) : undefined;
+        const aEnvelopeBefore = aID ? await tryWait(`child A's (${aID}) completion envelope stored in the parent before the restart`, async () => { const v = await storedView(host, root); return envelopeStates(v.envelopes).some(e => e.sessionID === aID) ? v : undefined; }, 45_000, {
+          stop: () => hostFault(s), state: async () => ({ parentEnvelopes: envelopeStates((await storedView(host, root)).envelopes), aTerminalKind: aTerminalBefore?.kind ?? null }),
+        }) : undefined;
         // QA-0.1-24b: the probe's first `loaded` line (before the restart) and the pid it records; after `restart()` a SECOND `loaded` line with a different pid proves the relaunched host runs a new process
         // (and its plugin instance loaded) before anything is asserted about B.
         const loadedBefore = (await probeLines(s.probeFile)).filter(l => l.kind === "loaded");
@@ -1200,8 +1302,17 @@ d("C12 background children in flight across a host restart", () => {
         // A parent wake FOR A after the restart = a parent request that arrived at/after the restart start AND newly carries A's envelope (its predecessor did not).
         const lastParent = allParentRequests.at(-1);
         const aOccurrencesInLastParentRequest = lastParent ? envelopeStates(bodyMessages(lastParent)).filter(e => e.sessionID === aID).length : 0;
-        const aWakesAfterRestart = allParentRequests.filter((r, i) => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt && carriesA(r) && (i === 0 || !carriesA(allParentRequests[i - 1]!))).map(r => r.index);
-        o.observed.parentAfterRestart = { lastParentRequestIndex: lastParent?.index, aOccurrencesInLastParentRequest, aWakesAfterRestart, parentRequestsArrivedAfterRestart: allParentRequests.filter(r => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt).map(r => r.index) };
+        // `restartStartedAt` is taken BEFORE `restart()` is called; the old host process dies a moment later (observed on 2.4.6: A's wake request reached the front 9 ms after the call and 30 s before the
+        // relaunched process loaded its plugin; it was A's ONLY delivery). A re-delivery by the host is a request that newly carries A's envelope and arrives once the NEW process runs (its second
+        // `loaded` line, else the end of `restart()`); one that arrives between the call and the old process's death is the first delivery, served by the old process (`aWakesDuringRestartCall`).
+        const relaunchedAt = loadedAfter?.t ?? restartEndedAt;
+        const newlyCarryingA = (r: CpxRequest, i: number): boolean => carriesA(r) && (i === 0 || !carriesA(allParentRequests[i - 1]!));
+        const aWakesAfterRestart = allParentRequests.filter((r, i) => (gates.stamps.get(r.index) ?? 0) >= relaunchedAt && newlyCarryingA(r, i)).map(r => r.index);
+        const aWakesDuringRestartCall = allParentRequests.filter((r, i) => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt && (gates.stamps.get(r.index) ?? 0) < relaunchedAt && newlyCarryingA(r, i)).map(r => r.index);
+        o.observed.parentAfterRestart = {
+          lastParentRequestIndex: lastParent?.index, aOccurrencesInLastParentRequest, aWakesAfterRestart, aWakesDuringRestartCall, relaunchedAt,
+          parentRequestsArrivedAfterRestart: allParentRequests.filter(r => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt).map(r => r.index),
+        };
         o.observed.parent = {
           wokeBeforeRestart: wakeAt !== undefined && wakeAt < restartStartedAt, wokeAfterRestart: wakeAt !== undefined && wakeAt >= restartStartedAt, wakeArrivedAt: wakeAt, wakeRequestIndex: woke?.index,
           aEnvelopesStored: envelopeStates(after.envelopes).filter(e => e.sessionID === aID).length, aWireDeliveries, aWireRequestsCarrying: allParentRequests.filter(carriesA).map(r => r.index),
@@ -1231,12 +1342,17 @@ d("C13 concurrent background children, host cap, parent interrupt", () => {
           const root = await host.newRoot(`C13 n=${n} root`);
           const gates = new Gates(host, root, tokensOf(`C13n${n}`, n));
           const calls = await host.callMany(root, gates.tokens.map(t => childInput(t, true)), 180_000);
-          const allArrived = await tryWait(`${n} held child requests`, () => (gates.arrivals.length >= n ? true : undefined), 25_000);
+          const allArrived = await tryWait(`${n} held child requests of the C13 n=${n} root`, () => (gates.arrivals.length >= n ? true : undefined), 25_000, {
+            stop: () => hostFault(s), state: () => ({ arrived: gates.arrivals.length, wanted: n, acks: calls.map(c => str(obj(obj(c.after.result).output).status)) }),
+          });
           const kids = await host.children(root);
           const ids = kids.map(k => k.id);
           const atPeak = { requested: n, acks: calls.length, ackStatuses: calls.map(c => obj(obj(c.after.result).output).status), allArrived: allArrived === true, arrivedAtProvider: gates.arrivals.length, peakWaiting: gates.peakWaiting, childSessions: ids.length, activeChildren: await activeCount(host, ids) };
           gates.releaseAll();
-          const ended = await tryWait(`all ${n} children to end`, async () => { const ls = await probeLines(s.probeFile); return ids.every(id => terminalOf(ls, id)) ? ls : undefined; }, 120_000);
+          const ended = await tryWait(`all ${n} background children of the C13 n=${n} root to end ${TERMINAL.ok}`, async () => { const ls = await probeLines(s.probeFile); return ids.every(id => terminalOf(ls, id)) ? ls : undefined; }, 120_000, {
+            stop: async () => unexpectedEnd(await probeLines(s.probeFile), ids, TERMINAL.ok) ?? await hostFault(s),
+            state: async () => { const ls = await probeLines(s.probeFile); return { ended: ids.map(id => terminalOf(ls, id)?.kind ?? null), activeChildren: await activeCount(host, ids) }; },
+          });
           const lines = ended ?? await probeLines(s.probeFile);
           concurrency[`n${n}`] = { ...atPeak, arrivalTimes: gates.arrivals.map(a => ({ token: a.token, at: a.at })), terminalKinds: ids.map(id => terminalOf(lines, id)?.kind ?? null), allEnded: ended !== undefined };
         }
@@ -1251,10 +1367,14 @@ d("C13 concurrent background children, host cap, parent interrupt", () => {
           const inputs = gates.tokens.map(t => childInput(t, variant !== "foreground"));
           if (variant !== "foreground") await host.callMany(root, inputs);
           else await host.client.session.prompt({ sessionID: root, text: `SPIKE_CALLS=${JSON.stringify(inputs)}` });
-          await tryWait("3 held child requests", () => (gates.arrivals.filter(a => a.session !== root).length >= 3 ? true : undefined), 30_000);
+          await tryWait(`3 held child requests of the ${variant} root`, () => (gates.arrivals.filter(a => a.session !== root).length >= 3 ? true : undefined), 30_000, {
+            stop: () => hostFault(s), state: () => ({ arrivedChildren: gates.arrivals.filter(a => a.session !== root).length, wanted: 3 }),
+          });
           if (variant === "background-active") {
             await host.client.session.prompt({ sessionID: root, text: "C13 keep the root busy C13i_rootbusy" });
-            await tryWait("the root's held request", () => (gates.arrivals.some(a => a.session === root) ? true : undefined), 30_000);
+            await tryWait("the root's held request (background-active root)", () => (gates.arrivals.some(a => a.session === root) ? true : undefined), 30_000, {
+              stop: () => hostFault(s), state: () => ({ arrivals: gates.arrivals.map(a => a.token) }),
+            });
           }
           const ids = [...new Set(gates.arrivals.map(a => a.session).filter((x): x is string => x !== undefined && x !== root))];
           const rootActiveBefore = await isActive(host, root);
@@ -1263,12 +1383,22 @@ d("C13 concurrent background children, host cap, parent interrupt", () => {
           let interruptResult: unknown;
           let interruptError: string | undefined;
           try { interruptResult = await host.client.session.interrupt({ sessionID: root }); } catch (error) { interruptError = String(error); }
-          const endedEarly = await tryWait("a child to end before release (killed by the parent interrupt)", async () => { const ls = await probeLines(s.probeFile); return ids.map(id => terminalOf(ls, id, interruptAt)).find(l => l !== undefined); }, 10_000);
+          const endedEarly = await tryWait(`a child of the ${variant} root to end before release (killed by the parent interrupt)`, async () => { const ls = await probeLines(s.probeFile); return ids.map(id => terminalOf(ls, id, interruptAt)).find(l => l !== undefined); }, 10_000, {
+            stop: () => hostFault(s), state: async () => ({ children: ids.length, activeChildren: await activeCount(host, ids), rootActive: await isActive(host, root) }),
+          });
           const afterInterrupt = { activeChildren: await activeCount(host, ids), rootActive: await isActive(host, root), childEndedBeforeRelease: endedEarly ? lineBrief(endedEarly) : null };
           gates.releaseAll();
-          const ended = await tryWait("all children to end after release", async () => { const ls = await probeLines(s.probeFile); return ids.every(id => terminalOf(ls, id)) ? ls : undefined; }, 60_000);
+          const ended = await tryWait(`all 3 children of the ${variant} root to end after release`, async () => { const ls = await probeLines(s.probeFile); return ids.every(id => terminalOf(ls, id)) ? ls : undefined; }, 60_000, {
+            stop: () => hostFault(s), state: async () => { const ls = await probeLines(s.probeFile); return { ended: ids.map(id => terminalOf(ls, id)?.kind ?? null), activeChildren: await activeCount(host, ids) }; },
+          });
           const lines = await probeLines(s.probeFile);
+          // 2.3+ (observed on 2.4.6): every `subagent` call is acknowledged `running` at once, so a call written without `background` is detached too; the acks of this root's calls tell which branch ran.
+          // The interrupt can land before the last call's `execute.after` was written (observed on 2.4.6: 3 calls started, 3 children created, 2 `after` records: the aborted step never wrote the third),
+          // so the acks are what was recorded, next to the number of calls seen in `before` records.
+          const subagentHooks = (await host.hooks()).filter(h => h.tool === "subagent" && h.sessionID === root);
+          const acks = subagentHooks.filter(h => h.hook === "after").map(h => str(obj(obj(h.result).output).status) ?? str(obj(h.result).status));
           interrupts[variant] = {
+            subagentAckStatuses: acks, subagentCallsSeen: subagentHooks.filter(h => h.hook === "before").length,
             children: ids, rootActiveBefore, activeChildrenBefore: activeBefore, interrupt: { api: "host.client.session.interrupt({ sessionID: parent })", at: interruptAt, result: clip(interruptResult, 400), error: interruptError },
             afterInterrupt, allEndedAfterRelease: ended !== undefined,
             perChild: await Promise.all(ids.map(async id => ({
@@ -1354,16 +1484,25 @@ async function lightRetained(o: Observation, tag: string, options: HostOptions, 
     const root = await host.newRoot(`${tag} root`);
     const gates = new Gates(host, root, tokensOf("C14G", LIGHT_COUNT));
     await host.prompt(root, `READ_ONLY_PROBE=${JSON.stringify({ tool: "cpx_probe_capture", input: {} })}`);
-    const parked = await tryWait(`${LIGHT_COUNT} retained children parked (${tag})`, () => (gates.arrivals.filter(a => a.session !== root).length >= LIGHT_COUNT ? true : undefined), parkMs);
+    const parked = await tryWait(`${LIGHT_COUNT} retained children parked (${tag})`, () => (gates.arrivals.filter(a => a.session !== root).length >= LIGHT_COUNT ? true : undefined), parkMs, {
+      stop: async () => { const err = (await probeLines(s.probeFile)).find(l => l.kind === "retained-launch-error"); return err ? `retained launch error: ${json(clip(err, 300))}` : await hostFault(s); },
+      state: () => ({ parkedChildren: gates.arrivals.filter(a => a.session !== root).length, wanted: LIGHT_COUNT, peakWaiting: gates.peakWaiting }),
+    });
     const peakWaiting = gates.peakWaiting;
     gates.releaseAll();
-    const results = await tryWait(`${LIGHT_COUNT} launch results (${tag})`, async () => { const ls = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result"); return ls.length >= LIGHT_COUNT ? ls : undefined; }, 90_000);
+    const results = await tryWait(`${LIGHT_COUNT} launch results (${tag})`, async () => { const ls = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result"); return ls.length >= LIGHT_COUNT ? ls : undefined; }, 90_000, {
+      stop: async () => { const err = (await probeLines(s.probeFile)).find(l => l.kind === "retained-launch-error"); return err ? `retained launch error: ${json(clip(err, 300))}` : await hostFault(s); },
+      state: async () => ({ results: (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result").length, wanted: LIGHT_COUNT, parked: parked === true }),
+    });
+    // A launch answers `running` since 2.3 (the child runs detached): the children's reads / refusals are read once every child ended; one that ends other than `succeeded` stops the wait at once.
+    const launched = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result");
+    const childrenEnded = await awaitChildrenEnd(s, `${LIGHT_COUNT} retained children (${tag}) to end succeeded`, launched.map(l => str(l.childSessionID)).filter((x): x is string => x !== undefined), TERMINAL.ok, 120_000);
     const lines = await probeLines(s.probeFile);
     const launchResults = lines.filter(l => l.kind === "retained-launch-result");
     const ids = [...new Set(launchResults.map(l => str(l.childSessionID)).filter((x): x is string => x !== undefined))];
     o.relied.push(...lines.filter(l => l.kind === "retained-launch-batch"));
     summary = {
-      tag, withoutRouter: options.withoutRouter === true, parked: parked === true, peakWaiting, resultsReturned: results !== undefined,
+      tag, withoutRouter: options.withoutRouter === true, parked: parked === true, peakWaiting, resultsReturned: results !== undefined, childrenEnded: childrenEnded?.map(l => l.kind) ?? null,
       batchLine: clip(lines.find(l => l.kind === "retained-launch-batch"), 900),
       results: launchResults.map(l => ({ n: l.n, ok: l.ok, status: l.status, error: l.error, name: l.name, childSessionID: l.childSessionID })),
       children: await childContracts(host, ids),
@@ -1384,16 +1523,26 @@ d("C14 launch with a retained tool context outside any LLM tool call", () => {
         const arrivals = gates.stamps;
         const ids = async () => (await host.client.session.context({ sessionID: root })).map(m => str(m.id) ?? str(m.type));
         await host.prompt(root, `READ_ONLY_PROBE=${JSON.stringify({ tool: "cpx_probe_capture", input: {} })}`);
-        const parked = await tryWait(`${RETAINED_COUNT} retained children parked at the provider`, () => (gates.arrivals.filter(a => a.session !== root).length >= RETAINED_COUNT ? true : undefined), 90_000);
+        // Fail fast: a launch error, a probe error or a scripted-provider / front error never heals by waiting.
+        const launchFault = async (): Promise<string | undefined> => { const err = (await probeLines(s.probeFile)).find(l => l.kind === "retained-launch-error"); return err ? `retained launch error: ${json(clip(err, 300))}` : await hostFault(s); };
+        const parkedState = async (): Promise<unknown> => ({ parkedChildren: gates.arrivals.filter(a => a.session !== root).length, wanted: RETAINED_COUNT, peakWaiting: gates.peakWaiting });
+        const parked = await tryWait(`${RETAINED_COUNT} retained children parked at the provider`, () => (gates.arrivals.filter(a => a.session !== root).length >= RETAINED_COUNT ? true : undefined), 90_000, { stop: launchFault, state: parkedState });
         const peakWaiting = gates.peakWaiting;
         const parkedSessions = new Set(gates.arrivals.map(a => a.session)).size;
         gates.releaseAll();
         const history: Obj = { afterCaptureTurn: await ids() };
         const batchDone = (batch: number) => async () => { const ls = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result" && l.batch === batch); return ls.length >= RETAINED_COUNT ? ls : undefined; };
-        const first = await tryWait("batch 1 results", batchDone(1), 120_000);
+        const batchState = (batch: number) => async (): Promise<unknown> => { const ls = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result" && l.batch === batch); return { results: ls.length, wanted: RETAINED_COUNT, statuses: ls.map(l => l.ok === true ? l.status : `error:${String(l.name)}`) }; };
+        const first = await tryWait("batch 1 results", batchDone(1), 120_000, { stop: launchFault, state: batchState(1) });
         history.afterBatch1 = await ids();
-        const second = await tryWait("batch 2 (relaunch after 60 s) results", batchDone(2), 180_000);
+        const second = await tryWait("batch 2 (relaunch after 60 s) results", batchDone(2), 180_000, { stop: launchFault, state: batchState(2) });
         history.afterBatch2 = await ids();
+        // Since 2.3 a launch with a retained context answers `ok` / `status: "running"` once the child is created and `progress` returned (the child then runs detached), so the children's own
+        // work (reads, refusals, completions) is only read once EVERY child has ended; one that ends other than `succeeded` stops the wait at once.
+        const launchedIDs = [...new Set((await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-child" || l.kind === "retained-launch-result").map(l => str(l.childSessionID)).filter((x): x is string => x !== undefined))];
+        const childrenEnded = await awaitChildrenEnd(s, `all ${RETAINED_COUNT * 2} retained children (launched ${launchedIDs.length}) to end succeeded`, launchedIDs, TERMINAL.ok, 180_000);
+        await waitIdle(host, root, 60_000); // the completions of detached children wake the parent; its history is read once that turn ended
+        history.final = await ids();
         const lines = await probeLines(s.probeFile);
         const retained = lines.filter(l => l.kind.startsWith("retained-") || l.kind === "probe-error");
         o.relied.push(...retained.slice(0, 12));
@@ -1495,7 +1644,14 @@ d("C14 launch with a retained tool context outside any LLM tool call", () => {
           allReadsInMovedDir: movedReads.every(r => r.inMovedDir >= 1 && r.inProjectDir === 0),
         };
         const kids = await host.children(root);
-        o.observed.parentHistory = { ...history, unchangedAcrossLaunches: json(history.afterCaptureTurn) === json(history.afterBatch1) && json(history.afterBatch1) === json(history.afterBatch2), childrenListedUnderRoot: kids.map(k => ({ id: k.id, parentID: k.parentID, agent: k.agent })), session: await sessionState(host, root) };
+        // What the retained launches added to the parent's history (read after every child ended and the parent's wake turn finished). 2.0.x: nothing. 2.3+: the host reports each detached child to
+        // its parent like any background child: one `synthetic` message (metadata.source subagent, childID) per child, then the parent's wake turn (`assistant` + `idle`). The probe's children are
+        // NOT the router's runner children (those are redacted to RUNNER_CHILD_REPORT_TEXT at the wire, src/compat/v2-hooks.ts), so the raw reports are expected here.
+        const baselineIDs = new Set(list(history.afterCaptureTurn).map(String));
+        const finalContext = await host.client.session.context({ sessionID: root });
+        const parentAdded = finalContext.filter(m => !baselineIDs.has(str(m.id) ?? str(m.type) ?? "")).map(m => ({ id: str(m.id), type: str(m.type), source: str(obj(m.metadata).source), childID: str(obj(m.metadata).childID), state: str(obj(m.metadata).state) }));
+        o.observed.childrenEnded = { expected: launchedIDs.length, ended: childrenEnded?.length ?? 0, kinds: childrenEnded?.map(l => l.kind) ?? [] };
+        o.observed.parentHistory = { ...history, added: parentAdded, retainedChildIDs: childIDs, unchangedAcrossLaunches: json(history.afterCaptureTurn) === json(history.afterBatch1) && json(history.afterBatch1) === json(history.afterBatch2) && json(history.afterBatch2) === json(history.final), childrenListedUnderRoot: kids.map(k => ({ id: k.id, parentID: k.parentID, agent: k.agent })), session: await sessionState(host, root) };
         // QA-0.1-23g positive control (last step, so it changes neither the parent history nor the children list recorded above): this very host (same router, same decision log) writes
         // decision rows for an ORDINARY subagent call made by the root; only then does `routerDecisionRows === 0` for the retained children mean "the retained launch is invisible to the
         // router" and not "this host writes no decision rows at all". The host runs engine "shadow" (BASE), so rows ARE written; but the persister flushes the first write at once and
@@ -1572,8 +1728,8 @@ d("C15 compaction hook: can a plugin rewrite the compaction request", () => {
         let compactError: string | undefined;
         const calledAt = Date.now();
         if (compact) { try { compactResult = await compact({ sessionID: root }); } catch (error) { compactError = String(error); } }
-        const hook = await tryWait("the probe's compaction hook line", async () => (await probeLines(s.probeFile)).find(l => l.kind === "compaction" && l.t >= calledAt), 60_000);
-        const sent = await tryWait("a provider request after compact()", () => (front(host).requests.length > requestsBefore ? true : undefined), 60_000);
+        const hook = await tryWait(`the probe's compaction hook line of root ${root}`, async () => (await probeLines(s.probeFile)).find(l => l.kind === "compaction" && l.t >= calledAt), 60_000, { stop: () => compactionFault(s, root), state: () => compactionState(s, root) });
+        const sent = await tryWait("a provider request after compact()", () => (front(host).requests.length > requestsBefore ? true : undefined), 60_000, { stop: () => compactionFault(s, root), state: async () => ({ requestsSince: front(host).requests.length - requestsBefore, compactError, compaction: await compactionState(s, root) }) });
         const idle = await waitIdle(host, root, 90_000);
         const lines = await probeLines(s.probeFile);
         const hooks = lines.filter(l => l.kind === "compaction" || l.kind === "rewrite-compaction" || l.kind === "compaction-hook-available");
@@ -1584,7 +1740,7 @@ d("C15 compaction hook: can a plugin rewrite the compaction request", () => {
           const c = await host.client.session.context({ sessionID: root });
           const records = c.filter(m => m.type === "compaction");
           return records.length > 0 && records.every(m => m.status === "completed") ? c : undefined;
-        }, 60_000);
+        }, 60_000, { stop: () => compactionFault(s, root), state: () => compactionState(s, root) });
         const stored = settledContext ?? await host.client.session.context({ sessionID: root });
         const compactionRecords = stored.filter(m => m.type === "compaction");
         const compactionRequest = requests.find(r => hdr(r, "x-proof-kind") === "compaction");
@@ -1647,7 +1803,9 @@ d("C15 compaction hook: can a plugin rewrite the compaction request", () => {
         const bg = await launchBackground(s, "C15R_HOLD", 1_500, async root => { await host.prompt(root, `C15R note ${scriptLine([], COMPACTION_SUMMARY)}`); });
         const childEnd = await awaitChildEnd(s, bg.childID, o);
         const wake = await observeWake(s, bg, 30_000);
-        const stored = await tryWait("the real completion envelope in the parent's stored history", async () => { const v = await storedView(host, bg.root); return v.envelopes.length > 0 ? v : undefined; }, 30_000);
+        const stored = await tryWait(`the real completion envelope of child ${String(bg.childID)} in the parent's stored history`, async () => { const v = await storedView(host, bg.root); return v.envelopes.length > 0 ? v : undefined; }, 30_000, {
+          stop: () => hostFault(s), state: async () => ({ storedTypes: (await storedView(host, bg.root)).messages.map(m => m.type), childEnd, parentWoke: wake !== undefined }),
+        });
         // The host compacts everything except the LATEST turn (observed: with the completion as the latest turn the compaction request held only the first note and its reply),
         // so one more plain turn (its reply is the session script's COMPACTION_SUMMARY) makes the completion part of the compacted window.
         await host.prompt(bg.root, "C15R closing turn");
@@ -1658,12 +1816,12 @@ d("C15 compaction hook: can a plugin rewrite the compaction request", () => {
         const calledAt = Date.now();
         let compactError: string | undefined;
         if (compact) { try { await compact({ sessionID: bg.root }); } catch (error) { compactError = String(error); } }
-        const hook = await tryWait("the probe's compaction hook line (real completion)", async () => (await probeLines(s.probeFile)).find(l => l.kind === "compaction" && l.sessionID === bg.root && l.t >= calledAt), 60_000);
+        const hook = await tryWait(`the probe's compaction hook line (real completion, root ${bg.root})`, async () => (await probeLines(s.probeFile)).find(l => l.kind === "compaction" && l.sessionID === bg.root && l.t >= calledAt), 60_000, { stop: () => compactionFault(s, bg.root), state: () => compactionState(s, bg.root) });
         const settled = await tryWait("the compaction record (real completion) to reach status completed", async () => {
           const c = await host.client.session.context({ sessionID: bg.root });
           const records = c.filter(m => m.type === "compaction");
           return records.length > 0 && records.every(m => m.status === "completed") ? c : undefined;
-        }, 90_000);
+        }, 90_000, { stop: () => compactionFault(s, bg.root), state: () => compactionState(s, bg.root) });
         const after = settled ?? await host.client.session.context({ sessionID: bg.root });
         const records = after.filter(m => m.type === "compaction");
         const lines = await probeLines(s.probeFile);
@@ -1698,9 +1856,12 @@ d("C14b interrupting an ACTIVE root while retained-context children run (O4b)", 
         const root = await host.newRoot("C14b root");
         const gates = new Gates(host, root, tokensOf("C14B", 3), ["C14B_rootbusy"]);
         await host.prompt(root, `READ_ONLY_PROBE=${JSON.stringify({ tool: "cpx_probe_capture", input: {} })}`); // the turn ends; the probe then launches 3 children with the retained context
-        const childrenHeld = await tryWait("3 held retained children", () => (gates.arrivals.filter(a => a.session !== root).length >= 3 ? true : undefined), 60_000);
+        const launchFault = async (): Promise<string | undefined> => { const err = (await probeLines(s.probeFile)).find(l => l.kind === "retained-launch-error"); return err ? `retained launch error: ${json(clip(err, 300))}` : await hostFault(s); };
+        const childrenHeld = await tryWait("3 held retained children", () => (gates.arrivals.filter(a => a.session !== root).length >= 3 ? true : undefined), 60_000, {
+          stop: launchFault, state: () => ({ parkedChildren: gates.arrivals.filter(a => a.session !== root).length, wanted: 3 }),
+        });
         await host.client.session.prompt({ sessionID: root, text: "C14b keep the root busy C14B_rootbusy" });
-        const rootHeld = await tryWait("the root's held request", () => (gates.arrivals.some(a => a.session === root) ? true : undefined), 30_000);
+        const rootHeld = await tryWait("the root's held request", () => (gates.arrivals.some(a => a.session === root) ? true : undefined), 30_000, { stop: launchFault, state: () => ({ arrivals: gates.arrivals.map(a => a.token) }) });
         const ids = [...new Set(gates.arrivals.map(a => a.session).filter((x): x is string => x !== undefined && x !== root))];
         const rootActiveBefore = await isActive(host, root);
         const activeChildrenBefore = await activeCount(host, ids);
@@ -1714,12 +1875,17 @@ d("C14b interrupting an ACTIVE root while retained-context children run (O4b)", 
         }, 10_000);
         const afterInterrupt = { activeChildren: await activeCount(host, ids), rootActive: await isActive(host, root), endedBeforeRelease: endedEarly ? lineBrief(endedEarly) : null };
         gates.releaseAll();
-        const results = await tryWait("the 3 launch results", async () => { const ls = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result"); return ls.length >= 3 ? ls : undefined; }, 60_000);
+        const results = await tryWait("the 3 launch results", async () => { const ls = (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result"); return ls.length >= 3 ? ls : undefined; }, 60_000, {
+          stop: launchFault, state: async () => ({ results: (await probeLines(s.probeFile)).filter(l => l.kind === "retained-launch-result").length, wanted: 3 }),
+        });
+        // Since 2.3 a launch answers `running` and the child runs detached (the interrupt does not stop it): its fate is read once every child ended; one that ends other than `succeeded` stops the wait.
+        const childrenEnded = await awaitChildrenEnd(s, "3 retained children of the interrupted root to end succeeded", ids, TERMINAL.ok, 90_000);
         const lines = await probeLines(s.probeFile);
         o.relied.push(...lines.filter(l => l.kind === "retained-launch-result"));
         o.observed.setup = { childrenHeld: childrenHeld === true, rootHeld: rootHeld === true, children: ids, rootActiveBefore, activeChildrenBefore };
         o.observed.interrupt = { api: "host.client.session.interrupt({ sessionID: root })", at: interruptAt, result: clip(interruptResult, 400), error: interruptError };
         o.observed.afterInterrupt = afterInterrupt;
+        o.observed.childrenEnded = { expected: ids.length, ended: childrenEnded?.length ?? 0, kinds: childrenEnded?.map(l => l.kind) ?? [] };
         o.observed.launchResults = { allThreeReturned: results !== undefined, results: lines.filter(l => l.kind === "retained-launch-result").map(l => ({ n: l.n, t: l.t, ok: l.ok, status: l.status, error: l.error, name: l.name, childSessionID: l.childSessionID })) };
         o.observed.perChild = await Promise.all(ids.map(async id => ({
           sessionID: id, terminal: terminalOf(lines, id) ? lineBrief(terminalOf(lines, id)!) : null, session: await sessionState(host, id),
@@ -2086,7 +2252,7 @@ const at = (value: unknown, ...keys: (string | number)[]): unknown => keys.reduc
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const same = (a: unknown, b: unknown): boolean => json(a) === json(b);
 const sortedKeys = (value: unknown): string => json([...list(value).map(String)].sort());
-const ENVELOPE_COMPLETED = /<subagent\s+sessionID=\\?"ses_[A-Za-z0-9]+\\?"\s+state=\\?"completed\\?"/;
+const ENVELOPE_COMPLETED = /<(?:subagent|background-result\s+kind=\\?"subagent\\?")\s+sessionID=\\?"ses_[A-Za-z0-9]+\\?"\s+state=\\?"completed\\?"/;
 const TERMINAL = { ok: "session.execution.succeeded", fail: "session.execution.failed", interrupted: "session.execution.interrupted" } as const;
 
 /** ADR 0007 "Host contracts: branch taken". Each check fails with the contract and decision to reopen when the host stops behaving as decided. */
@@ -2102,7 +2268,7 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     const ob = o.observed;
     check(o, "C2/D2", at(ob, "completion", "parentWoke") === true && at(ob, "completion", "userPromptsAfterAck") === 0, "the host must wake an idle parent with the completion, without a user prompt; D2 relies on the host's completion as a trigger and the router posts none");
     const wire = at(ob, "completion", "wireEnvelope", 0);
-    check(o, "C2/D2", at(wire, "role") === "user" && ENVELOPE_COMPLETED.test(json(at(wire, "message"))), "the completion must reach the model as a `user` message whose text starts `<subagent sessionID=\"ses_…\" state=\"completed\"`; D2/D3 match this exact shape");
+    check(o, "C2/D2", at(wire, "role") === "user" && ENVELOPE_COMPLETED.test(json(at(wire, "message"))), "the completion must reach the model as a `user` message whose text starts `<subagent sessionID=\"ses_…\" state=\"completed\"` (2.0.x) or `<background-result kind=\"subagent\" sessionID=\"ses_…\" state=\"completed\"` (2.3+, observed on 2.4.6); D2/D3 match these exact shapes (src/compat/child-report.ts)");
     const storedEnv = at(ob, "completion", "storedEnvelope", 0);
     check(o, "C2/D2", /"type":"synthetic"/.test(json(storedEnv)) && /"source":"subagent"/.test(json(storedEnv)) && /"state":"completed"/.test(json(storedEnv)), "the completion must be stored as a `synthetic` message with metadata.source=subagent and metadata.state=completed");
   },
@@ -2158,8 +2324,18 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     // The plugin API's own lever is the part field `cache: {type, ttlSeconds}` (SystemPart / TextPart, @opencode/ai schema/messages.d.ts + options.d.ts);
     // the Anthropic protocol maps ttlSeconds >= 3600 to `cache_control {type: "ephemeral", ttl: "1h"}` (protocols/anthropic-messages.js).
     check(o, "C6/D5", at(ob, "variants", "system", "hintsApplied") === true && at(ob, "variants", "message", "hintsApplied") === true, "the probe must be able to set `cache` on the last system part and on the last text part of the last message in the context hook (no lever => D5 stays withdrawn)");
-    check(o, "C6/D5", at(ob, "providerCarriesOneHourOnSystem") === true, "D5 decision: a `cache: {type: ephemeral, ttlSeconds: 3600}` hint on the last system part must reach the provider as cache_control ttl 1h on the system block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.system); if it does not, D5 stays withdrawn (re-decide D5 from variants.system in C6.json)");
-    check(o, "C6/D5", at(ob, "providerCarriesOneHourOnMessage") === true, "D5 decision: the same hint on the last text part of the last message must reach the provider as cache_control ttl 1h on that message block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.message); if it does not, re-decide D5 from variants.message in C6.json");
+    // Host change (observed on OpenCode 2.4.6; v2.0.26 carried the hint): the part field `cache: {type: "ephemeral", ttlSeconds: 3600}` is accepted by the context hook but the provider
+    // request carries NO `ttl` anywhere (every cache_control stays `{type: "ephemeral"}`). D5 is withdrawn in ADR 0007 and the router never sets a TTL (no `ttlSeconds` in src/), so a host that
+    // ignores the hint changes nothing for the product: the branch below pins that the hint is ignored COMPLETELY (no 1 h marker anywhere, no `ttl` key in any request), not just on one block.
+    const honoursTtl = at(ob, "providerCarriesOneHourAnywhere") === true || at(ob, "variants", "all", "oneHourAnywhere") === true;
+    const noTtlAnywhere = (variant: string): boolean => { const rs = list(at(ob, "variants", variant, "requests")); return rs.length >= 2 && rs.every(r => list(at(r, "ttl")).length === 0 && list(at(r, "oneHourStrings")).length === 0 && at(r, "oneHourOnSystem") === false && at(r, "oneHourOnMessage") === false); };
+    if (honoursTtl) {
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnSystem") === true, "D5 decision: a `cache: {type: ephemeral, ttlSeconds: 3600}` hint on the last system part must reach the provider as cache_control ttl 1h on the system block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.system); if it does not, D5 stays withdrawn (re-decide D5 from variants.system in C6.json)");
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnMessage") === true, "D5 decision: the same hint on the last text part of the last message must reach the provider as cache_control ttl 1h on that message block in EVERY one of the (>= 2) parent requests (oneHourPerRequest.message); if it does not, re-decide D5 from variants.message in C6.json");
+    } else {
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnSystem") === false && noTtlAnywhere("system"), "the host ignores the `cache.ttlSeconds` hint on the last system part (OpenCode 2.3+): no request of the system variant may carry a `ttl` key or a 1 h marker anywhere; D5 stays withdrawn (a 1 h marker on one block only is a partial lever: re-decide D5 from variants.system in C6.json)");
+      check(o, "C6/D5", at(ob, "providerCarriesOneHourOnMessage") === false && noTtlAnywhere("message"), "the host ignores the `cache.ttlSeconds` hint on the last text part of the last message (OpenCode 2.3+): no request of the message variant may carry a `ttl` key or a 1 h marker anywhere; D5 stays withdrawn (re-decide D5 from variants.message in C6.json)");
+    }
     // QA-0.1-17: the host keeps 5-minute markers on the last tool and the first system part; the provider wants longer TTLs before shorter ones (tools -> system -> messages).
     // The "all" variant sets 1 h on the first + last system part, the last tool and the last message. When every one of them reached the wire as 1 h, the order must be monotonic;
     // otherwise the branch (what cannot carry 1 h, and why) is recorded in observed.oneHourLayout.branch and is not a failure of this check.
@@ -2306,7 +2482,7 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     check(o, "C12/D2", at(ob, "parent", "aWireDeliveries") === 1, "A's completion must reach the model (a provider request newly carrying A's envelope) exactly once across the restart; a second delivery means the host re-processes a stored completion after a restart and D2 must dedupe");
     // QA-0.1-24a: "delivered once" measured on the LAST parent provider request (the history the model finally sees), and no parent wake for A after the restart.
     check(o, "C12/D2", at(ob, "parentAfterRestart", "aOccurrencesInLastParentRequest") === 1, `A's completion must occur exactly once in the LAST parent provider request (request ${String(at(ob, "parentAfterRestart", "lastParentRequestIndex"))}; occurrences ${String(at(ob, "parentAfterRestart", "aOccurrencesInLastParentRequest"))}); 0 = never delivered, 2+ = duplicated history`);
-    check(o, "C12/D2", Array.isArray(at(ob, "parentAfterRestart", "aWakesAfterRestart")) && list(at(ob, "parentAfterRestart", "aWakesAfterRestart")).length === 0, `no parent provider request that newly carries A's completion may arrive after the restart started (found: ${json(at(ob, "parentAfterRestart", "aWakesAfterRestart"))}); a post-restart wake for A means the host re-delivers a stored completion and D2 must dedupe`);
+    check(o, "C12/D2", Array.isArray(at(ob, "parentAfterRestart", "aWakesAfterRestart")) && list(at(ob, "parentAfterRestart", "aWakesAfterRestart")).length === 0, `no parent provider request that newly carries A's completion may arrive once the relaunched host process runs (found: ${json(at(ob, "parentAfterRestart", "aWakesAfterRestart"))}, relaunched at ${String(at(ob, "parentAfterRestart", "relaunchedAt"))}; a request between the restart() call and the old process's death, ${json(at(ob, "parentAfterRestart", "aWakesDuringRestartCall"))}, is A's first delivery by the old process and is judged by the exactly-once checks above); a wake for A by the new process means the host re-delivers a stored completion and D2 must dedupe (the router's journal dedupe: hasProcessed(attempt.key), src/compat/v2-hooks.ts)`);
     // QA-0.1-24b: B is only judged once the relaunched host is a NEW process whose probe plugin loaded (a second `loaded` line with a different pid).
     check(o, "C12/D16", at(ob, "restartProcess", "newProcess") === true, `after restart() the probe must log a second \`loaded\` line from a different process (pid before ${String(at(ob, "restartProcess", "pidBefore"))}, after ${String(at(ob, "restartProcess", "pidAfter"))}); otherwise the assertions about B describe a host that never restarted`);
   },
@@ -2323,7 +2499,16 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     check(o, "C13/D14", at(bg, "interrupt", "result", "interrupted") === false && at(bg, "afterInterrupt", "activeChildren") === 3, "interrupting an IDLE parent must report interrupted=false and leave its 3 background children running");
     check(o, "C13/D14", at(bg, "allEndedAfterRelease") === true && list(at(bg, "perChild")).length === 3 && list(at(bg, "perChild")).every(c => at(c, "terminal", "kind") === TERMINAL.ok), "after an idle-root interrupt the background children must still finish succeeded");
     const fg = at(ob, "parentInterrupt", "foreground");
-    check(o, "C13/D14", at(fg, "interrupt", "result", "interrupted") === true && list(at(fg, "perChild")).length === 3 && list(at(fg, "perChild")).every(c => at(c, "terminal", "kind") === TERMINAL.interrupted), "interrupting an ACTIVE root with foreground children must interrupt all 3 children");
+    // Host change (observed on OpenCode 2.4.6; ADR 0007 D14): since 2.3 every `subagent` call is acknowledged `running` at once, so a call written without `background` is detached as well and an
+    // interrupt of the parent does not stop its children. Hosts 2.0.x run a foreground call inside the parent's turn: the interrupt ends all 3 children `interrupted`. The 2.3+ branch needs the
+    // evidence (every one of the 3 acks is `running`); anything else must be the old behaviour.
+    const fgKids = list(at(fg, "perChild"));
+    const fgAcks = list(at(fg, "subagentAckStatuses"));
+    // "Detached" is judged on what was recorded: at least one ack, every recorded ack `running`, none `completed`, and all 3 calls seen (the interrupt may land before the last call's `after` record).
+    const fgCalls = Number(at(fg, "subagentCallsSeen"));
+    const fgDetached = fgCalls === 3 && fgAcks.length >= 1 && fgAcks.length <= 3 && fgAcks.every(s => s === "running");
+    const fgExpected = fgDetached ? TERMINAL.ok : TERMINAL.interrupted;
+    check(o, "C13/D14", at(fg, "interrupt", "result", "interrupted") === true && fgKids.length === 3 && fgKids.every(c => at(c, "terminal", "kind") === fgExpected), `interrupting an ACTIVE root with foreground children must interrupt all 3 children (hosts before 2.3), or, when every recorded ack is \`running\` and none is \`completed\` (2.3+: calls are detached; acks ${json(fgAcks)} of ${String(fgCalls)} calls seen), leave all 3 running to \`${TERMINAL.ok}\` (D14: the interrupt does not stop detached children); observed ${json(fgKids.map(c => at(c, "terminal", "kind")))}`);
     const act = at(ob, "parentInterrupt", "background-active");
     check(o, "C13/O4a", at(act, "interrupt", "result", "interrupted") === true, "O4a: interrupting an active root (a held turn) with background children must report interrupted=true");
     check(o, "C13/O4a", at(act, "allEndedAfterRelease") === true && list(at(act, "perChild")).length === 3, "O4a: every background child must reach a terminal event after an active-root interrupt (none may be orphaned); the observed fate is recorded in parentInterrupt.background-active");
@@ -2336,7 +2521,11 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     for (const batch of [0, 1]) {
       const l = at(ob, "launches", batch);
       const results = list(at(l, "results"));
-      check(o, "C14/D14", at(l, "delivered") === true && results.length === RETAINED_COUNT && results.every(r => at(r, "ok") === true && at(r, "status") === "completed") && list(at(l, "errors")).length === 0, `batch ${batch + 1}: ${RETAINED_COUNT} retained-context launches must all complete (batch 2 runs 60 s after the turn); launcher A (D14) rests on it`);
+      // Host change (observed on OpenCode 2.4.6; the router already waits for a `running` result: src/compat/v2-client.ts #167): since 2.3 a launch with a retained context answers `ok` with
+      // `status: "running"` once the child exists and `progress` returned; the child ends later. `completed` (2.0.x) stays valid; `running` needs every child to have ended `succeeded`.
+      const ended = list(at(ob, "childrenEnded", "kinds"));
+      const detached = results.some(r => at(r, "status") === "running");
+      check(o, "C14/D14", at(l, "delivered") === true && results.length === RETAINED_COUNT && results.every(r => at(r, "ok") === true && (at(r, "status") === "completed" || at(r, "status") === "running")) && list(at(l, "errors")).length === 0 && (!detached || (Number(at(ob, "childrenEnded", "expected")) === RETAINED_COUNT * 2 && ended.length === RETAINED_COUNT * 2 && ended.every(k => k === TERMINAL.ok))), `batch ${batch + 1}: ${RETAINED_COUNT} retained-context launches must all return ok with status \`completed\` (2.0.x) or \`running\` (2.3+, the child then runs detached and must end \`succeeded\`: ${ended.length}/${String(at(ob, "childrenEnded", "expected"))} ended, kinds ${json([...new Set(ended)])}) (batch 2 runs 60 s after the turn); launcher A (D14) rests on it`);
     }
     const hooks = at(ob, "hooksForChildren");
     check(o, "C14/D14", at(hooks, "childPromptCanTriggerTool") === true && Number(at(hooks, "harnessHookRecordsForChildren")) > 0 && list(at(hooks, "perChild")).length === RETAINED_COUNT * 2 && list(at(hooks, "perChild")).every(c => list(at(c, "probeBefore")).some(b => at(b, "tool") === "read")), "the retained-context children's own tool calls must fire the tool hooks (the probe's execute.before, the harness probe's records) for every child; the router-only part is asserted separately through the guard refusals");
@@ -2359,7 +2548,14 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     // QA-0.1-23f: not "any DENIED/Refused once": ADR 0007 C14 states the duplicate-read guard text (`DENIED: you already ran this exact read …`) and 5 refusals of the 6 identical reads, per child.
     check(o, "C14/D14", children.length === RETAINED_COUNT * 2 && children.every(c => Number(at(c, "duplicateReadRefusals")) === RETAINED_READS - 1 && Number(at(c, "routerRefusals")) === Number(at(c, "duplicateReadRefusals"))), `D14 guards: with the router ENFORCED, every retained child's ${RETAINED_READS} identical \`read\` calls must meet exactly ${RETAINED_READS - 1} refusals with the duplicate-read guard text (\`DENIED: you already ran this exact read …\`) and no other refusal (per child duplicateReadRefusals/routerRefusals: ${json(children.map(c => [at(c, "duplicateReadRefusals"), at(c, "routerRefusals")]))}); if not, the router's guards do not apply to children launched with a retained context as ADR 0007 C14 states and D14's six guards must be re-decided (compare control.children)`);
     check(o, "C14/D14", control.length === LIGHT_COUNT && control.every(c => Number(at(c, "routerRefusals")) === 0 && Number(at(c, "toolResults")) === RETAINED_READS && at(c, "session", "agent") === CHILD), `control host WITHOUT the router: the same launch must show no refusal and all ${RETAINED_READS} reads must succeed (the refusal above is therefore the router's)`);
-    check(o, "C14/D14", at(ob, "parentHistory", "unchangedAcrossLaunches") === true, "the parent's history must get no message from retained-context launches");
+    // 2.0.x: the parent's history gets nothing. 2.3+ (observed on 2.4.6): detached children are reported to their parent like any background child, so the history may grow by exactly the
+    // completions of the retained children (`synthetic`, metadata.source subagent, childID one of them, at most one each) and the parent's wake turn (`assistant` / `idle`); never a `user` message
+    // or a report of another session.
+    const added = list(at(ob, "parentHistory", "added"));
+    const retainedKids = list(at(ob, "parentHistory", "retainedChildIDs")).map(String);
+    const reportedKids = added.filter(m => at(m, "type") === "synthetic").map(m => String(at(m, "childID")));
+    const growthOk = added.every(m => (at(m, "type") === "synthetic" && at(m, "source") === "subagent" && retainedKids.includes(String(at(m, "childID")))) || at(m, "type") === "assistant" || at(m, "type") === "idle") && new Set(reportedKids).size === reportedKids.length;
+    check(o, "C14/D14", at(ob, "parentHistory", "unchangedAcrossLaunches") === true || growthOk, `the parent's history must get no message from retained-context launches (2.0.x), or on 2.3+ only the host's completion report of each retained child (one \`synthetic\` source=subagent per child) and the parent's wake turn (assistant / idle), never a \`user\` message or a report of another session (added: ${json(added.map(m => [at(m, "type"), at(m, "source") ?? null]))}, reports ${reportedKids.length}, duplicates ${reportedKids.length - new Set(reportedKids).size})`);
     // QA-0.1-19: launcher A binds / moves the child inside `onCreated` (= the retained `progress`), assuming the host awaits `progress` before it prompts the child.
     const binding = at(ob, "progressBinding");
     for (const batch of [0, 1]) {
@@ -2393,7 +2589,11 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     check(o, "C14b/O4b", at(ob, "interrupt", "result", "interrupted") === true, "O4b: interrupting an active root must report interrupted=true");
     check(o, "C14b/O4b", at(ob, "launchResults", "allThreeReturned") === true, "O4b: every retained launch must return (ok or error) after an active-root interrupt; none may hang. The fate (killed or finished) is recorded in afterInterrupt / perChild / launchResults");
     const launches = list(at(ob, "launchResults", "results"));
-    check(o, "C14b/O4b", launches.length === 3 && launches.every(r => at(r, "ok") === true && at(r, "status") === "completed"), "O4b (ADR 0007): every retained launch must return ok with status completed after an active-root interrupt (the interrupt does not abort retained-context launches)");
+    // Host change (observed on OpenCode 2.4.6): since 2.3 a retained launch answers `running` and the child runs detached, so "the interrupt does not abort the launch" is read on the children:
+    // every launch is ok with status `completed` (2.0.x) or `running` (2.3+), and then all 3 children must have ended `succeeded` (the active-root interrupt did not stop them).
+    const endedKinds = list(at(ob, "childrenEnded", "kinds"));
+    const detachedLaunches = launches.some(r => at(r, "status") === "running");
+    check(o, "C14b/O4b", launches.length === 3 && launches.every(r => at(r, "ok") === true && (at(r, "status") === "completed" || at(r, "status") === "running")) && (!detachedLaunches || (endedKinds.length === 3 && endedKinds.every(k => k === TERMINAL.ok))), `O4b (ADR 0007): every retained launch must return ok with status completed (2.0.x) or running (2.3+: the 3 detached children must end ${TERMINAL.ok}, ended kinds ${json(endedKinds)}) after an active-root interrupt (the interrupt does not abort retained-context launches)`);
   },
   C15: o => {
     const ob = o.observed;
@@ -2410,7 +2610,7 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     check(o, "C15/O5", at(ob, "compaction", "requestKind") === "compaction" && at(ob, "compaction", "requestHasPlaceholder") === true && at(ob, "compaction", "requestHasOriginal") === false && typeof at(ob, "compaction", "placeholderLeaf") === "string", "O5: the compaction request body must carry the placeholder (asserted at a leaf path) and not the original");
     // QA-0.1-11: variant with a REAL background completion in the compacted history and both rewrite modes active.
     const v = at(ob, "realCompletion");
-    check(o, "C15/D3", at(v, "storedEnvelopeBeforeCompact") === true, "scenario precondition: the history to compact must hold a real `<subagent …>` completion envelope (a real background child's completion)");
+    check(o, "C15/D3", at(v, "storedEnvelopeBeforeCompact") === true, "scenario precondition: the history to compact must hold a real completion envelope (`<subagent …>` on 2.0.x, `<background-result kind=\"subagent\" …>` on 2.3+; a real background child's completion)");
     check(o, "C15/D3", at(v, "hookSawEnvelope") === true && Number(at(v, "completionReplacements")) >= 1, "the compaction hook must see the real completion envelope in event.messages and be able to replace it with the placeholder (D3 held results in compaction)");
     check(o, "C15/D3", at(v, "requestKind") === "compaction" && at(v, "requestHasPlaceholder") === true && at(v, "requestHasEnvelope") === false, "the compaction request must carry the placeholder and NOT the raw completion envelope when a real background completion is in the compacted history");
     check(o, "C15/O5", at(v, "statuses") !== undefined && list(at(v, "statuses")).length >= 1 && at(v, "succeeded") === true, "the compaction of a session holding a real completion must complete: every compaction record has status `completed` and no error");

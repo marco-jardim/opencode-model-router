@@ -289,7 +289,8 @@ export interface ExecutorConfig {
   maxAttempts: number;
   qaMaxRounds: number;
   integrationChecks: "auto" | RunCommandRef[];
-  phaseSuite: "auto" | "off" | RunCommandRef[];
+  /** `auto` runs the tests the phase's changed files affect (full when it cannot scope); `full` always runs the whole suite. */
+  phaseSuite: "auto" | "full" | "off" | RunCommandRef[];
   provision: "auto" | Record<string, string[][]>;
   python: "auto" | string;
   sharedContextChars: number;
@@ -785,7 +786,7 @@ function isConfigShape(v: unknown): v is ExecutorConfig {
   if (v.crossPhase !== "gate" && v.crossPhase !== "inferred") return false;
   if (v.land !== "ff-when-clean" && v.land !== "manual") return false;
   if (!(v.integrationChecks === "auto" || isRunCommandRefs(v.integrationChecks))) return false;
-  if (!(v.phaseSuite === "auto" || v.phaseSuite === "off" || isRunCommandRefs(v.phaseSuite))) return false;
+  if (!(v.phaseSuite === "auto" || v.phaseSuite === "full" || v.phaseSuite === "off" || isRunCommandRefs(v.phaseSuite))) return false;
   if (!(v.provision === "auto" ||
     (isRec(v.provision) && Object.values(v.provision).every((m) => Array.isArray(m) && m.every(isStrArr))))) return false;
   if (!isStr(v.python)) return false;
@@ -1367,6 +1368,33 @@ declare module "./expand" {
   }
 }
 
+/** P1a: the lock-free request to abort a plan whose writer lock another process holds (`abort.request` in the plan directory). */
+export interface AbortRequest {
+  /** The requesting session (the plan's owner when it was made). */
+  by: string;
+  /**
+   * The `orchestrator.boundAt` of the ledger the request was made against: it identifies that incarnation and binding of the plan
+   * (set at compile, changed by an adopt). A request whose `boundAt` is not the ledger's is void (the plan was removed and made again,
+   * or adopted since); a file without one is no request.
+   */
+  boundAt: IsoTime;
+  pid: number;
+  hostname: string;
+  at: string;
+  reason: string;
+}
+
+/** P1a: `requestAbort` either wrote the request or found one already there from the same session and binding (the original is kept). */
+export type AbortRequestResult = { already: false; request: AbortRequest } | { already: true; existing: AbortRequest };
+
+/** P1a: what `ExecutorRuntime.abort` did: aborted here, or asked the live holder of the writer lock to (`holder` is that lock's public record). */
+export type AbortOutcome =
+  | { kind: "aborted" }
+  | { kind: "requested"; holder: { pid: number; hostname: string; sessionID: string }; at: string; already: boolean };
+
+/** P1a: what `ExecutorRuntime.adopt` did: bound the plan to the session, or honoured that session's own pending abort request instead (the plan is aborted, not adopted). */
+export type AdoptOutcome = { kind: "adopted" } | { kind: "aborted" };
+
 /** Ledger persistence (2.2): snapshot plus journal under one writer lock. */
 export interface LedgerStore {
   /** pre: no plan dir; isLedgerV1(draft) and `draft.seq === 1`; post: dir, snapshot, journal (ledger-init `{seq: 1, batch: 1, last: true}`), lock held.
@@ -1388,6 +1416,16 @@ export interface LedgerStore {
   exportPlan(planId: PlanId): Promise<{ snapshot: LedgerV1; events: ExecutorEvent[] }>;
   /** pre: status completed|aborted; no live writer elsewhere. post: plan dir gone. Returns false when absent. err E_PLAN_STATE, E_LOCK_HELD */
   remove(planId: PlanId): Promise<boolean>;
+  /** P1a, no lock: asks the holder of the plan's writer lock to abort it (a temp file renamed to `abort.request`). Idempotent: a valid request
+   *  of the same `by` and `boundAt` already there is kept and returned; one of another session or binding is replaced (`already: false`).
+   *  pre: status compiling|awaiting-residue|awaiting-approval|running|paused and a lock that is not stale.
+   *  err E_LEDGER_NOT_FOUND, E_PLAN_STATE, E_LOCK_HELD (stale holder), E_LOCK_LOST (no lock at all: nobody holds the plan, nothing is
+   *  left written), E_INVALID_INPUT */
+  requestAbort(planId: PlanId, req: AbortRequest): Promise<AbortRequestResult>;
+  /** P1a, no lock: the pending request; null when there is none, or when the file is torn, invalid or over 4 KiB. */
+  readAbortRequest(planId: PlanId): Promise<AbortRequest | null>;
+  /** P1a, no lock: removes the request; a no-op when there is none. */
+  clearAbortRequest(planId: PlanId): Promise<void>;
 }
 
 /** The one writer of a plan's ledger (D-e): validates, sequences and persists event batches. */
@@ -1409,6 +1447,10 @@ export interface LedgerWriter {
   snapshot(): Promise<void>;
   /** Snapshot, then release the lock; idempotent. */
   close(): Promise<void>;
+  /** P1a: `cb` runs when the heartbeat finds a pending abort request, outside the writer's queue (it may call `append`) and unawaited.
+   *  It fires once while its promise is pending; a rejection re-arms it for the next heartbeat. One callback per writer (the last wins).
+   *  Absent on a writer that has no heartbeat to carry it (a read-only attachment, a test double): such a writer is never asked. */
+  onAbortRequest?(cb: (req: AbortRequest) => void | Promise<void>): void;
 }
 
 /** Counts and critical-path figures of a compiled plan (2.3). */
@@ -1424,12 +1466,19 @@ export interface CompileSummary {
   warnings: string[];
 }
 
+/** P1b: one task of a structured plan (`router_plan` compile `tasks`). The compiler validates every field (compile/structured.ts). */
+export interface StructuredTaskInput {
+  id: TaskId; title: string; dependsOn?: readonly TaskId[]; files?: readonly string[]; phase?: PhaseId; acceptance?: string;
+}
+
 /** Plan text -> draft ledger (2.3). */
 export interface PlanCompiler {
   /** Reads the plan (FileSystem) and worktrees (GitRunner). Never writes. post: draft.status is awaiting-residue iff residueRequest.
    *  err E_COMPILE (line), E_CYCLE (minimal cycle), E_INVALID_INPUT (unknown phases/doneBefore) */
   compile(planPath: string, opts: {
     phases?: PhaseId[]; doneBefore?: PhaseId; config: ExecutorConfig; orchestratorSessionID: string; now: IsoTime;
+    /** P1b: a structured task list in place of the plan text (the file is still read for the repo, id and digest; no residue). */
+    structured?: readonly StructuredTaskInput[];
   }): Promise<{ draft: LedgerV1; residueRequest?: { prompt: string; schema: JsonValue; taskIds: TaskId[] }; summary: CompileSummary }>;
   /** Monotone merge, then re-validation. err E_RESIDUE (precise) */
   mergeResidue(draft: LedgerV1, responseText: string): { draft: LedgerV1; summary: CompileSummary };
@@ -1450,9 +1499,14 @@ export interface SlotLease {
 
 /** A lease returned by one acquisition, with optional proof of that acquisition's completed reset. */
 export interface SlotAcquisition extends SlotLease {
-  /** Full reset at this base: pointer/link checks, checkout/clean, HEAD/status verification and provisioning drift.
-   *  Absent for same-owner/recovery, create/recreate or otherwise unproven acquisitions. This is not a persistent
-   *  cleanliness guarantee: consume it immediately after acquire, and reset if the required base has changed. */
+  /** Full reset at this base (pointer/link checks, checkout/clean, HEAD/status verification and provisioning drift), or a
+   *  task slot this acquisition added at this base and provisioned, which passed the reset's whole-slot link sweep (real
+   *  slot dir, links removed, entry cap not hit), whose HEAD is the base and whose status is empty. The created-slot proof
+   *  skips what the reset also does: no retry of a transient local LFS restore failure before the first task, and no restore of
+   *  a tracked file the install marked assume-unchanged or skip-worktree and then edited. It also requires that the
+   *  worktree's git directory holds no operation in progress (merge, cherry-pick, revert, rebase, sequencer, bisect).
+   *  Absent for same-owner/recovery, recreate, an interrupted create or otherwise unproven acquisitions. This is not a
+   *  persistent cleanliness guarantee: consume it immediately after acquire, and reset if the required base has changed. */
   readonly verifiedResetBase?: string;
 }
 
@@ -1522,6 +1576,9 @@ export interface IntegrationQueue {
    *  `suite-running` with a half-written pair, except through rollback while paused (below).
    *  On gate `suite-running` with NO open phase-suite entry in `openIntegration()`: "start the suite, no gate event" (journal the ISS only;
    *  the gate already is `suite-running`, so no `gate-changed` is written). Recovery row: gate `suite-running`, no open entry -> `checkPhase`.
+   *  #288 (D7, D15): a phase with no own changes (`phaseHasOwnChanges` in integrate/queue.ts: no non-qa task integrated a change) never runs
+   *  the suite: from `pending` it goes to `awaiting-qa` without a run (QA-3.2-19), and a gate parked at `suite-running` or `suite-failed`
+   *  leaves for `awaiting-qa` in one batch without a run or an entry (`suite-failed` through `suite-rerun` first; counter verdict `none`).
    *  The runtime calls `checkPhase` for each phase whose gate is `suite-running` or whose precondition holds when a paused plan resumes
    *  (`status-changed paused->running`), so no phase stays in `suite-running` forever. */
   checkPhase(phaseId: PhaseId): Promise<void>;
@@ -1824,17 +1881,26 @@ export interface Waker {
 }
 
 /**
+ * What `approve` and `resume` report when the plan's activation threw: the plan was paused (one critical inbox item names the
+ * error) and a later `resume` retries it. A success reports nothing (`undefined`).
+ */
+export interface ActivationFailure {
+  activationFailed: string;
+}
+
+/**
  * The executor's public surface, consumed by 4.1 (tool/command) and 5.1 (3.1.6).
  * Every action on a plan whose orchestrator is another live session -> E_NOT_OWNER. Wrong status -> E_PLAN_STATE.
  * Exemption (A1-8, QA-1.4-16): `status`, `ready`, `exportPlan` and `planLine` are read-only: never E_NOT_OWNER, any status
  * including completed/aborted; `status` uses its `sessionID` only to pick the plan when `planId` is null.
  */
 export interface ExecutorRuntime {
-  compile(i: { path: string; phases?: PhaseId[]; doneBefore?: PhaseId; sessionID: string }):
+  /** P1b: `tasks` is handed to the compiler as `structured` (no parse of the plan text, no residue; the path is still read). */
+  compile(i: { path: string; phases?: PhaseId[]; doneBefore?: PhaseId; tasks?: readonly StructuredTaskInput[]; sessionID: string }):
     Promise<{ planId: PlanId; summary: CompileSummary; residuePrompt: string | null }>;
   residue(planId: PlanId, text: string, sessionID: string): Promise<CompileSummary>;
-  /** awaiting-approval -> running; config snapshot; slotsDir resolved. */
-  approve(planId: PlanId, sessionID: string): Promise<void>;
+  /** awaiting-approval -> running; config snapshot; slotsDir resolved. An activation that threw leaves it paused: reported. */
+  approve(planId: PlanId, sessionID: string): Promise<ActivationFailure | void>;
   /** The full board with Appendix D metrics. */
   status(planId: PlanId | null, sessionID: string): Promise<string>;
   ready(planId: PlanId): Promise<{ launchable: TaskId[]; manual: TaskId[] }>;
@@ -1843,13 +1909,18 @@ export interface ExecutorRuntime {
   /** manual/preflight in ready only; else E_INVALID_INPUT */
   done(planId: PlanId, taskId: TaskId, sessionID: string): Promise<void>;
   pause(planId: PlanId, sessionID: string): Promise<void>;
-  resume(planId: PlanId, sessionID: string): Promise<void>;
+  resume(planId: PlanId, sessionID: string): Promise<ActivationFailure | void>;
   /** Order (A1-8): (1) in-memory latch (no launch, enqueue or promotion); (2) `await queue.abort()` (on a throw: log and continue);
    *  (3) one Rt builder batch cancelling every task not in {done, cancelled, integrated, integrating}, then `status-changed -> aborted` last;
-   *  (4) after the fsync `launcher.cancel(t, n, "abort")` for every launch in flight, including unsettled lost ones. Terminal states, gates and inbox untouched. */
-  abort(planId: PlanId, sessionID: string): Promise<void>;
+   *  (4) after the fsync `launcher.cancel(t, n, "abort")` for every launch in flight, including unsettled lost ones. Terminal states, gates and inbox untouched.
+   *  P1a: when a live process of another pid holds the plan's writer lock, the owning session's abort writes `abort.request` instead and returns
+   *  `requested`: that holder aborts within one heartbeat (~10 s), and a process that takes the lock over first honours it before any launch.
+   *  A session that does not own the plan is refused as before (E_NOT_OWNER) and nothing is written. */
+  abort(planId: PlanId, sessionID: string): Promise<AbortOutcome>;
   land(planId: PlanId, sessionID: string): Promise<void>;
-  adopt(planId: PlanId, sessionID: string): Promise<void>;
+  /** P1a: a pending `abort.request` of this same session against the plan's current binding is honoured instead of adopting (`aborted`);
+   *  a request of another session, or against another binding, is voided as before. */
+  adopt(planId: PlanId, sessionID: string): Promise<AdoptOutcome>;
   gc(): Promise<{ removed: string[]; reported: string[] }>;
   exportPlan(planId: PlanId): Promise<string>;
   /** completed/aborted only: gc, deleteRefs omr/<planId>/, LedgerStore.remove */

@@ -814,6 +814,9 @@ describe("provider error classification (R3)", () => {
     { type: "unknown", status: null, klass: null },
     { type: "provider.auth", status: 401, klass: null },
     { type: "Provider.Quota", status: null, klass: null },
+    // OpenCode 2.4: interrupting a step in provider retry emits `session.step.failed {type: "aborted", message: "Step interrupted"}`
+    // (C10 persistent faults, C13 foreground interrupt). It is no capacity signal and must never halve a limit or pause a plan.
+    { type: "aborted", status: null, klass: null },
   ];
 
   it.each(cases)("classifies $type / $status as $klass", ({ type, status, klass }) => {
@@ -1075,6 +1078,9 @@ describe("ledger guards", () => {
     const l = clone(buildLedger());
     l.config.integrationChecks = [{ script: "typecheck", args: [] }, { script: "test-files", args: ["a.test.ts"] }];
     l.config.phaseSuite = "off";
+    expect(isLedgerV1(l)).toBe(true);
+    l.config.phaseSuite = "full";
+    expect(isLedgerV1(l)).toBe(true);
     l.config.provision = { npm: [["install"], ["run", "build"]] };
     l.config.python = "python3";
     expect(isLedgerV1(l)).toBe(true);
@@ -2194,6 +2200,9 @@ describe("typed test doubles for every interface", () => {
       list: async () => hit("list", [{ planId: "plan-one", status: "running" as const, toplevel: "C:/repo", orchestratorSessionID: "ses-0", seq: 5 }]),
       exportPlan: async () => hit("exportPlan", { snapshot: LEDGER, events: [] }),
       remove: async () => hit("remove", true),
+      requestAbort: async (_planId, req) => hit("requestAbort", { already: false as const, request: req }),
+      readAbortRequest: async () => hit("readAbortRequest", null),
+      clearAbortRequest: async () => hit("clearAbortRequest", undefined),
     };
     expect(await store.create(LEDGER, HOLDER)).toBe(writer);
     expect(await store.open("plan-one", HOLDER)).toBe(writer);
@@ -2496,9 +2505,9 @@ describe("typed test doubles for every interface", () => {
       done: async () => hit("done", undefined),
       pause: async () => hit("pause", undefined),
       resume: async () => hit("resume", undefined),
-      abort: async () => hit("abort", undefined),
+      abort: async () => hit("abort", { kind: "aborted" as const }),
       land: async () => hit("land", undefined),
-      adopt: async () => hit("adopt", undefined),
+      adopt: async () => hit("adopt", { kind: "adopted" as const }),
       gc: async () => hit("gc", { removed: [], reported: [] }),
       exportPlan: async () => hit("exportPlan", "{}"),
       purge: async () => hit("purge", undefined),

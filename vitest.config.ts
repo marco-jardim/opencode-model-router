@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
 
 // Vitest configuration for opencode-model-router.
@@ -43,6 +44,19 @@ const mergedGates =
     ? Object.fromEntries(MERGED_PER_FILE_GATED.map((f) => [f, { ...MERGED_PER_FILE_MIN, perFile: true }]))
     : {};
 
+/**
+ * Worker cap of the default project. Vitest's own default is availableParallelism() - 1 (15 on a 16-thread machine). The
+ * integration tests spawn real git and node processes (plugin start, snapshots, executor slots), so that many workers
+ * oversubscribe the CPU and the process-spawn path (Windows Defender, process creation) and tests with fixed bounds (5 s
+ * default test timeout, vi.waitFor, product deadlines such as the deferred finish) fail only when the whole suite runs.
+ * Measured on an idle 16-thread Windows machine, whole suite with the test fixes of the same change: 15 workers 587 s and
+ * 31 failures in 12 files; 8 workers 605 s, 610 s and 643 s with 0, 0 and 3 load failures (executor git work past its
+ * waits); 4 workers 899 s and 907 s with 0 and 0. Only the two environment-dependent tests (an 8.3 TEMP, a localized
+ * icacls) failed in the runs counted as 0. The cap keeps the default on machines with up to 5 threads (a 4-core CI runner
+ * stays at 3 workers) and caps larger ones. `--maxWorkers` and VITEST_MAX_WORKERS still override it.
+ */
+const DEFAULT_PROJECT_MAX_WORKERS = Math.max(1, Math.min(availableParallelism() - 1, 4));
+
 const projectDefaults = {
   root: ".",
   environment: "node" as const,
@@ -63,7 +77,8 @@ export default defineConfig({
     projects: [
       {
         test: { ...projectDefaults, name: "default", include: ["test/**/*.test.ts"],
-          exclude: [...excluded, "test/unit/exec.test.ts", "test/unit/executor-integrate-queue-heartbeat.test.ts"], sequence: { groupOrder: 0 } },
+          exclude: [...excluded, "test/unit/exec.test.ts", "test/unit/executor-integrate-queue-heartbeat.test.ts"],
+          maxWorkers: DEFAULT_PROJECT_MAX_WORKERS, sequence: { groupOrder: 0 } },
       },
       {
         // G-6 / P-2 and G-9: lifecycle/heartbeat deadlines need an otherwise idle test pool, not longer timeouts.

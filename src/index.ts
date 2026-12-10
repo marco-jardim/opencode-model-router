@@ -76,13 +76,14 @@ import { routerRunTool, type RunRecord } from "./router/run-tools";
 import { forgetAnswers, noteToolCall } from "./router/answer-dedup";
 import type { WorkRootAnswer } from "./router/git-tools";
 import { GUARD_CUMULATIVE_MULTIPLIER, roleGuardProfile, type GuardProfile } from "./router/guard-profile";
-import { currentBinding } from "./routing/roles/binding";
+import { currentBinding, otherWorkRoots } from "./routing/roles/binding";
 import { readRoleOrphans } from "./routing/roles/orphans";
 import { authorityTool, requestedAuthority } from "./routing/roles/authority";
 import {
-  CARRIED_NO_PROCESS_REASON, lapsedApprovalReason, pruneLapsedApprovals, roleAttemptVerification, roleEscalationAfterFail, roleMaxActions,
-  routedRoleOf, strippedRouteRoot,
+  CARRIED_NO_PROCESS_REASON, gitWorktreeList, lapsedApprovalReason, pruneLapsedApprovals, roleAttemptVerification, roleEscalationAfterFail,
+  roleMaxActions, routedRoleOf, strippedRouteRoot,
 } from "./routing/wire/dispatch";
+import { siblingWorkRootRefusal } from "./routing/roles/run-cwd-admission";
 import { roleTierOrder } from "./routing/engine/ladders";
 import { acceptanceScriptsOf, detectRedispatch, returnSignal, runSignal, parseReturnPrefix, type DispatchText } from "./routing/outcomes/signals";
 import type { IngestSettings } from "./routing/outcomes/ingest";
@@ -103,9 +104,12 @@ import { v2Instructions } from "./compat/v2-vocabulary";
 import { ADOPTION_REFUSED, ROUTER_FINISH_ATTACH, type AdoptedRecords, type AdoptionRefused, type FinishApi, type FinishAttach, type FinishInput, type FinishResult, type HeldSink, type InflightJournal, type LeaseGuard, type PersistedRecord, type RestoredDispatch, type RoutedRoleSnapshot } from "./compat/background";
 import type { DispatchDelta } from "./verify/dispatch";
 import { configAsWritten, configuredV2OnlyKeys, setConfigNoticeHost } from "./router/config";
+import { V1_DEPRECATION_NOTICE } from "./router/roles-config";
 
 /** Phase 2.1: the v2-only config keys already announced as ignored on a v1 host (once per key per process). */
 const warnedV2OnlyKeys = new Set<string>();
+/** ADR 0009 D2 (#279): the OpenCode v1 deprecation notice was logged (once per process, v1 only). */
+let warnedV1Deprecation = false;
 import { checkpointLine, formatStatsReply, runStatsCommand } from "./routing/commands/stats";
 import { agentInfosForPlan, buildAnnotateDirectives } from "./routing/commands/annotate-plan";
 import { annotateSteps } from "./routing/engine/plan";
@@ -147,19 +151,22 @@ import { createTrajectoryStore } from "./telemetry/trajectory";
 import { createGuardStore } from "./guard/store";
 import { createIdleTtlSweeper } from "./router/idle-sweep";
 import { guardBeforeCall, guardAfterCall, guardRefusedCall, formatScorecard } from "./guard/enforce";
-import { mkdirSync, writeFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { constants as fsConstants, mkdirSync, writeFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, isAbsolute } from "node:path";
-import { access, readFile as fsReadFile } from "node:fs/promises";
+import { access, lstat as fsLstat, open as fsOpen, readlink as fsReadlink, type FileHandle } from "node:fs/promises";
 import { tool } from "@opencode-ai/plugin";
 import { scrubText } from "./guard/scrub";
 import { accept, unverifiableGateResult } from "./verify/gate";
-import { applyDispatchCaveats, createVerificationWiring, resolvePendingTtlMs, dispatchDirectiveText, extractAssistantText, parseRouterVerifyArgs, type DispatchStart, type HandleReport } from "./verify/wiring";
+import { applyDispatchCaveats, createVerificationWiring, resolvePendingTtlMs, dispatchDirectiveText, extractAssistantText, parseRouterVerifyArgs, type DispatchStart, type HandleReport, type PreparedVerification } from "./verify/wiring";
 import { waitTreeFreeExcept } from "./verify/wiring";
 import { createLeaseSelfExemptions, createPlanTaskVerifier, planTaskGit, planTreeKey } from "./verify/plan-task";
 import { locationOutsideWorkRoots } from "./router/work-roots";
 import { CLAIM_REFRESH_MS, HEAD_LOST_REASON, PENDING_INSTANCES_DIRNAME, PERIMETER_LOST_REASON, type DispatchHeadState, claimPendingSession, createInstanceClaimToken, createPendingFileJournal, foldDormantRecords, refreshPendingClaims, releasePendingClaim, resolvePendingJournalDir, processedKeyOf, appendRouterFooter, buildLateNoticeBlock, buildPendingListBlock, unattributedRisk, type DormantSession, type LateNotice, type PendingEntry, type SettledVerification } from "./verify/pending";
-import { createDeadline } from "./verify/deterministic";
+import { createDeadline, runDeterministic } from "./verify/deterministic";
+import type { DoD } from "./verify/dod";
+import type { ScopedOutcome } from "./verify/types";
+import { createGoalHardGate, goalDigestOpenFlags, type GoalFileInfo, type GoalHardGate, type GoalTestsOutcome } from "./goal/verify-port";
 import {
   DEFAULT_DELEGATE_PROMPT_TIMEOUT_MS,
   RouterTimeoutError,
@@ -785,7 +792,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
    * Cross-repo 3b.4 (F10): one admission per resolved `{ repoParents, repoDepth, repoExclude }` for `router_git` `root` (it caches its
    * git results for 5 s). Created on first use.
    */
-  type GitRootAdmission = Pick<AdmissionService, "admit" | "find">;
+  type GitRootAdmission = Pick<AdmissionService, "admit" | "find" | "resolve">;
   let gitRootAdmissionMemo: { readonly key: string; readonly service: GitRootAdmission } | undefined;
   const gitRootAdmissionFor = async (config: AdmissionConfig): Promise<GitRootAdmission> => {
     const key = JSON.stringify([config.parents, config.depth, config.exclude, config.approvalDays ?? null]);
@@ -850,6 +857,28 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       ...(signal === undefined ? {} : { signal }),
       deadlineAt,
     });
+  };
+  /**
+   * `router_run` in a sibling worktree (roles mode at start, OpenCode v2): why the sibling would not pass the work-root admission a
+   * dispatch's `root=` passes from this directory (`siblingWorkRootRefusal`: `routing.workRoots`, this directory's worktree list, and
+   * with `routing.repoParents` the cross-repo admission, as a dispatch without `repo=` / `branch=` gets it). The known repositories are
+   * this directory and the working set of the dispatch's recorded orchestrator (no host call: without a record, this directory only).
+   */
+  const admitSiblingWorkRoot = async (sibling: string, sessionID: string, listed: string): Promise<string | undefined> => {
+    const routing = resolveRolesRouting(cfg, "v2");
+    const parent = lookupDispatch(sessionID)?.parentSessionID ?? undefined;
+    const cross = routing.repoParents.length === 0 ? undefined : {
+      admission: await gitRootAdmissionFor({
+        parents: routing.repoParents, depth: routing.repoDepth, exclude: routing.repoExclude, approvalDays: routing.repoApprovalDays,
+      }),
+      sessionRepository: ctx.directory,
+      known: [...new Set([ctx.directory, ...(parent === undefined || parent === ""
+        ? [] : pruneLapsedApprovals(workingSetOf(parent), routing.repoApprovalDays).map((location) => location.worktree))])],
+    };
+    return siblingWorkRootRefusal(
+      { sibling, listed, sessionDirectory: ctx.directory, workRoots: routing.workRoots, ...(cross === undefined ? {} : { cross }) },
+      { listWorktrees: gitWorktreeList, realpath: (path) => realpathSync.native(path), platform: process.platform },
+    );
   };
   const readProvenanceLine = async (input: any): Promise<string | undefined> => {
     const sid: unknown = input?.sessionID;
@@ -934,6 +963,36 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   };
   /** Handoff 13 (P1.4 `run` signal): router-observed runs and edit times of role children, bounded per child and overall. */
   const roleRuns = new Map<string, RunRecord[]>();
+  /**
+   * I4 and sibling worktrees: per role child, the distinct directories its `router_run` calls ran in (never evicted by count, unlike
+   * `roleRuns`); `null` once past MAX_RUN_CWDS (unknown: the gate keeps every perimeter caveat). Forgotten with the session.
+   */
+  const roleRunCwds = new Map<string, Set<string> | null>();
+  const MAX_RUN_CWDS = 64;
+  const MAX_RUN_CWD_SESSIONS = 1000;
+  function noteRunCwd(sessionID: string, cwd: string | undefined): void {
+    const known = roleRunCwds.get(sessionID);
+    if (known === null) return;
+    // A run whose directory was not recorded makes the session's directories unknown (fail closed).
+    if (cwd === undefined) { roleRunCwds.set(sessionID, null); return; }
+    const set = known ?? new Set<string>();
+    set.add(cwd);
+    roleRunCwds.delete(sessionID);
+    roleRunCwds.set(sessionID, set.size > MAX_RUN_CWDS ? null : set);
+    while (roleRunCwds.size > MAX_RUN_CWD_SESSIONS) {
+      const oldest = roleRunCwds.keys().next().value!;
+      roleRunCwds.delete(oldest);
+      // An evicted session's directories are unknown from now on, never "ran nothing" (bounded too, oldest first out).
+      runCwdsEvicted.add(oldest);
+      while (runCwdsEvicted.size > 10 * MAX_RUN_CWD_SESSIONS) runCwdsEvicted.delete(runCwdsEvicted.values().next().value!);
+    }
+  }
+  const runCwdsEvicted = new Set<string>();
+  /** The run directories of a role child for the gate: `[]` when it ran nothing, absent when unknown (past a cap, or evicted). */
+  function runCwdsOf(sessionID: string): { runCwds: string[] } | Record<string, never> {
+    const known = roleRunCwds.get(sessionID);
+    return known === null || (known === undefined && runCwdsEvicted.has(sessionID)) ? {} : { runCwds: [...(known ?? [])] };
+  }
   const roleEdits = new Map<string, number[]>();
   /** QA-P21-1-7: role children that made a tool call while the router was bypassed (their edits were not recorded). */
   const roleBypassedCalls = new Set<string>();
@@ -991,6 +1050,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   // QA-4.1-9: on v1 the executor validation issues are not logged; the notice below names the keys.
   setConfigNoticeHost(isV2Host ? "v2" : "v1");
   if (!isV2Host) {
+    // ADR 0009 D2 (#279): v1 support ends in 3.0.0. One notice per process, a log line only: no prompt, tool or command change.
+    if (!warnedV1Deprecation) {
+      warnedV1Deprecation = true;
+      logger.warn(V1_DEPRECATION_NOTICE);
+    }
     // Phase 2.1: the background and lease keys exist on v2 only; a v1 host does nothing with them. QA-2.1-12 (AGENTS.md: at most
     // one notice per process for a v2-only feature): one notice names every configured key, and no later instance logs another.
     // QA-4.1-9: the keys as written (the merged layers), so a value validation dropped is still named.
@@ -1276,6 +1340,117 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       log: (message, detail) => logger.warn(`[verify] ${message}`, detail === undefined ? undefined : { error: describeError(detail) }),
     });
     (ctx as RouterPluginInput & { routerOnSlotVerifier?: (verifier: typeof planTaskVerifier) => void }).routerOnSlotVerifier?.(planTaskVerifier);
+    // P2 router goal (v2 only, src/goal/verify-port.ts): the hard gate of a `/router-goal` round is ONE deterministic testsPass
+    // run of this instance's verification engine over the paths changed since the goal's base ref. No dispatch reference is
+    // captured (`disabled`: no recheck runs): the goal judges the failing tests themselves, from the raw scoped outcome.
+    const GOAL_TESTS_DOD: DoD = { kind: "deterministic", checks: [{ kind: "testsPass" }], criteria: [], deliverable: null, source: "explicit" };
+    const runGoalTestsPass = async (input: { readonly cwd: string; readonly changedFiles: readonly { path: string; status: string; previousPath?: string }[]; readonly signal: AbortSignal }): Promise<GoalTestsOutcome> => {
+      const deadline = createDeadline(resolveVerifyBudget(cfg).gateBudgetMs);
+      const stop = (): void => deadline.abort("router goal: the round was aborted");
+      input.signal.addEventListener("abort", stop, { once: true });
+      if (input.signal.aborted) stop();
+      try {
+        const prepared: PreparedVerification = {
+          changedFiles: [...input.changedFiles], changeBaseline: "available", reference: { kind: "disabled" }, snapshot: undefined,
+        };
+        const gateDeps = buildGateDeps(undefined, undefined, prepared, deadline);
+        const hook = gateDeps.deterministic.testsPass;
+        const seen: { scoped?: ScopedOutcome } = {};
+        const verdict = await runDeterministic(GOAL_TESTS_DOD, {
+          ...gateDeps.deterministic,
+          cwd: input.cwd,
+          ...(hook === undefined ? {} : {
+            testsPass: async (request) => {
+              const run = await hook(request);
+              seen.scoped = run.scoped;
+              return run;
+            },
+          }),
+        });
+        if (seen.scoped !== undefined) return { kind: "ran", scoped: seen.scoped };
+        // Nothing reached the S5 hook (the command is not allowlisted, no absolute cwd, …): the verdict says why.
+        return { kind: "not-run", reasons: verdict.reasons.length > 0 ? verdict.reasons : (verdict.caveats ?? []) };
+      } finally {
+        input.signal.removeEventListener("abort", stop);
+        deadline.dispose();
+      }
+    };
+    // Built on the first round, not at start: a plugin whose host never runs a goal does no work for it.
+    let goalHardGate: GoalHardGate | undefined;
+    /** One bounded read of a digest file: the abort is checked between two of them. */
+    const GOAL_DIGEST_READ_CHUNK_BYTES = 64 * 1024;
+    const buildGoalHardGate = (): GoalHardGate => createGoalHardGate({
+      git: planTaskGit(),
+      lstat: async (path) => {
+        try {
+          const info = await fsLstat(path);
+          return { kind: info.isSymbolicLink() ? "symlink" : info.isFile() ? "file" : "other", size: info.size, mtimeMs: info.mtimeMs };
+        } catch {
+          // Deleted or unreadable: the digest records it as absent.
+          return null;
+        }
+      },
+      readlink: async (path) => {
+        try {
+          return await fsReadlink(path);
+        } catch {
+          // A link that vanished or cannot be read: the digest records that.
+          return null;
+        }
+      },
+      openRead: async (path, options) => {
+        if (options.signal.aborted) return null;
+        let handle: FileHandle;
+        try {
+          // O_NOFOLLOW and O_NONBLOCK where defined (not on Windows): see goalDigestOpenFlags.
+          handle = await fsOpen(path, goalDigestOpenFlags(fsConstants));
+        } catch {
+          // Deleted, unreadable, or a symlink swapped in after lstat (ELOOP): the digest records it as absent.
+          return null;
+        }
+        let stat: GoalFileInfo;
+        try {
+          const info = await handle.stat();
+          stat = { kind: info.isFile() ? "file" : "other", size: info.size, mtimeMs: info.mtimeMs };
+        } catch {
+          // fstat failed: nothing is known of what was opened, so it is treated as a special file and never read.
+          stat = { kind: "other", size: 0, mtimeMs: 0 };
+        }
+        return {
+          stat,
+          read: async (maxBytes) => {
+            const chunks: Uint8Array[] = [];
+            let total = 0;
+            try {
+              // Chunk by chunk from the start, at most maxBytes, so an abort lands between two bounded reads.
+              while (total < maxBytes) {
+                if (options.signal.aborted) return null;
+                const want = Math.min(GOAL_DIGEST_READ_CHUNK_BYTES, maxBytes - total);
+                const chunk = new Uint8Array(want);
+                const { bytesRead } = await handle.read(chunk, 0, want, total);
+                if (bytesRead === 0) break;
+                chunks.push(chunk.subarray(0, bytesRead));
+                total += bytesRead;
+              }
+            } catch {
+              // A read error: the digest records the file as unreadable (absent).
+              return null;
+            }
+            return Buffer.concat(chunks, total);
+          },
+          close: async () => {
+            try {
+              await handle.close();
+            } catch (error) {
+              logger.warn("[router] goal digest: closing a file failed", { path, error: describeError(error) });
+            }
+          },
+        };
+      },
+      testsPass: runGoalTestsPass,
+    });
+    const lazyGoalHardGate: GoalHardGate = (input) => (goalHardGate ??= buildGoalHardGate())(input);
+    (ctx as RouterPluginInput & { routerOnGoalVerify?: (gate: GoalHardGate) => void }).routerOnGoalVerify?.(lazyGoalHardGate);
   }
 
   // Phase 1.2 (v2 only): the turn-state registry the adapter injects. Without it (v1, or a v2 host that injects none) nothing
@@ -1952,6 +2127,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   const forgetRoleSession = (sessionID: string): void => {
     roleSessions.delete(sessionID);
     roleRuns.delete(sessionID);
+    roleRunCwds.delete(sessionID);
+    runCwdsEvicted.delete(sessionID);
     roleEdits.delete(sessionID);
     roleBypassedCalls.delete(sessionID);
     roleChildGuards.delete(sessionID);
@@ -2010,8 +2187,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         router_run: routerRunTool({
           config: () => resolveRolesRouting(cfg, "v2").run,
           resolveWorkRoot: resolveWorkRootFor("router_run"),
-          recordRun: (run) => pushBounded(roleRuns, run.sessionID, run),
+          recordRun: (run) => { pushBounded(roleRuns, run.sessionID, run); noteRunCwd(run.sessionID, run.cwd); },
           dedupe: true,
+          // Roles mode at start implies OpenCode v2: `cwd` may also be a sibling linked worktree of the work root's repository that no
+          // other dispatch holds (the binding registry), that is not this directory's checkout, and that a `root=` could bind.
+          worktrees: { otherWorkRoots, admitWorkRoot: admitSiblingWorkRoot, orchestratorDirectory: ctx.directory },
         }),
       } : {}),
       // #84 P2.1: the authority ladder (P1.6) for dynamic roles (`general`).
@@ -2433,8 +2613,9 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
                 // graderSessions set is shared by every concurrent delegation,
                 // so aborting it here would kill a healthy grader belonging to
                 // someone else's delegation — reachable with the shipped
-                // config, where a deterministic check may run a command for up
-                // to 120s against a 90s gate budget.
+                // config, where deterministic checks (up to 120s per command)
+                // and the grader ladder (up to 120s per turn) share one 300s
+                // gate budget.
                 gateDeadline.abort(
                   error instanceof RouterTimeoutError ? "verification gate timed out" : "verification gate failed",
                 );
@@ -4046,6 +4227,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
             ...(verification.unattributedWriters !== undefined && verification.unattributedWriters.length > 0
               ? { unattributedWriters: verification.unattributedWriters } : {}),
             ...(verification.perimeter !== undefined ? { perimeter: verification.perimeter } : {}),
+            // I4: where the producer's router_run calls ran, so a sibling worktree other dispatches edit is not attributed to it.
+            ...(verification.perimeter !== undefined && childSessionID ? runCwdsOf(childSessionID) : {}),
             finalReturnText,
             declaredOutputs: dod.deliverable ? [dod.deliverable] : [],
             producerSessionID: childSessionID ?? "",
@@ -4761,6 +4944,19 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         ...(workRoot === undefined ? {} : { workRoot }),
         ...(routed === undefined ? {} : { routed }),
       };
+    },
+    observeReturn(input): void {
+      // The legacy after-hook's role observations for a backgrounded role child (FinishApi.observeReturn): the same call, with the
+      // `task` output the host would have handed it in the foreground. Its arguments are the live call's (they hold the prompt whose
+      // acceptance the run signal reads); after a location handover they are gone and the journaled dispatch stands in, as in
+      // `finish` (PR #306 L2). The attempt's start is gone with them: no run signal then (I6).
+      try {
+        if (rolesNow().size === 0) return;
+        const args = taskArgsByCall.get(input.callID) ?? (input.restored === undefined ? {} : restoredTaskArgs(input.restored));
+        observeRoleReturn(input.callID, args, { output: taskOutputText(input.childSessionID, input.text), metadata: { sessionId: input.childSessionID } });
+      } catch (error) {
+        logger.warn("[router] roles: the role return could not be observed", { error: describeError(error) });
+      }
     },
     async finish(fin: FinishInput): Promise<FinishResult> {
       // QA-2.1-17: after a restart the in-memory call arguments are gone; the journaled dispatch stands in for them.

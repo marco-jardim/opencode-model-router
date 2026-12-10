@@ -20,10 +20,12 @@ import {
   type IntegrateGit,
   type IntegrationChecks,
   type Logger,
+  type NameStatus,
   type ResolvedCommand,
   type WriteGuard,
   type WritePurpose,
 } from "./checks";
+import { ranScopeDetail, suiteScopeDetail } from "./phase-suite";
 import type { GitOps } from "../git";
 import { lfsPointersLeftText, type LfsPointersLeft } from "../lfs-restore";
 import { executorServiceObservation, type ServiceObservation } from "../observations";
@@ -76,13 +78,26 @@ export const TAG_RETRY_LIMIT = 3, TAG_RETRY_BASE_MS = 60_000;
 
 export interface TaskRange { taskId: TaskId; from: string; to: string }
 
-export type SuiteResolution = { kind: "off" } | { kind: "none" } | { kind: "runs"; commands: ResolvedCommand[] }
+/**
+ * How a phase suite is scoped: `affected` runs only the tests `changes` (the phase's `git diff --name-status` base..candidate)
+ * affect; `full` runs the whole suite, `reason` saying why a scoped run was not possible (null: `phaseSuite: "full"` asked for it).
+ */
+export type SuiteScope = { kind: "affected"; changes: readonly NameStatus[] } | { kind: "full"; reason: string | null };
+/** `scope` is absent when the caller asked for no scoping decision (a request without a phase base): the suite runs in full. */
+export type SuiteResolution = { kind: "off" } | { kind: "none" } | { kind: "runs"; commands: ResolvedCommand[]; scope?: SuiteScope }
   | { kind: "refused"; reason: string; ref: RunCommandRef | null };
 export interface SuiteRunRequest {
   planId: PlanId; phaseId: PhaseId; commit: string; base: string | null;
   ranges: readonly TaskRange[]; commands: readonly ResolvedCommand[]; slot: SlotLease;
+  /** Absent: the whole suite. */
+  scope?: SuiteScope;
 }
-export type SuiteVerdict = { kind: "passed" } | { kind: "flaky"; ids: string[] } | { kind: "pre-existing"; ids: string[] }
+/** The full suite once before the plan's final integration lands on the base branch (the phase gates ran scoped suites). */
+export interface LandCheckRequest { ledger: Readonly<LedgerV1>; commit: string; slot: SlotLease; signal: AbortSignal }
+export type LandCheckVerdict = { kind: "passed" } | { kind: "failed"; ids: string[]; output: string }
+  | { kind: "error"; reason: CheckErrorReason; message: string } | { kind: "interrupted"; by: "abort" | "dispose" };
+/** `scope` of a pass: how the run really went (an affected request can fall back to the full command). */
+export type SuiteVerdict = { kind: "passed"; scope?: "affected" | "full" } | { kind: "flaky"; ids: string[] } | { kind: "pre-existing"; ids: string[] }
   | { kind: "culprit"; range: TaskRange; ids: string[]; files: string[] }
   | { kind: "unattributed"; ids: string[]; reason: "outside" | "no-base" | "base-unparsed" | "base-overlap" }
   | { kind: "error"; reason: CheckErrorReason; message: string } | { kind: "interrupted"; by: "abort" | "dispose" };
@@ -134,8 +149,11 @@ export interface StepDetailMap {
     | { v: 1; verdict: "pass" | "fail"; probes: number; culprit?: RangeDetail; outside?: "from-fails" | "last-passes"; files?: string[] }
     | RefusedDetail;
   "fast-forward": { v: 1; from: string; to: string; ranges: RangeDetail[] } | { v: 1; from: string; to: string } | RefusedDetail;
-  "phase-suite": { v: 1; commit: string; base: string | null; commands: Array<{ label: string; ref: RunCommandRef | null }> }
-    | { v: 1; files: string[]; idsUnparsed: boolean; durationMs: number; output: string } | RefusedDetail;
+  /** `scope`/`changed`/`scopeNote`: how the suite is scoped (`suiteScopeDetail`); the closing detail of a pass names how it really ran. */
+  "phase-suite": { v: 1; commit: string; base: string | null; commands: Array<{ label: string; ref: RunCommandRef | null }>;
+    scope?: "affected" | "full"; changed?: number; scopeNote?: string }
+    | { v: 1; files: string[]; idsUnparsed: boolean; durationMs: number; output: string; scope?: "affected" | "full"; scopeNote?: string }
+    | RefusedDetail;
   "suite-rerun": { v: 1; n: 1 | 2; files: string[] } | { v: 1; at: "base"; commit: string; files: string[] }
     | { v: 1; reproduced?: string[]; flaky?: string[]; durationMs: number; output: string } | RefusedDetail;
   "revert-build": { v: 1; culprit: RangeDetail; suiteCommit: string; head: string; files: string[] }
@@ -266,8 +284,11 @@ export interface StepJournal {
   counter(key: IntegrationMetricKey, value: number, labels: Record<string, string>): void;
 }
 export interface PhaseSuiteRunner {
-  resolve(ledger: Readonly<LedgerV1>, phaseId: PhaseId, commit: string): Promise<SuiteResolution>;
+  /** `base` (the phase base, null when unknown) asks for a scoping decision of the `runs` result; omitted: the full suite. */
+  resolve(ledger: Readonly<LedgerV1>, phaseId: PhaseId, commit: string, base?: string | null): Promise<SuiteResolution>;
   run(req: SuiteRunRequest, j: StepJournal): Promise<SuiteVerdict>;
+  /** The full suite, once, at `commit`: no retry after a timeout or a failure, no bisect. */
+  landCheck(req: LandCheckRequest): Promise<LandCheckVerdict>;
   revert(req: RevertRequest, j: StepJournal): Promise<RevertVerdict>;
   /** Aborts the in-flight background run if it still has preemption budget; true if aborted. */
   preemptBackground(): boolean;
@@ -1962,8 +1983,9 @@ class Queue implements IntegrationQueue {
     const head = l.integration.head;
     if (ph.gate === "pending") {
       if (!phaseIntegrated(l, p) || this.suites.some(s => s.phaseId === p) || this.background?.entry.phaseId === p) return;
-      // QA-3.2-19: a phase with no task of its own (qa only) has nothing for a suite to attribute: it skips the suite.
-      const res: SuiteResolution = phaseHasOwnTasks(l, p) ? await this.d.suite.resolve(l, p, head) : { kind: "none" };
+      // QA-3.2-19 + #288 (D7): a phase whose own tasks integrated no change (qa only, read-only tasks, emptied commits)
+      // has nothing for a suite to test or attribute: it skips the suite.
+      const res: SuiteResolution = phaseHasOwnChanges(l, p) ? await this.d.suite.resolve(l, p, head) : { kind: "none" };
       if (res.kind === "runs") {
         this.suites.push({ phaseId: p, gate: "start" });
         this.suiteWaiting(l, p);
@@ -2250,7 +2272,13 @@ class Queue implements IntegrationQueue {
     if (gate === "rerun" && ph.gate !== "suite-failed") return;
     if (gate === "none" && ph.gate !== "suite-running") return;
     const head = l.integration.head;
-    const res: SuiteResolution = gate === "start" && !phaseHasOwnTasks(l, p) ? { kind: "none" } : await this.d.suite.resolve(l, p, head);
+    // #288 (D7, D15): no change of its own, whatever the gate kind: no resolution and no run. A suite state left without a
+    // change to test (A2-1 recovery, a rerun) leaves the gate here instead of pausing below.
+    const changes = phaseHasOwnChanges(l, p);
+    if (!changes && gate !== "start") return this.closeUnchangedSuite(p);
+    // The phase base scopes the suite to what the phase changed (base..head); a phase without own changes has no suite.
+    const base = changes ? phaseBase(await this.loadSteps(), p) : null;
+    const res: SuiteResolution = changes ? await this.d.suite.resolve(l, p, head, base) : { kind: "none" };
     if (res.kind === "refused") {
       await this.suiteRefused(p, res.reason);
       return;
@@ -2273,10 +2301,11 @@ class Queue implements IntegrationQueue {
       if (next.phases.find(x => x.id === p)?.gate === "awaiting-qa" && !this.disposed) this.safe(() => this.d.listener.onGate(p, "awaiting-qa"));
       return;
     }
-    const base = phaseBase(await this.loadSteps(), p);
+    const scope = res.scope;
     const live = await this.openEntry("background",
       { kind: "phase-suite", phaseId: p, taskIds: [], slot: "ci", baseHead: head, candidate: head }, "phase-suite",
-      { v: 1, commit: head, base, commands: res.commands.map(c => ({ label: c.label, ref: c.ref })) },
+      { v: 1, commit: head, base, commands: res.commands.map(c => ({ label: c.label, ref: c.ref })),
+        ...(scope === undefined ? {} : suiteScopeDetail(scope)) },
       lg => gate === "start" ? this.gateEvent(lg, p, "pending", "suite-running", "phase-integrated")
         : gate === "rerun" ? this.gateEvent(lg, p, "suite-failed", "suite-running", "suite-rerun") : []);
     if (gate !== "none" && !this.disposed) this.safe(() => this.d.listener.onGate(p, "suite-running"));
@@ -2289,13 +2318,36 @@ class Queue implements IntegrationQueue {
     } finally { preparation?.end("error"); }
     try {
       const verdict = await this.d.suite.run({ planId: this.d.planId, phaseId: p, commit: head, base,
-        ranges: this.phaseRanges(this.ledger, p), commands: res.commands, slot: ci }, this.journal(live, this.bgCtl.signal));
+        ranges: this.phaseRanges(this.ledger, p), commands: res.commands, slot: ci, ...(scope === undefined ? {} : { scope }) },
+      this.journal(live, this.bgCtl.signal));
       await this.closeSuite(live, p, head, verdict, startedAt, res.commands);
     } finally {
       if (!this.disposed && this.background !== live) {
         await this.d.pool.release(ci.slot).catch((e: unknown) => this.d.logger.warn(`integration queue: ci release failed: ${message(e)}`));
       }
     }
+  }
+
+  /**
+   * #288 (D15): a phase at `suite-running` or `suite-failed` whose own tasks integrated no change leaves the gate without a
+   * run, in one batch: suite-running -> awaiting-qa (suite-passed); suite-failed passes through suite-running (suite-rerun)
+   * first, as the transition table has no direct pair. No entry is opened; the counter records verdict `none`.
+   */
+  private async closeUnchangedSuite(p: PhaseId): Promise<void> {
+    let opened = false;
+    const next = await this.append(lg => {
+      const cur = lg.phases.find(x => x.id === p);
+      if (cur === undefined || cur.paused || (cur.gate !== "suite-running" && cur.gate !== "suite-failed")) return [];
+      opened = true;
+      const out: ExecutorEventInput[] = [];
+      if (cur.gate === "suite-failed") {
+        out.push({ type: "gate-changed", phaseId: p, from: "suite-failed", to: "suite-running", trigger: "suite-rerun", qaRound: cur.qaRound });
+      }
+      out.push({ type: "gate-changed", phaseId: p, from: "suite-running", to: "awaiting-qa", trigger: "suite-passed", qaRound: cur.qaRound },
+        counterEvent("integration.suite", 0, { verdict: "none" }));
+      return out;
+    });
+    if (opened && next.phases.find(x => x.id === p)?.gate === "awaiting-qa" && !this.disposed) this.safe(() => this.d.listener.onGate(p, "awaiting-qa"));
   }
 
   /** §4.4 step 9 closing batches; the runner leaves its final step open. */
@@ -2316,7 +2368,8 @@ class Queue implements IntegrationQueue {
     let gate: GateState | null = null;
     if (v.kind === "passed") {
       gate = "awaiting-qa";
-      next = await this.end(live, "ok", { v: 1, files: [], idsUnparsed: false, durationMs: ms, output: "" }, true, [],
+      next = await this.end(live, "ok", { v: 1, files: [], idsUnparsed: false, durationMs: ms, output: "",
+        ...(v.scope === undefined ? {} : ranScopeDetail({ scope: v.scope })) }, true, [],
         l => [...this.gateEvent(l, p, "suite-running", "awaiting-qa", "suite-passed"), counterEvent("integration.suite", ms, { verdict: "passed" })]);
     } else if (v.kind === "flaky" || v.kind === "pre-existing") {
       gate = "awaiting-qa";
@@ -2675,8 +2728,10 @@ class Queue implements IntegrationQueue {
     }
     const ff = `git -C "${req.toplevel}" merge --ff-only ${head}`;
     if (mode === "manual") {
+      // The owner lands by hand: the queue runs nothing, but says when the phase gates ran only the affected tests.
+      const scoped = await this.landSuiteNeeded();
       return finish("refused", { v: 1, reason: "manual" }, { kind: "landing", severity: "info",
-        text: `Plan ${this.d.planId} is complete; the integration branch ${l.integration.branch} is at ${head}. To land it on ${req.baseBranch}:\n${ff}` }, "manual");
+        text: `Plan ${this.d.planId} is complete; the integration branch ${l.integration.branch} is at ${head}.${scoped ? " The phase gates ran only the tests their changes affect: run the full suite before you land." : ""} To land it on ${req.baseBranch}:\n${ff}` }, "manual");
     }
     const refusal = (r: LandRefusal): Promise<{ landed: boolean; inbox: InboxItem | null }> => {
       let commands: string[] = [];
@@ -2696,6 +2751,12 @@ class Queue implements IntegrationQueue {
         text: `Landing ${head} failed: ${clipText(message(e), 500)}` }, "error");
     }
     if (!inspection.ok) return refusal(inspection.refusal);
+    // The phase gates ran scoped suites: the whole suite runs once here, so a regression outside the scoped tests is caught
+    // before it reaches the base branch. A landing the base branch already holds (noop) has nothing left to check.
+    if (!inspection.noop && await this.landSuiteNeeded()) {
+      const stopped = await this.landSuite(head, req.baseBranch);
+      if (stopped !== null) return finish("refused", stopped.detail, stopped.inbox, stopped.outcome);
+    }
     let o: LandOutcome;
     try {
       o = await this.d.lander.fastForward(req);
@@ -2711,6 +2772,50 @@ class Queue implements IntegrationQueue {
     if (o.kind === "refused") return refusal(o.refusal);
     return finish("refused", { v: 1, reason: "error", message: clipText(o.message, 1000) }, { kind: "landing", severity: "blocking",
       text: `Landing ${head} on ${req.baseBranch} failed: ${clipText(o.message, 500)}\n${ff}` }, "error");
+  }
+
+  /** True when a phase suite of this plan ran scoped to the affected tests and `phaseSuite` still asks for the scoped default. */
+  private async landSuiteNeeded(): Promise<boolean> {
+    if (this.ledger.config.phaseSuite !== "auto") return false;
+    for (const ev of await this.loadSteps()) {
+      if (ev.entry.kind !== "phase-suite" || ev.edge !== "start" || ev.step !== "phase-suite") continue;
+      if (parseDetail(ev.detail)?.scope === "affected") return true;
+    }
+    return false;
+  }
+
+  /**
+   * One run of the whole suite at `head`, in the `ci` slot, with the land entry's step open. A failure or an error (a timeout
+   * included, after one run) refuses the landing with a blocking inbox item and nothing moves; null: the suite passed.
+   */
+  private async landSuite(head: string, baseBranch: string): Promise<{ detail: RefusedDetail;
+    inbox: { kind: InboxKind; severity: InboxItem["severity"]; text: string } | null; outcome: string } | null> {
+    let verdict: LandCheckVerdict;
+    try {
+      const ci = await this.d.pool.acquireSpecial(this.d.planId, "ci");
+      try {
+        verdict = await this.d.suite.landCheck({ ledger: this.ledger, commit: head, slot: ci, signal: this.ctl.signal });
+      } finally {
+        await this.d.pool.release(ci.slot).catch((e: unknown) => this.d.logger.warn(`integration queue: ci release failed: ${message(e)}`));
+      }
+    } catch (e) {
+      if (errCode(e) === "E_DISPOSED" || errCode(e) === "E_LOCK_LOST") throw e;
+      verdict = { kind: "error", reason: "prepare", message: message(e) };
+    }
+    if (verdict.kind === "passed") return null;
+    if (verdict.kind === "interrupted") {
+      return { detail: { v: 1, reason: "land-suite-interrupted", message: `the full suite before landing was interrupted by ${verdict.by}` },
+        inbox: null, outcome: "interrupted" };
+    }
+    if (verdict.kind === "failed") {
+      const ids = verdict.ids.slice(0, 50).join(", ");
+      return { detail: { v: 1, reason: "land-suite-failed", message: clipText(ids === "" ? verdict.output : ids, 1000) },
+        inbox: { kind: "landing", severity: "blocking", text: `Landing ${head} on ${baseBranch} was stopped: the full suite that runs once before landing failed${ids === "" ? "" : ` (${ids})`}. The phase gates ran only the tests their changes affect, so this regression lies outside them. Nothing was landed; fix it, then retry land().` },
+        outcome: "suite-failed" };
+    }
+    return { detail: { v: 1, reason: "land-suite-error", message: clipText(`${verdict.reason}: ${verdict.message}`, 1000) },
+      inbox: { kind: "landing", severity: "blocking", text: `Landing ${head} on ${baseBranch} was stopped: the full suite that runs once before landing could not finish (${verdict.reason}: ${clipText(verdict.message, 500)}). Nothing was landed and the suite is not run again; retry land() once it can run.` },
+      outcome: "suite-error" };
   }
 
   // -------------------------------------------------------------------------------------------------------------
@@ -3185,6 +3290,14 @@ export function dependentPhases(l: Readonly<LedgerV1>, ps: Iterable<PhaseId>): P
 /** True when phase `p` has at least one non-qa task of its own (a suite has something to attribute). */
 export function phaseHasOwnTasks(l: Readonly<LedgerV1>, p: PhaseId): boolean {
   return Object.values(l.tasks).some(t => t.phase === p && t.kind !== "qa");
+}
+
+/**
+ * #288 (D7): true when a non-qa task of phase `p` integrated a change. A task without changes never integrates (it ends
+ * `done`, `integrated` null); one whose commits became empty on the head integrates with `from = to` (git rebase drops them).
+ */
+export function phaseHasOwnChanges(l: Readonly<LedgerV1>, p: PhaseId): boolean {
+  return Object.values(l.tasks).some(t => t.phase === p && t.kind !== "qa" && t.integrated !== null && t.integrated.from !== t.integrated.to);
 }
 
 function phasePaused(l: Readonly<LedgerV1>, p: PhaseId | null): boolean {

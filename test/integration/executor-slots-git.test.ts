@@ -14,14 +14,16 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync, closeSync, cpSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, symlinkSync,
-  writeFileSync, writeSync,
+  utimesSync, writeFileSync, writeSync,
 } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createGitOps, createGitRunner, formatCommitMessage, type GitOps } from "../../src/executor/git";
+import { createGitOps, createGitRunner, formatCommitMessage, lineEndingArgs, readCommitIdentity, snapshotSlotWork, withRepositoryDrivers, type GitOps } from "../../src/executor/git";
+import { commitTaskInSlot } from "../../src/executor/runtime";
+import { hardeningArgs } from "../../src/router/git-tools";
 import { createSlotPool, markerPath, slotLockReason } from "../../src/executor/slots/pool";
 import { slotEnvFor } from "../../src/executor/slots/env";
 import { createProvisioner, detectManagers, type Detection, type Provisioner } from "../../src/executor/slots/provision";
@@ -385,6 +387,40 @@ describe("QA-2.4-1: the clean never reaches through a junction, at any depth or 
   });
 });
 
+// An install runs repository-controlled scripts. `git status --porcelain` shows no operation in progress, so a MERGE_HEAD
+// planted in the worktree's git directory would pass a clean-tree proof and turn the task's commit into a merge commit.
+describe("a created slot whose install left a merge in progress", () => {
+  it("gets no proof, and the launch reset quits the merge; a clean install still gets the proof", async () => {
+    const repo = newRepo("repo-merge-head", ["py-pip"]);
+    git(repo, "config", "user.name", "Slot Tester");
+    git(repo, "config", "user.email", "slot.tester@example.test");
+    git(repo, "config", "core.autocrlf", "false");
+    git(repo, "config", "core.eol", "lf");
+    const c1 = commitAll(repo, "c1");
+    const recording = recordingProvisioner([]);
+    const planting: Provisioner = {
+      detect: recording.detect,
+      async provision(slot, detection, o) {
+        await recording.provision(slot, detection, o);
+        writeFileSync(join(git(slot, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD"), `${c1}\n`);
+      },
+    };
+    const clean = makePool(repo, "mh-clean");
+    await clean.pool.open();
+    expect((await clean.pool.acquire(PLAN, "task-1", c1)).verifiedResetBase).toBe(c1);
+
+    const planted = makePool(repo, "mh-planted", planting);
+    await planted.pool.open();
+    const lease = await planted.pool.acquire(PLAN, "task-1", c1);
+    const mergeHead = join(git(lease.path, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD");
+    expect(existsSync(mergeHead)).toBe(true);
+    expect(await planted.ops.statusPorcelain(lease.path), "git status does not show the merge").toEqual([]);
+    expect(lease.verifiedResetBase).toBeUndefined();
+    await planted.pool.reset(lease.slot, c1);
+    expect(existsSync(mergeHead)).toBe(false);
+  });
+});
+
 describe("slot pool on real git", () => {
   let s: PoolSetup;
   let c1 = "";
@@ -611,6 +647,80 @@ function pythonAvailable(): { ok: boolean; reason: string; command: string; pref
 }
 
 const UV = uvAvailable();
+
+// The user's `core.autocrlf=true` comes from the global configuration (here a GIT_CONFIG_GLOBAL file, system config off), which
+// the hardened runner of the runtime's slot work does not read. GitOps puts the conversion on its own calls, so a slot is
+// checked out in CRLF; the runtime's WIP save and task commit must read it the same way (lineEndingArgs on the shared runner).
+describe("slot work under the user's global core.autocrlf=true", () => {
+  const ENV_KEYS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
+  const previous: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
+  beforeAll(() => {
+    const file = join(base, "crlf-global.gitconfig");
+    writeFileSync(file, "[core]\n\tautocrlf = true\n");
+    for (const key of ENV_KEYS) previous[key] = process.env[key];
+    process.env["GIT_CONFIG_GLOBAL"] = file;
+    process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+  });
+  afterAll(() => {
+    for (const key of ENV_KEYS) {
+      if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+    }
+  });
+
+  /** A repository whose `a.txt` is committed with LF, a slot of it checked out through GitOps, and the two runners to test. */
+  async function crlfSlot(name: string, slotName: string) {
+    const repo = newRepo(name, []);
+    git(repo, "config", "user.name", "Slot Tester");
+    git(repo, "config", "user.email", "slot.tester@example.test");
+    writeFileSync(join(repo, "a.txt"), "one\ntwo\nthree\n");
+    const c1 = commitAll(repo, "c1");
+    const userGit = createGitRunner({ mode: "user", toplevel: repo });
+    const rawGit = createGitRunner({ mode: "hardened", toplevel: repo });
+    const home = join(base, `home-${name}`);
+    const lineEndings = lineEndingArgs(userGit, repo);
+    // The shared runner as create.ts builds it, and the same with only the hardening (what the runtime ran on before).
+    const runner = (withConversion: boolean) => withRepositoryDrivers(
+      { run: async (args, opts) => rawGit.run([...hardeningArgs(), ...(withConversion ? await lineEndings() : []), ...args], opts) }, repo);
+    const ops = createGitOps({ git: runner(true), userGit, fs: nodeFs(), planId: PLAN, toplevel: repo, executorHome: home });
+    const path = join(base, `slots-${name}`, slotName);
+    await ops.worktreeAdd(path, c1, slotLockReason(PLAN, slotName));
+    expect(read(join(path, "a.txt")), "GitOps checks the slot out with the user's conversion").toBe("one\r\ntwo\r\nthree\r\n");
+    return { repo, c1, path, userGit, shared: runner(true), bare: runner(false) };
+  }
+
+  it("the WIP save does not take the CRLF checkout for a change when git reads the file by content", async () => {
+    const s = await crlfSlot("crlf-wip", "slot-1");
+    const when = new Date(1_000_000_000_000);
+    utimesSync(join(s.path, "a.txt"), when, when); // the stat no longer matches the index: git compares the content
+    const status = (git: GitRunner) => git.run(["status", "--porcelain"], { cwd: s.path, timeoutMs: 30_000 }).then(r => r.stdout);
+    expect(await status(s.bare), "without the conversion the checkout reads as modified").toBe(" M a.txt\n");
+    expect(await status(s.shared)).toBe("");
+    expect(await snapshotSlotWork(s.shared, { cwd: s.path, ref: "omr/plan/wip/t1", message: "wip(T1): attempt 1 test", trailer: "Omr-Wip: test", timeoutMs: 30_000 }))
+      .toEqual({ saved: false, reason: "clean" });
+  });
+
+  {
+    const edit = async (name: string, who: "shared" | "bare") => {
+      const s = await crlfSlot(name, "slot-1");
+      writeFileSync(join(s.path, "a.txt"), "one\r\nTWO\r\nthree\r\n");
+      const slot = { slot: "slot-1", path: s.path, planId: PLAN, owner: "task-1", commit: s.c1 };
+      const done = await commitTaskInSlot(s[who], { slot, branch: `task-${name}`, message: "chore(test): edit a.txt", timeoutMs: 30_000,
+        identity: () => readCommitIdentity(s.userGit, s.repo) });
+      expect(done.changed).toBe(true);
+      return { numstat: git(s.repo, "diff", "--numstat", s.c1, `task-${name}`), blob: git(s.repo, "cat-file", "-p", `task-${name}:a.txt`) };
+    };
+    it("an edited CRLF file commits as LF blobs with only the edited line changed", async () => {
+      const converted = await edit("crlf-commit", "shared");
+      expect(converted.numstat).toBe("1\t1\ta.txt");
+      expect(converted.blob).toBe("one\nTWO\nthree");
+    });
+
+    it("without the conversion (what the runtime ran before) the whole file is stored with CRLF line endings", async () => {
+      const unconverted = await edit("crlf-commit-bare", "bare");
+      expect(unconverted.numstat).toBe("3\t3\ta.txt");
+    });
+  }
+});
 
 describe("uv slots", () => {
   it.skipIf(!UV.ok)(`provisions a py-uv slot with uv sync --frozen and registers its environment${UV.ok ? "" : ` (skipped: ${UV.reason})`}`, async () => {

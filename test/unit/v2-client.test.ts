@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { Plugin } from "@opencode/plugin";
 import type { ToolContext } from "@opencode/plugin/promise/tool";
 import type { SessionContext } from "@opencode/plugin/promise/session";
-import { createV2Runtime, MAX_RUNNER_CHILDREN, RUNNER_CHILD_TTL_MS, STRAY_CLEANUP_TIMEOUT_MS, V2_GRADER_AGENT } from "../../src/compat/v2-client";
+import {
+  createV2Runtime, MAX_RUNNER_CHILDREN, ROUTER_DISPOSED_REASON, ROUTER_DISPOSED_TOOL_TEXT, RouterDisposedError, RUNNER_CHILD_TTL_MS, STRAY_CLEANUP_TIMEOUT_MS,
+  V2_GRADER_AGENT,
+} from "../../src/compat/v2-client";
 import { createVerificationWiring, type PreparedVerification } from "../../src/verify/wiring";
 import { createDeadline } from "../../src/verify/deterministic";
 import type { RouterConfig } from "../../src/router/config";
@@ -44,6 +47,33 @@ function fixture() {
   } as unknown as ToolContext;
   return { context, runtime, toolContext, execute };
 }
+
+// `router_run` (and every router tool) runs through `withToolContext`. The adapter's cleanup disposes the runtime before it disposes
+// the tool registrations (v2-hooks.ts `cleanup`), so a call the host routes to this instance in between met an anonymous abort:
+// the host showed "The operation was aborted." with no output, and the retry reached the new instance.
+describe("v2 runner: a call after dispose names the disposal, never a bare abort", () => {
+  it("withToolContext after dispose refuses with the cause and that nothing ran; the operation never starts", async () => {
+    const { runtime, toolContext } = fixture();
+    await runtime.dispose();
+    const operation = vi.fn(async () => "ran");
+    const error: unknown = await runtime.withToolContext(toolContext, operation).then(() => undefined, (e: unknown) => e);
+    expect(operation).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(RouterDisposedError);
+    expect((error as Error).message).toBe(ROUTER_DISPOSED_TOOL_TEXT);
+    expect((error as Error).message).toContain("nothing ran");
+    expect((error as Error).message).not.toMatch(/operation was aborted/i);
+  });
+
+  it("a child run after dispose names the disposal too", async () => {
+    const { runtime, toolContext } = fixture();
+    await runtime.withToolContext(toolContext, async () => undefined);
+    await runtime.dispose();
+    const error: unknown = await runtime.childRunner.run({ parentSessionID: "parent", prompt: "grade", onCreated: vi.fn(async () => {}) })
+      .then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(RouterDisposedError);
+    expect((error as Error).message).toContain(ROUTER_DISPOSED_REASON);
+  });
+});
 
 describe("v2 runner: retained context identity and detached runs (3.1.5)", () => {
   const withCall = (runtime: ReturnType<typeof createV2Runtime>, base: ToolContext, over: Record<string, unknown> = {}) =>
@@ -835,19 +865,25 @@ describe("native v2 child runner", () => {
     });
   });
 
-  it("health preflight: a grader tier whose provider fails is graded on the next tier up (opt-in)", async () => {
-    const { runtime, context, toolContext, execute } = fixture();
+  it("health preflight: a grader tier whose provider is down is graded on the next tier up (opt-in)", async () => {
+    const { runtime, toolContext, execute } = fixture();
     const cfg = {
       activePreset: "p",
       presets: { p: { fast: { model: "p/fast-m" }, medium: { model: "p/medium-m" }, heavy: { model: "p/heavy-m" } } },
       healthCheck: { enabled: true },
     } as unknown as RouterConfig;
-    const wiring = createVerificationWiring({ client: runtime.client, childRunner: runtime.childRunner, directory: "/project", getConfig: () => cfg });
+    // A health signal, not a thrown grader error, is what moves the grader up a tier.
+    const resolver = {
+      tierHealth: async () => "down",
+      resolveTier: async (requested: string) => ({ tier: "heavy", changed: requested !== "heavy" }),
+    };
+    const wiring = createVerificationWiring({
+      client: runtime.client, childRunner: runtime.childRunner, directory: "/project",
+      getConfig: () => cfg, healthResolver: () => resolver as any,
+    });
     const dispatched: unknown[] = [];
     execute.mockImplementation(async (input: unknown, ctx: ToolContext) => {
-      const model = (input as { model?: unknown }).model;
-      dispatched.push(model);
-      if (model === "p/medium-m") throw new Error("no route for model 'groot-19b'");
+      dispatched.push((input as { model?: unknown }).model);
       await ctx.progress({ sessionID: "child", status: "running" });
       return { output: { sessionID: "child", status: "completed", output: "verified result" } };
     });
@@ -855,9 +891,36 @@ describe("native v2 child runner", () => {
       await expect(runtime.withToolContext(toolContext, () => wiring.dispatchGrader({
         tier: "medium", system: "Judge the changes", prompt: "inspect",
       }, "parent"))).resolves.toEqual({ sessionID: "child", text: "verified result", model: "p/heavy-m" });
-      expect(dispatched).toEqual(["p/medium-m", "p/heavy-m"]);
-      // The failed attempt's session is disposed before the next tier runs.
-      expect(context.session.remove).toHaveBeenCalledWith({ sessionID: "child" });
+      // One attempt, on the resolved tier: an ordinary error never triggers a second grader turn.
+      expect(dispatched).toEqual(["p/heavy-m"]);
+    } finally { await wiring.disposeVerification(); }
+  });
+
+  it("health preflight: a grader error alone does not escalate or retry (opt-in)", async () => {
+    const { runtime, toolContext, execute } = fixture();
+    const cfg = {
+      activePreset: "p",
+      presets: { p: { fast: { model: "p/fast-m" }, medium: { model: "p/medium-m" }, heavy: { model: "p/heavy-m" } } },
+      healthCheck: { enabled: true },
+    } as unknown as RouterConfig;
+    const resolver = {
+      tierHealth: async () => "up",
+      resolveTier: async (requested: string) => ({ tier: requested, changed: false }),
+    };
+    const wiring = createVerificationWiring({
+      client: runtime.client, childRunner: runtime.childRunner, directory: "/project",
+      getConfig: () => cfg, healthResolver: () => resolver as any,
+    });
+    const dispatched: unknown[] = [];
+    execute.mockImplementation(async (input: unknown) => {
+      dispatched.push((input as { model?: unknown }).model);
+      throw new Error("grader timed out");
+    });
+    try {
+      await expect(runtime.withToolContext(toolContext, () => wiring.dispatchGrader({
+        tier: "medium", system: "s", prompt: "p",
+      }, "parent"))).rejects.toThrow("grader timed out");
+      expect(dispatched).toEqual(["p/medium-m"]);
     } finally { await wiring.disposeVerification(); }
   });
 

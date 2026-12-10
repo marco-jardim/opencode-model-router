@@ -19,6 +19,11 @@ function fetchWith(ids: string[] | "error"): typeof fetch {
   }) as unknown as typeof fetch;
 }
 
+/** A fetch stub answering with the given HTTP status (non-2xx bodies are not parsed). */
+function fetchWithStatus(status: number): typeof fetch {
+  return (async () => ({ ok: false, status, json: async () => ({}) }) as unknown as Response) as unknown as typeof fetch;
+}
+
 const endpoints: ProviderEndpoint[] = [
   { providerId: "pod", baseURL: "http://pod.local/v1", apiKey: "k" },
   { providerId: "remote" }, // no baseURL ⇒ unknown
@@ -75,6 +80,24 @@ describe("createHealthResolver — tierHealth", () => {
     const r = resolver({ enabled: true }, ["Groot-19B"]);
     expect(await r.tierHealth("remote/anything")).toBe("unknown");
   });
+
+  it.each([401, 403, 429])("is unknown on HTTP %i (auth/rate-limit means busy or misconfigured, not gone)", async (status) => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: fetchWithStatus(status),
+    });
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("unknown");
+  });
+
+  it.each([404, 503])("stays down on HTTP %i (the auth/rate-limit exception does not swallow other non-2xx)", async (status) => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: fetchWithStatus(status),
+    });
+    expect(await r.tierHealth("pod/Groot-19B")).toBe("down");
+  });
 });
 
 describe("createHealthResolver — resolveTier escalation", () => {
@@ -88,6 +111,15 @@ describe("createHealthResolver — resolveTier escalation", () => {
 
   it("keeps the requested tier when it is up", async () => {
     const r = resolver({ enabled: true }, ["groot", "qwen", "deepseek"]);
+    expect(await r.resolveTier("fast", ladder, candidatesOf)).toEqual({ tier: "fast", changed: false });
+  });
+
+  it.each([401, 403, 429])("keeps the requested tier on HTTP %i (unknown, not down)", async (status) => {
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: fetchWithStatus(status),
+    });
     expect(await r.resolveTier("fast", ladder, candidatesOf)).toEqual({ tier: "fast", changed: false });
   });
 
@@ -130,6 +162,25 @@ describe("createHealthResolver — TTL cache", () => {
     t += 10_001;
     expect(await r.tierHealth("pod/groot")).toBe("up");
     expect(calls).toBe(2); // re-probed after TTL
+  });
+});
+
+describe("createHealthResolver — concurrent probes", () => {
+  it("coalesces parallel tierHealth calls for one model into a single fetch", async () => {
+    let calls = 0;
+    const r = createHealthResolver({
+      cfg: cfgWith({ enabled: true }),
+      listProviders: async () => endpoints,
+      fetchImpl: (async () => {
+        calls += 1;
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "groot" }] }) } as unknown as Response;
+      }) as unknown as typeof fetch,
+    });
+    const results = await Promise.all([r.tierHealth("pod/groot"), r.tierHealth("pod/groot"), r.tierHealth("pod/groot")]);
+    expect(results).toEqual(["up", "up", "up"]);
+    expect(calls).toBe(1); // three callers raced one probe
+    expect(await r.tierHealth("pod/groot")).toBe("up");
+    expect(calls).toBe(1); // TTL caching still in force afterwards
   });
 });
 describe("resumeModelRef", () => {

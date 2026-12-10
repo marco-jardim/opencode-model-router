@@ -60,7 +60,7 @@ export function resumeModelRef(
 }
 
 export interface HealthResolver {
-  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response, or an absent model id. */
+  /** Health of a tier's primary model: "down" on a refused/timeout probe, a non-2xx response outside auth/rate-limit 401/403/429 (which are "unknown"), or an absent model id. Concurrent probes for one model coalesce into a single fetch. */
   tierHealth(model: string): Promise<TierHealth>;
   /**
    * The tier to dispatch on, starting at `requested` and escalating up `ladder`
@@ -82,6 +82,8 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
   // host call + one probe per TTL window.
   let providerCache: { at: number; endpoints: ProviderEndpoint[] } | undefined;
   const healthCache = new Map<string, { at: number; status: TierHealth }>();
+  // In-flight probes keyed by model so concurrent callers share one fetch.
+  const inFlight = new Map<string, Promise<TierHealth>>();
 
   async function endpoints(): Promise<ProviderEndpoint[]> {
     if (providerCache && now() - providerCache.at < ttlMs) return providerCache.endpoints;
@@ -126,24 +128,38 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
     }
   }
 
-  async function tierHealth(model: string): Promise<TierHealth> {
+  /** Endpoint lookup + probe + classification; the unit concurrent callers dedupe onto. */
+  async function probeAndCache(model: string): Promise<TierHealth> {
     const { providerId, modelId } = splitModelRef(model);
-    const cached = healthCache.get(model);
-    if (cached && now() - cached.at < ttlMs) return cached.status;
     const ep = (await endpoints()).find((p) => p.providerId === providerId);
     // No baseURL (e.g. a host-managed remote provider) ⇒ unknown, treated as up.
     if (!ep || !ep.baseURL) return "unknown";
     const result = await probe(ep.baseURL, ep.apiKey);
     let status: TierHealth;
-    if (!result.reachable) status = "down";
-    // A non-2xx (404/5xx/401) means the endpoint is not serving: RunPod and
-    // similar proxies return 404 for every path when the pod is stopped. A tier
-    // whose provider does not expose /models sets `probe: false` to opt out.
+    if (!result.reachable) status = "down"; // connection failure or timeout ⇒ gone
+    // Auth (401/403) and rate-limit (429) mean busy or misconfigured, not gone ⇒
+    // "unknown" (resolveTier escalates only on "down"). Other non-2xx stays down:
+    // RunPod and similar proxies answer 404 for every path when the pod is stopped.
+    else if (result.httpStatus === 401 || result.httpStatus === 403 || result.httpStatus === 429) status = "unknown";
     else if (result.httpStatus !== undefined && (result.httpStatus < 200 || result.httpStatus >= 300)) status = "down";
     else if (result.modelIds && !result.modelIds.has(modelId)) status = "down";
     else status = "up";
     healthCache.set(model, { at: now(), status });
     return status;
+  }
+
+  async function tierHealth(model: string): Promise<TierHealth> {
+    const cached = healthCache.get(model);
+    if (cached && now() - cached.at < ttlMs) return cached.status;
+    const pending = inFlight.get(model);
+    if (pending) return pending; // a probe is already running ⇒ share it
+    const task = probeAndCache(model);
+    inFlight.set(model, task);
+    try {
+      return await task;
+    } finally {
+      inFlight.delete(model);
+    }
   }
 
   async function resolveTier(

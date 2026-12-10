@@ -79,7 +79,7 @@ default **`max(1, floor(cores / 8))`**: 2 on a 16-core machine. A request that w
 The adapter passes the runner's worker cap (`--maxWorkers=N`, `maxWorkers` default 2). Every
 verification command runs at below-normal OS priority (`lowPriority`, default `true`). The gate
 budget's abort signal reaches the process tree. The native `task` path's required gate is now
-bounded by `gateBudgetMs` (default 90 s) like the `delegate` path.
+bounded by `gateBudgetMs` (default 300 s) like the `delegate` path.
 
 ### S5 — Batching
 
@@ -176,7 +176,7 @@ Each dispatch carries `VERIFY:required` or `VERIFY:deferred` (default: `defaultV
 - **Deprecations.** `enforcement.verify.testBaseline` logs a once-per-process warning and maps onto
   `failureRecheck`.
 - **Bundled defaults.** The bundled `tiers.json` no longer sets `gateBudgetMs`. The key is still
-  supported, not deprecated; its in-code default of 90 s (90000 ms) applies.
+  supported, not deprecated; its in-code default of 300 s (300000 ms) applies.
 
 ## Alternatives rejected
 

@@ -164,6 +164,21 @@ first prompt and refreshes once when a pending name appears; the "no such agent"
 that first check. Existing agents still get the tier model: on v1 the host built-ins (`general`, `explore`, `build`, `plan`, `title`, `summary`, `compaction`) are known to the router even though they are absent from the config record, so `subagentTiers: { "explore": "fast" }` works; `opencode.json` custom agents do too.
 ---
 
+## `healthCheck` (OpenCode v2)
+
+Opt-in live health checks for delegation targets. On OpenCode v1 this block is inert: the feature is v2-only, like roles mode, and the v1 freeze rule forbids new config keys with v1 behaviour. Validation accepts only the known keys below and throws at load on a wrong-typed value, like the rest of `tiers.json`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `healthCheck.enabled` | `boolean` | `false` | Turns the feature on. Off by default — with the block absent or disabled nothing is probed and routing ignores health entirely. |
+| `healthCheck.ttlMs` | `number` | `45000` | How long a probe verdict is reused before the next delegation re-probes. Must be a finite number > 0. |
+| `healthCheck.timeoutMs` | `number` | `1500` | Per-probe deadline; a probe that outlives it counts as unhealthy. Must be a finite number > 0. |
+| `healthCheck.probe` | `object` | — | Per-tier map (`tier` → `boolean`). A tier set to `false` is never probed and is treated as an always-up floor — e.g. a remote tier whose health cannot be measured from here. |
+
+When health steers routing, escalation walks `fast` → `medium` → `heavy`: a dispatch aimed at a tier found unhealthy moves on to the next tier in that order instead of failing outright.
+
+**Limitation:** the health preflight runs only when `args.agent` is a tier name. Agents reached through `subagentTiers` (e.g. `tester → fast`) do not pass through the preflight — a `@tester` dispatch skips the health check even though it lands on the `fast` tier.
+
 ## `falseRefusalDetection`
 
 Defaults to `true`; set `falseRefusalDetection: false` to disable. Non-boolean
@@ -401,8 +416,8 @@ permission to dispatch at all. See the [host-proof handoff](./qa/depth-and-effor
 | `graderTemperatureModels` | `string[]` | absent | V2 only: exact `providerID/modelID` entries allowed to receive grader temperature. Absent means none. Override arrays replace, not concatenate; `[]` clears the list. |
 | `minGraderTier` | `string \| null` | `null` | Optional floor for the grader tier, independent of producer. `null` means no floor and is identical to omitting the key. |
 | `delegateTimeoutMs` | `integer ≥ 1` | `600000` (10 min) | Ceiling for **one** producer `session.prompt` turn in the `delegate` tool. Each ladder attempt gets its own budget. On expiry the child session is aborted and deleted, the attempt is recorded as failed with `producer failed: …`, and the ladder advances — the delegation never fabricates a pass. |
-| `graderTimeoutMs` | `integer ≥ 1` | tier-dependent | Explicit override wins over grader-tier defaults: fast `60000`, medium `180000`, heavy/custom `600000` ms, defined in `GRADER_TIMEOUT_MS_BY_TIER` in `src/verify/timeout.ts`. Timeout produces `unverifiable`; the grader is aborted and deleted. |
-| `gateBudgetMs` | `integer ≥ 1` | `90000` (90 s) | Deadline for every synchronous verification: one delegate attempt's gate, one required `task` gate, one `router_verify` call. Expiry aborts that invocation's graders and test runs and produces `unverifiable`, not producer failure. Raise this too if a medium/heavy grader should use its full tier timeout. **No longer shipped in the bundled `tiers.json`** (removed; the in-code default applies — set it in an overrides file to change it). |
+| `graderTimeoutMs` | `integer ≥ 1` | tier-dependent | Explicit override wins over grader-tier defaults: fast `60000`, medium `180000`, heavy/custom `600000` ms, defined in `GRADER_TIMEOUT_MS_BY_TIER` in `src/verify/timeout.ts`. The bundled `tiers.json` sets `120000` (2 min) for every grader tier. Timeout produces `unverifiable`; the grader is aborted and deleted. |
+| `gateBudgetMs` | `integer ≥ 1` | `300000` (5 min) | Deadline for every synchronous verification: one delegate attempt's gate, one required `task` gate, one `router_verify` call. Expiry aborts that invocation's graders and test runs and produces `unverifiable`, not producer failure. Raise this too if a medium/heavy grader should use its full tier timeout. **No longer shipped in the bundled `tiers.json`** (removed; the in-code default applies — set it in an overrides file to change it). |
 | `strictUnverifiable` | `boolean` | `false` | Restores the former fail-closed rejection for unavailable verification. It does not buy producer retries or tier escalations. |
 | `testScope` | `"affected" \| "full"` | `"affected"` | Which tests a verification runs. `"affected"` runs only the tests related to the producer's changed files (see [Affected-test verification](#affected-test-verification)). `"full"` runs the configured `testsPass` command once, unscoped. |
 | `maxWorkers` | `integer ≥ 1` | `2` | Worker cap passed to runners that support one (vitest/jest). |
@@ -491,7 +506,7 @@ resolves the runner and maps paths with the native realpath. Before Phase 3.1
 `failureRecheck: false`; a one-time warning is logged).
 
 **Bundled defaults.** The bundled `tiers.json` no longer sets `gateBudgetMs`. The
-key is still supported, not deprecated; its in-code default of 90 s (90000 ms)
+key is still supported, not deprecated; its in-code default of 300 s (300000 ms)
 applies.
 
 ### Grader changed-file set
@@ -897,7 +912,7 @@ Every key is optional. Types and ranges are enforced by `validateConfig`; defaul
 | `advisor.enabled` | `boolean` | `true` | | The cost doctor's findings (the `/router` section) and its notice. Inert without a `routing` block. See [The cost doctor](./ROUTING_ENGINE.md#the-cost-doctor). |
 | `advisor.noticeIntervalHours` | `number` | `24` | `[1, 720]` | Hours between cost-doctor checks (never more often than hourly). A notice goes out only when a notice-worthy finding the user was not told about appears, or as a reminder after 7 days; a set that only shrank is not news. |
 | `advisor.notify` | `boolean` | `true` | | `false` = never notify; the `/router` section stays. Findings on unmodified tiers of a bundled preset are never notified either way. |
-| `background.mode` | `string` | `"auto"` | `auto \| model \| off` | Background dispatch of a subagent whose predicted duration is long. `auto`: the router decides from the predicted duration; `model`: the orchestrating model decides; `off`: every dispatch stays foreground, byte-identical to the previous release (an orchestrator's verified dispatch the host runs in the background anyway, every one on OpenCode 2.3 and later, is still held and verified, and a role dispatch still tracked, #191; see OPENCODE_V2.md). **OpenCode v2 only**: v1 ignores it and logs one notice per process (`background dispatch requires OpenCode v2; ignored: <keys>`) naming every configured key (`background dispatch and leases require OpenCode v2; ignored: <keys>` when `leases.*` keys are configured too). An invalid value logs one warning and the default applies. |
+| `background.mode` | `string` | `"auto"` | `auto \| model \| off` | Background dispatch of a subagent whose predicted duration is long. `auto`: the router decides from the predicted duration; `model`: the orchestrating model decides; `off`: every dispatch stays foreground, byte-identical to the previous release (an orchestrator's verified dispatch the host runs in the background anyway, every one on OpenCode 2.3 and later, is still held and verified, and a role dispatch still tracked, #191; see OPENCODE_V2.md). The env var `MODEL_ROUTER_BACKGROUND` (`off`, `model` or `auto`, case-insensitive) overrides it at runtime; an unknown value logs one warning and the configured mode applies. Use `MODEL_ROUTER_BACKGROUND=off` for one-shot runs (`opencode run`, CI), which exit when the orchestrator ends its turn and would lose a background dispatch. This holds on OpenCode 2.0.x to 2.2 only: from 2.3 the host runs every subagent in the background whatever the router asks (#191), and only the dispose warning reports the loss. **OpenCode v2 only**: v1 ignores it and logs one notice per process (`background dispatch requires OpenCode v2; ignored: <keys>`) naming every configured key (`background dispatch and leases require OpenCode v2; ignored: <keys>` when `leases.*` keys are configured too). An invalid value logs one warning and the default applies. |
 | `background.minPredictedMs` | `integer` | `45000` | `[0, 3600000]` | With `background.mode: "auto"`, the predicted duration (milliseconds) from which a dispatch runs in the background. **OpenCode v2 only**: v1 ignores it and logs one notice per process (`background dispatch requires OpenCode v2; ignored: <keys>`) naming every configured key. A value outside the range or not an integer logs one warning and the default applies. |
 | `leases.mode` | `string` | `"enforce"` | `enforce \| off` | Work leases: one holder per file per checkout at a time (a plan task's lease also covers that path in every worktree of the repository, against other plan tasks). `off` takes no lease and refuses nothing. **OpenCode v2 only**: v1 ignores it and logs one notice per process (`leases require OpenCode v2; ignored: <keys>`) naming every configured key (`background dispatch and leases require OpenCode v2; ignored: <keys>` when `background.*` keys are configured too). An invalid value logs one warning and the default applies. |
 | `leases.run` | `string` | `"annotate"` | `annotate \| refuse` | What `router_run` does when its target is leased by another holder: `annotate` runs it and notes the lease in the result; `refuse` refuses the run. **OpenCode v2 only**: v1 ignores it and logs one notice per process (`leases require OpenCode v2; ignored: <keys>`) naming every configured key (`background dispatch and leases require OpenCode v2; ignored: <keys>` when `background.*` keys are configured too). An invalid value logs one warning and the default applies. |
@@ -911,7 +926,7 @@ Every key is optional. Types and ranges are enforced by `validateConfig`; defaul
 | `executor.maxAttempts` | `integer` | `3` | `[1, 6]` | Attempts per task before it is marked failed. |
 | `executor.qaMaxRounds` | `integer` | `3` | `[1, 8]` | Most QA rounds of a phase gate. |
 | `executor.integrationChecks` | `string \| array` | `"auto"` | `"auto"` or `[{ script, args }]` | Extra checks run after each integration, added to the auto-detected ones (the `typecheck` and `test` scripts of `package.json`, and pytest when the project configures it); a list never replaces them, and `"auto"` adds nothing. An entry resolves like `router_run`: a `routing.run.commands` entry, or an allowlisted `package.json` script with no `args`. Only the global override may set it (see Trust). |
-| `executor.phaseSuite` | `string \| array` | `"auto"` | `"auto"`, `"off"` or `[{ script, args }]` | The suite run at a phase gate; entries resolve like `executor.integrationChecks`. `off` skips it. Only the global override may set it (see Trust). |
+| `executor.phaseSuite` | `string \| array` | `"auto"` | `"auto"`, `"full"`, `"off"` or `[{ script, args }]` | The suite run at a phase gate. `auto` runs the repository's tests affected by the phase's changed files (`git diff --name-status` from the phase base, the same selection as delegation verification), and the full suite when the phase changed a dependency, runner or build configuration file (`package.json`, a lockfile, `tsconfig*.json`, `vitest.config.*`, `pyproject.toml`, `conftest.py`, …), more than 100 files, or has no recorded base; `land` then runs the full suite once before it fast-forwards. `full` always runs the whole suite at the gate. `off` skips it. A list runs those commands as given, never scoped; entries resolve like `executor.integrationChecks`. Only the global override may set it (see Trust). |
 | `executor.provision` | `string \| object` | `"auto"` | `"auto"` or `{ <manager>: string[][] }` | How a slot worktree is provisioned: `auto`, or per package manager a list of argv arrays (no shell). Only the global override may set it (see Trust). |
 | `executor.python` | `string` | `"auto"` | `"auto"` or an absolute path | The Python interpreter the executor's helpers use. Only the global override may set it (see Trust). |
 | `executor.sharedContextChars` | `integer` | `12000` | `[0, 60000]` | Characters of shared plan context given to each task. |
@@ -1139,7 +1154,7 @@ The seven shipped role agents (`explorer`, `researcher`, `runner`, `implementer`
 | `routing.executor.maxAttempts` | `integer` | `3` | `[1, 6]`: counted attempts per task before exhausted work is parked (Windows, Linux and macOS only) | tiers.json, global, project (tighten only) |
 | `routing.executor.qaMaxRounds` | `integer` | `3` | `[1, 8]`: automatic QA-round cap of a phase gate (Windows, Linux and macOS only) | tiers.json, global, project (tighten only) |
 | `routing.executor.integrationChecks` | `"auto" \| { script, args }[]` | `"auto"` | extra checks run after each integration, added to the auto-detected ones (D18 trusted key; Windows, Linux and macOS only) | tiers.json, global (stripped from the project layer) |
-| `routing.executor.phaseSuite` | `"auto" \| "off" \| { script, args }[]` | `"auto"` | suite run at a phase gate; `off` skips it (D18 trusted key; Windows, Linux and macOS only) | tiers.json, global (stripped from the project layer) |
+| `routing.executor.phaseSuite` | `"auto" \| "full" \| "off" \| { script, args }[]` | `"auto"` | suite run at a phase gate: `auto` the tests affected by the phase's changes (full on a configuration change, more than 100 changed files or no phase base; the full suite runs once before `land`), `full` the whole suite, `off` skips it (D18 trusted key; Windows, Linux and macOS only) | tiers.json, global (stripped from the project layer) |
 | `routing.executor.provision` | `"auto" \| Record<string, string[][]>` | `"auto"` | how a slot worktree is provisioned (D18 trusted key; Windows, Linux and macOS only) | tiers.json, global (stripped from the project layer) |
 | `routing.executor.python` | `string` | `"auto"` | the Python interpreter the executor's helpers use (D18 trusted key; Windows, Linux and macOS only) | tiers.json, global (stripped from the project layer) |
 | `routing.executor.sharedContextChars` | `integer` | `12000` | `[0, 60000]`: characters of shared plan context given to each task (Windows, Linux and macOS only) | tiers.json, global, project (tighten only) |
@@ -1661,8 +1676,8 @@ one. `CAP:N` is unaffected. Prompt rules asked for a reason; this makes it deter
 The bundled file ships an explicit `enforcement` block. **Every value in it but one equals the
 default the code applies when the key is absent**, so shipping it changes no behaviour — it
 only makes the defaults readable and reviewable. The exception is `verify.graderTimeoutMs`: its
-`60000` applies to every grader tier, where an absent key gives medium and heavy graders longer
-(see its row below). `test/unit/enforcement-defaults.test.ts`
+`120000` applies to every grader tier, where an absent key gives a fast grader less time and
+medium and heavy graders longer (see its row below). `test/unit/enforcement-defaults.test.ts`
 pins this: it resolves the real policies from the shipped file and from the same file with
 `enforcement` deleted and requires the results to be identical.
 
@@ -1684,7 +1699,7 @@ pins this: it resolves the real policies from the shipped file and from the same
 | `verify.graderTemperatureModels` | absent | `src/compat/v2-hooks.ts` (context hook; v2 grader temperature exact-model allowlist, absent means none) |
 | `verify.requireExplicitDoD` | `false` | `src/router/protocol.ts` |
 | `verify.delegateTimeoutMs` | `600000` | `src/index.ts` (`delegate` producer prompt) |
-| `verify.graderTimeoutMs` | `60000`, every grader tier | `src/verify/timeout.ts` (`graderTimeoutMs`), consumed by `dispatchGrader`; a set value applies to every grader tier, and the per-tier `GRADER_TIMEOUT_MS_BY_TIER` defaults (fast `60000` / medium `180000` / heavy/custom `600000`) apply only when the key is absent |
+| `verify.graderTimeoutMs` | `120000`, every grader tier | `src/verify/timeout.ts` (`graderTimeoutMs`), consumed by `dispatchGrader`; a set value applies to every grader tier, and the per-tier `GRADER_TIMEOUT_MS_BY_TIER` defaults (fast `60000` / medium `180000` / heavy/custom `600000`) apply only when the key is absent |
 | `verify.strictUnverifiable` | `false` | `src/verify/gate.ts` |
 | `escalate.ladder` | `["fast","medium","heavy"]` | `src/escalate/ladder.ts` |
 | `escalate.floorTier` | `null` | `src/escalate/ladder.ts` |
@@ -1697,7 +1712,7 @@ Fields deliberately **not** shipped, because no code reads them and a written-do
 would document a fiction: `verify.require` (no default — see above), `verify.graderPolicy`,
 `verify.preferDeterministic`, `proportional.trivialClassifier`, and
 `escalate.costCeiling.base`. These are validated when present but never consumed.
-`verify.gateBudgetMs` was removed from the bundled file; its in-code default (`90000`)
+`verify.gateBudgetMs` was removed from the bundled file; its in-code default (`300000`)
 still applies, as do the defaults of the other §1.4 `verify` keys (see the `verify` table).
 Also not shipped, but resolved by code rather than unread: `maxDelegationDepth`
 defaults to `1` in `resolveDepthLimit`, and `escalate.effortBump` / `escalate.effortBumpMax`

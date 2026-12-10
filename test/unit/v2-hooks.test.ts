@@ -34,6 +34,9 @@ import { createLeaseGuard, ROUTER_FINISH_ATTACH } from "../../src/compat/backgro
 import { createLeaseRegistry } from "../../src/router/leases";
 import { evaluatePermission, READ_ONLY_CANARIES, readOnlyPermissions } from "../../src/router/read-only";
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission";
+import type { GoalHardGateInput } from "../../src/goal/verify-port";
+import type { GoalVerifyResult } from "../../src/goal/loop";
+import * as runtimeModule from "../../src/routing/wire/runtime";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -170,6 +173,36 @@ function fixture() {
 }
 
 const call = { sessionID: "child", agent: "fast", messageID: "message", id: "call" };
+
+describe("the routing engine's host generate (experimental.generate, else the deprecated ctx.generate)", () => {
+  /** The `generate` the adapter handed to the routing engine when it registered over `ctx`. */
+  async function engineGenerate(extra: Record<string, unknown>) {
+    const created = vi.spyOn(runtimeModule, "createEngineRuntime");
+    try {
+      const f = fixture();
+      Object.assign(f.ctx, extra);
+      await f.start();
+      expect(created).toHaveBeenCalledTimes(1);
+      return created.mock.calls[0]![0].generate;
+    } finally { created.mockRestore(); }
+  }
+  const textFn = () => vi.fn(async (_input: unknown, _options?: unknown) => ({ text: "implement" }));
+
+  it("OpenCode 2.0.20–2.1.x (experimental has only `terminal`): the engine generates through ctx.generate", async () => {
+    const deprecated = { text: textFn() };
+    const generate = await engineGenerate({ experimental: { terminal: {} }, generate: deprecated });
+    expect(generate).toBe(deprecated);
+    await expect(generate?.text({ prompt: "classify" })).resolves.toEqual({ text: "implement" });
+    expect(deprecated.text).toHaveBeenCalledWith({ prompt: "classify" });
+  });
+
+  it("OpenCode ≥ 2.2.0: experimental.generate wins over the deprecated ctx.generate; neither: the engine has none", async () => {
+    const current = { text: textFn() };
+    const deprecated = { text: textFn() };
+    expect(await engineGenerate({ experimental: { terminal: {}, generate: current }, generate: deprecated })).toBe(current);
+    expect(await engineGenerate({ experimental: { terminal: {} } })).toBeUndefined();
+  });
+});
 
 describe("OpenCode 2 hook adapter", () => {
   it("QA-5.1-18 preserves a host /plan through registerV2Hooks and warns only once across registry rebuilds", async () => {
@@ -1391,6 +1424,335 @@ describe("OpenCode 2 hook adapter", () => {
       process.chdir(savedCwd);
       rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
+  });
+});
+
+describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode v2 only)", () => {
+  const BASE = "0123456789abcdef0123456789abcdef01234567";
+  const UNSUPPORTED = "router goal needs OpenCode ≥ 2.2.1 (experimental.idle)";
+  type Posted = { sessionID: string; text: string; resume?: boolean; description?: string; metadata?: Record<string, unknown> };
+  const failing = (): GoalVerifyResult => ({ outcome: "fail", reasons: ["failing test: a.test.ts > adds"], changedPaths: ["a.ts"], changedDigest: "d1" });
+  /** Lets the adapter's event loop take what `emit` queued. */
+  const settle = async (): Promise<void> => { for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+  async function goalHost(options: {
+    refuseIdle?: boolean; verifyEnabled?: boolean; verify?: (input: GoalHardGateInput) => Promise<GoalVerifyResult>;
+    userCommand?: Record<string, unknown>;
+    /** The plugin storage, shared with another copy of the plugin in this process (a hot reload). */
+    stored?: Map<string, unknown>;
+    /** The host's `ctx.rpc` (the built-in /goal's `opencode.goal` rpc is asked through it). Absent: the host has none. */
+    rpc?: unknown;
+  } = {}) {
+    const home = mkdtempSync(join(tmpdir(), "router-goal-"));
+    vi.stubEnv("HOME", home); vi.stubEnv("USERPROFILE", home);
+    invalidateConfigCache();
+    cleanups.push(async () => { rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
+    const f = fixture();
+    if (options.userCommand !== undefined) f.commands["router-goal"] = options.userCommand;
+    const added: string[] = [];
+    const add = f.editors.command.add;
+    f.editors.command.add = (command: { name: string }) => { added.push(command.name); add(command); };
+    const stored = options.stored ?? new Map<string, unknown>();
+    const generate = vi.fn(async (_input: unknown, _options?: unknown) => ({ text: '{"pass": false, "reasons": ["the docs are missing"]}' }));
+    Object.assign(f.ctx, {
+      storage: {
+        get: vi.fn(async (key: string) => stored.get(key)),
+        set: vi.fn(async (key: string, value: unknown) => { stored.set(key, value); }),
+        remove: vi.fn(async (key: string) => { stored.delete(key); }),
+        scan: vi.fn(async () => ({ items: [] })),
+      },
+      experimental: { generate: { text: generate } },
+    });
+    if (options.rpc !== undefined) Object.assign(f.ctx, { rpc: options.rpc });
+    // A root session (no parent) on a model no tier uses, located in the test's home.
+    Object.assign(f.ctx.session, {
+      get: vi.fn(async ({ sessionID }: { sessionID: string }) => ({
+        id: sessionID, model: { providerID: "test-provider", id: "zz-session-model" }, location: { directory: home },
+      })),
+    });
+    if (options.refuseIdle === true) {
+      Object.assign(f.ctx.session, {
+        hook: vi.fn(async (name: string, cb: (event: { sessionID: string; background?: unknown[] }) => Promise<void>) => {
+          if (name === "experimental.idle") throw new Error("unknown session hook: experimental.idle");
+          f.sessionHooks[name] = cb;
+          return { dispose: vi.fn(async () => {}) };
+        }),
+      });
+    }
+    const verify = vi.fn(options.verify ?? (async (_input: GoalHardGateInput) => failing()));
+    const cleanup = await registerV2Hooks(f.ctx as unknown as Context, {} as Hooks, undefined, {
+      routerVerifyEnabled: () => options.verifyEnabled ?? true,
+      goalVerify: verify,
+      goalBaseRef: async () => BASE,
+    });
+    cleanups.push(cleanup);
+    const posted = (): Posted[] => (f.ctx.session.synthetic.mock.calls as unknown as Array<[Posted]>).map(([input]) => input);
+    /** Runs `/router-goal <text>` and returns its answer (the last synthetic notice). */
+    const run = async (text: string, sessionID = "root"): Promise<string> => {
+      f.ctx.session.synthetic.mockClear();
+      f.ctx.session.prompt.mockClear();
+      await f.commands["router-goal"].execute({ sessionID, prompt: { text }, delivery: "steer" });
+      return posted().at(-1)?.text ?? "";
+    };
+    const idle = async (sessionID = "root", background: unknown[] = []): Promise<void> => {
+      const hook = f.sessionHooks["experimental.idle"];
+      if (hook === undefined) throw new Error("no experimental.idle hook");
+      await hook({ sessionID, background });
+    };
+    return { f, home, stored, generate, verify, added, run, idle, posted, cleanup };
+  }
+
+  const heavyModel = (): string => String(getActiveTiers(loadConfig("/project")).heavy?.model);
+
+  it("registers /router-goal once, outside config.command (v1 never sees it), and one experimental.idle hook", async () => {
+    const g = await goalHost();
+    expect(g.added.filter((name) => name === "router-goal")).toHaveLength(1);
+    expect(g.f.ctx.session.hook.mock.calls.filter(([name]) => name === "experimental.idle")).toHaveLength(1);
+    // The v1 plugin's own command registry (its `config` hook) has no router-goal.
+    const v1 = await ModelRouterPlugin({
+      directory: g.home, worktree: g.home,
+      client: { session: { get: async ({ path }: { path: { id: string } }) => ({ data: { id: path.id } }) } },
+    } as unknown as RouterPluginInput);
+    const v1Config = { command: {} as Record<string, unknown>, agent: {} as Record<string, unknown> };
+    await (v1.config as (config: unknown) => Promise<void>)(v1Config);
+    expect(Object.keys(v1Config.command)).toContain("router-reload");
+    expect(Object.keys(v1Config.command)).not.toContain("router-goal");
+  });
+
+  it("a host that refuses experimental.idle: every /router-goal answers that it needs OpenCode ≥ 2.2.1", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const g = await goalHost({ refuseIdle: true });
+      for (const text of ["", "status", "ship the feature", "resume", "pause", "clear"]) expect(await g.run(text)).toBe(UNSUPPORTED);
+      expect(g.posted()).toEqual([expect.objectContaining({ resume: false, description: "Model router goal" })]);
+      expect(g.f.ctx.session.prompt).not.toHaveBeenCalled();
+      expect(g.stored.size).toBe(0);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("start → status → pause → clear round-trip through the command; answers never resume the session", async () => {
+    const g = await goalHost();
+    const started = await g.run("ship the feature");
+    expect(started).toContain("Router goal started");
+    expect(started).toContain(`Grader: ${heavyModel()}`);
+    expect(g.posted()).toEqual([expect.objectContaining({ sessionID: "root", resume: false, description: "Model router goal" })]);
+    // The start prompt goes to the session the way the other commands send theirs.
+    expect(g.f.ctx.session.prompt).toHaveBeenCalledWith(expect.objectContaining({
+      sessionID: "root", delivery: "steer", text: expect.stringContaining("ship the feature"),
+    }));
+    expect(await g.run("status")).toContain("Router goal [active] round 0/30");
+    expect(await g.run("pause")).toContain("Router goal paused.");
+    expect(g.f.ctx.session.prompt).not.toHaveBeenCalled();
+    expect(await g.run("")).toContain("Router goal [paused]");
+    expect(await g.run("clear")).toBe("Router goal cleared.");
+    expect(await g.run("status")).toBe("No router goal. Start one: /router-goal <objective>");
+    expect(g.stored.size).toBe(0);
+  });
+
+  it("an idle round whose hard gate fails posts a resume:true continuation; the grader is not asked", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    expect(g.verify).toHaveBeenCalledTimes(1);
+    expect(g.verify).toHaveBeenCalledWith(expect.objectContaining({ cwd: g.home, baseRef: BASE, signal: expect.any(AbortSignal) }));
+    const posted = g.posted();
+    expect(posted).toEqual([expect.objectContaining({ sessionID: "root", resume: true, text: expect.stringContaining("The hard gate failed") })]);
+    expect(posted[0]!.text).toContain("failing test: a.test.ts > adds");
+    expect(posted[0]!.description).toBeUndefined();
+    expect(g.generate).not.toHaveBeenCalled();
+    expect(await g.run("status")).toContain("round 1/30");
+  });
+
+  it("after a hard pass, the grader (another model than the session's) judges through ctx.experimental.generate", async () => {
+    const g = await goalHost({ verify: async () => ({ outcome: "pass", reasons: [], changedPaths: ["a.ts"], changedDigest: "d1" }) });
+    await g.run("ship the feature");
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    const [providerID, ...rest] = heavyModel().split("/");
+    expect(g.generate).toHaveBeenCalledWith(
+      expect.objectContaining({ model: { providerID, id: rest.join("/") }, prompt: expect.stringContaining("ship the feature") }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(g.posted()).toEqual([expect.objectContaining({ resume: true, text: expect.stringContaining("Missing: the docs are missing") })]);
+  });
+
+  it("a session.synthetic event of the built-in /goal (metadata.source goal) blocks the next round; an explicit resume clears it", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit({ id: "evt_goal", type: "session.synthetic", data: { sessionID: "root", text: "Keep going", metadata: { source: "goal", goalID: "goal_1" } } });
+    await settle();
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    expect(g.verify).not.toHaveBeenCalled();
+    expect(g.posted()).toEqual([expect.objectContaining({ resume: false, text: expect.stringContaining("built-in /goal is active") })]);
+    expect(await g.run("status")).toContain("Router goal [blocked]");
+    // The user ran `/goal clear` as told; `/router-goal resume` clears the flag and the next round runs.
+    await g.run("resume");
+    await g.idle();
+    expect(g.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("a user-defined /router-goal is preserved, as a user's /plan is, with one warning across registry rebuilds", async () => {
+    const userGoal = { name: "router-goal", description: "My own goal command", execute: vi.fn(async () => {}) };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const g = await goalHost({ userCommand: userGoal });
+      g.f.transforms.command(g.f.editors.command);
+      expect(g.f.commands["router-goal"]).toBe(userGoal);
+      expect(g.added).not.toContain("router-goal");
+      expect(warn.mock.calls.filter(([message]) => String(message).includes("/router-goal command conflict"))).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  const stepEnded = (id: string, sessionID: string, tokens: Record<string, unknown>, cost: number) => ({
+    id, type: "session.step.ended", data: { sessionID, assistantMessageID: `msg_${id}`, finish: "stop", cost, tokens },
+  });
+
+  it("session.step.ended of the goal's session feeds the token budget; status shows tokens and cost (cache excluded, one event counts once)", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit(stepEnded("u1", "root", { input: 100, output: 50, reasoning: 25, cache: { read: 9_999, write: 9_999 } }, 0.01));
+    g.f.emit(stepEnded("u1", "root", { input: 100, output: 50, reasoning: 25, cache: { read: 9_999, write: 9_999 } }, 0.01));
+    g.f.emit(stepEnded("u2", "root", { input: 1_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, 0.0123));
+    await settle();
+    const status = await g.run("status");
+    expect(status).toContain("Usage: 1.2k/2000k tokens · $0.0223");
+    expect(JSON.parse(String(g.stored.get("omr.goal.root")))).toMatchObject({ tokens: 1_175 });
+  });
+
+  it("a child session's steps do not count against the root session's goal", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit({ id: "c0", type: "session.created", data: { sessionID: "child_1", parentID: "root" } });
+    g.f.emit(stepEnded("c1", "child_1", { input: 5_000, output: 5_000, reasoning: 0 }, 1));
+    await settle();
+    expect(await g.run("status")).toContain("Usage: 0/2000k tokens · $0.0000");
+  });
+
+  it("a goal that used the token cap is blocked by its next round, with that reason, and the gate does not run", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit(stepEnded("cap1", "root", { input: 1_500_000, output: 400_000, reasoning: 100_000 }, 12.5));
+    await settle();
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    expect(g.verify).not.toHaveBeenCalled();
+    expect(g.posted()).toEqual([expect.objectContaining({ resume: false, text: expect.stringContaining("token cap reached (2000000/2000000 tokens)") })]);
+    const status = await g.run("status");
+    expect(status).toContain("Router goal [blocked]");
+    expect(status).toContain("$12.5000");
+    // `/router-goal resume` starts a new budget.
+    expect(await g.run("resume")).toContain("Usage: 0/2000k tokens · $0.0000");
+  });
+
+  it("the built-in /goal's rpc decides: an active one blocks the round without any message of it; none (after /goal clear) does not", async () => {
+    const active = { id: "goal_1", objective: "o", status: "active", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 1 };
+    let answer: unknown = null;
+    const get = vi.fn(async (_input: { sessionID: string }) => answer);
+    const g = await goalHost({ rpc: (_definition: unknown) => ({ get }) });
+    await g.run("ship the feature");
+    // The built-in goal starts after the router goal did (a start while it is active is refused, see the next test).
+    answer = active;
+    g.f.ctx.session.synthetic.mockClear();
+    await g.idle();
+    expect(get).toHaveBeenCalledWith({ sessionID: "root" }, expect.anything());
+    expect(g.verify).not.toHaveBeenCalled();
+    expect(g.posted()).toEqual([expect.objectContaining({ text: expect.stringContaining("built-in /goal is active") })]);
+    // `/goal clear` is visible through the rpc: after the user's resume the round runs, with no flag to clear first.
+    answer = null;
+    await g.run("resume");
+    await g.idle();
+    expect(g.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("an active built-in /goal (rpc) refuses the start: the answer names the reason, no prompt is submitted, nothing is stored; after /goal clear it starts", async () => {
+    let answer: unknown = { id: "goal_1", objective: "o", status: "active", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 1 };
+    const get = vi.fn(async (_input: { sessionID: string }) => answer);
+    const g = await goalHost({ rpc: (_definition: unknown) => ({ get }) });
+    const refused = await g.run("ship the feature");
+    expect(refused).toBe("Router goal refused: built-in /goal is active; `/goal clear`, then `/router-goal resume`");
+    expect(g.posted()).toEqual([expect.objectContaining({ sessionID: "root", resume: false, description: "Model router goal" })]);
+    expect(g.f.ctx.session.prompt).not.toHaveBeenCalled();
+    expect(g.stored.size).toBe(0);
+    answer = { id: "goal_1", objective: "o", status: "paused", rounds: 1, maxRounds: 30, boot: "b", updatedAt: 2 };
+    expect(await g.run("ship the feature")).toContain("Router goal started");
+    expect(g.f.ctx.session.prompt).toHaveBeenCalledTimes(1);
+    expect(g.stored.size).toBe(1);
+  });
+
+  it("with the rpc answering none, the built-in goal's old messages (the flag) do not block", async () => {
+    const g = await goalHost({ rpc: () => ({ get: async () => null }) });
+    await g.run("ship the feature");
+    g.f.emit({ id: "evt_goal2", type: "session.synthetic", data: { sessionID: "root", text: "Keep going", metadata: { source: "goal" } } });
+    await settle();
+    await g.idle();
+    expect(g.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("a host that refuses the copied rpc definition: one warning, and the messages the built-in goal posts (the flag) decide", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const get = vi.fn(async () => { throw new Error("unknown rpc definition: opencode.goal"); });
+      const g = await goalHost({ rpc: () => ({ get }) });
+      await g.run("ship the feature");
+      await g.idle();
+      expect(g.verify).toHaveBeenCalledTimes(1);
+      g.f.emit({ id: "evt_goal3", type: "session.synthetic", data: { sessionID: "root", text: "Keep going", metadata: { source: "goal" } } });
+      await settle();
+      g.f.ctx.session.synthetic.mockClear();
+      await g.idle();
+      expect(g.verify).toHaveBeenCalledTimes(1);
+      expect(g.posted()).toEqual([expect.objectContaining({ text: expect.stringContaining("built-in /goal is active") })]);
+      expect(warn.mock.calls.filter((args) => String(args[0]).includes("built-in /goal could not be read through its rpc"))).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("an interrupted execution pauses the goal", async () => {
+    const g = await goalHost();
+    await g.run("ship the feature");
+    g.f.emit({ id: "evt_int", type: "session.execution.interrupted", data: { sessionID: "root" } });
+    await vi.waitFor(async () => { expect(await g.run("status")).toContain("Router goal [paused]"); });
+    expect(await g.run("status")).toContain("Reason: interrupted");
+    await g.idle();
+    expect(g.verify).not.toHaveBeenCalled();
+  });
+
+  it("m1: a second copy of the plugin in this process (a hot reload) sees the goal active, not paused as a restart", async () => {
+    const first = await goalHost();
+    await first.run("ship the feature");
+    const second = await goalHost({ stored: first.stored });
+    const status = await second.run("status");
+    expect(status).toContain("Router goal [active]");
+    expect(status).not.toContain("restart");
+    await second.idle();
+    expect(second.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it("m1: unloading the plugin aborts the round in flight, and nothing is posted afterwards", async () => {
+    let seen: AbortSignal | undefined;
+    let enter: () => void = () => undefined;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    let finish: (result: GoalVerifyResult) => void = () => undefined;
+    const gate = new Promise<GoalVerifyResult>((resolve) => { finish = resolve; });
+    const g = await goalHost({ verify: (input) => { seen = input.signal; enter(); return gate; } });
+    await g.run("ship the feature");
+    g.f.ctx.session.synthetic.mockClear();
+    const round = g.idle();
+    await entered;
+    expect(seen?.aborted).toBe(false);
+    await g.cleanup();
+    expect(seen?.aborted).toBe(true);
+    finish(failing());
+    await round;
+    expect(g.posted()).toEqual([]);
+  });
+
+  it("refuses to start or resume while router verification is disabled", async () => {
+    const g = await goalHost({ verifyEnabled: false });
+    expect(await g.run("ship the feature")).toContain("router verification");
+    expect(g.f.ctx.session.prompt).not.toHaveBeenCalled();
+    expect(g.stored.size).toBe(0);
   });
 });
 

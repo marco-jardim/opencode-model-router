@@ -654,9 +654,9 @@ describe("docs drift: plan executor (docs/EXECUTOR.md)", () => {
   });
 
   it("names code-derived automatic safety pause reasons in unattended operation and troubleshooting (G-8)", () => {
-    // Non-vacuity: four runtime guards (#189 added reconcile-failed), six distinct queue guards, four phase-suite/revert
-    // guards and the QA cap.
-    expect(safetyPauses.plan).toHaveLength(10);
+    // Non-vacuity: six runtime guards (#189 added reconcile-failed, a failed activation added activation-failed, a failed
+    // re-attach after an adopt added reattach-failed), six distinct queue guards, four phase-suite/revert guards and the QA cap.
+    expect(safetyPauses.plan).toHaveLength(12);
     expect(safetyPauses.phase).toHaveLength(5);
     expect(executorSafetyPauseDocProblems(doc, safetyPauses)).toEqual([]);
     expect(sectionOf(doc, "## Unattended operation").replace(/\s+/g, " ")).toContain(
@@ -3645,7 +3645,7 @@ describe("docs drift: README in step with the code (2.13.2)", () => {
     const intended = [
       "docs/ENFORCEMENT.md", "docs/VERIFICATION.md", "docs/ESCALATION.md", "docs/CONFIG_REFERENCE.md",
       "docs/ENFORCEMENT_PRESETS.md", "docs/ROUTING_ENGINE.md", "docs/ROLES.md", "docs/TUI_STATUS.md", "docs/EXECUTOR.md",
-      "docs/adr/0005-cost-aware-routing-engine.md", "docs/adr/0006-role-tier-assurance-delegation.md",
+      "docs/GOAL.md", "docs/adr/0005-cost-aware-routing-engine.md", "docs/adr/0006-role-tier-assurance-delegation.md",
       "docs/adr/0007-critical-path-execution.md",
     ];
     const listedIn = (text: string): string[] =>

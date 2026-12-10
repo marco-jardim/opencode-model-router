@@ -79,6 +79,22 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /** The small v1 client surface still used by the shared hooks. */
+/** Why a runtime's lifetime ended: OpenCode disposed this plugin instance. */
+export const ROUTER_DISPOSED_REASON = "this router plugin instance was disposed (OpenCode reloaded the plugin or evicted its location)";
+/**
+ * A router tool call that reached a disposed runtime. The adapter's cleanup disposes the runtime before the tool registrations
+ * (v2-hooks.ts `cleanup`), so the host can still route a call here in between: it is refused before it starts, and says so.
+ */
+export const ROUTER_DISPOSED_TOOL_TEXT = `[router] Not run: ${ROUTER_DISPOSED_REASON} before this tool call started; nothing ran. Call the tool again.`;
+
+/** The lifetime's abort reason, and what a call that reached a disposed runtime throws (never an anonymous AbortError). */
+export class RouterDisposedError extends Error {
+  constructor(message: string = ROUTER_DISPOSED_REASON) {
+    super(message);
+    this.name = "RouterDisposedError";
+  }
+}
+
 export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions = {}) {
   type ToolScope = { context: ToolContext; active: boolean; info: RetainedContextInfo };
   const refOf = (info: RetainedContextInfo): ContextRef => ({ bootID: info.bootID, epoch: info.epoch, callID: info.callID });
@@ -449,7 +465,8 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
      * parent's retained context, so a later grader of that parent cannot inherit its caller agent.
      */
     async withToolContext<T>(context: ToolContext, operation: () => Promise<T>, options?: { retain?: boolean }): Promise<T> {
-      lifetime.signal.throwIfAborted();
+      // A call the host routed to this instance after its dispose: refused with the cause, before anything of it ran.
+      if (lifetime.signal.aborted) throw new RouterDisposedError(ROUTER_DISPOSED_TOOL_TEXT);
       const retain = options?.retain !== false;
       const info: RetainedContextInfo = {
         sessionID: context.sessionID,
@@ -504,7 +521,8 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
       activeChildren.get(sessionID)?.abort();
     },
     async dispose(): Promise<void> {
-      lifetime.abort();
+      // A named reason: every `throwIfAborted` and abort-linked wait of this runtime reports the disposal, not a bare abort.
+      lifetime.abort(new RouterDisposedError());
       captureListeners.clear();
       pinned.clear();
       runnerChildren.clear();

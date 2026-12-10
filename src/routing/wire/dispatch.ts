@@ -1485,6 +1485,12 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
   const misclaimed = new Map<string, string>();
   /** QA-P21-1-11: role children whose observed binding has been recorded (once per child; bounded). */
   const notedBindings = new Set<string>();
+  /**
+   * The written role row of a committed dispatch by decision id, kept AFTER `onCallResult` dropped the pending entry. A host that
+   * runs every subagent in the background (OpenCode 2.3+) answers the parent's call with a `running` acknowledgement at once, so the
+   * child binds (its first context build) after the call's entry is gone: the binding note still needs the row (bounded, oldest first).
+   */
+  const roleRowsByDecision = new Map<string, { readonly row: DecisionRow; readonly enqueue: (row: DecisionRow) => void }>();
   let sequence = 0;
 
   const trim = <T>(map: Map<string, T>, limit: number): void => {
@@ -2626,6 +2632,11 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
         entries.delete(callID);
         entries.set(callID, entry);
         trim(entries, MAX_PENDING);
+        if (entry.roleRow !== undefined) {
+          roleRowsByDecision.delete(entry.roleRow.row.decisionID);
+          roleRowsByDecision.set(entry.roleRow.row.decisionID, entry.roleRow);
+          trim(roleRowsByDecision, MAX_PENDING);
+        }
       } catch (error) {
         deps.logger.warn("[router] routing: the dispatch could not be committed for ingestion", { error: describeError(error) });
       }
@@ -2706,12 +2717,20 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
       try {
         if (notedBindings.has(childSessionID)) return;
         const decisionID = binding.decisionID ?? lookupDispatch(childSessionID)?.decisionID ?? null;
-        const entry = [...entries.values()].find((e) => e.roleRow !== undefined
-          && ((decisionID !== null && e.input.decisionID === decisionID) || e.claimedChild === childSessionID || e.resumeID === childSessionID));
-        if (entry?.roleRow === undefined) return;
+        // PR #306 L1: the decision id decides first, so an earlier entry that (wrongly) claimed this child cannot take its row.
+        const withRow = [...entries.values()].filter((e) => e.roleRow !== undefined);
+        const entry = (decisionID === null ? undefined : withRow.find((e) => e.input.decisionID === decisionID))
+          ?? withRow.find((e) => e.claimedChild === childSessionID || e.resumeID === childSessionID);
+        // PR #306 L1: an unknown binding names no decision id, and the registry keeps a misclaimed child registered under the dispatch
+        // that wrongly claimed it (only marked): that decision id is not this child's, so its row is never credited to it.
+        if (entry === undefined && binding.decisionID == null && misclaimed.has(childSessionID)) return;
+        // The entry is gone once the parent's `execute.after` ran (a background `running` acknowledgement comes before the child binds):
+        // the row kept by decision id answers then. A child no dispatch of this router knows (no decision id) is still not noted.
+        const kept = entry?.roleRow ?? (decisionID === null ? undefined : roleRowsByDecision.get(decisionID));
+        if (kept === undefined) return;
         notedBindings.add(childSessionID);
         while (notedBindings.size > MAX_HANDLED_CALLS) notedBindings.delete(notedBindings.values().next().value as string);
-        const { row, enqueue } = entry.roleRow;
+        const { row, enqueue } = kept;
         enqueue({
           v: LOG_ROW_VERSION,
           kind: "decision",

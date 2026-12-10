@@ -100,5 +100,8 @@ jobs:
       # dir so no ambient config or auth state can leak in. That isolation is
       # what makes the lane meaningful on a machine that already runs the
       # plugin globally.
+      # #270: OpenCode 1.x hangs at bootstrap with any plugin since 2026-12-07 (upstream). Non-blocking until fixed.
       - name: Run keyless smoke lane
+        continue-on-error: true
+        timeout-minutes: 8
         run: npm run smoke:keyless

@@ -182,6 +182,8 @@ export async function collectObservationFiles(directory: string): Promise<Observ
  * A later capacity-init may replace the controller only before any launch invocation/forced launch,
  * with no live provider tokens, open preparation or dispatched/running task. Replacement discards
  * prior provider limits, pauses and query facts, then applies the new maxParallel and provider seeds.
+ * At most ONE replacement: approval is the product's only later controller (runtime approve ->
+ * makeCapacity); a second pre-launch re-init is not a product transition (R2-10, #275).
  *
  * Provider tokens consume A's capacity only on a confirmed launch, not on provisional reservation:
  * an attempt that never launches must NOT fragment an episode. Actual provider exhaustion/pauses do.
@@ -283,6 +285,7 @@ export function reconstructIdleEpisodes(files: readonly ObservationFile[], ident
   let finalSeen = false;
   let maxParallel: number | undefined;
   let launchSeen = false;
+  let replaced = false;
   let pool: Pool | undefined;
   const routes = new Map<string, Route | null>(); // null is an observed unavailable route, not missing evidence.
   const providers = new Map<string, Provider>();
@@ -362,8 +365,9 @@ export function reconstructIdleEpisodes(files: readonly ObservationFile[], ident
     if (isSlot) pool = poolSnapshot(row);
     else if (isRaw) {
       if (row.action === "capacity-init") {
-        requireFact(maxParallel === undefined || (ledger !== undefined && !launchSeen && tokens.size === 0 && preparing.size === 0
+        requireFact(maxParallel === undefined || (!replaced && ledger !== undefined && !launchSeen && tokens.size === 0 && preparing.size === 0
           && ledger.tasks.every(task => task.state !== "dispatched" && task.state !== "running")), "duplicate capacity-init");
+        replaced = maxParallel !== undefined;
         maxParallel = number(state.maxParallel);
         requireFact(Number.isInteger(maxParallel) && maxParallel > 0, "invalid provider capacity");
         providers.clear();

@@ -63,6 +63,7 @@ import {
 } from "./pending";
 import { assessRisk, FULL_SCOPE_PLAN, type FullScopePlan, type RiskAssessment } from "./risk";
 import { getActiveTiers } from "../router/protocol";
+import { createHealthResolver, type HealthResolver } from "../router/health";
 import { resolveBaseDir } from "./paths";
 import { DEFAULT_IDLE_TTL_MS } from "../router/idle-sweep";
 import { gitExecutable, hardeningArgs, workRootGuards } from "../router/git-tools";
@@ -111,7 +112,7 @@ import {
   RouterTimeoutError,
   withTimeout,
 } from "./timeout";
-import { resolveRolesRouting, resolveVerifyBudget, type RouterConfig, type VerifyBudget } from "../router/config";
+import { resolveCandidates, resolveRolesRouting, resolveVerifyBudget, type RouterConfig, type VerifyBudget } from "../router/config";
 import { accept, gateResult, PERIMETER_UNPLANNED, perimeterChangeReasons, unverifiableGateResult, type GateDeps, type GateResult, type PerimeterObservation, type PerimeterRoot } from "./gate";
 // The grader request shape is owned by checker.ts, which builds it. Re-exported
 // here because this module is where it is consumed, and because keeping a
@@ -1272,6 +1273,8 @@ export function createVerificationWiring(deps: {
   observations?: V2Observations;
   client: any;
   childRunner?: ChildSessionRunner;
+  /** Test seam: the grader's health resolver (production builds one from `client.provider.list`). */
+  healthResolver?: (cfg: RouterConfig) => HealthResolver | undefined;
   /** Project root; relative paths in checks resolve against it. */
   directory: string;
   getConfig: () => RouterConfig;
@@ -1300,6 +1303,12 @@ export function createVerificationWiring(deps: {
   leaseGateScope?: () => "held" | undefined;
   /** Test seams of the 2.4.5 background queue; used only when `background` is true. */
   background?: Pick<BackgroundQueueOptions, "now" | "timers" | "settleMs" | "retryBaseMs" | "maxAttempts" | "platform">;
+  /**
+   * Test seam: the bound on one deferred finish (`finishDeferred`), in ms. Default: DEFERRED_FINISH_MS. A test that runs
+   * real git processes while the whole suite runs in parallel passes a larger bound, so that a slow spawn cannot turn the
+   * change set "unavailable" and change the verdict under test. Production never sets it.
+   */
+  deferredFinishMs?: number;
 }): VerificationWiring {
   const { client, directory, getConfig } = deps;
   const logger: WiringLogger = deps.logger ?? { warn: (message, extra) => console.warn(message, extra ?? "") };
@@ -1600,61 +1609,90 @@ export function createVerificationWiring(deps: {
     // verdict's `grader`), so the outcome signals can check its independence (plan §2.6). Null: the host's default model.
     const modelRef = (model: { providerID: string; modelID: string } | null): string | null =>
       model === null ? null : `${model.providerID}/${model.modelID}`;
+    // The tier's ceiling (or the configured graderTimeoutMs); the checker's retry may lower it to what is left of the gate budget.
+    const turnBoundMs = (cfg: RouterConfig, tier: string): number => {
+      const ceiling = graderTimeoutMs(tier, cfg.enforcement?.verify?.graderTimeoutMs);
+      return req.timeoutMs !== undefined && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0 ? Math.min(ceiling, req.timeoutMs) : ceiling;
+    };
+    // The grader goes through the host's native runner, which fires no plugin tool hook, so the
+    // dispatch preflight cannot cover it. With healthCheck enabled, resolve its tier through the
+    // same resolver before the single attempt; with the feature off nothing here changes a byte.
+    let graderHealthResolver: HealthResolver | undefined;
+    const getGraderHealthResolver = (cfg: RouterConfig): HealthResolver | undefined => {
+      if (cfg.healthCheck?.enabled !== true) return undefined;
+      const seam = deps.healthResolver;
+      if (seam !== undefined) return seam(cfg);
+      if (graderHealthResolver === undefined) {
+        const providerList = (client as any)?.provider?.list;
+        if (typeof providerList !== "function") return undefined;
+        graderHealthResolver = createHealthResolver({
+          cfg,
+          listProviders: async () => {
+            const listed = await providerList({ location: { directory } });
+            return (listed.data ?? []).map((p: any) => {
+              const settings = (p.settings ?? {}) as { baseURL?: unknown; apiKey?: unknown };
+              return {
+                providerId: p.id,
+                baseURL: typeof settings.baseURL === "string" ? settings.baseURL : undefined,
+                apiKey: typeof settings.apiKey === "string" ? settings.apiKey : undefined,
+              };
+            });
+          },
+          log: (message) => logger.warn(message),
+        });
+      }
+      return graderHealthResolver;
+    };
     if (deps.childRunner) {
       cancel?.throwIfAborted();
       const cfg = getConfig();
-      /**
-       * Opt-in health preflight for the grader (v2), the same escalation a tier dispatch gets: this
-       * call goes through the host's native runner, which fires no plugin tool hook, so nothing else
-       * can catch a tier whose box went away (the gateway answers `no route for model '<id>'`).
-       * Grading is never worth that: walk up the tier ladder and grade on the next tier that answers.
-       * `readOnly`/roles never reach here; the ladder is the active preset's tier order.
-       */
-      const ladder = cfg.healthCheck?.enabled === true ? Object.keys(getActiveTiers(cfg)).filter((name) => getActiveTiers(cfg)[name] != null) : [];
-      const startAt = ladder.indexOf(req.tier);
-      const order = ladder.length === 0 || startAt < 0 ? [req.tier] : ladder.slice(startAt);
-      let lastError: unknown;
-      for (const tier of order) {
-        const controller = new AbortController();
-        const model = tierModel(cfg, tier);
-        let sid: string | undefined;
-        const preparation = service?.start("service-prep", "grader-startup");
+      let graderTier = req.tier;
+      const health = getGraderHealthResolver(cfg);
+      if (health !== undefined) {
+        const tiers = getActiveTiers(cfg);
+        const ladder = Object.keys(tiers).filter((name) => tiers[name] != null);
+        const resolved = await health.resolveTier(req.tier, ladder, (tier) =>
+          resolveCandidates(tier, cfg).map((rung) => rung.model),
+        );
+        graderTier = resolved.tier;
+      }
+      const controller = new AbortController();
+      const model = tierModel(cfg, graderTier);
+      let sid: string | undefined;
+      const preparation = service?.start("service-prep", "grader-startup");
+      try {
+        const answer = await withTimeout(deps.childRunner.run({
+          parentSessionID,
+          cwd: req.cwd,
+          model: model ?? undefined,
+          system: req.system,
+          prompt: req.prompt,
+          signal: cancel === undefined ? controller.signal : AbortSignal.any([controller.signal, cancel]),
+          ...(service === undefined ? {} : { service, onServiceStart: () => preparation?.end("completed") }),
+          async onCreated(sessionID) {
+            sid = sessionID;
+            graderSessions.add(sessionID);
+            inFlight?.add(sessionID);
+            notifyChildCreated(sessionID, creatorSessionID);
+          },
+        }), turnBoundMs(cfg, graderTier), "grader prompt");
+        return { sessionID: answer.sessionID, text: answer.text, model: modelRef(model) };
+      } catch (error) {
+        // Service results stay low-cardinality; the schema has no free-text reason field.
         try {
-          const answer = await withTimeout(deps.childRunner.run({
-            parentSessionID,
-            cwd: req.cwd,
-            model: model ?? undefined,
-            system: req.system,
-            prompt: req.prompt,
-            signal: cancel === undefined ? controller.signal : AbortSignal.any([controller.signal, cancel]),
-            ...(service === undefined ? {} : { service, onServiceStart: () => preparation?.end("completed") }),
-            async onCreated(sessionID) {
-              sid = sessionID;
-              graderSessions.add(sessionID);
-              inFlight?.add(sessionID);
-              notifyChildCreated(sessionID, creatorSessionID);
-            },
-          }), graderTimeoutMs(req.tier, cfg.enforcement?.verify?.graderTimeoutMs), "grader prompt");
-          return { sessionID: answer.sessionID, text: answer.text, model: modelRef(model) };
-        } catch (error) {
-          lastError = error;
-          // Service results stay low-cardinality; the schema has no free-text reason field.
-          try {
-            const label = graderDispatchLabel === undefined ? "" : ` for ${scrubText(graderDispatchLabel).replace(/\s+/g, " ").trim().slice(0, 200)}`;
-            const next = order[order.indexOf(tier) + 1];
-            logger.warn(`[verify] grader dispatch failed on @${tier}${next === undefined ? "" : `; escalating to @${next}`}${label}: ${errorText(error).replace(/\s+/g, " ").trim().slice(0, 200)}`);
-          } catch { /* Diagnostics must preserve the original dispatch error. */ }
-        } finally {
-          preparation?.end("error");
-          controller.abort();
-          if (sid) {
-            graderSessions.delete(sid);
-            inFlight?.delete(sid);
-            await disposeChildSession(sid);
-          }
+          const label = graderDispatchLabel === undefined ? "" : ` for ${scrubText(graderDispatchLabel).replace(/\s+/g, " ").trim().slice(0, 200)}`;
+          logger.warn(`[verify] grader dispatch failed${label}: ${errorText(error).replace(/\s+/g, " ").trim().slice(0, 200)}`);
+        } catch { /* Diagnostics must preserve the original dispatch error. */ }
+        throw error;
+      } finally {
+        preparation?.end("error");
+        controller.abort();
+        if (sid) {
+          graderSessions.delete(sid);
+          inFlight?.delete(sid);
+          await disposeChildSession(sid);
         }
       }
-      throw lastError;
     }
     // Scope the grader session to the producer's working directory when one was
     // declared. Naming the directory in the prompt is not enough: the grader
@@ -1696,7 +1734,7 @@ export function createVerificationWiring(deps: {
             parts: [{ type: "text", text: req.prompt }],
           },
         }),
-        graderTimeoutMs(req.tier, cfg.enforcement?.verify?.graderTimeoutMs),
+        turnBoundMs(cfg, req.tier),
         "grader prompt",
       );
       const responseError = graderPromptResponseError(res);
@@ -1881,6 +1919,8 @@ export function createVerificationWiring(deps: {
             prepared?.cancelGradersWithDeadline === true ? deadline?.signal : undefined),
         ladder: ["fast", "medium", "heavy"],
         minGraderTier: cfg.enforcement?.verify?.minGraderTier ?? null,
+        // A timed-out grader's one retry (checker.ts) is bounded by what is left of this gate's deadline.
+        ...(deadline !== undefined ? { remainingMs: () => deadline.remaining() } : {}),
       },
       require: cfg.enforcement?.verify?.require,
       strictUnverifiable: cfg.enforcement?.verify?.strictUnverifiable,
@@ -2773,7 +2813,7 @@ export function createVerificationWiring(deps: {
     // is the R10 `reference` input; a capture still in flight counts as absent.
     const reference = store.reference(input.dispatchID);
     const referenceCaptured = settledReferences.get(reference)?.kind === "captured";
-    const deadline = createDeadline(DEFERRED_FINISH_MS);
+    const deadline = createDeadline(deps.deferredFinishMs ?? DEFERRED_FINISH_MS);
     let risk: RiskAssessment = unattributedRisk();
     let deferred = false;
     try {

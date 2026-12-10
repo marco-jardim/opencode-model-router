@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, writeFile, readdir, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, open, readFile, writeFile, readdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { RoutingHost, ROOT, arr, obj, jsonl, redact, stopAllHosts, waitFor as waitForHost, type HostOptions, type Obj } from "./helpers/routing-host";
+import { RoutingHost, ROOT, HOST_START_MS, arr, obj, jsonl, redact, stopAllHosts, waitFor as waitForHost, type HostOptions, type Obj } from "./helpers/routing-host";
 import { CpxTimings, collectTimingJournal, timedWrapperSource, timingJournalSource, timingObserverSource, TIMING_DIRECTORY, type TimingRecord } from "./helpers/cpx-timing";
 import { assertG8IdleEpisodes, collectObservationFiles, G8_IDLE_CEILING_MS, reconstructIdleEpisodes, type IdleEpisode } from "./helpers/cpx-idle-oracle";
+import { buildVerifyTimeline, firstWaveRows } from "./helpers/cpx-verify-timeline";
 import { freezeG8Plan, reconstructG8, workGraph, type GraphEdge, type PhaseGraph } from "./helpers/cpx-g8-oracle";
 import { assertRecoveryWakeSession, captureRestartAttempts, normalizedCommitSubjects, type RestartAttempt } from "./helpers/cpx-g9-oracle";
 import type { CpxReply, CpxRequest } from "./helpers/cpx-scripted-provider";
@@ -16,8 +17,10 @@ import type { Attempt, ExecutorConfig, ExecutorEvent, LedgerV1 } from "../../src
 import { createLedgerStore, createNodeFileSystem } from "../../src/executor/ledger";
 import { detectManagers, planProvision } from "../../src/executor/slots/provision";
 import { isSlotRecord } from "../../src/executor/slots/pool";
+import { isCommitFailure } from "../../src/executor/unattended";
 import { spawnBounded } from "../../src/router/git-tools";
 import { observeFull } from "../../src/executor/integrate/checks";
+import { LATE_ANNOTATION_HEADING, PENDING_GUARANTEES_TEXT } from "../../src/compat/background";
 import type { TaskScript } from "../fixtures/cpx/e2e/scripts";
 import type { TestEvent } from "node:test/reporters";
 import { loadScript, scriptedTurns, type PlanScript } from "../fixtures/cpx/e2e/scripts";
@@ -31,11 +34,14 @@ const waitFor = waitForHost;
 // Owner amendment (2026-10-14): the per-host watchdog is derived from the G8 contract instead of a fixed 90 s, which
 // run 12 showed cannot hold a complete run (serial integration alone is ~75–85 s). The G8 metric still uses the
 // intrinsic service under A-6.1-1/A-6.1-2; the per-entry allowance below only sizes the watchdog. Run 12 measured 3.4–4.5 s per
-// task integration entry (throughput npm 11 entries / 40.9 s, pnpm 10 / 45.5 s, pip 10 / 34.2 s).
-const INTEGRATION_ENTRY_ALLOWANCE_MS = 5_000;
+// task integration entry (throughput npm 11 entries / 40.9 s, pnpm 10 / 45.5 s, pip 10 / 34.2 s). On OpenCode 2.4.6 with the
+// 2026-12 executor (every executor git call lists the repository's drivers first; each entry resets the integration and the
+// verification slot), throughput node-npm ran 5 entries in 132 s, 13-35 s each, so the allowance is 25 s. The waits under it
+// fail on HOST_SLACK_MS without ledger, slot or provider progress, so this bound only catches a run that keeps moving forever.
+const INTEGRATION_ENTRY_ALLOWANCE_MS = 25_000;
 const SETUP_WATCHDOG_MS = 60_000; // host boot through the compiled ledger
 const AUDIT_MARGIN_MS = 60_000; // G1/G2/G3 proofs, background dispatches, integration-head audits and evidence capture
-const HOST_RUN_CEILING_MS = 300_000; // a genuine stall still fails within this bound
+const HOST_RUN_CEILING_MS = 900_000; // the derived contract fits under it; a stall fails sooner (HOST_SLACK_MS without progress)
 /**
  * m-B (#193): a verifying run's budget from its crash: the host restart (24 s on 2.4.2), the queue's resume of the entry the
  * crash cut, the recovered re-verify and the task's integration. Each of those waits fails sooner on a stall (no progress).
@@ -132,6 +138,127 @@ function assertSinglePassVerdict(history: unknown, childID: string, criterion = 
   const verdicts = childVerdicts(history, childID);
   expect(verdicts, `${criterion}: completion-time verdict once for ${childID}`).toHaveLength(1);
   expect(verdicts.filter(tag => /\bverdict="PASS"/.test(tag)), `${criterion}: completion-time PASS verdict for ${childID}`).toHaveLength(1);
+}
+
+/** The child's completion was still processing when the request was built (ADR 0007 D2). */
+const ADHOC_PENDING = PENDING_GUARANTEES_TEXT;
+/** One `Completed since your last turn` line of a background child in one request's tail, with the handles listed for its description. */
+interface AdHocTailLine { requestIndex: number; text: string; listed: string[] }
+/**
+ * One distinct late-annotation entry (PR #310) naming a background child: `position` is its index in the parent's history (append-only
+ * within a session), `requestIndex` the first request whose history carries it, `lines` every line of the entry.
+ */
+interface AdHocLateEntry { requestIndex: number; position: number; description: string; text: string; lines: string[] }
+
+/** A message's text as the model reads it, never JSON-escaped. */
+function messageText(message: Obj): string {
+  return typeof message.content === "string" ? message.content : arr(message.content).map(block => String(obj(block).text ?? "")).join("\n");
+}
+
+/** The text of a request's dynamic tail (`<router-state>`) as the model reads it, never JSON-escaped. */
+function tailText(request: CpxRequest): string {
+  return messages(request).filter(tail).map(messageText).join("\n");
+}
+
+/** `- <role> "<description>" (<child>): <annotations>` (src/compat/background.ts renderCompleted and renderLateAnnotation). */
+function annotationLine(line: string, childID: string): { description: string; text: string } | undefined {
+  const marker = ` (${childID}): `;
+  const at = line.indexOf(marker);
+  if (!line.startsWith("- ") || at < 0) return undefined;
+  const label = line.slice(2, at);
+  return { description: /"(.*)"$/.exec(label)?.[1] ?? label, text: line.slice(at + marker.length) };
+}
+
+/** The handles a request's tail lists under `Unverified delegations` for this description. */
+function listedHandles(request: CpxRequest, description: string): string[] {
+  let section = "";
+  const handles: string[] = [];
+  for (const line of tailText(request).split(/\r?\n/)) {
+    if (line.startsWith("[router] ")) {
+      section = line;
+      continue;
+    }
+    const entry = section.startsWith("[router] Unverified delegations") ? /^- (vrf_[A-Za-z0-9]+) · (?:.+ · )?risk \S+ · (.+)$/.exec(line) : null;
+    if (entry && entry[2] === description) handles.push(entry[1]!);
+  }
+  return handles;
+}
+
+/**
+ * G2: every line of this child under `Completed since your last turn` in the requests' tails (the text after `(<childID>): `), in
+ * request order, each with the handles the same tail lists under `Unverified delegations` for the line's description.
+ */
+function adHocTailLines(requests: readonly CpxRequest[], childID: string): AdHocTailLine[] {
+  const lines: AdHocTailLine[] = [];
+  for (const request of [...requests].sort((a, b) => a.index - b.index)) {
+    let section = "";
+    for (const line of tailText(request).split(/\r?\n/)) {
+      if (line.startsWith("[router] ")) {
+        section = line;
+        continue;
+      }
+      const found = section.startsWith("[router] Completed since your last turn:") ? annotationLine(line, childID) : undefined;
+      if (found) lines.push({ requestIndex: request.index, text: found.text, listed: listedHandles(request, found.description) });
+    }
+  }
+  return lines;
+}
+
+/**
+ * G2: the distinct late-annotation entries (`session.synthetic`, heading LATE_ANNOTATION_HEADING) that name this child in the history
+ * of the requests. Every later request repeats an entry at the same history position, so an entry counts once, at its first request.
+ */
+function adHocLateEntries(requests: readonly CpxRequest[], childID: string): AdHocLateEntry[] {
+  const entries = new Map<string, AdHocLateEntry>();
+  for (const request of [...requests].sort((a, b) => a.index - b.index)) {
+    messages(request).forEach((message, position) => {
+      if (tail(message) || message.role !== "user") return;
+      const text = messageText(message);
+      if (!text.startsWith(LATE_ANNOTATION_HEADING)) return;
+      const lines = text.slice(LATE_ANNOTATION_HEADING.length).split(/\r?\n/).filter(line => line.trim().length > 0);
+      const named = lines.map(line => annotationLine(line, childID)).find(found => found !== undefined);
+      const key = `${position}\0${text}`;
+      if (named && !entries.has(key)) entries.set(key, { requestIndex: request.index, position, description: named.description, text: named.text, lines });
+    });
+  }
+  return [...entries.values()].sort((a, b) => a.requestIndex - b.requestIndex || a.position - b.position);
+}
+
+/**
+ * G2 for a background child (ADR 0007 D2, PR #310): its annotation reaches the parent exactly once. Either the first tail line for the
+ * child carries it (and no late entry exists), or that line is `router guarantees pending` and the parent's succeeded turn left the
+ * annotation to one late entry in its history (and no tail line carries it). A deferred child's annotation carries the footer
+ * `[router] unverified · vrf_…`, whose handle is the one `Unverified delegations` lists for the child's description.
+ */
+function judgeAdHocAnnotation(requests: readonly CpxRequest[], childID: string, deferred: boolean): { via: "tail" | "late"; text: string; listed: string[] } {
+  const lines = adHocTailLines(requests, childID);
+  const late = adHocLateEntries(requests, childID);
+  expect(lines.length, `G2: a Completed-since line for ${childID}`).toBeGreaterThan(0);
+  const pending = lines.filter(line => line.text === ADHOC_PENDING);
+  expect(pending.length, `G2: at most one '${ADHOC_PENDING}' line for ${childID}; a second one means the annotation missed the next request too`).toBeLessThanOrEqual(1);
+  const annotated = lines.filter(line => line.text !== ADHOC_PENDING);
+  let annotation: { via: "tail" | "late"; text: string; listed: string[] };
+  if (lines[0]!.text === ADHOC_PENDING) {
+    expect(annotated.length, `G2: after the '${ADHOC_PENDING}' line no tail line carries the annotation for ${childID}; the late entry does`).toBe(0);
+    expect(late.length, `G2: late annotation for ${childID} exactly once (distinct history entries)`).toBe(1);
+    const entry = late[0]!;
+    expect(entry.lines, `G2: the late annotation names exactly ${childID}`).toHaveLength(1);
+    expect(pending[0]!.requestIndex, `G2: the '${ADHOC_PENDING}' line precedes the late annotation`).toBeLessThan(entry.requestIndex);
+    // The handle as listed by the tails the child's annotation should have reached: the pending request's and the late entry's first.
+    const tails = requests.filter(request => request.index === pending[0]!.requestIndex || request.index === entry.requestIndex);
+    annotation = { via: "late", text: entry.text, listed: [...new Set(tails.flatMap(request => listedHandles(request, entry.description)))] };
+  } else {
+    expect(late.length, `G2: no late annotation for ${childID} when the tail carried it`).toBe(0);
+    expect(pending.length, `G2: no '${ADHOC_PENDING}' line for ${childID} after its annotation`).toBe(0);
+    expect(annotated.length, "G2: annotation exactly once").toBe(1);
+    annotation = { via: "tail", text: annotated[0]!.text, listed: annotated[0]!.listed };
+  }
+  if (deferred) {
+    expect(annotation.text, "G2: deferred completion annotation carries the unverified handle footer").toContain("[router] unverified · vrf_");
+    const handle = /\[router\] unverified · (vrf_[A-Za-z0-9]+)/.exec(annotation.text)?.[1];
+    expect(annotation.listed, `G2: the footer's handle is the one Unverified delegations lists for ${childID}`).toEqual([handle]);
+  }
+  return annotation;
 }
 
 type BackgroundRejection = { error: unknown };
@@ -302,6 +429,87 @@ describe("CPX e2e assertion negative controls", () => {
     const history = [{ text: '<router-verdict handle="vrf_fixture" sessionID="child-fixture" verdict="FAIL">verification passed elsewhere</router-verdict>' }];
     expect(() => assertSinglePassVerdict(history, "child-fixture")).toThrow(/G2: completion-time PASS verdict/);
   });
+  describe("G2 ad hoc annotation", () => {
+    const child = "ses_child-fixture", description = "adhoc-background [nonce n-fixture]";
+    const listed = (handle: string) => `[router] Unverified delegations in this session (newest first):\n- ${handle} · risk high · ${description}\n[router] Before your final answer, call \`router_verify\` with the handles that matter, or with \`pending: true\` for all of them.`;
+    const completed = (text: string, who = child) => `[router] Completed since your last turn:\n- implementer "${description}" (${who}): ${text}`;
+    const footer = (handle: string) => `[router] unverified · ${handle} · risk high (no test files changed) [router] Call \`router_verify\` with this handle before building on this work if the risk matters.`;
+    const late = (text: string, who = child) => `${LATE_ANNOTATION_HEADING}\n- implementer "${description}" (${who}): ${text}`;
+    /** A parent request: `history` as user text messages, then the tail made of `sections`. */
+    const request = (index: number, sections: string[], history: string[] = []): CpxRequest => ({ index, method: "POST", url: "/v1/messages", headers: { "x-proof-session": "parent-fixture", "x-proof-kind": "primary" },
+      body: { messages: [...history.map(text => ({ role: "user", content: [{ type: "text", text }] })), { role: "user", content: [{ type: "text", text: `<router-state>\n${sections.join("\n\n")}\n</router-state>` }] }] } });
+    const judge = (...requests: CpxRequest[]) => judgeAdHocAnnotation(requests, child, true);
+    const pendingRequest = request(3, [listed("vrf_a1"), completed(ADHOC_PENDING)]);
+
+    // The footer reaches the first tail line.
+    it("passes the footer on the first tail line, with the listed handle and no late entry", () => {
+      expect(judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]))).toEqual({ via: "tail", text: footer("vrf_a1"), listed: ["vrf_a1"] });
+    });
+    it("fails a late entry as well as a footer tail line", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]), request(5, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toThrow(/no late annotation for .* when the tail carried it/);
+    });
+    it("fails a footer tail line twice, and a pending line after the footer", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]), request(5, [listed("vrf_a1"), completed(footer("vrf_a1"))]))).toThrow(/G2: annotation exactly once/);
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"))]), request(5, [completed(ADHOC_PENDING)]))).toThrow(/no 'router guarantees pending' line for .* after its annotation/);
+    });
+    it("fails a footer whose handle differs from the one listed for the child, or is not listed", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_b2"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+      expect(() => judge(request(3, [completed(footer("vrf_a1"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+    });
+    it("fails an annotation without the footer", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed("completed")]))).toThrow(/carries the unverified handle footer/);
+    });
+    it("fails when no tail line names the child: another child, history text or no tail", () => {
+      expect(() => judge(request(3, [listed("vrf_a1"), completed(footer("vrf_a1"), "ses_other")]))).toThrow(/G2: a Completed-since line for/);
+      expect(() => judge(request(3, [], [completed(footer("vrf_a1"))]))).toThrow(/G2: a Completed-since line for/);
+      expect(() => judge()).toThrow(/G2: a Completed-since line for/);
+    });
+
+    // The first tail line is pending; the parent's succeeded turn leaves the annotation to one late entry (PR #310).
+    it("passes a pending line, then one late entry in a later request's history", () => {
+      expect(judge(pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toEqual({ via: "late", text: footer("vrf_a1"), listed: ["vrf_a1"] });
+      // The handle listed by the pending request's tail holds when the late request's tail no longer lists it.
+      expect(judge(pendingRequest, request(5, [], [late(footer("vrf_a1"))])).listed).toEqual(["vrf_a1"]);
+    });
+    it("counts the same late entry repeated in the history of three later requests once", () => {
+      const entry = late(footer("vrf_a1"));
+      const requests = [pendingRequest, request(5, [listed("vrf_a1")], [entry]), request(7, [listed("vrf_a1")], [entry, "CHILD_OK", "next"]), request(9, [listed("vrf_a1")], [entry, "CHILD_OK", "next", "again"])];
+      expect(adHocLateEntries(requests, child).map(found => [found.requestIndex, found.position])).toEqual([[5, 0]]);
+      expect(judge(...requests).via).toBe("late");
+    });
+    it("fails a pending line with no late entry", () => {
+      // The r6 and r12 failures: the handle is listed, the line is pending, and no annotation follows in a tail.
+      expect(() => judge(pendingRequest)).toThrow(/late annotation for .* exactly once \(distinct history entries\)/);
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], ["CHILD_OK"]))).toThrow(/late annotation for .* exactly once/);
+    });
+    it("fails two distinct late entries, even with the same text", () => {
+      const entry = late(footer("vrf_a1"));
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [entry]), request(7, [listed("vrf_a1")], [entry, "CHILD_OK", entry]))).toThrow(/late annotation for .* exactly once/);
+    });
+    it("fails a late entry whose handle differs from the listed one", () => {
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_b2"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+      expect(() => judge(request(3, [completed(ADHOC_PENDING)]), request(5, [], [late(footer("vrf_a1"))]))).toThrow(/footer's handle is the one Unverified delegations lists/);
+    });
+    it("does not count a late entry naming another child, and fails one naming this child and another", () => {
+      const other = [pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_a1"), "ses_other")])];
+      expect(adHocLateEntries(other, child)).toEqual([]);
+      expect(() => judge(...other)).toThrow(/late annotation for .* exactly once/);
+      const both = `${late(footer("vrf_a1"))}\n- implementer "${description}" (ses_other): ${footer("vrf_c3")}`;
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [both]))).toThrow(/the late annotation names exactly/);
+    });
+    it("fails a late entry without a preceding pending line", () => {
+      expect(() => judge(request(3, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toThrow(/G2: a Completed-since line for/);
+      expect(() => judge(request(3, [listed("vrf_a1")], [late(footer("vrf_a1"))]), request(5, [listed("vrf_a1"), completed(ADHOC_PENDING)], [late(footer("vrf_a1"))]))).toThrow(/line precedes the late annotation/);
+    });
+    it("fails a footer tail line after the pending line, with or without a late entry", () => {
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1"), completed(footer("vrf_a1"))]))).toThrow(/no tail line carries the annotation/);
+      expect(() => judge(pendingRequest, request(5, [listed("vrf_a1")], [late(footer("vrf_a1"))]), request(7, [listed("vrf_a1"), completed(footer("vrf_a1"))], [late(footer("vrf_a1"))]))).toThrow(/no tail line carries the annotation/);
+    });
+    it("fails a second pending line, with or without a late entry after it", () => {
+      expect(() => judge(pendingRequest, request(5, [completed(ADHOC_PENDING)]))).toThrow(/at most one 'router guarantees pending' line/);
+      expect(() => judge(pendingRequest, request(5, [completed(ADHOC_PENDING)]), request(7, [listed("vrf_a1")], [late(footer("vrf_a1"))]))).toThrow(/at most one 'router guarantees pending' line/);
+    });
+  });
   it("a rejected background operation surfaces its first error before the plan deadline probe", async () => {
     const original = new Error("G2: original background verdict failure");
     let rejection: BackgroundRejection | undefined;
@@ -333,11 +541,152 @@ describe("CPX e2e assertion negative controls", () => {
     const entries = integratingEntries(throughput, 4);
     expect(entries).toBe(24 + throughput.injections.length);
     // The allowance dominates CP (59 s) and W/p (39 s) for this fixture; without entries the CP term rules.
-    expect(executionWatchdogMs(59_000, 156_000, 4, entries)).toBe(Math.ceil(1.3 * entries * INTEGRATION_ENTRY_ALLOWANCE_MS) + AUDIT_MARGIN_MS);
+    // Same association as the formula: 1.3 * (entries * allowance). Left to right, 1.3 * 24 * 25_000 is 780000.0000000001.
+    expect(executionWatchdogMs(59_000, 156_000, 4, entries)).toBe(Math.ceil(1.3 * (entries * INTEGRATION_ENTRY_ALLOWANCE_MS)) + AUDIT_MARGIN_MS);
     expect(executionWatchdogMs(59_000, 156_000, 4, 0)).toBe(Math.ceil(1.3 * 59_000) + AUDIT_MARGIN_MS);
     // Run 12's measured ~10.5 s boot-to-approval must fit next to the derived budget under the ceiling.
     expect(executionWatchdogMs(59_000, 156_000, 4, entries) + 15_000, "derived budget fits the host ceiling").toBeLessThanOrEqual(HOST_RUN_CEILING_MS);
     expect(RUN_BUDGET_MS).toBe(HOST_RUNS * HOST_RUN_CEILING_MS + 90_000);
+  });
+  it("every wait fails fast on a paused or aborted plan, an open breaker or critical item, or an unscripted attempt end", () => {
+    const attempt = (n: number, outcome: string | null, verdict: string | null) => ({ n, outcome, verdict });
+    const ledger = (over: Partial<LedgerView> = {}): LedgerView => ({ status: "running", phases: [{ id: "1.1", paused: false }], inbox: [],
+      tasks: { "1.1.1": { id: "1.1.1", attempts: [attempt(1, "succeeded", "pass")] } }, ...over });
+    expect(contradictoryState(ledger(), "throughput", {})).toBeUndefined();
+    expect(contradictoryState(ledger({ status: "paused" }), "resilience", {})).toMatch(/paused/);
+    expect(contradictoryState(ledger({ status: "paused" }), "resilience", { paused: true }), "recovery and the explicit pause expect it").toBeUndefined();
+    expect(contradictoryState(ledger({ status: "aborted" }), "resilience", { paused: true })).toMatch(/aborted/);
+    expect(contradictoryState(ledger({ phases: [{ id: "2.1", paused: true }] }), "throughput", {})).toMatch(/phase is paused.*2\.1/);
+    expect(contradictoryState(ledger({ phases: [{ id: "2.1", paused: true }] }), "resilience", {}), "only throughput fails on a paused phase, as before the split").toBeUndefined();
+    expect(contradictoryState(ledger({ inbox: [{ kind: "breaker", severity: "critical", answer: null }] }), "resilience", {})).toMatch(/circuit breaker/);
+    expect(contradictoryState(ledger({ inbox: [{ kind: "failure", severity: "critical", answer: null }] }), "throughput", {})).toMatch(/critical inbox item/);
+    expect(contradictoryState(ledger({ inbox: [{ kind: "question", severity: "blocking", answer: null }] }), "resilience", {}), "the scripted human question").toBeUndefined();
+    expect(contradictoryState(ledger({ inbox: [{ kind: "breaker", severity: "critical", answer: "resume" }] }), "throughput", {}), "an answered item").toBeUndefined();
+    const ended = (outcome: string | null, verdict: string | null) => ledger({ tasks: { "2.1.2": { id: "2.1.2", attempts: [attempt(1, outcome, verdict)] } } });
+    expect(contradictoryState(ended("succeeded", "unverifiable"), "throughput", {})).toMatch(/2\.1\.2#1 outcome=succeeded verdict=unverifiable/);
+    expect(contradictoryState(ended("succeeded", "unverifiable"), "resilience", {})).toMatch(/never produces/);
+    expect(contradictoryState(ended("interrupted", null), "throughput", {})).toMatch(/outcome=interrupted/);
+    expect(contradictoryState(ended("interrupted", null), "resilience", {}), "the human escalation and the restart interrupt attempts").toBeUndefined();
+    expect(contradictoryState(ended(null, null), "throughput", {}), "a running attempt").toBeUndefined();
+    expect(() => succeededEnd("end of x", [{ type: "session.created" }, { type: "session.execution.failed" }])).toThrow(/end of x: the child ended session\.execution\.failed/);
+    expect(succeededEnd("end of x", [{ type: "session.execution.succeeded" }])).toEqual({ type: "session.execution.succeeded" });
+    expect(succeededEnd("end of x", [{ type: "session.created" }])).toBeUndefined();
+  });
+  describe("G9 normalized ledger leaves out an evidenced commit-failed attempt", () => {
+    const at = "2026-12-10T00:00:00.000Z";
+    const attempt = (n: number, verdict: Attempt["verdict"], outcome: Attempt["outcome"] = "succeeded"): Attempt =>
+      ({ n, nonce: `n${n}`, callID: null, childSessionID: `child-${n}`, startedAt: at, endedAt: at, outcome, verdict, context: "" });
+    const task = (id: string, state: LedgerV1["tasks"][string]["state"], attempts: Attempt[]): LedgerV1["tasks"][string] => ({
+      id, title: id, phase: null, kind: "task", text: id, subtasks: [], route: { line: "", role: "", tier: null, pin: false }, verify: "required", acceptance: null,
+      footprint: { writes: ["a.json"], reads: [], confidence: "explicit", sources: ["path"] }, estimate: { p50: 0, p90: 0, source: "test" },
+      state, attempts, slot: null, branch: null, integrated: null });
+    const ledger = (...tasks: LedgerV1["tasks"][string][]) => ({ status: "completed" as const, phases: [], edges: [], inbox: [],
+      tasks: Object.fromEntries(tasks.map(entry => [entry.id, entry])) });
+    const frame = (seq: number) => ({ seq, at, batch: seq, last: true });
+    /** What the executor journals for a commit failure: attempt 1 started, completed -> failed (commit-failed), failed -> ready (retry), attempt 2. */
+    const commitFailedEvents = (id: string, withRetry = true): ExecutorEvent[] => [
+      { ...frame(1), type: "attempt-started", taskId: id, attempt: attempt(1, null, null) },
+      { ...frame(2), type: "task-transition", taskId: id, from: "completed", to: "failed", trigger: "commit-failed", detail: "git driver configuration could not be read" },
+      ...(withRetry ? [{ ...frame(3), type: "task-transition" as const, taskId: id, from: "failed" as const, to: "ready" as const, trigger: "retry" as const, detail: null }] : []),
+      { ...frame(4), type: "attempt-started", taskId: id, attempt: attempt(2, null, null) },
+    ];
+    it("two ledgers that differ only by one evidenced commit-failed attempt compare equal, and the run records it", () => {
+      const withFailure = ledger(task("2.2.4", "integrated", [attempt(1, "pass")]), task("2.2.5", "integrated", [attempt(1, null), attempt(2, "pass")]));
+      const without = ledger(task("2.2.4", "integrated", [attempt(1, "pass")]), task("2.2.5", "integrated", [attempt(1, "pass")]));
+      const leftOut: CommitFailedAttempt[] = [];
+      expect(normalizedLedger(withFailure, commitFailedEvents("2.2.5"), leftOut)).toEqual(normalizedLedger(without, []));
+      expect(leftOut).toEqual([{ taskId: "2.2.5", attempt: 1, detail: "git driver configuration could not be read" }]);
+      expect(normalizedLedger(without, []), "the comparison still sees a real difference").not.toEqual(normalizedLedger(ledger(task("2.2.4", "integrated", [attempt(1, "pass")]), task("2.2.5", "failed", [attempt(1, "pass")])), []));
+    });
+    it("fails naming the task and attempt when the verdict-less attempt has no commit-failed transition followed by a retry", () => {
+      const lost = ledger(task("2.2.5", "integrated", [attempt(1, null), attempt(2, "pass")]));
+      expect(() => normalizedLedger(lost, [])).toThrow(/2\.2\.5#1 succeeded without a verdict/);
+      expect(() => normalizedLedger(lost, commitFailedEvents("2.2.5", false)), "a commit failure that was never retried").toThrow(/2\.2\.5#1/);
+      expect(() => normalizedLedger(lost, commitFailedEvents("2.2.6")), "the evidence of another task").toThrow(/2\.2\.5#1/);
+    });
+    it("does not leave out a verdict-less succeeded attempt that is the latest", () => {
+      const latest = ledger(task("2.2.5", "failed", [attempt(1, null)]));
+      const leftOut: CommitFailedAttempt[] = [];
+      expect(normalizedLedger(latest, commitFailedEvents("2.2.5"), leftOut)).toMatchObject({ tasks: [{ id: "2.2.5", successfulAttempts: 1, verdicts: [null] }] });
+      expect(leftOut).toEqual([]);
+    });
+    it("still counts two attempts that have verdicts", () => {
+      const leftOut: CommitFailedAttempt[] = [];
+      const both = ledger(task("2.2.5", "integrated", [attempt(1, "fail"), attempt(2, "pass")]));
+      expect(normalizedLedger(both, commitFailedEvents("2.2.5"), leftOut)).toMatchObject({ tasks: [{ id: "2.2.5", successfulAttempts: 2, verdicts: ["fail", "pass"] }] });
+      expect(leftOut).toEqual([]);
+    });
+  });
+  describe("the held request's wait follows the restart drive", () => {
+    const FAR = Number.MAX_SAFE_INTEGER; // a watchdog that is not near
+    it("completes when the restart completes after a slow drive that kept progressing, past 30 s from the request", () => {
+      const drive = newRestartDrive();
+      // Fake time, in ms from the request's arrival. Every phase stays inside its own bound; the drive in all takes 112 s.
+      const marks: Array<[number, RestartPhase]> = [[0, "request-arrived"], [10_000, "checkpoint-seen"], [29_000, "diagnostics-collected"], [41_000, "host-stopping"],
+        [52_000, "host-stopped"], [53_000, "host-booting"], [90_000, "host-booting"], [100_000, "host-booting"], [110_000, "host-ready"]];
+      let decided: RestartWait = { state: "wait" };
+      for (let now = 0; now <= 112_000; now += 500) {
+        for (const [at, phase] of marks) if (at === now) markRestartPhase(drive, phase, now);
+        if (now === 112_000) drive.completed = true;
+        decided = restartWaitDecision(drive, now, FAR);
+        if (now < 112_000) expect(decided, `waiting at ${now} ms`).toEqual({ state: "wait" });
+      }
+      expect(decided).toEqual({ state: "done" });
+      expect(112_000, "the drive outlasted the old fixed bound").toBeGreaterThan(HOST_SLACK_MS);
+      expect(drive.history.map(entry => entry.phase)).toEqual(marks.map(([, phase]) => phase));
+    });
+    it("fails with the cause and the phase when the drive rejects, before any bound passes", async () => {
+      const drive = newRestartDrive();
+      markRestartPhase(drive, "checkpoint-seen", 1_000);
+      await expect(runRestartDrive(drive, async () => { throw new Error("collectDiagnostics: EBUSY observation file"); })).rejects.toThrow(/EBUSY/);
+      const decided = restartWaitDecision(drive, 1_100, FAR);
+      expect(decided.state).toBe("fail");
+      expect(decided.state === "fail" && decided.message).toMatch(/restart drive failed at phase checkpoint-seen: collectDiagnostics: EBUSY observation file/);
+      const booting = newRestartDrive();
+      markRestartPhase(booting, "host-booting", 5_000);
+      await expect(runRestartDrive(booting, async () => { throw new Error("opencode-model-router plugin is failed: boom"); })).rejects.toThrow(/boom/);
+      expect(restartWaitDecision(booting, 5_001, FAR)).toEqual({ state: "fail", message: "the restart drive failed at phase host-booting: opencode-model-router plugin is failed: boom" });
+    });
+    it("fails when the driver leaves the checkpoint without restarting, but not when it restarted", async () => {
+      const left = newRestartDrive();
+      markRestartPhase(left, "checkpoint-seen", 0);
+      await runRestartDrive(left, async () => undefined);
+      expect(restartWaitDecision(left, 1, FAR)).toEqual({ state: "fail", message: "the driver left the restart checkpoint at phase checkpoint-seen without restarting the host" });
+      const done = newRestartDrive();
+      markRestartPhase(done, "host-ready", 0);
+      await runRestartDrive(done, async () => { done.completed = true; });
+      expect(restartWaitDecision(done, 1, FAR)).toEqual({ state: "done" });
+    });
+    it("fails naming the phase that stalls past its own bound, and a repeated mark is progress", () => {
+      for (const phase of Object.keys(RESTART_PHASE_BOUND_MS) as RestartPhase[]) {
+        const bound = RESTART_PHASE_BOUND_MS[phase];
+        const drive = newRestartDrive();
+        markRestartPhase(drive, phase, 100_000);
+        expect(restartWaitDecision(drive, 100_000 + bound, FAR), `${phase} at its bound`).toEqual({ state: "wait" });
+        const stalled = restartWaitDecision(drive, 100_000 + bound + 1, FAR);
+        expect(stalled.state, `${phase} past its bound`).toBe("fail");
+        expect(stalled.state === "fail" && stalled.message).toContain(`restart phase ${phase} made no progress for ${bound} ms`);
+      }
+      expect(RESTART_PHASE_BOUND_MS["host-booting"], "a boot step has the helper's own bound").toBe(HOST_START_MS);
+      expect(Math.max(...Object.values(RESTART_PHASE_BOUND_MS)), "no phase is bounded above the helper's boot step").toBe(HOST_START_MS);
+      const booting = newRestartDrive();
+      markRestartPhase(booting, "host-booting", 0);
+      markRestartPhase(booting, "host-booting", 39_000); // a boot step completed
+      expect(restartWaitDecision(booting, 39_000 + HOST_START_MS, FAR)).toEqual({ state: "wait" });
+    });
+    it("fails when the run is stopped, the watchdog fires or its deadline passes, naming where the restart was", () => {
+      const drive = newRestartDrive();
+      markRestartPhase(drive, "host-booting", 0);
+      expect(restartWaitDecision(drive, 1_000, FAR, "stopped")).toEqual({ state: "fail", message: "the run was stopped while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 1_000, FAR, "watchdog")).toEqual({ state: "fail", message: "the stage watchdog fired while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 1_000, FAR, "disposed")).toEqual({ state: "fail", message: "the drive ended while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 1_000, 1_000)).toEqual({ state: "fail", message: "the stage watchdog's deadline passed while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 999, 1_000)).toEqual({ state: "wait" });
+      expect(restartWaitDecision(newRestartDrive(), 5, FAR, "stopped")).toEqual({ state: "fail", message: "the run was stopped while the restart was at phase no phase" });
+    });
+  });
+  it("the stages run cheapest first and end with the composition", () => {
+    expect(STAGES).toEqual(["launch", "first-integration", "phase-gate", "completion"]);
   });
   it("G8 accepts 10,000 ms idle but rejects 10,001 ms independently of makespan", () => {
     expect(() => assertIdleFragments([0, 10_000])).not.toThrow();
@@ -369,7 +718,7 @@ describe("CPX e2e assertion negative controls", () => {
     const file = path.join(ROOT, "node-npm", "test", "phase.test.js");
     const details = { duration_ms: 1, type: "test" as const, error: Object.assign(new Error("negative total was clamped"), { cause: new Error("expected -5, got 0"), failureType: "testCodeFailure" }) };
     const failure: TestEvent = { type: "test:fail", data: { file, line: 5, column: 1, name: "phase suite preserves negative totals", nesting: 0, testNumber: 1, parentId: undefined, tags: [], testId: 1, details } };
-    const summary: TestEvent = { type: "test:summary", data: { file: undefined, duration_ms: 2, success: false, counts: { tests: 2, passed: 1, cancelled: 0, skipped: 0, todo: 0, suites: 0, topLevel: 2 } } };
+    const summary: TestEvent = { type: "test:summary", data: { file: undefined, duration_ms: 2, success: false, counts: { tests: 2, passed: 1, failed: 1, cancelled: 0, skipped: 0, todo: 0, suites: 0, topLevel: 2 } } };
     const saved = process.env.CPX_E2E_REPORT_ROOT;
     process.env.CPX_E2E_REPORT_ROOT = ROOT;
     try {
@@ -456,7 +805,170 @@ export default {id:'cpx-e2e-g6-leases',async setup(ctx){
 const fixtureRoot = path.join(ROOT, "test", "fixtures", "cpx", "e2e");
 const HOST_SLACK_MS = 30_000;
 const TERMINAL = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]);
+/** The child's end event once it ended; a failed or interrupted end fails the wait at once (no scripted ad hoc child fails). */
+function succeededEnd<E extends { type: string }>(label: string, events: readonly E[]): E | undefined {
+  const end = events.find(event => TERMINAL.has(event.type));
+  if (end !== undefined && end.type !== "session.execution.succeeded") throw new Error(`${label}: the child ended ${end.type}: ${json(end)}`);
+  return end;
+}
 interface RunResult { ledger: unknown; tree: string; commits: string[]; metrics: unknown; tailAudit: Record<string, string> }
+
+/**
+ * The stages of one `/plan run`, cheapest first. Each ends at a state the driver sees: `launch` after the G1 checks (the
+ * first plan child is running and the orchestrator took its next turn), `first-integration` when a task first shows
+ * `integrated`, `phase-gate` when a phase gate first shows `passed`, `completion` when the whole drive returned with all
+ * of its assertions.
+ */
+const STAGES = ["launch", "first-integration", "phase-gate", "completion"] as const;
+type Stage = typeof STAGES[number];
+interface DriveHooks {
+  /** Called once when the drive reaches a stage before `completion`. */
+  readonly stage?: (stage: Exclude<Stage, "completion">) => void;
+  /** Aborting it stops the drive where it is: teardown and evidence as usual, then the drive rejects with DriveStopped. */
+  readonly stop?: AbortSignal;
+}
+/** A drive stopped on request (`DriveHooks.stop`): not a finding. */
+class DriveStopped extends Error {}
+/** Waits allow states that are otherwise contradictory: the post-restart recovery and the explicit pause see `paused`. */
+interface WaitAllow { readonly paused?: boolean }
+/** How often a driver wait re-reads the ledger for a terminal or contradictory state (`liveCheck`). */
+const LIVE_CHECK_MS = 500;
+
+/**
+ * The driver's restart drive at the G9 "running" checkpoint, in the order the driver goes through it. `request-arrived` is the
+ * handler's own mark (the held request came before the driver saw the checkpoint); the rest are set by the driver, the last
+ * four through `RoutingHost.restart`'s `onPhase`.
+ */
+type RestartPhase = "request-arrived" | "checkpoint-seen" | "diagnostics-collected" | "host-stopping" | "host-stopped" | "host-booting" | "host-ready";
+/**
+ * How long one phase may go without a mark. Each bound is the one that already governs the step: the diagnostics read, the
+ * hooks and ledger reads, the kill (10 s) plus the old port's close (10 s) and the instant between them fit one HOST_SLACK_MS;
+ * a boot step (listening line, catalog, each plugin) has the helper's own HOST_START_MS, and each completed step marks
+ * `host-booting` again, so a slow boot that keeps completing steps never trips it.
+ */
+const RESTART_PHASE_BOUND_MS: Readonly<Record<RestartPhase, number>> = {
+  "request-arrived": HOST_SLACK_MS, "checkpoint-seen": HOST_SLACK_MS, "diagnostics-collected": HOST_SLACK_MS,
+  "host-stopping": HOST_SLACK_MS, "host-stopped": HOST_SLACK_MS, "host-booting": HOST_START_MS, "host-ready": HOST_SLACK_MS,
+};
+interface RestartDrive {
+  phase: RestartPhase | undefined;
+  /** When `phase` was last marked (a repeated mark of the same phase is progress). */
+  phaseAt: number;
+  /** The restart returned and the driver set `restarted`. */
+  completed: boolean;
+  /** The drive threw (diagnostics collection, a ledger read, `restart()`), with what it threw. */
+  rejected: { error: unknown } | undefined;
+  /** The driver left the checkpoint branch without restarting and without throwing. */
+  left: boolean;
+  history: Array<{ phase: RestartPhase; at: number }>;
+}
+const newRestartDrive = (): RestartDrive => ({ phase: undefined, phaseAt: 0, completed: false, rejected: undefined, left: false, history: [] });
+function markRestartPhase(drive: RestartDrive, phase: RestartPhase, at: number): void {
+  drive.phase = phase;
+  drive.phaseAt = at;
+  if (drive.history.length < 64) drive.history.push({ phase, at });
+}
+/** Runs the driver's restart steps: a throw or a return without a completed restart is recorded for the held request's wait. */
+async function runRestartDrive<T>(drive: RestartDrive, body: () => Promise<T>): Promise<T> {
+  try { return await body(); }
+  catch (error) { drive.rejected = { error }; throw error; }
+  finally { if (!drive.completed) drive.left = true; }
+}
+/** Why the run can no longer finish the restart: the stop request, the stage watchdog (`deadlineAt`) or a disposal at the end. */
+type RestartHalt = "stopped" | "watchdog" | "disposed";
+const describeHalt = (halt: RestartHalt): string => halt === "stopped" ? "the run was stopped"
+  : halt === "watchdog" ? "the stage watchdog fired" : "the drive ended";
+type RestartWait = { state: "done" } | { state: "wait" } | { state: "fail"; message: string };
+/**
+ * What the provider handler's hold of the first 2.1.4 request does now (pure; `now` is injected). It ends when the restart
+ * completed. It fails, naming the cause, when the drive threw, left without restarting, the run was stopped or disposed, the
+ * stage watchdog's deadline passed, or the current phase made no mark for its own bound (named). A slow drive that keeps
+ * marking phases never fails here: its ceiling is the watchdog (`deadlineAt`), not the time since the request arrived.
+ */
+function restartWaitDecision(drive: RestartDrive, now: number, deadlineAt: number, halt?: RestartHalt): RestartWait {
+  if (drive.completed) return { state: "done" };
+  const at = drive.phase ?? "no phase";
+  if (drive.rejected) {
+    const error = drive.rejected.error;
+    return { state: "fail", message: `the restart drive failed at phase ${at}: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (drive.left) return { state: "fail", message: `the driver left the restart checkpoint at phase ${at} without restarting the host` };
+  if (halt !== undefined) return { state: "fail", message: `${describeHalt(halt)} while the restart was at phase ${at}` };
+  if (now >= deadlineAt) return { state: "fail", message: `the stage watchdog's deadline passed while the restart was at phase ${at}` };
+  if (drive.phase !== undefined && now - drive.phaseAt > RESTART_PHASE_BOUND_MS[drive.phase]) {
+    return { state: "fail", message: `restart phase ${drive.phase} made no progress for ${RESTART_PHASE_BOUND_MS[drive.phase]} ms (${now - drive.phaseAt} ms since its last mark)` };
+  }
+  return { state: "wait" };
+}
+
+/**
+ * What no wait can outlast, given the plan's script: a paused or aborted plan, a paused throughput phase, an open circuit
+ * breaker or another critical inbox item, or an attempt that ended in a state the script never produces. Throughput is a
+ * clean run (every attempt succeeds with a `pass` verdict). Resilience scripts interrupted and retried attempts, a failing
+ * phase suite and a human question, but never an `unverifiable` verdict.
+ */
+/** The part of a ledger contradictoryState reads (a LedgerV1 is one). */
+interface LedgerView {
+  readonly status: string;
+  readonly phases: readonly { readonly id: string; readonly paused: boolean }[];
+  readonly inbox: readonly { readonly kind: string; readonly severity: string; readonly answer: string | null }[];
+  readonly tasks: Readonly<Record<string, { readonly id: string; readonly attempts: readonly { readonly n: number; readonly outcome: string | null; readonly verdict: string | null }[] }>>;
+}
+function contradictoryState(ledger: LedgerView, plan: typeof plans[number], allow: WaitAllow): string | undefined {
+  if (ledger.status === "aborted") return "the plan was aborted";
+  if (ledger.status === "paused" && !allow.paused) return "the plan is paused";
+  if (plan === "throughput" && !allow.paused && ledger.phases.some(phase => phase.paused)) {
+    return `a throughput phase is paused: ${json(ledger.phases.filter(phase => phase.paused).map(phase => phase.id))}`;
+  }
+  const open = ledger.inbox.filter(item => item.answer === null && (item.kind === "breaker" || item.severity === "critical"));
+  if (open.length) return `unscripted ${open.some(item => item.kind === "breaker") ? "circuit breaker" : "critical inbox item"}: ${json(open)}`;
+  const wrong = Object.values(ledger.tasks).flatMap(task => task.attempts.filter(attempt => plan === "throughput"
+    ? (attempt.outcome !== null && attempt.outcome !== "succeeded") || (attempt.verdict !== null && attempt.verdict !== "pass")
+    : attempt.verdict === "unverifiable").map(attempt => `${task.id}#${attempt.n} outcome=${attempt.outcome} verdict=${attempt.verdict}`));
+  if (wrong.length) return `a plan child ended in a state the script never produces: ${wrong.join(", ")}`;
+  return undefined;
+}
+
+/**
+ * One `/plan run` shared by its stage tests. Run in order, the stage tests are ONE drive: each waits for its stage while
+ * the drive goes on, and the last awaits the full drive with all of its assertions. A stage run alone (`-t`) drives the
+ * earlier stages again from a fresh host: nothing carries over between drives, since the host, its ledger, its slots and
+ * the scripted provider's cursors live only inside one. `stop()` (the suite's afterAll) ends a drive no later stage needs.
+ */
+class StagedRun {
+  private readonly stages = new Map<Stage, { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void }>();
+  private readonly stopper = new AbortController();
+  private run: Promise<RunResult> | undefined;
+  constructor(private readonly plan: typeof plans[number], private readonly repository: typeof repositories[number]) {}
+  private deferred(stage: Stage) {
+    let entry = this.stages.get(stage);
+    if (!entry) {
+      let resolve!: () => void, reject!: (error: unknown) => void;
+      const promise = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+      promise.catch(() => undefined); // A stage nobody awaits must not surface as an unhandled rejection.
+      entry = { promise, resolve, reject };
+      this.stages.set(stage, entry);
+    }
+    return entry;
+  }
+  result(): Promise<RunResult> {
+    if (!this.run) {
+      this.run = drive(this.plan, this.repository, false, "running", { stage: stage => this.deferred(stage).resolve(), stop: this.stopper.signal });
+      this.run.then(() => this.deferred("completion").resolve(), error => { for (const stage of STAGES) this.deferred(stage).reject(error); });
+    }
+    return this.run;
+  }
+  async reach(stage: Stage): Promise<void> {
+    const entry = this.deferred(stage);
+    void this.result().catch(() => undefined);
+    await entry.promise;
+  }
+  async stop(): Promise<void> {
+    if (!this.run) return;
+    this.stopper.abort();
+    await this.run.catch(() => undefined);
+  }
+}
 function assertTailObligation(audit: Record<string, string>, name: string, observed: boolean): void {
   expect(observed, `tail obligation: ${name}`).toBe(true);
   audit[name] = "asserted from host/ledger observations";
@@ -617,15 +1129,54 @@ function assertFinal(ledger: LedgerV1, script: PlanScript, events: readonly Exec
   expect(new Set(verdicts.map(event => `${event.taskId}:${event.n}`)).size, "G2: verification exactly once per attempt").toBe(verdicts.length);
 }
 
-function normalizedLedger(ledger: LedgerV1): unknown {
+/** An attempt the normalized ledger leaves out: the child succeeded, then its task commit failed and the task was retried. */
+interface CommitFailedAttempt { taskId: string; attempt: number; detail: string | null }
+/**
+ * The attempts whose events show `completed -> failed` with trigger `commit-failed` followed by `failed -> ready` with trigger
+ * `retry` for the same task. A task-transition names no attempt: it belongs to the task's latest `attempt-started` before it.
+ */
+function commitFailedWithRetry(events: readonly ExecutorEvent[]): Map<string, CommitFailedAttempt> {
+  const current = new Map<string, number>();
+  const failed = new Map<string, CommitFailedAttempt>();
+  const evidenced = new Map<string, CommitFailedAttempt>();
+  for (const event of events) {
+    if (event.type === "attempt-started") current.set(event.taskId, event.attempt.n);
+    else if (event.type === "task-transition" && event.from === "completed" && event.to === "failed" && event.trigger === "commit-failed") {
+      const n = current.get(event.taskId);
+      if (n !== undefined) failed.set(event.taskId, { taskId: event.taskId, attempt: n, detail: event.detail });
+    } else if (event.type === "task-transition" && event.from === "failed" && event.to === "ready" && event.trigger === "retry") {
+      const pending = failed.get(event.taskId);
+      if (pending) { evidenced.set(`${pending.taskId}#${pending.attempt}`, pending); failed.delete(event.taskId); }
+    }
+  }
+  return evidenced;
+}
+/**
+ * The ledger as G9 compares it. An attempt the product itself counts as a commit failure (`isCommitFailure`, src/executor/
+ * unattended.ts: succeeded, no verdict, not the task's latest attempt, so a retry followed) is a transient environmental
+ * failure that one run can meet and the other not; it integrated nothing, so the tree and commit comparisons still see any
+ * duplicate or missing integration. It is left out of `successfulAttempts` and `verdicts` only when `events` show its
+ * `commit-failed` transition followed by a `retry`; without that evidence the check fails, so a lost verdict stays a finding.
+ * What was left out is appended to `leftOut` (the evidence).
+ */
+function normalizedLedger(ledger: Pick<LedgerV1, "status" | "phases" | "tasks" | "edges" | "inbox">, events: readonly ExecutorEvent[], leftOut: CommitFailedAttempt[] = []): unknown {
+  const evidenced = commitFailedWithRetry(events);
+  const counted = (task: LedgerV1["tasks"][string]) => task.attempts.filter(attempt => {
+    if (attempt.outcome !== "succeeded") return false;
+    if (attempt === task.attempts[task.attempts.length - 1] || !isCommitFailure(task, attempt)) return true;
+    const evidence = evidenced.get(`${task.id}#${attempt.n}`);
+    if (!evidence) throw new Error(`G9: ${task.id}#${attempt.n} succeeded without a verdict and a later attempt exists, but the ledger events show no commit-failed transition followed by a retry for it`);
+    leftOut.push(evidence);
+    return false;
+  });
   return {
     status: ledger.status,
     phases: ledger.phases.map(phase => ({ id: phase.id, gate: phase.gate, qaRound: phase.qaRound, paused: phase.paused })),
-    tasks: Object.values(ledger.tasks).sort((a, b) => a.id.localeCompare(b.id)).map(task => ({
-      id: task.id, state: task.state, writes: task.footprint.writes, reads: task.footprint.reads,
-      successfulAttempts: task.attempts.filter(attempt => attempt.outcome === "succeeded").length,
-      verdicts: task.attempts.filter(attempt => attempt.outcome === "succeeded").map(attempt => attempt.verdict),
-    })),
+    tasks: Object.values(ledger.tasks).sort((a, b) => a.id.localeCompare(b.id)).map(task => {
+      const successful = counted(task);
+      return { id: task.id, state: task.state, writes: task.footprint.writes, reads: task.footprint.reads,
+        successfulAttempts: successful.length, verdicts: successful.map(attempt => attempt.verdict) };
+    }),
     edges: ledger.edges.map(edge => ({ from: edge.from, to: edge.to, kind: edge.kind })).sort((a, b) => json(a).localeCompare(json(b))),
     inbox: ledger.inbox.map(item => ({ kind: item.kind, taskId: item.taskId, answer: item.answer })),
   };
@@ -655,7 +1206,11 @@ async function command(host: RoutingHost, root: string, text: string, input: Obj
   timing?.mark("plan.command.send", { action, sessionID: root });
   await host.client.session.command({ sessionID: root, name: "plan", text });
   timing?.mark("plan.command.returned", { action, sessionID: root });
-  const after = await waitFor(`/plan ${text}`, async () => (await host.hooks()).find(hook => hook.sessionID === root && hook.tool === "router_plan" && hook.hook === "after" && !seen.has(hook.callID)), HOST_SLACK_MS);
+  const after = await waitFor(`/plan ${text}`, async () => {
+    // The scripted reply never comes once the front or the provider failed: fail now, not after HOST_SLACK_MS.
+    if (front.frontErrors.length || host.provider.errors.length) throw new Error(`/plan ${text}: the scripted provider failed: ${json([front.frontErrors, host.provider.errors])}`);
+    return (await host.hooks()).find(hook => hook.sessionID === root && hook.tool === "router_plan" && hook.hook === "after" && !seen.has(hook.callID));
+  }, HOST_SLACK_MS);
   expect(json(after), `real /plan ${text} succeeds`).not.toMatch(/refused \(E_|\[router_plan\].* failed/);
   timing?.mark("plan.command.after-observed", { action, sessionID: root, callID: after.callID, hookAt: after.__t });
   await host.settle(root);
@@ -700,7 +1255,7 @@ async function observeCompactionPlugin(root: string): Promise<string> {
  * running. `verifying`: the checkpoint task's grader request is held unanswered, so the task is `verifying` at the kill;
  * recovery must re-verify it exactly once, on the same attempt, to a verdict.
  */
-async function drive(name: typeof plans[number], repository: typeof repositories[number], restart: boolean, checkpointAt: "running" | "verifying" = "running"): Promise<RunResult> {
+async function drive(name: typeof plans[number], repository: typeof repositories[number], restart: boolean, checkpointAt: "running" | "verifying" = "running", hooks: DriveHooks = {}): Promise<RunResult> {
   if (Date.now() >= runDeadline) throw new Error(`The ${RUN_BUDGET_MS / 60_000}-minute e2e run budget is exhausted`);
   const driverStartedAt = Date.now();
   const timing = new CpxTimings(driverStartedAt);
@@ -710,10 +1265,17 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   const controller = new AbortController();
   let diagnosticStore: ReturnType<typeof createLedgerStore> | undefined;
   let deadlineLedger: LedgerV1 | undefined;
-  const waitFor = async <T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = HOST_SLACK_MS, stepMs = 100): Promise<T> => {
+  /** Set once the host, the store and the scripted front exist; every wait below runs it (see contradictoryState). */
+  let liveCheck: ((label: string, allow: WaitAllow) => Promise<void>) | undefined;
+  const waitFor = async <T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = HOST_SLACK_MS, stepMs = 100, allow: WaitAllow = {}): Promise<T> => {
+    let checkedAt = 0;
     try {
       return await waitForHost(label, async () => {
-        if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label}`);
+        if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label} (${describeHalt(haltCause())})`);
+        if (liveCheck && Date.now() - checkedAt >= LIVE_CHECK_MS) {
+          checkedAt = Date.now();
+          await liveCheck(label, allow);
+        }
         return probe();
       }, timeoutMs, stepMs);
     } catch (error) {
@@ -795,6 +1357,31 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   let planId: string | undefined;
   let failure: unknown;
   let result: RunResult | undefined;
+  const reached: string[] = [];
+  const reach = (stage: Exclude<Stage, "completion">): void => {
+    if (reached.includes(stage)) return;
+    reached.push(stage);
+    timing.mark(`stage.${stage}`);
+    observations.stages = [...reached];
+    hooks.stage?.(stage);
+  };
+  /** Evidence only (no assertion reads it): the per-attempt verification timeline of this run's captured streams. */
+  const verifyTimeline = (files: unknown, timings: unknown, ledgerEvents: unknown) => buildVerifyTimeline({ planId: planId ?? name,
+    observationFiles: arr(files), outcomeTimings: arr(timings), ledgerEvents: arr(ledgerEvents), logicalCores: availableParallelism() });
+  let stopRequested = false;
+  /** Why the waits were aborted: the stop request, the watchdog (it records `deadlineAt` first) or the end of the drive. */
+  const haltCause = (): RestartHalt => stopRequested ? "stopped" : observations.deadlineAt !== undefined ? "watchdog" : "disposed";
+  /** The restart drive at the G9 "running" checkpoint; the held 2.1.4 request waits on it (`restartWaitDecision`). */
+  const restartDrive = newRestartDrive();
+  // Like the watchdog: abort the waits, then stop the host so a pending SDK call cannot hold the drive.
+  const onStop = (): void => {
+    stopRequested = true;
+    timing.mark("driver.stop-requested", { reached: reached.at(-1) ?? "setup" });
+    controller.abort();
+    void host?.stop().catch(() => undefined);
+  };
+  if (hooks.stop?.aborted) onStop();
+  else hooks.stop?.addEventListener("abort", onStop, { once: true });
   const backgroundRoots: string[] = [];
   const backgrounds: Promise<void>[] = [];
   let backgroundRejection: BackgroundRejection | undefined;
@@ -1002,6 +1589,21 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     };
     const store = createLedgerStore({ home: path.join(activeHost.project, ".git", "omr-executor") });
     diagnosticStore = store;
+    // Every driver wait fails at once on what it cannot outlast, naming what it awaited; the waitFor wrapper then appends
+    // the last observed ledger, slots and progress. A failed background call surfaces here too, not at the next probe.
+    liveCheck = async (label, allow) => {
+      throwBackgroundRejection(backgroundRejection);
+      if (front.frontErrors.length || activeHost.provider.errors.length) {
+        throw new Error(`${label}: the scripted provider failed: ${json([front.frontErrors, activeHost.provider.errors])}`);
+      }
+      if (!planId) return;
+      const ledger = await store.read(planId).catch(() => undefined);
+      if (!ledger) return;
+      recordProgress(ledger);
+      observations.lastLedger = ledger;
+      const contradiction = contradictoryState(ledger, name, allow);
+      if (contradiction) throw new Error(`${label}: ${contradiction} (ledger seq ${ledger.seq}, status ${ledger.status})`);
+    };
     const assignedSlotPath = async (ledger: LedgerV1, taskID: string): Promise<string> => {
       const slot = ledger.tasks[taskID]?.slot;
       if (!slot) throw new Error(`No assigned slot for ${taskID}`);
@@ -1193,7 +1795,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         observations.leaseRefusal = refused.body;
       }
       if (restart && checkpointAt === "running" && identity.id === "2.1.4" && !restarted) {
-        await waitFor("restart at observed running checkpoint", () => restarted ? true : undefined, HOST_SLACK_MS);
+        // Follows the driver's restart drive, not the time since this request arrived (30 s measured the machine: ~22 s quiet,
+        // ~44 s loaded, with the restart progressing). The watchdog (hostDeadlineAt) is the ceiling; HOST_RUN_CEILING_MS only backs it.
+        if (restartDrive.phase === undefined) markRestartPhase(restartDrive, "request-arrived", Date.now());
+        await waitFor("restart at observed running checkpoint", () => {
+          const decision = restartWaitDecision(restartDrive, Date.now(), hostDeadlineAt, controller.signal.aborted ? haltCause() : undefined);
+          if (decision.state === "fail") throw new Error(`restart at observed running checkpoint: ${decision.message}`);
+          return decision.state === "done" ? true : undefined;
+        }, HOST_RUN_CEILING_MS, 50);
       }
       if (request.durationMs !== undefined) return; // The killed host cannot advance this attempt's turn cursor.
       const frame = attempt.turns[0];
@@ -1227,14 +1836,73 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     if (name === "resilience") expect(compiled.edges.some(edge => [edge.from, edge.to].every(id => ["1.1.2", "1.1.3"].includes(id))), "G6: overlap not serialized by compiler").toBe(false);
     await timing.span("approve", () => command(activeHost, root, `approve ${planId}`, { action: "approve", planId }, timing));
     timing.mark("g1.start");
+    const slotMarkers = path.join(activeHost.project, ".git", "omr-executor", "slots", planId);
+    /** Bytes of each v2 observation file already read, and the service rows (span starts and ends) seen in them. */
+    const observationOffsets = new Map<string, number>();
+    let serviceRows = 0;
+    /** Reads only what the host appended since the last call (the files reach tens of MB), complete lines only. */
+    const countServiceRows = async (): Promise<number> => {
+      const directory = activeHost.observationDirectory;
+      for (const file of (await readdir(directory).catch(() => [])).filter(name => name.endsWith(".jsonl"))) {
+        const full = path.join(directory, file);
+        const from = observationOffsets.get(full) ?? 0;
+        const handle = await open(full, "r").catch(() => undefined);
+        if (handle === undefined) continue;
+        try {
+          const size = (await handle.stat()).size;
+          if (size <= from) continue;
+          const buffer = Buffer.alloc(size - from);
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
+          const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
+          if (end < 0) continue;
+          const text = buffer.subarray(0, end + 1).toString("utf8");
+          observationOffsets.set(full, from + end + 1);
+          serviceRows += (text.match(/"family":"service"/g) ?? []).length;
+        } finally { await handle.close(); }
+      }
+      return serviceRows;
+    };
+    /**
+     * What the smoke can see of the executor's progress: the ledger seq, the provider requests, the slot markers (each
+     * slot create, provision, reset, lease and release rewrites its marker) and the service spans of the v2 observation
+     * stream (each git call, check command, snapshot and grading step opens and closes one). On 2.4.6 the slot work behind
+     * a launch, an integration entry's checkouts and a verification's change capture run for many seconds without a ledger
+     * line: the first launch took ~20 s, a queue entry 13-35 s, and pnpm verification 31 s between two ledger lines. The
+     * waits below fail after HOST_SLACK_MS with none of these signals moving, not after a fixed duration.
+     */
+    const stallWatch = (label: string): { moved(): void; check(ledger: LedgerV1): Promise<void> } => {
+      let key = "";
+      let at = Date.now();
+      return {
+        moved() { at = Date.now(); },
+        async check(ledger) {
+          const files = (await readdir(slotMarkers).catch(() => [])).filter(file => file.endsWith(".json")).sort();
+          const markers = await Promise.all(files.map(file => readFile(path.join(slotMarkers, file), "utf8").catch(() => "")));
+          const service = await countServiceRows();
+          const next = `${ledger.seq}|${front.requests.length}|${service}|${markers.join("\n")}`;
+          if (next !== key) {
+            key = next;
+            at = Date.now();
+          } else if (Date.now() - at > HOST_SLACK_MS) {
+            throw new Error(`${label}: no ledger, slot, service-span or provider progress for ${HOST_SLACK_MS} ms (ledger seq ${ledger.seq}, ${front.requests.length} provider requests, ${service} service rows)`);
+          }
+        },
+      };
+    };
+    // The first launch provisions its slot before any child exists (worktree add, dependency install, the forced reset of
+    // a created slot, the check reference), and the host then boots an instance for the slot directory before the child's
+    // first request: ~31 s from the approval on 2.4.6 (node-npm, four slots provisioned at once), past HOST_SLACK_MS.
+    const g1Watch = stallWatch("G1 launch stalled");
     await timing.span("g1.launch-wait", () => waitFor("G1 actual plan child launched after approval turn ends", async () => {
       const ledger = await store.read(planId!);
       recordProgress(ledger);
       observations.lastLedger = ledger;
       const blocking = ledger.inbox.filter(item => item.answer === null && item.severity !== "info");
       if (ledger.status === "paused" || blocking.length) throw new Error(`G1 launch blocked: status=${ledger.status}; inbox=${json(blocking)}`);
-      return g1Child && ledger.tasks["1.1.1"]?.state === "running" && ledger.tasks["1.1.1"]?.attempts.at(-1)?.childSessionID === g1Child ? true : undefined;
-    }));
+      if (g1Child && ledger.tasks["1.1.1"]?.state === "running" && ledger.tasks["1.1.1"]?.attempts.at(-1)?.childSessionID === g1Child) return true;
+      await g1Watch.check(ledger);
+      return undefined;
+    }, Math.max(0, hostDeadlineAt - Date.now())));
     // Retained launches start AFTER the approval turn. That turn's old request cannot show future children.
     // Gate one provider response, give the parent a genuine next turn, and inspect its request-time ledger/tail.
     timing.mark("g1.parent.prompt.start", { sessionID: root });
@@ -1252,6 +1920,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       timing.mark("g1.parent.prompt.end", { sessionID: root });
       expect((await activeHost.eventsOf(g1Child!)).some(event => TERMINAL.has(event.type)), "G1: parent finished its independent step before the held child ended").toBe(false);
     } finally { g1Released = true; timing.mark("g1.end"); }
+    reach("launch");
 
     let launchedBackgrounds = false;
     let humanAnswered = false;
@@ -1269,12 +1938,17 @@ async function drive(name: typeof plans[number], repository: typeof repositories
      * The stall bound is two host slacks: one queue step (revert checks) ran about 20 s without a journal line on 2.4.2.
      */
     const VERIFYING_STALL_MS = 2 * HOST_SLACK_MS;
-    const waitWhileProgressing = async <T>(label: string, probe: (current: LedgerV1) => T | undefined): Promise<T> => {
+    const waitWhileProgressing = async <T>(label: string, probe: (current: LedgerV1) => T | undefined, allow: WaitAllow = {}): Promise<T> => {
       let seq = -1;
       let requests = -1;
       let progressAt = Date.now();
+      let checkedAt = 0;
       for (;;) {
         if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label}`);
+        if (Date.now() - checkedAt >= LIVE_CHECK_MS) {
+          checkedAt = Date.now();
+          await liveCheck?.(label, allow);
+        }
         const current = await store.read(immutableId);
         recordProgress(current);
         observations.lastLedger = current;
@@ -1338,7 +2012,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         const now = current.tasks[taskId];
         const attempt = now?.attempts.find(candidate => candidate.n === open.n);
         return now !== undefined && now.state !== "verifying" && attempt !== undefined && attempt.verdict !== null ? current : undefined;
-      }));
+      }, { paused: true })); // Startup recovery may leave the plan paused until the resume below.
       const decidedAt = Date.now();
       observations.restartRecovery = recovered;
       const reverified = recovered.tasks[taskId]!;
@@ -1393,13 +2067,13 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           expect(json(call.after.result), "G2: deferred acknowledgement promises an unverified result").toContain("Its result will arrive unverified");
           expect(json(call.after.result), "G2: deferred result is not held").not.toContain("held until");
         }
-        const childEnd = await waitFor(`actual end event of ${dispatch.id}`, async () => (await activeHost.eventsOf(call.childID)).find(event => TERMINAL.has(event.type)));
+        const childEnd = await waitFor(`actual end event of ${dispatch.id}`, async () => succeededEnd(`actual end event of ${dispatch.id}`, await activeHost.eventsOf(call.childID)));
         expect(call.after.__t, "G1: real acknowledgement timestamp precedes child end").toBeLessThan(Number(childEnd.__t));
         const next = front.requests.filter(request => header(request, "x-proof-session") === parent && header(request, "x-proof-kind") === "primary").find(request => (arrivals.get(request.index) ?? 0) >= call.after.__t);
         expect(next, "G1: actual next orchestrator request").toBeDefined();
         expect(arrivals.get(next!.index), "G1: orchestrator next step before child end").toBeLessThan(Number(childEnd.__t));
       }
-      await waitFor(`end of ${dispatch.id}`, async () => (await activeHost.eventsOf(call.childID)).find(event => TERMINAL.has(event.type)), HOST_SLACK_MS);
+      await waitFor(`end of ${dispatch.id}`, async () => succeededEnd(`end of ${dispatch.id}`, await activeHost.eventsOf(call.childID)), HOST_SLACK_MS);
       if (required && canHold) {
         observations.heldGraderRequest = await waitFor("G3 held grader request intercepted", () => heldGraderRequest, HOST_SLACK_MS);
         const requests = () => front.requests.filter(request => header(request, "x-proof-session") === parent);
@@ -1456,16 +2130,25 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         if (compactIndex !== undefined && primary[index - 1]!.index < compactIndex && primary[index]!.index > compactIndex) continue;
         assertPrefix(primary[index - 1]!, primary[index]!);
       }
+      const journalDirectory = process.platform === "win32"
+        ? path.join(activeHost.root, "home", ".local", "state", "opencode-model-router")
+        : path.join(activeHost.root, "state", "opencode-model-router");
       if (dispatch.id === "adhoc-background") {
-        const annotated = await waitFor("G2 ad hoc completion annotation", () => requests.concat(front.requests.filter(request => header(request, "x-proof-session") === parent)).find(request => messages(request).some(message => tail(message) && json(message).includes(call.childID) && /Completed since/.test(json(message)))), HOST_SLACK_MS);
-        expect(annotated, "G2: completion annotation").toBeDefined();
-        expect(front.requests.filter(request => header(request, "x-proof-session") === parent && messages(request).some(message => tail(message) && json(message).includes(call.childID) && /Completed since/.test(json(message)))).length, "G2: annotation exactly once").toBe(1);
+        const parentRequests = () => front.requests.filter(request => header(request, "x-proof-session") === parent);
+        const first = await waitFor("G2 ad hoc completion annotation", () => adHocTailLines(parentRequests(), call.childID)[0], HOST_SLACK_MS);
+        expect(first, "G2: completion annotation").toBeDefined();
         // The deferred footer is one of the verification annotations of `Completed since` (per-turn router state, never history).
-        if (dispatch.verify === "deferred") {
-          const completedLine = messages(annotated).filter(tail).map(message => json(message)).join("\n");
-          expect(completedLine, "G2: deferred completion annotation carries the unverified handle footer").toContain("[router] unverified · vrf_");
+        // ADR 0007 D2 and PR #310: a completion not processed within the first request's settle wait shows `router guarantees pending`.
+        // When the parent's turn then ends with success, the router posts the annotation once as a late entry (`session.synthetic`,
+        // `resume: true`) that resumes the parent by itself; no later tail lists the child. The resumed request is a background root's
+        // primary turn, which the scripted front never scripts (see `backgroundRoots` above): the upstream default answers it.
+        if (first.text === ADHOC_PENDING) {
+          await waitFor("G2 ad hoc late annotation entry in the parent's history", () => adHocLateEntries(parentRequests(), call.childID)[0], HOST_SLACK_MS);
+          await activeHost.settle(parent);
         }
-        obligation("adhoc-tail-annotation-once", front.requests.filter(request => header(request, "x-proof-session") === parent && messages(request).some(message => tail(message) && json(message).includes(call.childID) && /Completed since/.test(json(message)))).length === 1);
+        judgeAdHocAnnotation(parentRequests(), call.childID, dispatch.verify === "deferred");
+        // Exactly once, by the tail or by the late entry, never by both and never twice.
+        obligation("adhoc-tail-annotation-once", adHocTailLines(parentRequests(), call.childID).filter(line => line.text !== ADHOC_PENDING).length + adHocLateEntries(parentRequests(), call.childID).length === 1);
       }
       const timings = await waitFor(`G2 timing for ${dispatch.id}`, async () => {
         const rows = await jsonl<Obj>(path.join(activeHost.outcomes, "timings.jsonl"));
@@ -1481,9 +2164,6 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         expect(json(stored).match(/<router-verdict/g) ?? [], "G2: completion-time verdict once").toHaveLength(useBackground || dispatch.userAction ? 1 : 0);
       }
       observations[dispatch.id] = { call, requests, timings };
-      const journalDirectory = process.platform === "win32"
-        ? path.join(activeHost.root, "home", ".local", "state", "opencode-model-router")
-        : path.join(activeHost.root, "state", "opencode-model-router");
       if (useBackground || dispatch.userAction) {
         const processed = await waitFor("G2 durable completion effects", async () => {
           const rows = await jsonl<Obj>(path.join(journalDirectory, "pending.jsonl"));
@@ -1501,15 +2181,20 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     };
 
     const observedHeads = new Set<string>();
+    // The plan's own pace sets this wait, not a fixed duration: on 2.4.6 each integration entry resets two slots and took
+    // 13-35 s, so a progressing run outlasted the contract watchdog. A stall still fails after HOST_SLACK_MS; a driver step
+    // below (restart, answer, background dispatches) counts as progress when it returns.
+    const completion = stallWatch("plan completion stalled");
     const final = await waitFor("plan completion (no orchestrator polling turns)", async () => {
       throwBackgroundRejection(backgroundRejection);
       if (front.frontErrors.length || activeHost.provider.errors.length) throw new Error(`Scripted provider failed: ${json([front.frontErrors, activeHost.provider.errors])}`);
       const ledger = await store.read(immutableId);
       recordProgress(ledger);
       observations.lastLedger = ledger;
-      if (ledger.status === "paused" || (name === "throughput" && ledger.phases.some(phase => phase.paused))) {
-        throw new Error(`Plan paused unexpectedly before lease sampling: ${json({ phases: ledger.phases, inbox: ledger.inbox })}\n${activeHost.tail()}`);
-      }
+      // A paused plan, an open breaker or a wrong attempt state fail here too, through the wrapper's liveCheck: an open
+      // breaker stops only its phase, so the other phases would keep the stall watch moving until the watchdog.
+      if (Object.values(ledger.tasks).some(task => task.state === "integrated")) reach("first-integration");
+      if (ledger.phases.some(phase => phase.gate === "passed")) reach("phase-gate");
       try {
         const snapshot = await readLeaseSnapshot();
         expect(Array.isArray(snapshot.leases), "G6: real lease snapshot").toBe(true);
@@ -1520,34 +2205,44 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       observedHeads.add(ledger.integration.head);
       if (restart && checkpointAt === "verifying" && checkpoint && !restarted) {
         await restartWhileVerifying(ledger, checkpoint.task);
+        completion.moved();
         if (verifyingDone) return store.read(immutableId);
       }
       if (restart && checkpointAt === "running" && checkpoint && !restarted && ledger.tasks["2.1.1"]?.state === "integrated" && ledger.tasks[checkpoint.task]?.state === "running") {
-        observations.restartCheckpoint = ledger;
-        const interrupted = ledger.tasks[checkpoint.task]!.attempts.at(-1)!;
-        expect(interrupted.outcome, "G9: checkpoint attempt is still in flight before the crash").toBeNull();
-        expect(interrupted.childSessionID, "G9: checkpoint has an actual child before the crash").not.toBeNull();
-        // Do not release the orphan's provider response until its original process has been killed.
-        await collectDiagnostics(activeHost, "before-restart");
-        const restartHookIndex = (await activeHost.hooks()).length;
-        await timing.span("host.restart", async () => {
-          // Refresh after diagnostics: only this last pre-crash inventory may excuse a lost attempt.
-          const crashLedger = await store.read(immutableId);
-          restartAttempts = captureRestartAttempts(crashLedger);
-          observations.restartAttemptCheckpoint = crashLedger;
-          observations.restartAttempts = restartAttempts;
-          // Arm at the crash boundary: the new host's wake may arrive before restart() finishes booting.
-          restartWakeFromIndex = front.requests.length;
-          restartContext.firstFreshRequestIndex = restartWakeFromIndex;
-          return activeHost.restart();
+        // The held 2.1.4 request follows these phase marks (restartWaitDecision); a throw or an early return is recorded too.
+        const mark = (phase: RestartPhase): void => markRestartPhase(restartDrive, phase, Date.now());
+        mark("checkpoint-seen");
+        observations.restartDrive = restartDrive.history;
+        const { interrupted, restartHookIndex } = await runRestartDrive(restartDrive, async () => {
+          observations.restartCheckpoint = ledger;
+          const interrupted = ledger.tasks[checkpoint.task]!.attempts.at(-1)!;
+          expect(interrupted.outcome, "G9: checkpoint attempt is still in flight before the crash").toBeNull();
+          expect(interrupted.childSessionID, "G9: checkpoint has an actual child before the crash").not.toBeNull();
+          // Do not release the orphan's provider response until its original process has been killed.
+          await collectDiagnostics(activeHost, "before-restart");
+          const restartHookIndex = (await activeHost.hooks()).length;
+          mark("diagnostics-collected");
+          await timing.span("host.restart", async () => {
+            // Refresh after diagnostics: only this last pre-crash inventory may excuse a lost attempt.
+            const crashLedger = await store.read(immutableId);
+            restartAttempts = captureRestartAttempts(crashLedger);
+            observations.restartAttemptCheckpoint = crashLedger;
+            observations.restartAttempts = restartAttempts;
+            // Arm at the crash boundary: the new host's wake may arrive before restart() finishes booting.
+            restartWakeFromIndex = front.requests.length;
+            restartContext.firstFreshRequestIndex = restartWakeFromIndex;
+            return activeHost.restart(undefined, mark);
+          });
+          restarted = true;
+          restartDrive.completed = true;
+          return { interrupted, restartHookIndex };
         });
-        restarted = true;
         const recovered = await timing.span("host.recovery-wait", () => waitFor("G9 automatic recovery reconciles the checkpoint and launches its replacement", async () => {
           const current = await store.read(immutableId);
           recordProgress(current);
           observations.lastLedger = current;
           return checkpointRecovered(current, checkpoint.task, interrupted) ? current : undefined;
-        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50));
+        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50, { paused: true }));
         observations.restartRecovery = recovered;
         const closed = recovered.tasks[checkpoint.task]!.attempts.find(attempt => attempt.n === interrupted.n && attempt.childSessionID === interrupted.childSessionID)!;
         const replacement = recovered.tasks[checkpoint.task]!.attempts.find(attempt => attempt.n > interrupted.n && attempt.childSessionID !== null && attempt.childSessionID !== interrupted.childSessionID)!;
@@ -1579,13 +2274,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         const paused = await waitFor("explicit post-recovery pause observed before resume", async () => {
           const current = await store.read(immutableId);
           return current.status === "paused" ? current : undefined;
-        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50);
+        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50, { paused: true });
         observations.explicitPause = paused;
         await resumeObservedPlan(paused.status, "deliberate-pause", resume);
         observations.explicitResume = await waitFor("explicit post-recovery resume observed running", async () => {
           const current = await store.read(immutableId);
           return current.status === "running" ? current : undefined;
-        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50);
+        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50, { paused: true });
+        completion.moved();
       }
       // m-B (#193): a verifying run answers the human question only after the restart, so the approved 2.1.3 attempt never
       // runs into the crash window (the checkpoint task's success is what this answer waits for).
@@ -1599,6 +2295,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           observations.humanWait = { item, independent };
           humanAnswered = true;
           await command(activeHost, root, `answer --plan ${immutableId} ${item.id} ${human.answer}`, { action: "answer", planId: immutableId, inboxId: item.id, text: human.answer }, timing);
+          completion.moved();
         }
       }
       if (!launchedBackgrounds && ledger.tasks["2.2.2"]?.state === "running") {
@@ -1609,7 +2306,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           backgrounds.push(operation);
         }
       }
-      return ledger.status === "completed" ? ledger : undefined;
+      if (ledger.status === "completed") return ledger;
+      await completion.check(ledger);
+      return undefined;
     }, Math.max(0, hostDeadlineAt - Date.now()), 50);
     await Promise.all(backgrounds);
     if (checkpointAt === "verifying") {
@@ -1617,7 +2316,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       // the scratch root) and claims none of the completion obligations of the uninterrupted and G9 runs.
       expect(restarted, "m-B: the restart-while-verifying checkpoint was reached").toBe(true);
       expect(verifyingDone, "m-B: the re-verified task integrated").toBe(true);
-      result = { ledger: normalizedLedger(final), tree: final.integration.head, commits: [], metrics: { verifyingHold: observations.verifyingHold, regradedAfterCrash: observations.regradedAfterCrash }, tailAudit };
+      const leftOut: CommitFailedAttempt[] = [];
+      result = { ledger: normalizedLedger(final, (await store.exportPlan(immutableId)).events, leftOut), tree: final.integration.head, commits: [], metrics: { verifyingHold: observations.verifyingHold, regradedAfterCrash: observations.regradedAfterCrash }, tailAudit };
+      observations.commitFailedAttemptsLeftOut = leftOut;
       return result;
     }
     expect(restarted, "G9: requested restart checkpoint was reached").toBe(restart);
@@ -1660,7 +2361,20 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       expect(event.metric.free, "G8: reported free capacity cannot exceed configured p").toBeLessThanOrEqual(script.executor.maxParallel);
       expect(Date.parse(event.metric.toAt) - Date.parse(event.metric.fromAt), "G8: idle duration matches ledger endpoints").toBe(event.metric.ms);
     }
-    if (name === "throughput") assertIdleFragments(idle);
+    if (name === "throughput") {
+      try {
+        assertIdleFragments(idle);
+      } catch (error) {
+        // Evidence only: the first-wave verification rows go to the log, then the G8 error is rethrown unchanged.
+        try {
+          const files = await collectObservationFiles(activeHost.observationDirectory).catch(() => []);
+          const rows = await jsonl<Obj>(path.join(activeHost.outcomes, "timings.jsonl")).catch(() => []);
+          const wave = firstWaveRows(verifyTimeline(files, rows, events), script.executor.maxParallel);
+          console.log(`[cpx-e2e] G8 first-wave verification timeline:\n${wave.map(row => json(row)).join("\n")}`);
+        } catch (timelineError) { console.log(`[cpx-e2e] G8 first-wave verification timeline unavailable: ${String(timelineError)}`); }
+        throw error;
+      }
+    }
     // Retain the legacy per-fragment assertion as an additional check, never the episode oracle.
     const idleEpisodes: IdleEpisode[] = [];
     const metrics = { makespan, rawCP: bounds.cp, W_auth: bounds.work, p: script.executor.maxParallel, rawΣI: serialIntegration, idle, idleEpisodes,
@@ -1788,7 +2502,10 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       obligation("no-abandoned-leases", !slotRecords.some(slot => String(slot.slot).startsWith("slot-") && slot.state === "leased") && arr(leaseSnapshot.leases).length === 0);
       obligation("no-live-leases-or-background-calls", arr(leaseSnapshot.leases).length === 0 && backgroundRoots.length === 3 && backgroundSessions.every(session => !Object.hasOwn(activeSessions, session)));
     }
-    result = { ledger: normalizedLedger(final), tree, commits, metrics, tailAudit };
+    const leftOut: CommitFailedAttempt[] = [];
+    result = { ledger: normalizedLedger(final, (await store.exportPlan(immutableId)).events, leftOut), tree, commits, metrics, tailAudit };
+    // Evidence: attempts whose commit failed and was retried are not compared (a run that needed the rule says so).
+    observations.commitFailedAttemptsLeftOut = leftOut;
     // Inventory again just before purge, including late metric writes. The sealed oracle also requires
     // this export's high-water mark to match its last ledger snapshot, so no unseen tail can pass coverage.
     const idleInventory = name === "throughput" ? await store.exportPlan(immutableId) : undefined;
@@ -1821,10 +2538,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     expect(Object.keys(tailAudit).sort(), "Every sidecar tail assertion has an assertion or explicit conditional/comparison disposition").toEqual([...script.tailAssertions].sort());
     observations.tailAudit = tailAudit;
   } catch (error) {
-    failure = error;
-    timing.mark("driver.failure");
-    observations.productFinding = error instanceof Error ? error.stack ?? error.message : String(error);
-    if (host) {
+    if (stopRequested) {
+      // Stopped on request (a stage run alone): the waits it cut are not findings.
+      observations.stopped = { after: reached.at(-1) ?? "setup", cut: error instanceof Error ? error.message.split("\n")[0] : String(error) };
+      failure = new DriveStopped(`${name} on ${repository}: stopped after ${reached.at(-1) ?? "setup"}`);
+    } else failure = error;
+    timing.mark(stopRequested ? "driver.stopped" : "driver.failure");
+    if (!stopRequested) observations.productFinding = error instanceof Error ? error.stack ?? error.message : String(error);
+    if (host && !stopRequested) {
       observations.hostLog = host.tail(12_000);
       observations.requests = host.front?.requests;
       if (planId) {
@@ -1835,19 +2556,30 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       await collectDiagnostics(host, "failure");
     }
   } finally {
+    hooks.stop?.removeEventListener("abort", onStop);
     clearTimeout(watchdog);
     controller.abort();
     releaseVerdict = true;
     g1Released = true;
+    // Verification timeline (evidence only): export the attempt verdicts before stop() removes the host root.
+    let timelineEvents: unknown = observations.events ?? obj(observations.failureEvents).events;
+    if (timelineEvents === undefined && diagnosticStore && planId) timelineEvents = obj(await diagnosticStore.exportPlan(planId).catch(() => undefined)).events;
     if (host) {
       observations.teardown = await host.stop();
       const teardown = obj(observations.teardown);
+      // A stop (like the watchdog) already called stop() once: the second report is not a leak check.
       if (!failure && (!teardown.hostPortClosed || !teardown.providerStopped || !teardown.rootRemoved)) failure = new Error(`Leaked host/process: ${json(teardown)}`);
     }
     await Promise.allSettled(backgrounds); // Killing the host first releases SDK waits of failed foreground calls.
     observations.driverElapsedMs = Date.now() - driverStartedAt;
-    timing.mark("driver.end", { failed: failure !== undefined });
-    await writeEvidence(`${name}-${repository}-${restart ? (checkpointAt === "verifying" ? "restart-verifying" : "restart") : "baseline"}`, observations);
+    timing.mark("driver.end", { failed: failure !== undefined && !(failure instanceof DriveStopped) });
+    const kind = restart ? (checkpointAt === "verifying" ? "restart-verifying" : "restart") : "baseline";
+    const evidenceName = `${name}-${repository}-${kind}${stopRequested ? `-stopped-after-${reached.at(-1) ?? "setup"}` : ""}`;
+    await writeEvidence(evidenceName, observations);
+    // Evidence only, next to the baseline JSON; it never replaces the run's own failure.
+    try {
+      await writeEvidence(`${evidenceName}-verify-timeline`, verifyTimeline(observations.v2Observations, diagnostics.outcomeTimings, timelineEvents));
+    } catch (error) { console.log(`[cpx-e2e] verify timeline unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   }
   if (failure) throw failure;
   if (!result) throw new Error("Driver produced no result");
@@ -1871,12 +2603,36 @@ describe.skipIf(!enabled || !process.env.OPENCODE_V2_BIN)("CPX e2e: both plans o
       expect(check.code, `G12: ${args.join(" ")}\n${check.output.toString("utf8")}\n${check.stderr.toString("utf8")}`).toBe(0);
     }
   }, 95_000);
-  for (const repository of repositories) {
-    it(`throughput /plan run on ${repository}: G1–G8/G10/G12`, async () => {
-      await drive("throughput", repository, false);
+  // Stage tests, cheapest first (see StagedRun): in order they are one drive per plan and repository, ending with the
+  // composition (`stage 4 completion`, and for resilience `stage 5 restart equivalence`) that asserts everything a single
+  // run asserted before the split. Alone (`-t "<plan> /plan run on <repository>: stage 2"`), a stage drives the earlier ones
+  // again; afterAll stops what no later stage awaits.
+  const runs: StagedRun[] = [];
+  /**
+   * The stages of one run are contiguous in file order, so a stage of another run means no later test awaits the earlier
+   * runs: stop them first, so at most one host runs (a `-t "stage 1 launch"` filter would otherwise leave every matched
+   * run going in the background).
+   */
+  const exclusive = async <T>(run: StagedRun, body: () => Promise<T>): Promise<T> => {
+    await Promise.all(runs.filter(other => other !== run).map(other => other.stop()));
+    return body();
+  };
+  // A stop is the drive's teardown (diagnostics, host kill, evidence): 17.6-20.4 s on 2.4.6 under load (runs 8-11), one
+  // live run at most (exclusive). Twice HOST_SLACK_MS leaves room for a slow kill without hiding a hung one.
+  afterAll(async () => { await Promise.all(runs.map(run => run.stop())); }, 2 * HOST_SLACK_MS);
+  for (const repository of repositories) for (const plan of plans) {
+    const run = new StagedRun(plan, repository);
+    runs.push(run);
+    const title = `${plan} /plan run on ${repository}`;
+    it(`${title}: stage 1 launch (compile, approve, first plan child running, next orchestrator turn: G1, G5)`, () => exclusive(run, () => run.reach("launch")), HOST_RUN_CEILING_MS + 30_000);
+    it(`${title}: stage 2 first integration`, () => exclusive(run, () => run.reach("first-integration")), HOST_RUN_CEILING_MS + 30_000);
+    it(`${title}: stage 3 phase gate`, () => exclusive(run, () => run.reach("phase-gate")), HOST_RUN_CEILING_MS + 30_000);
+    it(`${title}: stage 4 completion: ${plan === "throughput" ? "G1–G8/G10/G12" : "G1–G7/G10–G12 (baseline)"}`, async () => {
+      await exclusive(run, () => run.result());
     }, HOST_RUN_CEILING_MS + 30_000);
-    it(`resilience /plan run on ${repository}: G1–G7/G9–G12 and restart equivalence`, async () => {
-      const baseline = await drive("resilience", repository, false);
+    if (plan === "throughput") continue;
+    it(`${title}: stage 5 restart equivalence: G9`, async () => {
+      const baseline = await exclusive(run, () => run.result());
       const recovered = await drive("resilience", repository, true);
       expect(recovered.ledger, "G9: normalized final ledger matches uninterrupted run").toEqual(baseline.ledger);
       expect(recovered.tree, "G9: same integration branch tree").toBe(baseline.tree);

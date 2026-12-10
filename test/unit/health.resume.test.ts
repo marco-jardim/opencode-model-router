@@ -55,8 +55,6 @@ const OVERRIDE = {
 };
 
 /** The gateway answers /models without the box: the tier's model is gone, the endpoint is up. */
-
-/** The gateway answers /models without the box: the tier's model is gone, the endpoint is up. */
 function gatewayWithoutGroot() {
   return vi.fn(async () => ({
     ok: true,
@@ -152,6 +150,27 @@ describe("health preflight — a resume runs on the escalated tier's model", () 
     const call = await host(home, gatewayWithoutGroot());
     const input = await call({ agent: "fast", prompt: "do the thing", description: "task" });
     expect(input.agent).toBe("heavy");
+    expect(input.model).toBe(DEEPSEEK);
+  });
+
+  it("an enforced fresh dispatch keeps the escalated tier and model even when `enforce` reaches for a cheaper rung", async () => {
+    const call = await host(home, gatewayWithoutGroot(), { ...OVERRIDE, routing: { engine: "enforce" } });
+    const input = await call({ agent: "fast", prompt: "do the thing", description: "task" });
+    expect(input.agent).toBe("heavy");
+    expect(input.model).toBe(DEEPSEEK);
+  });
+
+  it("a fresh dispatch with an explicit model skips the preflight: the pin wins, nothing is probed", async () => {
+    const probe = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [{ id: "some-other-model" }] }),
+    } as unknown as Response));
+    const call = await host(home, probe as unknown as typeof fetch);
+    const input = await call({ agent: "fast", prompt: "do the thing", description: "task", model: GROOT });
+    expect(input.model).toBe(GROOT); // the pin survives; routing must not delete it
+    expect(input.agent).toBe("fast"); // no escalation happened
+    expect(probe).not.toHaveBeenCalled();
   });
 
   it("a healthy endpoint leaves the resume alone", async () => {

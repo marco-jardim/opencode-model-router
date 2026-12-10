@@ -262,9 +262,9 @@ describe("plan registration (Phase 5.1.2)", () => {
     const ready = vi.fn(async () => ({ launchable: [], manual: [] }));
     const exportPlan = vi.fn(async () => "plan-child export");
     const approve = vi.fn(async () => undefined);
-    const adopt = vi.fn(async () => undefined);
+    const adopt = vi.fn(async () => ({ kind: "adopted" as const }));
     const answer = vi.fn(async () => undefined);
-    const abort = vi.fn(async () => undefined);
+    const abort = vi.fn(async () => ({ kind: "aborted" as const }));
     access.set({ ...lateRuntime(createExecutorAccess()), status, ready, exportPlan, approve, adopt, answer, abort });
     const hooks = await plugin("v2", access);
     const childSessionID = await createChildSession(hooks);

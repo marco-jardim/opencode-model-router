@@ -62,7 +62,7 @@ afterEach(async () => {
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-c", "core.hooksPath=", "-c", "commit.gpgSign=false", ...args],
-    { cwd, windowsHide: true, encoding: "utf8", timeout: 5_000, stdio: "pipe" }).trim();
+    { cwd, windowsHide: true, encoding: "utf8", timeout: GIT_WORK_MS, stdio: "pipe" }).trim();
 }
 
 async function repository(init = true) {
@@ -312,10 +312,17 @@ function built(plugin: Awaited<ReturnType<typeof boot>>) {
  * its own driver listing (`withRepositoryDrivers`): ~90 git processes. Measured on Windows: 7.3 s (A7's launch) and 7.4 s
  * (A12's integration), 95% of it in git processes, no timer. The Windows CI runner runs this file ~1.4-1.5x slower (A7
  * 17.2 s there, 12.3 s here; A12's other steps 17.7 s, 11.9 s here), about 11 s: past a 10 s wait.
+ *
+ * It is also the bound of every first-launch wait in this file and of the fixture's own git calls: with the whole suite
+ * running in parallel on a 16-thread Windows machine the first launch missed a 10 s wait (children length 0, the plan stuck
+ * at "launches 0"), which no code path of the executor bounds by time; only the git processes were slow. A wait polls, so a
+ * healthy run still returns as soon as the state is reached; the bound only delays a genuine failure.
  */
 const GIT_WORK_MS = 30_000;
+/** A test whose body holds a GIT_WORK_MS wait (or two) plus its own setup and disposal. */
+const LAUNCH_TEST_MS = 90_000;
 
-async function waitForChild(child: ReturnType<typeof scriptedRunner>, executor: ReturnType<typeof built>, timeout = 10_000): Promise<void> {
+async function waitForChild(child: ReturnType<typeof scriptedRunner>, executor: ReturnType<typeof built>, timeout = GIT_WORK_MS): Promise<void> {
   await vi.waitFor(async () => {
     const ledger = await executor.deps.store.read("plan-a");
     const board = await executor.runtime.status("plan-a", "root");
@@ -528,7 +535,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     child.capture();
     await runtime.approve("plan-a", "root");
     runtime.onRouterToolCall("root");
-    await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: 10_000 });
+    await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: GIT_WORK_MS });
     const planChild = children[0]!;
     await vi.waitFor(() => expect(deps.launcher.inFlight().map(flight => flight.childSessionID)).toContain(planChild), { timeout: 10_000 });
     // The launcher lists the child as soon as `onCreated` starts; the runtime journals it (`attempt-child`, which the retry
@@ -577,7 +584,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect(assembledDeps).toHaveLength(assembled + 1);
     expect(c.access.runtime()).toBeNull();
     expect(recover).toHaveBeenCalledTimes(2);
-  }, 45_000);
+  }, LAUNCH_TEST_MS);
 
   it("#190 (L2): a handed-over runtime published before its start makes an approve wait; it runs after the start and its child's events reach it", async () => {
     const fixture = await repository();
@@ -633,7 +640,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
       expect(ownB).toEqual(["start", "approve"]);
       expect(b.sessionHooks.retry).toBeDefined();
       runtime.onRouterToolCall("root");
-      await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: 10_000 });
+      await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: GIT_WORK_MS });
       const planChild = children[0]!;
       const deps = assembledDeps[assembledDeps.length - 1]!;
       await vi.waitFor(() => expect(deps.launcher.inFlight().map(flight => flight.childSessionID)).toContain(planChild), { timeout: 10_000 });
@@ -645,7 +652,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     } finally {
       release();
     }
-  }, 45_000);
+  }, LAUNCH_TEST_MS);
 
   it("#235: a dispose while a launch waits for a host call that ignores the abort hands the claim over at once; the next executor of the process launches", async () => {
     const fixture = await repository();
@@ -679,7 +686,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
         b.access.runtime()?.onRouterToolCall("root");
         expect(child.calls.map(request => LAUNCH_HEADER_PATTERN.exec(request.prompt)?.slice(1, 4)), b.access.unavailable())
           .toEqual([["plan-a", "T1", "2"]]);
-      }, { timeout: 10_000 });
+      }, { timeout: GIT_WORK_MS });
       await disposing;
       // A's launcher keeps nothing: no flight, and the attempt it never confirmed is closed as lost.
       expect(first.deps.launcher.inFlight()).toEqual([]);
@@ -687,7 +694,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     } finally {
       letGo();
     }
-  }, 45_000);
+  }, LAUNCH_TEST_MS);
 
   it("#235: a dispose with a running child whose run rejects on the abort (as the host runner's does) leaves no flight or timer", async () => {
     const fixture = await repository();
@@ -711,7 +718,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect(tracked.pending.size).toBe(0);
     const next = await boot(fixture.repo, scriptedRunner(tracked.clock).runner);
     expect(next.state.executor).not.toBeNull();
-  }, 30_000);
+  }, LAUNCH_TEST_MS);
 
   it("A3: tools and /plan explain a non-repository, without creating an executor home", async () => {
     const fixture = await repository(false);
@@ -806,7 +813,7 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect(files.filter(file => /(?:writer\.lock|\.lock)$/.test(file))).toEqual([]);
     const next = await boot(fixture.repo, scriptedRunner(tracked.clock).runner);
     expect(next.state.executor).not.toBeNull();
-  }, 30_000);
+  }, LAUNCH_TEST_MS);
 
   it.each([false, true])("A8: integration branch/slot precede the first dequeue; existing branch=%s is never moved by setup", async existing => {
     const fixture = await repository();
@@ -858,8 +865,8 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     executor.runtime.onRouterToolCall("root");
     await waitForChild(child, executor);
     expect(child.calls[0]?.cwd).toBe(join(fixture.slotsRoot, "plan-a", "slot-1"));
-    await vi.waitFor(() => expect(seen.value).toEqual({ branch: expected, path: value.integration.worktree, head: expected }), { timeout: 15_000 });
-  }, 30_000);
+    await vi.waitFor(() => expect(seen.value).toEqual({ branch: expected, path: value.integration.worktree, head: expected }), { timeout: GIT_WORK_MS });
+  }, LAUNCH_TEST_MS);
 
   it("A11: the assembly lease port finds a slot lease from the repository toplevel", async () => {
     const fixture = await repository();

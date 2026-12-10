@@ -994,6 +994,33 @@ describe("QA-4.2 round 3: held-slot R2, binding eviction, failed re-attach", () 
     expect(h.runtime.planLine(ORCH) ?? "").not.toContain(`plan ${PLAN_ID}:`);
     // The ledger stays with the live holder, under its previous orchestrator.
     expect(need(other.writer, "the other holder's writer").ledger.orchestrator.sessionID).toBe(ORCH);
+    // The failure is on the board, not only in the log; the ledger could not be written, so it is not paused.
+    expect(await h.runtime.status(PLAN_ID, ORCH)).toContain("Not attached in this process: it could not be attached again after a failed adopt (");
+    expect((await h.store.read(PLAN_ID)).status).toBe("running");
+  }, 10_000);
+
+  it("a failed re-attach of a plan whose ledger can be written pauses it, and the board says why", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await h.begin();
+    await h.running("T1", 1, "ses-c1");
+    const e = h.engine();
+    const read = h.store.read.bind(h.store);
+    e.adopt = async () => {
+      // The old attachment is closed: the re-attach cannot read the ledger, the writer can still be opened.
+      h.store.read = async () => { throw new ExecutorError("E_SCHEMA_INVALID", "ledger unreadable"); };
+      throw new ExecutorError("E_LOCK_HELD", "held by a live process");
+    };
+    try {
+      await expect(h.runtime.adopt(PLAN_ID, "ses-new")).rejects.toMatchObject({ code: "E_LOCK_HELD" });
+    } finally {
+      h.store.read = read;
+    }
+    expect((await h.store.read(PLAN_ID)).status).toBe("paused");
+    const board = await h.runtime.status(PLAN_ID, ORCH);
+    expect(board).toContain("Not attached in this process: it could not be attached again after a failed adopt (");
+    expect(board).toContain("ledger unreadable");
+    expect(board).toContain("the plan is paused");
+    expect(h.runtime.planLine(ORCH) ?? "").not.toContain(`plan ${PLAN_ID}:`);
   }, 10_000);
 
   it("abort evicts the binding of a child recovery adopted and re-bound", async () => {
@@ -4256,7 +4283,7 @@ describe("Recovery-R1-m1 (#190): an adopt never waits on what its cut pipelines 
     const release = h.slots.release.bind(h.slots);
     const releaseGate = deferred<void>();
     let releasing = false;
-    let aborting: Promise<void> | null = null;
+    let aborting: Promise<unknown> | null = null;
     try {
       await h.restart();
       await until(() => claim.claims.length === 1, "the re-provisioning claim is queued");

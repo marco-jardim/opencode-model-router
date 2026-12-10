@@ -10,7 +10,7 @@ import { resolveCommandExecutable, resolveSystemShell, runEnvironment, slotToolE
 import { applySlotEnv, slotEnvFor } from "../slots/env";
 import {
   detectRunner, isNoAffected, isScopedSpec, isUnverifiable, planRerun, planScopedRun, readResult,
-  type ChangedPath, type RunnerFs, type TestSearchSeam,
+  type ChangedPath, type RunnerFs, type ScopingPlan, type TestSearchSeam,
 } from "../../verify/runner";
 import { observeTests } from "../../verify/baseline";
 import { acquireSlot, type SlotHandle } from "../../verify/slot";
@@ -53,10 +53,13 @@ export interface CommandOutput { exitCode: number | null; timedOut: boolean; std
 export type CommandRunner = (c: ResolvedCommand, o: { cwd: string; signal: AbortSignal; lowPriority: boolean; service?: ServiceExecution }) => Promise<CommandOutput>;
 export interface RunResolver {
   resolve(ref: RunCommandRef, cwd: string): Promise<{ ok: true; command: ResolvedCommand } | { ok: false; reason: string }>;
+  /** `routing.run.timeoutMs`, the limit a check command is killed at; named by a timeout error (#288). */
+  timeoutMs?(): number;
 }
 export interface TestComponent { framework: "node" | "pytest"; full: ResolvedCommand }
 export interface CheckSelection { typecheck: ResolvedCommand | null; tests: TestComponent[]; extras: ResolvedCommand[] }
-export type CheckErrorReason = "prepare" | "slot-lost" | "spawn" | "resolve" | "preempted" | "interrupted";
+/** `timeout` (#288 D8): a command killed at `routing.run.timeoutMs`, an infrastructure error and never retried. */
+export type CheckErrorReason = "prepare" | "slot-lost" | "spawn" | "resolve" | "preempted" | "interrupted" | "timeout";
 export interface ComponentResult {
   name: "typecheck" | "tests" | "extra" | "regression"; label: string;
   exitCode: number | null; timedOut: boolean; durationMs: number; scope: "spec" | "no-affected" | "full" | "rerun"; flakyIds: string[];
@@ -75,7 +78,13 @@ export interface CheckRequest {
 export interface CommandRunRequest {
   observation?: ServiceObservation;
   slot: SlotLease; commit: string; commands: readonly ResolvedCommand[];
-  mode: "full" | { rerun: readonly string[] }; priority: "foreground" | "background"; signal: AbortSignal; prepare: boolean;
+  /**
+   * `full`: each command as resolved. `{ rerun }`: the files of failing ids. `{ affected }`: only the tests the changed files
+   * affect (`planScopedRun`, as for delegation checks); a command that cannot be scoped runs in full, and no affected test
+   * is a pass without a run. Paths are relative to the slot.
+   */
+  mode: "full" | { rerun: readonly string[] } | { affected: readonly NameStatus[] };
+  priority: "foreground" | "background"; signal: AbortSignal; prepare: boolean;
   /** M38: the preemption budget of the suite entry, shared by all of its runs (default: a fresh PREEMPT_BUDGET per run). */
   preempt?: PreemptBudget;
   /**
@@ -87,7 +96,7 @@ export interface CommandRunRequest {
 export interface CommandRunResult {
   verdict: "pass" | "fail" | "error"; ids: string[]; files: string[]; idsUnparsed: boolean;
   /** Effective scope, not the requested mode: any full-command execution (including a mixed run) makes this full. */
-  scope: "full" | "rerun";
+  scope: "full" | "rerun" | "affected";
   output: string; durationMs: number; error: { reason: CheckErrorReason; message: string } | null;
 }
 export interface IntegrationChecks {
@@ -386,6 +395,31 @@ function tail(text: string, max: number): string {
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** runArgv's note (src/verify/exec.ts) when the killed process still held its output pipes after the kill grace. */
+const DID_NOT_EXIT = /\[output streams force-closed \d+ ms after the kill: the process did not exit\]/;
+/**
+ * runArgv's notes (src/verify/exec.ts) when the command had exited and what it left running held its output pipes:
+ * the orphan sweep (Windows) or group kill (POSIX), the pipes force-closed after the grace, a sweep pending at settle.
+ */
+const LEFTOVER_HELD = /\[(?:killed (?:\d+ process tree\(s\)|the process group) left running by the exited command|output streams force-closed \d+ ms after the kill: a descendant still held them\]|orphan sweep still reporting at settle: it may have ended what held the pipes\])/;
+
+/**
+ * #288 D8: a command killed at `routing.run.timeoutMs` is an infrastructure error, not a test failure: a rerun would
+ * be killed at the same limit, so the phase suite ends with this error instead of rerunning.
+ */
+function timeoutError(label: string, out: CommandOutput, limitMs: number | undefined): { reason: "timeout"; message: string } {
+  const limit = limitMs === undefined ? "" : ` (${limitMs} ms)`;
+  const stuck = DID_NOT_EXIT.test(out.stderr) ? "; the process did not exit" : "";
+  // The command exited but its leftover held the output to the deadline: a longer limit is held the same way.
+  if (stuck === "" && LEFTOVER_HELD.test(out.stderr)) {
+    return {
+      reason: "timeout",
+      message: `${label} exited, but a process it left running held its output until routing.run.timeoutMs${limit} and was killed; end background processes in the command (raising run.timeoutMs will not help)`,
+    };
+  }
+  return { reason: "timeout", message: `${label} exceeded routing.run.timeoutMs${limit} and was killed${stuck}; raise run.timeoutMs or narrow the phase suite` };
 }
 
 /** Immutable-object reads must all release their slot cwd before a failed attempt can be retried. */
@@ -1009,6 +1043,15 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
     return { verdict: "pass", components, flakyIds: components.flatMap(c => c.flakyIds), note: null, durationMs: elapsed() };
   }
 
+  /** The run limit for a timeout message; a configuration that cannot be read leaves the figure out, it never turns the timeout into a spawn error. */
+  function limitMs(): number | undefined {
+    try {
+      return d.resolver.timeoutMs?.();
+    } catch {
+      return undefined;
+    }
+  }
+
   async function runCommands(req: CommandRunRequest): Promise<CommandRunResult> {
     const started = d.clock.now();
     const cwd = req.slot.path;
@@ -1040,16 +1083,27 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
       let output = "";
       let unparsed = false;
       let failed = false;
-      let scope: CommandRunResult["scope"] = req.mode === "full" ? "full" : "rerun";
+      const mode = req.mode;
+      let scope: CommandRunResult["scope"] = mode === "full" ? "full" : "affected" in mode ? "affected" : "rerun";
       for (const c of commands) {
         const command = scopedCommand(c);
-        if (typeof req.mode !== "string" && command !== null) {
-          const wanted = [...new Set(req.mode.rerun.map(fileOfId))].map(f => nodePath.resolve(cwd, f));
-          const runner = await detectRunner(command, cwd, nodeFs);
-          const plan = isUnverifiable(runner) ? runner : await planRerun(runner, wanted, cwd, { maxWorkers: MAX_WORKERS }, { fs: nodeFs });
+        if (mode !== "full" && command !== null) {
+          // A rerun plans the failing files; an affected run plans the phase's changed files, as a delegation check does.
+          let plan: ScopingPlan;
+          const wanted = "rerun" in mode ? [...new Set(mode.rerun.map(fileOfId))].map(f => nodePath.resolve(cwd, f)) : [];
+          if ("rerun" in mode) {
+            const runner = await detectRunner(command, cwd, nodeFs);
+            plan = isUnverifiable(runner) ? runner : await planRerun(runner, wanted, cwd, { maxWorkers: MAX_WORKERS }, { fs: nodeFs });
+          } else {
+            plan = await planScopedRun({
+              command, cwd, changedFiles: mode.affected.map(n => ({ path: nodePath.join(cwd, n.path), status: n.status })),
+              budget: { maxWorkers: MAX_WORKERS }, fs: nodeFs, search: search(cwd, signal),
+            });
+          }
           if (isNoAffected(plan)) {
             // QA-3.2-22: where the failure was observed, a rerun that maps to no test ran nothing: a failure, never a pass.
-            if (req.requireRun === true) {
+            // No affected test of a scoped phase run is a pass: nothing the phase changed reaches a test.
+            if (req.requireRun === true && "rerun" in mode) {
               failed = true;
               unparsed = true;
               output = `the rerun ran no test: ${wanted.length} failing file(s) map to no test file`;
@@ -1060,14 +1114,19 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
             const spec: ResolvedCommand = { ...c, file: plan.file, args: plan.args, env: plan.env, cwd: plan.cwd };
             const out = await exec(spec, cwd, signal, low);
             const result = await readResult(plan, asExec(out), nodeFs);
+            // #288 D8: killed at the run limit, an error and no failure (a signal that fired wins in underSlot).
+            if (out.timedOut) {
+              return done({ verdict: "error", scope, output: tail(out.stdout + out.stderr, OUTPUT_TAIL_BYTES),
+                error: timeoutError(spec.label, out, limitMs()) });
+            }
             // QA-3.2-1 (3): a rerun passes only on a complete result; exit 0 alone is not evidence.
-            if (out.exitCode === 0 && !out.timedOut && result.complete && !result.collectionError) continue;
-            if (out.timedOut || (out.exitCode !== 0 && result.failingIds.length > 0)) {
+            if (out.exitCode === 0 && result.complete && !result.collectionError) continue;
+            if (out.exitCode !== 0 && result.failingIds.length > 0) {
               failed = true;
               output = tail(out.stdout + out.stderr, OUTPUT_TAIL_BYTES);
               for (const id of result.failingIds) ids.add(id);
               for (const f of result.failingFiles) files.add(f);
-              if (!result.complete || result.collectionError || out.timedOut) unparsed = true;
+              if (!result.complete || result.collectionError) unparsed = true;
               continue;
             }
             // An incomplete result (or a failure without ids): fall back to the full command below.
@@ -1075,13 +1134,18 @@ export function createIntegrationChecks(d: IntegrationChecksDeps): IntegrationCh
         }
         scope = "full";
         const out = await exec(c, cwd, signal, low);
-        if (out.exitCode !== 0 || out.timedOut) {
+        // #288 D8: killed at the run limit, an error and no failure (a signal that fired wins in underSlot).
+        if (out.timedOut) {
+          return done({ verdict: "error", scope, output: tail(out.stdout + out.stderr, OUTPUT_TAIL_BYTES),
+            error: timeoutError(c.label, out, limitMs()) });
+        }
+        if (out.exitCode !== 0) {
           failed = true;
           output = tail(out.stdout + out.stderr, OUTPUT_TAIL_BYTES);
           // QA-3.2-1 (1): the failing ids of a full test run come from its output (vitest/jest `FAIL <file> > …`,
-          // pytest `FAILED <file>::…`, a jest JSON report). An incomplete inventory, a timeout or output without ids
-          // leaves the failure unattributable.
-          const seen = out.timedOut ? null : observeFull(out, c.cwd ?? cwd);
+          // pytest `FAILED <file>::…`, a jest JSON report). An incomplete inventory or output without ids leaves the
+          // failure unattributable.
+          const seen = observeFull(out, c.cwd ?? cwd);
           if (seen === null) {
             unparsed = true;
             break;

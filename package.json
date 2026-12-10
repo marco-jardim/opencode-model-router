@@ -1,6 +1,6 @@
 {
   "name": "opencode-model-router",
-  "version": "2.13.2",
+  "version": "2.15.2",
   "description": "OpenCode plugin that routes tasks to tiered subagents (fast/medium/heavy) based on complexity",
   "type": "module",
   "main": "./src/index.ts",
@@ -14,10 +14,12 @@
     "smoke:v2": "cross-env RUN_OC_SMOKE_V2=1 vitest run --config vitest.smoke.config.ts test/smoke/v2-registration.smoke.test.ts",
     "smoke:routing": "cross-env RUN_OC_SMOKE_ROUTING=1 vitest run --config vitest.smoke.config.ts test/smoke/routing-engine.smoke.test.ts",
     "smoke:v2:e2e": "cross-env RUN_OC_SMOKE_V2_E2E=1 vitest run --config vitest.smoke.config.ts test/smoke/v2-provider-e2e.smoke.test.ts",
+    "smoke:goal": "cross-env RUN_OC_SMOKE_GOAL=1 vitest run --config vitest.smoke.config.ts test/smoke/router-goal.smoke.test.ts",
     "smoke:tui": "cross-env RUN_OC_SMOKE_TUI=1 vitest run --config vitest.smoke.config.ts test/smoke/tui-status.smoke.test.ts",
     "smoke:cpx": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/helpers/cpx-scripted-provider test/smoke/helpers/routing-host test/smoke/cpx-host-contract test/smoke/cpx-cache-prefix test/smoke/cpx-background",
     "smoke:cpx:provision": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-provision",
-    "smoke:cpx:e2e": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-e2e",
+    "smoke:cpx:e2e": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-e2e --bail=1",
+    "smoke:cpx:e2e:fast": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-e2e -t \"throughput /plan run on node-npm: stage 1 launch\" --bail=1",
     "routing:stats": "node scripts/routing-stats.ts",
     "soak:analyze": "node scripts/soak-analyze.mjs",
     "typecheck": "tsc --noEmit"
@@ -62,7 +64,7 @@
   },
   "devDependencies": {
     "@lydell/node-pty": "1.2.0-beta.15",
-    "@opencode/plugin": "2.3.2",
+    "@opencode/plugin": "2.4.2",
     "@types/node": "^26.2.0",
     "@vitest/coverage-v8": "^5.1.1",
     "@xterm/headless": "6.0.0",
@@ -77,6 +79,9 @@
       "effect": "^4.1.0",
       "zod": "^4.6.6"
     },
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.10",
+    "cross-spawn": "^7.1.1",
+    "glob": "^14.0.6",
+    "tar": "^8.0.2"
   }
 }

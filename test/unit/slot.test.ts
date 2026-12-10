@@ -5,7 +5,7 @@ import { appendFileSync, chmodSync, existsSync, mkdtempSync, readdirSync, readFi
 import { open as fsOpen, unlink as fsUnlink, utimes as fsUtimes } from "node:fs/promises";
 import { getEventListeners } from "node:events";
 import { createRequire } from "node:module";
-import { hostname, tmpdir, userInfo } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
@@ -1323,10 +1323,19 @@ describe("slot: unwritable temp dir", () => {
   );
 
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  /** This process's user as icacls takes it in any locale: `*<SID>`, read from `whoami /user` (CSV values are not localized). */
+  function currentUserSid(): string {
+    const r = spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" });
+    const sid = /"(S-1-\d+(?:-\d+)+)"/.exec(r.stdout ?? "")?.[1];
+    if (r.status !== 0 || sid === undefined) throw new Error(`whoami /user gave no SID (exit ${r.status}): ${r.stdout}${r.stderr}`);
+    return `*${sid}`;
+  }
   it.skipIf(isRoot)("a read-only TEMP/TMPDIR (the default slot dir) falls back to the in-process semaphore and logs once (QA-1.4-12)", async () => {
     const ro = freshDir();
     const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
-    const user = process.env.USERDOMAIN && process.env.USERNAME ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : userInfo().username;
+    // icacls takes the process's own user as `*<SID>` (from `whoami /user`): an account name built from USERDOMAIN and
+    // USERNAME may not be this process's account, and fails to map on a localized Windows ("Não foi feito mapeamento").
+    const user = process.platform === "win32" ? currentUserSid() : "";
     if (process.platform === "win32") {
       // Non-elevated works: deny this user write (add file / add subdir) on the dir and its children.
       const r = spawnSync("icacls", [ro, "/deny", `${user}:(OI)(CI)(W)`], { encoding: "utf8" });

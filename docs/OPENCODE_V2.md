@@ -172,6 +172,17 @@ does), and neither does a call made while 1000 attempts are already in flight; b
 falls back to the foreground, and an explicit `background: true` is turned into
 `background: false`.
 
+**One-shot runs (`opencode run`, CI, scripts).** A background dispatch needs a host that keeps
+running: the protocol tells the orchestrator to end its turn after one, and a one-shot run
+exits right there, taking the running child with it. Set `MODEL_ROUTER_BACKGROUND=off` for those
+runs: it overrides `routing.background.mode` without editing the config (`off`, `model` or
+`auto`, case-insensitive; an unknown value warns once and the configured mode applies). With
+`off` every dispatch stays in the foreground and the orchestrator waits for its result on OpenCode
+2.0.x to 2.2; from 2.3 the host runs every subagent in the background whatever the router asks
+(#191), so there only the warning below reports the loss. When the
+plugin is disposed with a background child still running, it logs one warning naming the lost
+dispatches and this fix.
+
 **Held results.** When a backgrounded call has `required` verification, its result is held:
 the orchestrator does not see the child's output until the verdict exists. The host reports a
 finished child as a `<subagent sessionID=… state=…>` element (OpenCode 2.0.x) or as a
@@ -266,7 +277,12 @@ running, and the line `Do not report the task done while dispatches are listed h
 section with nothing to list is left out, and under `routing.background.mode: "off"` none
 of the three is rendered, unless a call with verification or a role call ran in the background
 anyway (#191, see **`off` and v1** above). Like the rest of the state they exist only on a root
-orchestrator session and are never written to its history.
+orchestrator session and are never written to its history. One exception: when the parent's
+turn ends while a child's line still says `router guarantees pending`, the router posts that
+child's annotation once, as an entry that resumes the parent, when its processing ends (at the
+turn's end if processing ended first). A turn that was stopped or failed posts nothing: the next
+request shows the annotation. Nothing is posted if a request already showed the annotation, or
+if the pending line was never shown.
 
 ## Child sessions, cancellation and verification
 

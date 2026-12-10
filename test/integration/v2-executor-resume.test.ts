@@ -46,7 +46,7 @@ afterEach(async () => {
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-c", "core.hooksPath=", "-c", "commit.gpgSign=false", ...args],
-    { cwd, windowsHide: true, encoding: "utf8", timeout: 5_000, stdio: "pipe" }).trim();
+    { cwd, windowsHide: true, encoding: "utf8", timeout: 30_000, stdio: "pipe" }).trim();
 }
 
 async function repository() {
@@ -263,8 +263,13 @@ function built(plugin: Awaited<ReturnType<typeof boot>>) {
   return { ...plugin.state.executor, deps: plugin.deps };
 }
 
-const TEST_MS = 60_000;
-const WAIT_MS = 15_000;
+// Each state change below is a run of real git processes through the assembled executor (launch, snapshot, commit,
+// integrate: dozens of hardened git calls each, see GIT_WORK_MS in v2-executor-assembly.test.ts). On a loaded Windows
+// machine a single transition took longer than 15 s (A13/A14 stuck at "integrating", QA-PDF21-2-20 at reads -1) while no
+// code path of the executor waits on a timer there. A wait polls, so a healthy run returns at once; the bound only delays
+// a genuine failure, and a test holds a few of them.
+const TEST_MS = 150_000;
+const WAIT_MS = 45_000;
 
 /** A scripted child can be held at an assertion boundary, but disposal always releases it. */
 function childGate() {
@@ -462,7 +467,10 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     expect(child.sessions[1]).not.toBe(child.sessions[0]);
     expect(second.cwd).toBe(firstSlot);
     expect(git(second.cwd, "rev-parse", "HEAD")).toBe(integrationHead);
-    expect(await readFile(join(second.cwd, "first.txt"), "utf8")).toBe("attempt 1\n");
+    // The restore runs with the user's line-ending conversion, as every other executor git call does: a user with
+    // core.autocrlf=true (Git for Windows' default) gets the file as every other checked-out file of the slot is, in CRLF.
+    const checkedOutAsCrlf = git(fixture.repo, "config", "--default", "false", "core.autocrlf") === "true";
+    expect(await readFile(join(second.cwd, "first.txt"), "utf8")).toBe(checkedOutAsCrlf ? "attempt 1\r\n" : "attempt 1\n");
     expect(git(second.cwd, "status", "--porcelain", "--untracked-files=all")).toMatch(/first\.txt/);
     expect((await executor.deps.store.read("plan-a")).tasks.T1?.attempts.map(attempt => attempt.n)).toEqual([1, 2]);
     expect(second.prompt).toContain("Your previous attempt's work (attempt 1, 1 files) is already in your work root as uncommitted changes. Continue it; do not start over.");

@@ -11,12 +11,13 @@ import {
   dropPartialCredential, errorMessage, quoteGitPath, GIT_OPERATIONS, gitArgv, gitCandidates, gitEnvironment, gitExecutable, gitTools, hardeningArgs, inspectGit,
   linkedTrackedDirectories, numstatNames, parseInheritedConfig, PROTOCOL_HARDENING, repositoryDriverArgs, repositoryOnlyDriverArgs, runBoundedProcess,
   selectGitExecutable, stripUrlUserinfo, validatePath, validateRef, workRootReadArgs, driverListingEnvironment, collectRepositoryDriverArgs,
-  DRIVER_SCOPE_ARGS, HOOK_SCOPE_ARGS, type DriverQuery, type GitInput, type GitInspectOptions, type GitOperation,
+  DRIVER_SCOPE_ARGS, HOOK_SCOPE_ARGS, realGitExecutable, type DriverQuery, type GitInput, type GitInspectOptions, type GitOperation,
 } from "../../src/router/git-tools";
 import { sensitiveGitPathspecs, SENSITIVE_PATH_PATTERNS } from "../../src/router/sensitive-paths";
 import { createGitRunner, withRepositoryDrivers } from "../../src/executor/git";
 import { setTreeKillSnapshotForTests } from "../../src/verify/exec";
 import { claimAsChild } from "../helpers/reused-parent";
+import { removeDirWhenReleased, waitUntil } from "../helpers/remove-dir";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -46,16 +47,18 @@ beforeEach(() => {
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   delete process.env.GIT_CONFIG_SYSTEM;
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   for (const name of INHERITED_ENV) {
     const value = savedEnv[name];
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
-  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-});
+  // Windows frees a directory only once the processes that had it as their cwd are really gone, which on a loaded runner can
+  // outlast `rmSync`'s own ~2 s of retries (EBUSY/EPERM on rmdir, windows-latest): retry within a 20 s budget, name the path.
+  await removeDirWhenReleased(root, { deadlineMs: 20_000 });
+  await removeDirWhenReleased(outside, { deadlineMs: 20_000 });
+}, 60_000);
 
 const slash = (path: string) => path.replaceAll("\\", "/");
 function gitIn(cwd: string, ...args: string[]): string {
@@ -152,6 +155,14 @@ const HAS_GIT_LFS = (() => {
   } catch {
     return false;
   }
+})();
+
+/** On Windows with a Git for Windows redirector selected: the git.exe it starts (the executor's runner uses it); else undefined. */
+const REAL_GIT_EXE = (() => {
+  if (!WIN) return undefined;
+  const selected = gitExecutable();
+  const real = realGitExecutable(selected, []);
+  return real === selected ? undefined : real;
 })();
 
 /** Deterministic transport faults without executing a replacement Git binary. */
@@ -855,28 +866,45 @@ describe("shell-free git inspection", () => {
     expect(await collectRepositoryDriverArgs(fake("local\0file:.git/config\0lfs.storage\nx\0"), root, { forwardUser: true }))
       .toEqual(["-c", "lfs.storage="]);
     expect(asked.map(({ args }) => args[0])).toEqual(["config"]);
-    // The work tree's .lfsconfig (where rev-parse puts the work tree): read with --file, and nothing else.
+    // With a program configured the three follow-ups (rev-parse and both blobs) start together, in this order, before it is known
+    // whether the work tree has the file: the listing is the only query started alone, and what a result is used for is decided
+    // afterwards, in the order git-lfs picks the file.
+    const top = { args: ["rev-parse", "--show-toplevel"], anyExit: true };
+    // F1: none of the three reads follows an include (git does for a blob by default, and the target would be opened, a network
+    // path included, before the refusal of the directive below can look at it).
+    const index = { args: ["config", "--blob", ":.lfsconfig", "--no-includes", "-z", "--list"], anyExit: true };
+    const headBlob = { args: ["config", "--blob", "HEAD:.lfsconfig", "--no-includes", "-z", "--list"], anyExit: true };
+    const indexReply = { code: 0, stdout: "lfs.storage\nx\0" };
+    const headReply = { code: 0, stdout: "lfs.customtransfer.u.args\nevil\0" };
+    // The work tree's .lfsconfig (where rev-parse puts the work tree): read with --file; the blobs, asked anyway, are not used.
     asked.length = 0;
     writeFileSync(lfsconfig, "");
-    expect(await collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "lfs.customtransfer.t.path.access\nevil\0lfs.url\nhttps://h\0" } }),
-      root, { forwardUser: true })).toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
-    expect(asked.slice(1)).toEqual([{ args: ["rev-parse", "--show-toplevel"], anyExit: true },
-      { args: ["config", "--file", lfsconfig, "-z", "--list"], anyExit: false }]);
-    // Without it: the index's; when git cannot read that blob, HEAD's (keeping what git printed before failing).
+    expect(await collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "lfs.customtransfer.t.path.access\nevil\0lfs.url\nhttps://h\0" },
+      blobs: { ":.lfsconfig": indexReply, "HEAD:.lfsconfig": headReply } }), root, { forwardUser: true }))
+      .toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob, { args: ["config", "--file", lfsconfig, "--no-includes", "-z", "--list"], anyExit: false }]);
+    // Without it: the index's (HEAD's, asked together with it, is not used); when git cannot read that blob, HEAD's
+    // (keeping what git printed before failing).
     rmSync(lfsconfig);
     asked.length = 0;
-    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } } }), root, { forwardUser: true }))
+    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": indexReply, "HEAD:.lfsconfig": headReply } }), root, { forwardUser: true }))
       .toEqual([...forwarded, "-c", "lfs.storage="]);
-    expect(asked.slice(2)).toEqual([{ args: ["config", "--blob", ":.lfsconfig", "-z", "--list"], anyExit: true }]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
     asked.length = 0;
-    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 128, stdout: "lfs.storage\nx\0" },
-      "HEAD:.lfsconfig": { code: 0, stdout: "lfs.customtransfer.u.args\nevil\0" } } }), root, { forwardUser: true }))
+    expect(await collectRepositoryDriverArgs(fake(program, { blobs: { ":.lfsconfig": { code: 128, stdout: "lfs.storage\nx\0" }, "HEAD:.lfsconfig": headReply } }),
+      root, { forwardUser: true }))
       .toEqual([...forwarded, "-c", "lfs.storage=", "-c", "lfs.customtransfer.u.args="]);
-    expect(asked.slice(3)).toEqual([{ args: ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"], anyExit: true }]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
+    // Neither blob: nothing more is read.
+    asked.length = 0;
+    expect(await collectRepositoryDriverArgs(fake(program), root, { forwardUser: true })).toEqual(forwarded);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
     // No work tree (rev-parse fails): the blobs. A merge driver opens the gate as a filter does.
+    asked.length = 0;
     expect(await collectRepositoryDriverArgs(fake("global\0file:x\0merge.lfs.driver\ngit lfs merge-driver\0", { top: { code: 128, stdout: "" },
       blobs: { ":.lfsconfig": { code: 0, stdout: "core.askpass\nevil\0" } } }), root, { forwardUser: true }))
       .toEqual(["-c", "merge.lfs.driver=git lfs merge-driver", "-c", "core.askpass="]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob]);
     // Finding 4: an include directive in the file git-lfs reads refuses the call (git would open the included file).
     writeFileSync(lfsconfig, "");
     await expect(collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "include.path\n//host/share/x\0" } }), root, { forwardUser: true }))
@@ -891,6 +919,178 @@ describe("shell-free git inspection", () => {
     };
     writeFileSync(lfsconfig, "[");
     await expect(collectRepositoryDriverArgs(failing, root, { forwardUser: true })).rejects.toThrow(/exit 128/);
+  });
+  describe("collectRepositoryDriverArgs forwardUser (#184): the .lfsconfig follow-ups start together", () => {
+    const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
+    const forwarded = ["-c", "filter.lfs.process=git-lfs filter-process"];
+    type Reply = { code: number; stdout: string };
+    const NO_BLOB: Reply = { code: 128, stdout: "" };
+    const idle = (milliseconds = 20) => new Promise<void>(done => setTimeout(done, milliseconds));
+    /** What a query asks: the listing, the toplevel, the work tree's file or one of the two blobs (named as git is asked for it). */
+    const keyOf = (args: readonly string[]): string => args.includes("--show-scope") ? "listing" : args[0] === "rev-parse" ? "top"
+      : args.includes("--file") ? "file" : (args[args.indexOf("--blob") + 1] ?? "?");
+    /** The listing and the file read answer at once; each follow-up answers (or rejects) when its gate is released. */
+    function gated(replies: Record<string, Reply | Error> = {}, signal?: AbortSignal) {
+      const started: string[] = [];
+      const finished: string[] = [];
+      const gates = new Map<string, () => void>();
+      const query: DriverQuery = args => {
+        const key = keyOf(args);
+        started.push(key);
+        const reply = replies[key] ?? (key === "listing" ? { code: 0, stdout: program } : key === "top" ? { code: 0, stdout: `${slash(root)}\n` } : key === "file" ? { code: 0, stdout: "" } : NO_BLOB);
+        if (key === "listing" || key === "file") return Promise.resolve(reply as Reply);
+        return new Promise<Reply>((resolve, reject) => {
+          const answer = () => { finished.push(key); if (reply instanceof Error) reject(reply); else resolve(reply); };
+          gates.set(key, answer);
+          signal?.addEventListener("abort", () => { setTimeout(() => { finished.push(key); reject(new Error("Git inspection aborted")); }, 5); }, { once: true });
+        });
+      };
+      const release = (...keys: string[]) => {
+        for (const key of keys) {
+          const gate = gates.get(key);
+          if (gate === undefined) throw new Error(`${key} was never started`);
+          gate();
+        }
+      };
+      return { query, started, finished, release };
+    }
+    const settledWithin = async (result: Promise<unknown>, milliseconds = 30) => {
+      let done = false;
+      void result.then(() => { done = true; }, () => { done = true; });
+      await idle(milliseconds);
+      return done;
+    };
+
+    it("the toplevel and both blobs start together once the listing names a program; none waits for another", async () => {
+      const g = gated({ ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" }, top: NO_BLOB });
+      const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+      await vi.waitFor(() => expect(g.started).toEqual(["listing", "top", ":.lfsconfig", "HEAD:.lfsconfig"]));
+      expect(g.finished).toEqual([]); // all three are in flight at once: none has answered
+      g.release("HEAD:.lfsconfig", "top");
+      expect(await settledWithin(result)).toBe(false); // the index's answer, first in precedence, is still outstanding
+      g.release(":.lfsconfig");
+      expect(await result).toEqual([...forwarded, "-c", "lfs.storage="]);
+      expect(g.started).toEqual(["listing", "top", ":.lfsconfig", "HEAD:.lfsconfig"]);
+    });
+    it("a blob still in flight is awaited before the work tree's file is used, whatever order they answer in", async () => {
+      writeFileSync(join(root, ".lfsconfig"), "");
+      const g = gated({ file: { code: 0, stdout: "lfs.url\nhttps://h\0" }, ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } });
+      const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+      await vi.waitFor(() => expect(g.started).toEqual(["listing", "top", ":.lfsconfig", "HEAD:.lfsconfig"]));
+      g.release("top");
+      expect(await settledWithin(result)).toBe(false);
+      g.release("HEAD:.lfsconfig");
+      expect(await settledWithin(result)).toBe(false);
+      g.release(":.lfsconfig");
+      expect(await result).toEqual(forwarded); // the file's, not the index's lfs.storage
+      expect(g.started.at(-1)).toBe("file");
+    });
+    it("a follow-up that fails fails the listing only after the others have answered, with no unhandled rejection", async () => {
+      const unhandled: unknown[] = [];
+      const watch = (reason: unknown) => { unhandled.push(reason); };
+      process.on("unhandledRejection", watch);
+      try {
+        const g = gated({ ":.lfsconfig": new Error("index query failed"), "HEAD:.lfsconfig": new Error("head query failed"), top: new Error("top query failed") });
+        const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+        const rejected = expect(result).rejects.toThrow("top query failed"); // the serial order: the toplevel first
+        await vi.waitFor(() => expect(g.started).toHaveLength(4));
+        g.release(":.lfsconfig");
+        expect(await settledWithin(result)).toBe(false);
+        g.release("HEAD:.lfsconfig");
+        expect(await settledWithin(result)).toBe(false);
+        g.release("top");
+        await rejected;
+        expect(g.finished).toEqual([":.lfsconfig", "HEAD:.lfsconfig", "top"]); // nothing was still running
+        await idle(50);
+        expect(unhandled).toEqual([]);
+      } finally { process.off("unhandledRejection", watch); }
+    });
+    it("an abort while the follow-ups are in flight reaches all three, and the listing fails once each has stopped", async () => {
+      const controller = new AbortController();
+      const g = gated({}, controller.signal);
+      const result = collectRepositoryDriverArgs(g.query, root, { forwardUser: true });
+      const rejected = expect(result).rejects.toThrow("aborted");
+      await vi.waitFor(() => expect(g.started).toHaveLength(4));
+      controller.abort();
+      await rejected;
+      expect([...g.finished].sort()).toEqual([":.lfsconfig", "HEAD:.lfsconfig", "top"]);
+    });
+    it.each([
+      ["the work tree's file, blobs that fail are not read", true, { ":.lfsconfig": new Error("index failed"), "HEAD:.lfsconfig": new Error("head failed") }, forwarded],
+      ["the work tree's file, no blob", true, {}, forwarded],
+      ["the index blob, HEAD's failing query is not read", false, { ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" }, "HEAD:.lfsconfig": new Error("head failed") },
+        [...forwarded, "-c", "lfs.storage="]],
+      ["the index blob failing: that failure", false, { ":.lfsconfig": new Error("index failed"), "HEAD:.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } }, /index failed/],
+      ["the index blob timing out: that failure", false, { ":.lfsconfig": new Error("Git driver configuration query timed out") }, /query timed out/],
+      ["HEAD's blob failing after the index's was not found: that failure", false, { "HEAD:.lfsconfig": new Error("head failed") }, /head failed/],
+      ["the toplevel failing: that failure, before the blobs'", false, { top: new Error("top failed"), ":.lfsconfig": new Error("index failed") }, /top failed/],
+      ["the toplevel failing, blobs fine: that failure", false, { top: new Error("top failed"), ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } }, /top failed/],
+      ["the toplevel not answered with a work tree: the blobs", false, { top: { code: 128, stdout: "" }, ":.lfsconfig": { code: 0, stdout: "lfs.storage\nx\0" } },
+        [...forwarded, "-c", "lfs.storage="]],
+      ["no .lfsconfig anywhere", false, {}, forwarded],
+    ] as const)("the outcome is the serial one: %s", async (_name, file, replies, expected) => {
+      if (file) writeFileSync(join(root, ".lfsconfig"), "");
+      const unhandled: unknown[] = [];
+      const watch = (reason: unknown) => { unhandled.push(reason); };
+      process.on("unhandledRejection", watch);
+      try {
+        const query: DriverQuery = async args => {
+          const key = keyOf(args);
+          const reply: Reply | Error | undefined = (replies as Record<string, Reply | Error>)[key];
+          await Promise.resolve();
+          if (reply instanceof Error) throw reply;
+          if (reply !== undefined) return reply;
+          return key === "listing" ? { code: 0, stdout: program } : key === "top" ? { code: 0, stdout: `${slash(root)}\n` } : key === "file" ? { code: 0, stdout: "" } : NO_BLOB;
+        };
+        const result = collectRepositoryDriverArgs(query, root, { forwardUser: true });
+        if (expected instanceof RegExp) await expect(result).rejects.toThrow(expected); else expect(await result).toEqual(expected);
+        await idle(30);
+        expect(unhandled).toEqual([]);
+      } finally { process.off("unhandledRejection", watch); }
+    });
+    it("repositoryDriverArgs: one process with no program; with one, three more start together through spawnBounded, with the listing's argv, environment and cwd", async () => {
+      const spawned: { args: readonly string[]; env: unknown; cwd: unknown; child: childProcess.ChildProcess & { stdout: PassThrough } }[] = [];
+      vi.mocked(childProcess.spawn).mockImplementation((_executable, args, options) => {
+        const child = Object.assign(new childProcess.ChildProcess(), { pid: undefined, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
+        spawned.push({ args: Array.isArray(args) ? args : [], env: options?.env, cwd: options?.cwd, child });
+        return child;
+      });
+      const finish = (index: number, code: number, stdout = "") => {
+        const child = spawned[index]?.child;
+        if (child === undefined) throw new Error(`process ${index} was never started`);
+        if (stdout !== "") child.stdout.emit("data", Buffer.from(stdout));
+        child.emit("exit", code);
+        child.emit("close", code);
+      };
+      const tail = (index: number) => spawned[index]?.args.slice(hardeningArgs().length);
+      const options = { executable: "git-under-test", forwardUser: true, required: true, env: { PATH: "x" } };
+      // No program configured: the listing is the only process.
+      const plainResult = repositoryDriverArgs(root, options);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      finish(0, 0, "local\0file:.git/config\0lfs.storage\nx\0");
+      expect(await plainResult).toEqual(["-c", "lfs.storage="]);
+      await idle(30);
+      expect(spawned).toHaveLength(1);
+      expect(tail(0)).toEqual(["config", "-z", "--show-scope", "--show-origin", "--list"]);
+      // A program configured: the listing, then the toplevel and both blobs with none finished.
+      spawned.length = 0;
+      const result = repositoryDriverArgs(root, options);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      finish(0, 0, program);
+      await vi.waitFor(() => expect(spawned).toHaveLength(4));
+      expect(spawned.map((_, index) => tail(index))).toEqual([["config", "-z", "--show-scope", "--show-origin", "--list"], ["rev-parse", "--show-toplevel"],
+        ["config", "--blob", ":.lfsconfig", "--no-includes", "-z", "--list"], ["config", "--blob", "HEAD:.lfsconfig", "--no-includes", "-z", "--list"]]);
+      for (const { args, env, cwd } of spawned) {
+        expect(args.slice(0, hardeningArgs().length)).toEqual(hardeningArgs());
+        expect(env).toBe(spawned[0]?.env);
+        expect(cwd).toBe(root);
+      }
+      finish(3, 128);
+      finish(2, 0, "lfs.storage\nx\0");
+      finish(1, 128);
+      expect(await result).toEqual([...forwarded, "-c", "lfs.storage="]);
+      expect(spawned).toHaveLength(4);
+    });
   });
   it("collectRepositoryDriverArgs (#184): a config-based hook (hook.<name>.command|event) of the repository refuses the call", async () => {
     const entry = (scope: string, key: string, value: string) => `${scope}\0file:.git/config\0${key}\n${value}\0`;
@@ -936,6 +1136,60 @@ describe("shell-free git inspection", () => {
     // A hook listing that cannot be read fails closed.
     await expect(collectRepositoryDriverArgs(fake(entry("local", "filter.x.clean", "evil"), { hooks: { code: 128, stdout: "" } }), root))
       .rejects.toThrow(/Cannot read the repository's hook configuration \(exit 128\)/);
+  });
+  it("collectRepositoryDriverArgs forwardUser (#184, F1): no .lfsconfig read opens an include's target; the directive is still refused where it is read", async () => {
+    const included = join(outside, "included.lfsconfig");
+    writeFileSync(included, "[lfs]\n\turl = https://included.invalid/lfs\n");
+    repository();
+    git("config", "filter.zz.clean", "cat"); // a program: the .lfsconfig reads start
+    const lfsconfig = join(root, ".lfsconfig");
+    const withInclude = `[include]\n\tpath = ${slash(included)}\n`;
+    const log: { args: string[]; stdout: string }[] = [];
+    const query: DriverQuery = async (args, options) => {
+      const r = childProcess.spawnSync(gitExecutable(), [...hardeningArgs(), ...args], { cwd: root, env: driverListingEnvironment(), encoding: "utf8" });
+      log.push({ args: [...args], stdout: r.stdout });
+      if (r.status !== 0 && r.status !== 1 && options?.anyExit !== true) throw new Error(`exit ${String(r.status)}`);
+      return { code: r.status, stdout: r.stdout };
+    };
+    const list = () => { log.length = 0; return collectRepositoryDriverArgs(query, root, { forwardUser: true }); };
+    const lfsReads = () => log.filter(q => q.args.includes("--blob") || q.args.includes("--file"));
+    // What git printed for these reads: the directive itself is listed, the included file's key never.
+    const sawTarget = () => lfsReads().some(q => q.stdout.includes("included.invalid"));
+    const refusal = /\.lfsconfig includes another file/;
+    // 1. The work tree's file (committed, so the index and HEAD hold the directive too).
+    writeFileSync(lfsconfig, withInclude); git("add", ".lfsconfig"); git("commit", "-qm", "lfsconfig");
+    await expect(list()).rejects.toThrow(refusal);
+    expect(lfsReads().length).toBe(3); // the file and both blobs
+    expect(lfsReads().every(q => q.args.includes("--no-includes"))).toBe(true);
+    expect(lfsReads().some(q => q.stdout.includes("include.path"))).toBe(true);
+    expect(sawTarget()).toBe(false);
+    // 2. Only HEAD's blob (no file, nothing in the index).
+    git("rm", "-q", "--cached", ".lfsconfig"); rmSync(lfsconfig);
+    await expect(list()).rejects.toThrow(refusal);
+    expect(sawTarget()).toBe(false);
+    // 3. A clean index blob, the include only in HEAD's: the index blob is the one read, nothing refuses (HEAD's is not looked at).
+    writeFileSync(lfsconfig, "[lfs]\n\tstorage = clean\n"); git("add", ".lfsconfig"); rmSync(lfsconfig);
+    expect(await list()).toContain("lfs.storage=");
+    expect(sawTarget()).toBe(false);
+    // 4. Only the index's blob (HEAD has none).
+    git("rm", "-q", "--cached", ".lfsconfig"); git("commit", "-qm", "drop");
+    writeFileSync(lfsconfig, withInclude); git("add", ".lfsconfig"); rmSync(lfsconfig);
+    await expect(list()).rejects.toThrow(refusal);
+    expect(sawTarget()).toBe(false);
+  }, 60_000);
+  it("collectRepositoryDriverArgs forwardUser (F2): a blob query the precedence does not read still ends the listing at the deadline when it hangs", async () => {
+    const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
+    writeFileSync(join(root, ".lfsconfig"), "");
+    const queryWith = (hangMs: number): DriverQuery => async args => {
+      if (args.includes("--show-scope")) return { code: 0, stdout: program };
+      if (args[0] === "rev-parse") return { code: 0, stdout: `${slash(root)}\n` };
+      if (args.includes("--file")) return { code: 0, stdout: "" };
+      await new Promise(done => setTimeout(done, hangMs)); // a blob query: not read, the work tree's file is
+      return { code: 128, stdout: "" };
+    };
+    expect(await collectRepositoryDriverArgs(queryWith(0), root, { forwardUser: true, deadline: performance.now() + 5_000 }))
+      .toEqual(["-c", "filter.lfs.process=git-lfs filter-process"]);
+    await expect(collectRepositoryDriverArgs(queryWith(120), root, { forwardUser: true, deadline: performance.now() + 40 })).rejects.toThrow(/query timed out/);
   });
   it("collectRepositoryDriverArgs forwardUser (#184): the work tree's .lfsconfig must be a regular file git reads with exit 0", async () => {
     const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
@@ -1444,6 +1698,171 @@ describe("shell-free git inspection", () => {
     if (!WIN) expect(registry).toEqual([]);
     else for (const candidate of registry) expect(candidate).toMatch(/git\.exe$/i);
   });
+  describe("realGitExecutable: Git for Windows' redirector to the git.exe it starts", () => {
+    const root = "C:\\Program Files\\Git";
+    const redirector = `${root}\\cmd\\git.exe`;
+    const sibling = (layout: string) => `${root}\\${layout}\\bin\\git.exe`;
+    const guards = ["D:\\work\\repo"];
+    /** A file system of exactly `present` (each its own real path), recording which paths were asked about. */
+    const system = (present: readonly string[], overrides: Record<string, string> = {}) => {
+      const asked: string[] = [];
+      return { asked, real: (path: string) => { asked.push(path); return overrides[path] ?? (present.includes(path) ? path : undefined); } };
+    };
+    const outsideGuards = (real: string, dirs: readonly string[]) => !dirs.some(dir => real.toLowerCase().startsWith(`${dir.toLowerCase()}\\`));
+    const resolveWith = (selected: string, present: readonly string[], overrides: Record<string, string> = {}, dirs: readonly string[] = guards, platform: NodeJS.Platform = "win32") => {
+      const fs = system(present, overrides);
+      return { result: realGitExecutable(selected, dirs, platform, { real: fs.real, outside: outsideGuards, homes: ["C:\\Users\\nobody"], realDir: dir => dir }), asked: fs.asked };
+    };
+    it("a redirector with the one git.exe of its install's layout resolves to it (mingw64, clangarm64, mingw32)", () => {
+      for (const layout of ["mingw64", "clangarm64", "mingw32"]) {
+        expect(resolveWith(redirector, [redirector, sibling(layout)]).result, layout).toBe(sibling(layout));
+      }
+      // Windows paths are case-insensitive; the real path git.exe has on disk is what runs.
+      expect(resolveWith(redirector.toUpperCase(), [], { [`${root.toUpperCase()}\\mingw64\\bin\\git.exe`]: sibling("mingw64") }).result).toBe(sibling("mingw64"));
+    });
+    it("looks only at the three siblings of the redirector's own install: never PATH, never another directory", () => {
+      const { asked, result } = resolveWith(redirector, [sibling("mingw64")]);
+      expect(result).toBe(sibling("mingw64"));
+      expect(asked).toEqual([sibling("mingw64"), sibling("clangarm64"), sibling("mingw32")]);
+    });
+    it("keeps the redirector when the sibling is missing, ambiguous, a link or a directory the work root guards", () => {
+      expect(resolveWith(redirector, []).result).toBe(redirector);
+      // A sibling that is not a file is not found by realFile either: the same answer.
+      expect(resolveWith(redirector, [redirector]).result).toBe(redirector);
+      // Two layouts: which one the redirector would start is its own choice: keep it.
+      expect(resolveWith(redirector, [sibling("mingw64"), sibling("clangarm64")]).result).toBe(redirector);
+      // A link anywhere on the sibling's path (its real path differs from the path itself) is not trusted.
+      expect(resolveWith(redirector, [sibling("mingw64")], { [sibling("mingw64")]: "D:\\elsewhere\\git.exe" }).result).toBe(redirector);
+      expect(resolveWith(redirector, [sibling("mingw64")], { [sibling("mingw64")]: `${root}\\other\\bin\\git.exe` }).result).toBe(redirector);
+      // The same trust check as the redirector's: outside every work-root guard.
+      expect(resolveWith(redirector, [sibling("mingw64")], {}, [`${root}\\mingw64`]).result).toBe(redirector);
+      expect(resolveWith(redirector, [sibling("mingw64")], {}, [root]).result).toBe(redirector);
+    });
+    it("F3: keeps the redirector when the user's home directory (its bin) is, or is inside, a work-root guard", () => {
+      const home = "C:\\Users\\u";
+      const resolveHome = (dirs: readonly string[]) => {
+        const fs = system([sibling("mingw64")]);
+        return realGitExecutable(redirector, dirs, "win32", { real: fs.real, outside: outsideGuards, homes: [home], realDir: dir => dir });
+      };
+      expect(resolveHome(["D:\\work\\repo"])).toBe(sibling("mingw64")); // a work root elsewhere
+      expect(resolveHome(["C:\\Users\\u\\other"])).toBe(sibling("mingw64")); // a sibling directory of home\bin
+      expect(resolveHome(["C:\\Users\\u\\bin\\sub"])).toBe(sibling("mingw64")); // below home\bin: not above it
+      expect(resolveHome([home])).toBe(redirector); // the work root is the home directory (a dotfiles repository)
+      expect(resolveHome(["C:\\Users"])).toBe(redirector); // contains it
+      expect(resolveHome(["c:\\users\\U\\"])).toBe(redirector); // the same path rules as the guards: case-insensitive
+      expect(resolveHome(["C:\\Users\\u\\bin"])).toBe(redirector); // at home\bin itself
+      expect(resolveHome(["D:\\work\\repo", "C:\\"])).toBe(redirector); // any guard
+    });
+    it("N1: every home git may build $HOME/bin from is checked (HOME, HOMEDRIVE+HOMEPATH, homedir()); unusable candidates are ignored", () => {
+      const fs = system([sibling("mingw64")]);
+      const run = (homes: readonly (string | undefined)[], dirs: readonly string[]) =>
+        realGitExecutable(redirector, dirs, "win32", { real: fs.real, outside: outsideGuards, homes, realDir: dir => dir });
+      const at = ["C:\\Users\\a"];
+      expect(run(["C:\\Users\\a", undefined, "C:\\Users\\b"], at)).toBe(redirector); // HOME
+      expect(run(["C:\\Users\\b", "C:\\Users\\a", "C:\\Users\\c"], at)).toBe(redirector); // HOMEDRIVE + HOMEPATH
+      expect(run(["C:\\Users\\b", undefined, "C:\\Users\\a"], at)).toBe(redirector); // homedir()
+      expect(run(["", "relative\\dir", undefined], at)).toBe(sibling("mingw64")); // empty, relative, unset: ignored
+      expect(run(["C:\\Users\\b", "C:\\Users\\c"], at)).toBe(sibling("mingw64")); // every candidate away from the guards
+      // From the environment the runner's git gets (process.env): HOME, else HOMEDRIVE + HOMEPATH.
+      const saved = { HOME: process.env.HOME, HOMEDRIVE: process.env.HOMEDRIVE, HOMEPATH: process.env.HOMEPATH };
+      const fromEnv = () => realGitExecutable(redirector, at, "win32", { real: fs.real, outside: outsideGuards, realDir: dir => dir });
+      try {
+        delete process.env.HOME; process.env.HOMEDRIVE = "C:"; process.env.HOMEPATH = "\\Users\\a";
+        expect(fromEnv()).toBe(redirector);
+        delete process.env.HOMEDRIVE; delete process.env.HOMEPATH; process.env.HOME = "C:\\Users\\a";
+        expect(fromEnv()).toBe(redirector);
+        process.env.HOME = "C:\\Users\\b";
+        expect(fromEnv()).toBe(sibling("mingw64"));
+      } finally {
+        for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+      }
+    });
+    it("N2: a home or a guard that cannot be resolved keeps the redirector and never throws", () => {
+      const fs = system([sibling("mingw64")]);
+      const run = (realDir: (dir: string) => string) =>
+        realGitExecutable(redirector, ["D:\\work\\repo"], "win32", { real: fs.real, outside: outsideGuards, homes: ["C:\\Users\\a"], realDir });
+      expect(run(dir => dir)).toBe(sibling("mingw64"));
+      expect(run(dir => { if (dir === "C:\\Users\\a") throw new Error("EIO"); return dir; })).toBe(redirector);
+      expect(run(dir => { if (dir === "D:\\work\\repo") throw new Error("EIO"); return dir; })).toBe(redirector);
+    });
+    it("N3: a home path component that only starts with two dots is below a guard, not outside it", () => {
+      const fs = system([sibling("mingw64")]);
+      const run = (home: string) => realGitExecutable(redirector, ["C:\\Users"], "win32", { real: fs.real, outside: outsideGuards, homes: [home], realDir: dir => dir });
+      expect(run("C:\\Users\\..x")).toBe(redirector);
+      expect(run("C:\\Other\\a")).toBe(sibling("mingw64"));
+    });
+    it("N4: with everything injected the only file system reads are the injected ones", () => {
+      const fs = system([sibling("mingw64")]);
+      const realDir = vi.fn((dir: string) => dir);
+      expect(realGitExecutable(redirector, ["D:\\work\\other", "D:\\work\\repo"], "win32", { real: fs.real, outside: outsideGuards, homes: ["C:\\Users\\a", undefined], realDir }))
+        .toBe(sibling("mingw64"));
+      expect(realDir.mock.calls.map(([dir]) => dir)).toEqual(["C:\\Users\\a", "D:\\work\\other", "D:\\work\\repo"]);
+      expect(fs.asked).toEqual([sibling("mingw64"), sibling("clangarm64"), sibling("mingw32")]);
+    });
+    it("is a redirector only as <install>\\cmd\\git.exe: a shim, a bin\\git.exe, another name, a relative path or no path keeps what was selected", () => {
+      const present = [sibling("mingw64"), "C:\\Users\\u\\scoop\\apps\\git\\current\\mingw64\\bin\\git.exe", `${root}\\mingw64\\git.exe`];
+      for (const selected of ["C:\\Users\\u\\scoop\\shims\\git.exe", `${root}\\bin\\git.exe`, `${root}\\mingw64\\bin\\git.exe`, `${root}\\cmd\\git.cmd`,
+        `${root}\\cmd\\git-lfs.exe`, `${root}\\other\\git.exe`, "cmd\\git.exe", "git", "C:\\git.exe", ""]) {
+        const { result, asked } = resolveWith(selected, present);
+        expect(result, selected).toBe(selected);
+        expect(asked, selected).toEqual([]);
+      }
+    });
+    it("only on win32: another platform keeps what was selected, with no file system call", () => {
+      for (const platform of ["linux", "darwin", "freebsd"] as const) {
+        const { result, asked } = resolveWith(redirector, [sibling("mingw64")], {}, guards, platform);
+        expect(result).toBe(redirector);
+        expect(asked).toEqual([]);
+      }
+    });
+    it.runIf(WIN)("on this machine's file system: a real layout resolves to the sibling, outside the work root only, and a link is not followed", () => {
+      const install = join(outside, "Git");
+      mkdirSync(join(install, "cmd"), { recursive: true });
+      mkdirSync(join(install, "mingw64", "bin"), { recursive: true });
+      writeFileSync(join(install, "cmd", "git.exe"), "");
+      writeFileSync(join(install, "mingw64", "bin", "git.exe"), "");
+      const selected = realpathSync.native(join(install, "cmd", "git.exe"));
+      const real = realpathSync.native(join(install, "mingw64", "bin", "git.exe"));
+      expect(realGitExecutable(selected, [root])).toBe(real);
+      expect(realGitExecutable(selected, [install])).toBe(selected); // the install is a guarded directory
+      expect(realGitExecutable(selected, [join(install, "mingw64")])).toBe(selected);
+      // The sibling's directory is a junction to somewhere else: its real path is not under the install.
+      rmSync(join(install, "mingw64"), { recursive: true });
+      const target = join(outside, "elsewhere", "bin");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, "git.exe"), "");
+      symlinkSync(join(outside, "elsewhere"), join(install, "mingw64"), "junction");
+      expect(realGitExecutable(selected, [root])).toBe(selected);
+    });
+  });
+  it.runIf(WIN && REAL_GIT_EXE !== undefined)("the executor's runner starts the install's real git.exe, and a checkout, a rebase, a filter and git-lfs work through it", async () => {
+    repository();
+    git("checkout", "-q", "-b", "feature"); writeFileSync(join(root, "feature.txt"), "f\n"); git("add", "feature.txt"); git("commit", "-qm", "feature");
+    git("checkout", "-q", "main"); writeFileSync(join(root, "main.txt"), "m\n"); git("add", "main.txt"); git("commit", "-qm", "main");
+    // The user's own filter (global configuration, forwarded by the driver listing) runs through git's sh and its coreutils.
+    writeFileSync(process.env.GIT_CONFIG_GLOBAL ?? "", "[filter \"up\"]\n\tclean = tr a-z A-Z\n");
+    const calls = vi.mocked(childProcess.spawn);
+    calls.mockClear();
+    const runner = withRepositoryDrivers(createGitRunner({ mode: "hardened", toplevel: root }), root);
+    const run = async (...args: string[]) => {
+      const result = await runner.run([...hardeningArgs(), "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "core.editor=:", ...args],
+        { cwd: root, timeoutMs: 60_000 });
+      expect(result.code, `${args.join(" ")}: ${result.stderr}`).toBe(0);
+      return result.stdout;
+    };
+    await run("checkout", "-q", "feature");
+    await run("rebase", "main");
+    expect((await run("log", "--format=%s", "-3")).trim().split(/\r?\n/)).toEqual(["feature", "main", "initial"]);
+    expect(existsSync(join(root, "main.txt"))).toBe(true);
+    writeFileSync(join(root, ".gitattributes"), "*.up filter=up\n");
+    writeFileSync(join(root, "a.up"), "hello\n");
+    await run("add", ".gitattributes", "a.up");
+    expect(await run("show", ":a.up")).toBe("HELLO\n");
+    if (HAS_GIT_LFS) expect(await run("lfs", "version")).toMatch(/^git-lfs\//);
+    const started = calls.mock.calls.map(([file]) => String(file));
+    expect(started.length).toBeGreaterThanOrEqual(8); // each call and the listing before it
+    expect(new Set(started)).toEqual(new Set([REAL_GIT_EXE]));
+  }, 120_000);
   it("rejects a failed spawn and an aborted directory scan", async () => {
     await expect(runBoundedProcess(join(outside, "no-such-git.exe"), [], root)).rejects.toThrow();
     const aborted = new AbortController(); aborted.abort();
@@ -1585,6 +2004,17 @@ describe("shell-free git inspection", () => {
       older.kill();
       controller.abort();
       await settled;
+      // The aborted parent and the descendant had `root` as their cwd, and Windows frees a directory only once the processes
+      // are really gone: `settled` and `alive(pid)` can come first (EBUSY on rmdir, windows-latest). The spawned processes
+      // are awaited through their handles, and the removal retries within the shared 20 s budget, not the afterEach's ~2 s.
+      const processes = vi.mocked(childProcess.spawn).mock.results
+        .flatMap(result => result.type === "return" ? [result.value as childProcess.ChildProcess] : []);
+      // The abort settles after SETTLE_GRACE_MS, not when the kill's PowerShell ended: its report (and the warning a failed
+      // kill logs) arrives on its `close`. Wait for it here, or it lands in the next test's `console.warn` spy (#256 L1).
+      const killers = processes.slice(2);
+      await waitUntil(() => killers.every(killer => killer.exitCode !== null && (killer.stdout?.closed ?? true)), 20_000);
+      await new Promise(done => setImmediate(done));
+      await removeDirWhenReleased(root, { children: processes.slice(0, 2), deadlineMs: 20_000 });
     }
   }, 60_000);
   it.runIf(WIN)("#256 L1: a stop after the child's exit spawns no tree kill and kills nothing (its pid may be another process's)", async () => {
@@ -1599,7 +2029,7 @@ describe("shell-free git inspection", () => {
     await new Promise(done => setTimeout(done, 100));
     expect(vi.mocked(childProcess.spawn)).toHaveBeenCalledTimes(1);
     expect(child.kill).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
+    expect(warn.mock.calls).toEqual([]);
   });
   it("a second `error` of the child (a failing kill) finds a listener instead of throwing", async () => {
     const child = Object.assign(new childProcess.ChildProcess(), { pid: undefined, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });

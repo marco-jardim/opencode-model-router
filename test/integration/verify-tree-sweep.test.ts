@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,7 @@ import {
   SWEEP_TIMEOUT_MS, deadSweepFunctionsForTests, endLiveTrees, killRecordedTrees, liveRoot, liveTreeKillScriptForTests, orphanSweepFunctionsForTests,
   setTreeKillSnapshotForTests, type LiveRoot, type LiveTreeKill,
 } from "../../src/verify/exec";
-import { killOwned, ownedPid, type OwnedPid } from "../helpers/owned-process";
+import { killOwned, ownedPid, ownedPidFile, type OwnedPid } from "../helpers/owned-process";
 import { psCwd } from "../helpers/ps-cwd";
 import { claimAsChild } from "../helpers/reused-parent";
 import { removeDirWhenReleased } from "../helpers/remove-dir";
@@ -107,9 +107,26 @@ const owned: OwnedPid[] = [];
 
 afterEach(async () => {
   for (const c of children.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill();
-  await killOwned(owned.splice(0));
+  // A test that failed or timed out before it recorded its detached HOLDs (or whose sweep under test missed one) would leave
+  // them running past the file: every HOLD writes its own pid file first thing, so each one found is ended too, through the
+  // same identity check (created no later than its pid file, command line naming the test's directory).
+  await killOwned([...owned.splice(0), ...dirs.flatMap(holdPidFiles)]);
   for (const d of dirs.splice(0)) await removeDirWhenReleased(d);
 }, 120_000); // the verifying PowerShell's own bound (KILL_OWNED_TIMEOUT_MS, 60 s), then each removal's 8 s
+
+/** The pid files under a test's directory `dir` (only HOLD writes them, with its own pid), as processes naming `dir`. */
+function holdPidFiles(dir: string): OwnedPid[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir, { recursive: true, encoding: "utf8" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return names.filter((name) => name.endsWith(".pid"))
+    .map((name) => ownedPidFile(join(dir, name), dir))
+    .filter((record): record is OwnedPid => record !== undefined);
+}
 
 /** Records processes the test knows only by pid, seen now: their command lines name `l.root`. */
 function own(l: { root: string }, ...ids: number[]): void {

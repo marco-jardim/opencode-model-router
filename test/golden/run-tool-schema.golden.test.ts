@@ -47,4 +47,19 @@ describe("router_run schema golden (#108 slice 4)", () => {
     for (const value of [undefined, true, false]) expect(definition.args.force!.safeParse(value).success).toBe(true);
     expect(definition.args.force!.safeParse(1).success).toBe(false);
   });
+
+  it("with the worktrees dependency (roles mode) only the cwd sentence and the cwd description change; the keys stay", () => {
+    const worktrees = { otherWorkRoots: () => [], admitWorkRoot: async () => undefined };
+    const optedIn = (dedupe: boolean) => shape(routerRunTool({ config, resolveWorkRoot: () => ({ role: false }), dedupe, worktrees }) as unknown as Tool);
+    const description = DESCRIPTION.replace("cwd must be the dispatch's work root.",
+      "cwd must be the dispatch's work root or the top level of another linked worktree of the same repository "
+      + "(never the main checkout, another repository, a locked worktree or another dispatch's work root). In a worktree the run uses that worktree's own package.json, "
+      + "arguments stay inside it, and the answer starts with a cwd line.");
+    const cwd = "Absolute path of the dispatch's work root, or of the top level of another linked worktree of the same repository";
+    expect(description).not.toBe(DESCRIPTION);
+    expect(optedIn(true)).toEqual({
+      description, keys: ["script", "args", "cwd", "summary", "force"], described: { ...DESCRIBED, cwd, force: FORCE },
+    });
+    expect(optedIn(false)).toEqual({ description, keys: ["script", "args", "cwd", "summary"], described: { ...DESCRIBED, cwd } });
+  });
 });

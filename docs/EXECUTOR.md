@@ -43,7 +43,31 @@ letting a half-finished task touch your checkout. This page describes what it do
   branch. After each integration the integration checks run (`routing.executor.integrationChecks`), so the integration
   branch stays **always green**: a change that breaks the checks is not kept.
 - **Phase suites with culprit bisection.** When a phase ends, its suite runs (`routing.executor.phaseSuite`). If the
-  suite fails, the executor bisects the integrated tasks to find the culprit instead of blaming the whole phase.
+  suite fails, the executor bisects the integrated tasks to find the culprit instead of blaming the whole phase. By
+  default (`auto`) the suite runs only the tests affected by what the phase changed: the files of
+  `git diff --name-status <phase base>..<head>` (the union of its tasks' integrated ranges) go through the same
+  affected-test selection as delegation verification (vitest `related`, the pytest test mapping). The full suite runs
+  instead, and the status board says why (`suite: running npm test [full suite: package.json changed (test or build
+  configuration)] …`), when the phase changed a dependency, runner or build configuration file (`package.json`, a
+  lockfile, `tsconfig*.json`, `vitest.config.*`/`jest.config.*`, `pyproject.toml`, `setup.cfg`, `pytest.ini`,
+  `tox.ini`, `conftest.py`, `requirements*.txt` and the like), changed more than 100 files, or has no recorded base.
+  A test command the planner cannot scope (one that is not the `test` script or pytest, or that it cannot map) runs in
+  full too; the board shows the scope chosen when the suite started, and the closing detail of the `phase-suite` step
+  records `scope: "full"`, `scopeNote: "no test mapping"` (the board cannot show this fallback while the run is in
+  progress: the planner decides only once the `ci` slot is checked out). The failing ids of a scoped run drive the reruns,
+  the run at the phase base (only the failing files) and the bisect probes; a failure without ids reruns and probes the
+  same affected tests, never the whole suite. `phaseSuite: "full"` always runs the whole suite at the gate. Because a
+  scoped gate cannot see a regression outside the tests it selected, `land` runs the whole suite once in the `ci` slot
+  before it fast-forwards, when at least one phase suite of the plan ran scoped (and `phaseSuite` is `auto`): a failure
+  or an error (a timeout after that one run, as at a gate) stops the landing with a blocking inbox item, nothing moves,
+  and `land` can be retried. With `land: manual` the queue runs nothing and the landing item tells you to run the full
+  suite before you land. A
+  phase whose own tasks integrated no change (QA-only phases, read-only tasks, commits that became empty on the head)
+  skips the suite and goes to its QA gate; on resume, a phase parked at `suite-running` or `suite-failed` with no change
+  leaves the gate the same way, without a run. A suite command killed at `routing.run.timeoutMs` is an infrastructure
+  error after that one run (no reruns, no run at the phase base): the plan pauses with `integration-infrastructure`
+  and the item names the limit. A transient refusal (a slot that could not be prepared, a spawn failure, a lost slot)
+  is tried at most 3 times, after waits of 2 s and then 10 s.
 - **QA rounds.** A phase gate runs automatic QA rounds up to `routing.executor.qaMaxRounds`; at the cap the human
   may accept or request another fix round. See [QA loop](#qa-loop).
 - **Inbox.** When the executor needs a decision from you, it puts an item in the plan's inbox. `/plan inbox` lists the
@@ -242,7 +266,7 @@ answer text of `/plan answer` is taken as typed, apostrophes included.
 | `/plan answer [--plan <planId>] <id> <text>` | Answers inbox item `<id>`. Without `--plan` the plan is the running or paused plan of this session; when the session runs none, the answer is refused and asks for `--plan`. | `action=answer` |
 | `/plan pause <planId>` | No new task starts; running ones finish. | `action=pause` |
 | `/plan resume <planId>` | Resumes a paused plan. | `action=resume` |
-| `/plan abort <planId>` | Stops the plan. Work already integrated stays. | `action=abort` |
+| `/plan abort <planId>` | Stops the plan. Work already integrated stays. When another OpenCode process holds the plan's lock, the abort is requested from that process, which aborts within about 10 s (see `abort` under the `router_plan` tool). | `action=abort` |
 | `/plan land <planId>` | Requests landing of the integration branch. | `action=land` |
 | `/plan adopt <planId>` | Takes over a running or paused plan whose owning session is gone. | `action=adopt` |
 
@@ -253,7 +277,7 @@ answer text of `/plan answer` is taken as typed, apostrophes included.
 
 | Action | Arguments | What it does |
 |---|---|---|
-| `compile` | `path`; optional `phases`, `doneBefore` | Compiles the plan file; a relative `path` is resolved against the project directory. Returns the summary, or the residue prompt to dispatch. With `routing.executor.approve = "auto"` a finished draft is approved at once; with `"ask"` the answer tells the model to stop: the plan is not approved, a request to compile or run it is not approval, and `approve` is called only when the user approves that plan after seeing the summary, or types `/plan approve <planId>`. |
+| `compile` | `path`; optional `phases`, `doneBefore`, `tasks` | Compiles the plan file, or with `tasks` a structured task list instead of the file's text (see [Structured compile](#structured-compile)); a relative `path` is resolved against the project directory. A missing file (`plan file not found: <path>`), a file outside a git repository, and a plan without task ids and with more than 20 list items are refused with `E_INVALID_INPUT` (see [Plan file grammar](#plan-file-grammar)). Returns the summary, or the residue prompt to dispatch. With `routing.executor.approve = "auto"` a finished draft is approved at once; with `"ask"` the answer tells the model to stop: the plan is not approved, a request to compile or run it is not approval, and `approve` is called only when the user approves that plan after seeing the summary, or types `/plan approve <planId>`. |
 | `residue` | `planId`, `text` | Merges the architect's JSON reply to the residue prompt; then the same approval rule as `compile` applies. |
 | `approve` | `planId` | Approves a draft and starts running it. With `approve: "ask"` it is called only when the user approves this plan after seeing its summary, or types `/plan approve <planId>`; a request to compile or run the plan is not approval. |
 | `status` | optional `planId`, `inbox` | Shows the board. `inbox=true` shows only the inbox section. Without `planId`: the running or paused plan of the calling session, else the plan the runtime finds for that session. |
@@ -263,12 +287,99 @@ answer text of `/plan answer` is taken as typed, apostrophes included.
 | `done` | `planId`, `task` | Reports a manual (or preflight) task as done. |
 | `pause` | `planId` | Pauses the plan: no new task starts, running ones finish. |
 | `resume` | `planId` | Resumes a paused plan. |
-| `abort` | `planId` | Aborts the plan; integrated work stays. |
+| `abort` | `planId` | Aborts the plan; integrated work stays. When a live process other than this one holds the plan's writer lock (another session's OpenCode process), the owning session's abort writes an `abort.request` file in the plan directory instead, without the lock, and answers `abort requested` with the holder's pid, host and session; a second call answers `already requested at <time>`. The holder aborts on its next heartbeat (~10 s) and removes the file; it runs one abort per plan, so a beat that arrives while an abort is running starts none. The request names the plan's binding (`orchestrator.boundAt`): a request made against another binding (the plan was adopted since, or removed and made again under the same id) is void, and a new owner's `abort` replaces the previous owner's request (it answers `abort requested`, not `already requested`). If the plan has no lock holder at the moment of the request (the holder released it meanwhile), nothing is written and the `abort` aborts the plan itself. If the holder is dead, the process that takes the plan over next (an `abort` repeated after 60 s, the owner's `adopt`, or the recovery at start) honours the request before it launches anything. The repeated `abort` answers `aborted` (not `E_PLAN_STATE`), once, and only when that call's own open aborted the plan; the owner's `adopt` aborts the plan instead of adopting it and says so. An adoption by another session voids the request. If the holder runs an older router that does not read abort requests, nothing happens until that process is stopped. A session that does not own the plan is refused (`E_NOT_OWNER`) and nothing is written. `E_LOCK_HELD` remains only for a holder that cannot be asked now (see [Troubleshooting](#troubleshooting)). |
 | `land` | `planId` | Requests landing (fast-forward only). |
 | `adopt` | `planId` | Takes over a running or paused plan whose session is gone; never a plan awaiting approval. |
 | `gc` | none | Removes the slots of finished plans; reports the ones it did not remove. |
 | `export` | `planId` | Returns the plan's ledger as text. |
 | `purge` | `planId` | Removes a completed or aborted plan: slots, `omr/<planId>/` refs and ledger. Refused (`E_PLAN_STATE`), with refs and ledger kept, while the gc leaves a slot of the plan behind; the error names each slot and the way out (see [Interrupted attempts](#interrupted-attempts)). |
+
+## Plan file grammar
+
+`compile` reads a Markdown plan. These are the forms it recognises; everything else is prose that stays in the task
+text.
+
+| Element | How to write it | Notes |
+|---|---|---|
+| Task | A list item whose first token is a dotted id: `- **1.1** Add the parser` or `- 1.1 Add the parser`. | Ids look like `1.1`, `1.2.3`, `P2.1` or `T1.2`; the part before the last dot names the phase (a `T` or `P` prefix is ignored). Bare `T1`, `[id:T1]`, `{#T2}` and `A5` are not ids. |
+| Phase | A heading `## Phase 1` (levels 2 to 4), `## P1.1`, or an id-shaped heading such as `## 1.1 Parser` whose section holds tasks `1.1.<n>`. | In a phase with block labels (`**Tasks**`, `**Pre-flight**`, …) an item without an id is a task only inside `**Tasks**`; without labels every top-level item of the phase is. |
+| Wave | A heading `## Wave 1` (levels 2 and 3). | Groups the phases under it. |
+| Order | A `Depends on: 1.1` line in the task (or `**Depends on:** 1.1` anywhere on a line), or `after 1.1` in the task text. | The colon is required: prose "depends on 1.1" states no order. A phase takes `Depends on: 1` in its own text. |
+| Files | `Writes:` and `Reads:` lines in the task. | See [Task routing and write footprints](#task-routing-and-write-footprints). |
+
+```markdown
+## Phase 1
+
+- **1.1** Add the parser
+  Writes: `src/parser.ts`
+- **1.2** Use the parser
+  Writes: `src/cli.ts`
+  Depends on: 1.1
+```
+
+A plan without any task id compiles only while it has at most 20 list items (`HASH_ONLY_MAX`): each item becomes a
+task with a hash id (`S<8 hex>-<n>`), and the residue step asks for the order between them. Above 20 the file is a
+prose document, not a plan, and `compile` refuses it with `E_INVALID_INPUT` and the grammar above. The
+`router_plan` tool description carries the same summary.
+
+### Structured compile
+
+`router_plan action=compile` also takes `tasks`, a task list used instead of the grammar above: the file's text is not
+parsed, and there is no residue step, because every dependency is explicit: the draft never waits in
+`awaiting-residue`, and the approval rule of `compile` applies at once. `/plan run` does not take a task list.
+
+```json
+{ "action": "compile", "path": "docs/plans/widget.md", "tasks": [
+  { "id": "1.1", "title": "Add the widget", "files": ["src/widget.ts"], "phase": "1", "acceptance": "check: testsPass" },
+  { "id": "1.2", "title": "Use the widget", "files": ["src/cli.ts"], "phase": "1", "dependsOn": ["1.1"] }
+] }
+```
+
+- `path` is still required, and the file must exist. It anchors the repository (the git toplevel of its directory)
+  and the plan id: the plan id is the one of the markdown compile plus `-s-` and 8 hex of a digest of the tasks.
+  `phases` and `doneBefore` work as for a plan file.
+- Each task has `id` and `title`. It may also have `dependsOn` (ids of the tasks that finish first; each becomes an
+  edge), `files` (the repo-relative paths it writes), `phase` (default `main`) and `acceptance` (an `[acceptance]`
+  block, or its inner lines). Phases run in order of first appearance, one wave each.
+- A path in `files` is normalized first, by its text alone (the file system is not read): `\` becomes `/`, repeated
+  `/` become one, and `.` segments and a trailing `/` are dropped, so `src/a.ts`, `./src/a.ts`, `.\src\a.ts`,
+  `src//a.ts` and `src/./a.ts` are the same path. All spellings give the same digest, so the same plan id, and a
+  path listed more than once, in any spelling, counts once. The path checks below apply to the normalized path.
+  Without its trailing `/` a directory is still a directory: a tracked one expands to the files below it, as on a
+  markdown `Writes:` line. An untracked one (`src/new/`, created by the task) is a write of that path, which
+  overlaps every path below it; on a `Writes:` line it would make the write set unknown.
+- A task without `files` has an unknown write set. It runs serialized against every editing task, and the summary
+  warns about it (`structured-no-files`). `files: []` means that the task writes nothing. On a task of a writing
+  kind (`task`, `tests`, `fix`) the summary warns about it (`structured-files-empty`): a file the task edits anyway
+  surfaces only as an integration conflict. The two are distinct in the digest: omitting `files` and `files: []`
+  give different plan ids.
+- Without a residue step nothing guesses an order, so the summary warns instead (`structured-unordered-mention`):
+  the title of a pending editing task names an editing task listed before it in the same phase, or a file that task
+  creates (a path in its `files` that is not in the repository yet), and no edge orders the two. Add a `dependsOn`
+  on that task if this one must wait. Tasks of the phases before `doneBefore` are done and are not checked.
+- Validation is strict, and every problem is counted in one `E_COMPILE`
+  (`structured plan rejected (<n> problems): …`), which lists the first 50 and then `… and <k> more problems`;
+  a value quoted in a problem or a warning is cut to 80 characters and ends in `…`. An empty or oversized list is
+  refused on its own, before the tasks are read. A task holds only these six fields: the compiler refuses any other key (`unknown field`), but a
+  call through the tool never gets that far, because the host's schema drops an unknown key silently. A misspelled
+  field is then lost without a warning (`depends_on` instead of `dependsOn` leaves the task without its edges), so
+  check the spelling of every field. Sizes are capped (lengths in UTF-16 code units): at most 500 tasks, a
+  500-character title, an 8000-character `acceptance`, 200 `files` and 200 `dependsOn` entries per task, and 400
+  characters per path (as written, before normalization). An id is a task id (up to 64 letters, digits, `.`, `_`
+  or `-`, not only digits), and ids are unique (case-insensitively where the repository ignores case). The QA-loop ids are reserved, in any case: an id that ends in `.QA` or `.QA<n>` (a
+  phase's QA task), `.FIX<n>-<k>` (a QA fix) or `.FIX` (the fix template) is refused (`reserved for the QA loop`).
+  A title is one non-empty line. An `acceptance` must not be blank. Every `dependsOn` entry must be a task id and
+  name another task of the list, and the dependencies must not form a cycle (the error names the cycle). A path in `files` is relative to
+  the repository: no drive letter, no leading `/`, no `..` segment, not the root, and no whitespace, quotes,
+  backticks or ``<>|=,;$``. A phase id must not be a task id. Phase ids that differ only in case are refused. A
+  duplicate `dependsOn` entry, or an acceptance block that does not parse, is only a warning. Every structured
+  warning (these two, `structured-files-empty`, `structured-no-files` and `structured-unordered-mention`) shares
+  one cap of 50 warnings, then one `structured-warnings-capped` that counts the exact rest
+  (`… and <k> more warnings`).
+- Before the compiler, the arguments pass two lighter checks. The host checks them against the tool's schema: `id`,
+  `title`, `phase` and `acceptance` are strings, `dependsOn` and `files` arrays of strings, and a wrong type is
+  refused. The tool then refuses `tasks` that is not an array of objects (`tasks must be an array of task objects`).
+  Every other rule above (ids, sizes, paths, references, cycles, phases) is the compiler's.
 
 ## Task routing and write footprints
 
@@ -363,7 +474,7 @@ or not in the listed values logs one warning, and the default applies.
 | `routing.executor.maxAttempts` | `3` | Counted attempts per task before exhausted work is parked. |
 | `routing.executor.qaMaxRounds` | `3` | Automatic QA-round cap of a phase gate; further fixes need an inbox answer. |
 | `routing.executor.integrationChecks` | `"auto"` | Extra checks run after each integration. The auto-detected checks always run (the `typecheck` and `test` scripts of `package.json`, and pytest when the project configures it); a list of commands is added to them, it never replaces them. `"auto"` adds nothing. Global override only. |
-| `routing.executor.phaseSuite` | `"auto"` | Suite run at a phase gate (`off` skips it). Global override only. |
+| `routing.executor.phaseSuite` | `"auto"` | Suite run at a phase gate. `auto`: the repository's tests affected by the phase's changed files (the full suite on a configuration change, more than 100 changed files or no phase base), and the full suite once before `land`; `full`: always the whole suite; `off` skips it; a list of `{ script, args }` runs those commands as given. Global override only. |
 | `routing.executor.provision` | `"auto"` | How a slot worktree is provisioned. Global override only. |
 | `routing.executor.python` | `"auto"` | The Python interpreter the executor's helpers use. Global override only. |
 | `routing.executor.sharedContextChars` | `12000` | Characters of shared plan context given to each task. |
@@ -435,9 +546,11 @@ not catch, such as `CAP` and `:5` split across two lines. Tasks that do not edit
 
 The plan base is the base branch tip at compile, resolved in the repository toplevel, not the plan directory's HEAD.
 A detached toplevel HEAD is refused: check out the base branch before compiling. Approval re-reads that branch tip
-and refuses a moved base with `E_STALE_BASE` (`base branch <b> moved <old>→<new> since compile; recompile`), before
-creating the integration branch or worktree. Integration and CI worktrees start at the ledger's integration head;
-`ff-when-clean` landing is unchanged.
+and refuses a moved base with `E_STALE_BASE` (`base branch <b> moved <old>→<new> since compile; changed: <paths>;
+commit the plan file before compile, then recompile`), before creating the integration branch or worktree. The message
+names up to 10 paths of `git diff --name-only <old> <new>` (`(+<n> more)` for the rest; no list when that diff fails).
+The usual cause is a plan file committed after compile: commit it first, then compile. The base is never moved for
+you. Integration and CI worktrees start at the ledger's integration head; `ff-when-clean` landing is unchanged.
 
 Use `/plan inbox` to see open items and `/plan answer <id> <text>` to answer them (or add `--plan <planId>`). Inbox ids
 have a prefix and a plan-wide increasing number, for example `Q-1`:
@@ -487,6 +600,8 @@ is not a whole-plan resume.
 | `lost-streak:<taskId>` | One blocking `F-` item: `task <taskId> lost 3 consecutive attempts (<detail>); the plan is paused`. The consecutive details are `unrequested-interrupt` or `runner-error`, not counted verification failures. |
 | `integration-resume-failed` | One critical `F-` item: `the integration queue of plan <planId> could not resume (<error>); the plan is paused, resume it once the cause is fixed`. An explicit resume retries the queue's resume. |
 | `reconcile-failed` | One blocking `F-` item: `the restart recovery of plan <planId> could not classify its tasks (<error>); the plan is paused and no recovery step ran: resume it once the cause is fixed (the resume recovers it again)`. Nothing of the plan runs here until an explicit resume recovers it. |
+| `activation-failed` | One critical `F-` item: `the activation of plan <planId> failed (<error>); the plan is paused and nothing runs, resume it once the cause is fixed (the resume activates it again)`. Nothing ticks the plan, because its recovery may be half done; an explicit resume runs the activation again. If the ledger refuses the pause too, the plan is detached and `status` shows `Not attached in this process` with both causes. |
+| `reattach-failed` | No inbox item (the plan has no attachment to raise one): an adopt failed after the old attachment closed, and attaching the plan again for its previous orchestrator failed too. `status` shows `Not attached in this process: it could not be attached again after a failed adopt (<error>)`, and whether the plan was paused. A ledger a live holder owns is left to that holder, not paused. |
 | `integration-bug` | One critical `F-` item: `Integration queue bug: a journal batch was rejected (<error>). The plan is paused and this queue has stopped: restart the executor (the new queue's resume() reconciles), then unpause.` An illegal ledger transition stops the queue; resume alone does not replace it. |
 | `integration-infrastructure` | One critical `F-` item gives the operation/error, then `The plan is paused; unpause to retry.` Work stays queued, or the stalled integration entry stays open; the integration branch is not advanced unchecked. |
 | `integration-lock-lost` | One critical `F-` item: `The repository lock for <repoKey> was lost (taken over or removed) while integration entry <entryId> was running; no further git write was made. The plan is paused; unpause to roll the entry back and retry.` The entry id is `(none)` when no entry was running. |
@@ -616,9 +731,13 @@ a plan awaiting approval. Recovery and adoption do not turn a compile/run reques
 ## Windows notes
 
 CI exercises the Windows executor in `test + coverage (node 22, windows-latest)`: typecheck and the full
-default suite with coverage on master pushes and manual runs, without Windows e2e. Pull requests are
-Linux-only; without the Windows coverage input, the `src/executor/` prefix and `src/verify/exec.ts` are
-warn-only in the coverage gate. With that input, all gates block.
+default suite with coverage, without Windows e2e, on master pushes, manual runs and every pull request that
+changes code: any file under `src/`, `test/` or `scripts/` except the opt-in smoke files
+(`test/smoke/**/*.smoke.test.ts`), a top-level code file, or the gate's own definition (the full list is in
+[CONTRIBUTING.md](../CONTRIBUTING.md#setup)). With that input, all coverage gates block, so
+such a pull request blocks before the merge, a test-only one included. Pull requests without code changes (docs and
+other non-code files) are Linux-only; there the `src/executor/` prefix and `src/verify/exec.ts` are warn-only in the
+coverage gate.
 
 - **Same drive, short root.** Keep slots on the repository's drive, outside every non-slot worktree; the default
   `<repo drive>:\.omr-slots\<planId>` is intentionally short. Configure a different root only in the global override.
@@ -724,6 +843,7 @@ for durable evidence. Do not repair the journal or markers by hand.
 | `awaiting-approval` or `awaiting-residue` | Review and approve that plan, or have the orchestrator merge the architect's residue JSON. Neither status is a running plan. |
 | Ready work does not launch | Inspect paused phases, dependencies, lease holders, provider capacity and inbox items. `router_plan action=ready planId=<planId>` is a readiness view, not proof that a physical slot is available. |
 | Stale launch-context notice | Make a root `router_plan action=status` call in the owning session to supply a fresh tool context. Repeated status polling or sleeps are not scheduling. |
+| `E_LOCK_HELD`: another process holds the plan's writer lock | Another OpenCode process runs the plan; `status` and `export` still read it. The owner's `abort` is not refused for this: it writes `abort.request` and the holder aborts on its next heartbeat (~10 s); see `abort` under the `router_plan` tool. An abort still gets `E_LOCK_HELD` only when the holder cannot be asked now (a takeover or removal of the plan is in progress, or the holder stopped beating and this call cannot take it over): call `abort` again shortly. Once the holder is dead, the repeated `abort` takes the plan over, honours the pending request and answers `aborted`. A holder that runs an older router never reads the request: nothing happens until that process is stopped. For any other action, retry later or, once that process is gone, `adopt` a running or paused plan; a plan awaiting approval is never adopted. Do not delete the lock file. |
 | `E_PROVISION` | Read the manager/slot and error tail. Commit the correct root manifest and lockfile, install the manager outside the work root on absolute PATH entries, or set a trusted global provision/interpreter override. Do not share another checkout's dependencies. |
 | Lease refusal / contaminated run | Wait for the named holder or answer the parked task's inbox item once the conflict is resolved; repeating the same tool call does not release a lease. |
 | Failed or unverifiable task | Inspect the verification/commit failure and attempt count; fix the cause before exhausting retries or answering a breaker. Missing git identity and a declared writer with no diff are failures, not successful no-ops. |
@@ -731,6 +851,8 @@ for durable evidence. Do not repair the journal or markers by hand.
 | Plan paused: `lost-streak:<taskId>`; blocking `F-` names consecutive lost attempts | Inspect the child's `unrequested-interrupt` / `runner-error` evidence; fix the runner or interruption cause before explicitly resuming. These uncounted losses are not a verification pass. |
 | Plan paused: `integration-resume-failed`; critical `F-` says the queue could not resume | Preserve the export and error; fix the resume failure, then `/plan resume <planId>` to retry queue reconciliation. Do not edit the journal to bypass it. |
 | Plan paused: `reconcile-failed`; blocking `F-` says the restart recovery could not classify its tasks | Fix the named cause (for example an unreadable slots folder or slot marker), then `/plan resume <planId>`: the resume runs the recovery again, and pauses the plan again if it still fails. |
+| Plan paused: `activation-failed`; critical `F-` names the error that stopped the activation | Fix the named cause (for example an unwritable ledger or a refused queue), then `/plan resume <planId>`: the resume runs the activation again. If `status` says `Not attached in this process`, the ledger refused the pause as well: fix the disk, then any plan action or `/plan resume <planId>` attaches the plan again. |
+| Plan paused: `reattach-failed`; `status` says `Not attached in this process: it could not be attached again after a failed adopt` | Fix the named error, then `/plan adopt <planId>` or `/plan resume <planId>` from the owning session attaches the plan again. |
 | Plan paused: `integration-bug`; critical `F-` says a journal batch was rejected and the queue stopped | Preserve the rejected-batch error/export, fix the defect, **restart the executor**, then explicitly resume. The new queue reconciles; an inbox answer or resume alone cannot revive the stopped queue. |
 | Plan paused: `integration-infrastructure`; critical `F-` ends with `unpause to retry` | Fix the named repository-lock, git-access or check-execution problem, then `/plan resume <planId>`. Queued/open work is retained; never force integration past unrun checks. |
 | Plan paused: `integration-lock-lost`; critical `F-` says the repository lock was `lost (taken over or removed)` and no further git write was made | Preserve the export and identify the competing writer or lock removal. Wait for legitimate ownership to be released; do not delete another holder's lock. Once the cause is fixed, `/plan resume <planId>` reacquires the lock and rolls the entry back for retry. |

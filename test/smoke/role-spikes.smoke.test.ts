@@ -302,6 +302,46 @@ d("role spikes on the real OpenCode v2 host (issue #84, P0.1)", () => {
     } finally { await finish(host); }
   }, 300_000);
 
+  it("S13 (#168) agent registered WITH its own model: does a per-call model and variant override it?", async () => {
+    const PINNED = "custom-pinned";
+    const host = await startSpikeHost("s13", { [PINNED]: { mode: "subagent", description: "custom agent with its own model", model: `${OPUS}#xhigh` } });
+    try {
+      const onDisk = obj(obj((await host.hostConfigOnDisk()).agents)[PINNED]);
+      const hostAgent = (await host.client.agent.list()).data.find(a => a.id === PINNED);
+      const rootModel = { providerID: "anthropic", id: "claude-opus-5-5", variant: "medium" };
+      const root = await host.newRoot("s13 root", rootModel);
+      const rows: Obj[] = [];
+      const step = async (label: string, model: string | undefined) => {
+        const mark = host.provider.requests.length;
+        const call = await host.dispatch(root, { agent: PINNED, description: `S13 ${label}`, prompt: `S13 ${label}`, ...(model ? { model } : {}) });
+        const stored = await host.client.session.get({ sessionID: call.childID });
+        const requests = host.provider.requests.slice(mark).filter(r => r.session === call.childID && r.kind === "primary");
+        const row = { label, asked: model, storedModel: stored.model ? ref(stored.model) : undefined, storedAgent: stored.agent, wire: requests.map(wire), toolStatus: call.after.status, toolError: call.after.error };
+        rows.push(row);
+        return row;
+      };
+      const sonnet = await step("per-call sonnet#medium", `${SONNET}#medium`);
+      const responses = await step("per-call luna#high", `${LUNA}#high`);
+      const bare = await step("no per-call model", undefined);
+      await save("S13", { configAgentEntry: onDisk, hostAgentRecord: hostAgent, rows, hostErrors: host.errorLines(), providerErrors: host.provider.errors });
+
+      expect(hostAgent?.model, "the agent is registered with its own model").toBeDefined();
+      for (const row of [sonnet, responses, bare]) {
+        expect(row.toolStatus).toBe("completed");
+        expect(row.storedAgent).toBe(PINNED);
+        expect(row.wire).toHaveLength(1);
+      }
+      // Without a per-call model the agent runs on its own model and variant (#273: v2 takes the variant as `model: provider/model#variant`).
+      expect(hostAgent?.model).toEqual({ providerID: "anthropic", id: "claude-opus-5-5", variant: "xhigh" });
+      expect(bare).toMatchObject({ storedModel: `${OPUS}#xhigh`, wire: [{ wireModel: "claude-opus-5-5", effort: "xhigh" }] });
+      // The question of #168: the per-call model and variant win over the agent's own, on both protocols.
+      expect(sonnet).toMatchObject({ storedModel: `${SONNET}#medium`, wire: [{ wireModel: "claude-sonnet-5-5", catalogModel: `${SONNET}#medium`, effort: "medium" }] });
+      expect(responses).toMatchObject({ storedModel: `${LUNA}#high`, wire: [{ protocol: "responses", wireModel: "gpt-6-luna", catalogModel: `${LUNA}#high`, effort: "high" }] });
+      expect(host.errorLines()).toEqual([]);
+      expect(host.provider.errors).toEqual([]);
+    } finally { await finish(host); }
+  }, 300_000);
+
   it("S2 serialised samples: child session as seen from the first context build and first permission evaluation (parentID / agent / title / model), session.created order", async () => {
     // Phase 2.1 honours explicit background:true unless routing.background.mode is "off"; these spikes pin the legacy path.
     // The 2.1 background path is covered by cpx-background.
