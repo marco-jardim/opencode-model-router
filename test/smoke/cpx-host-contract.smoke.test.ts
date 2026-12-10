@@ -1302,8 +1302,17 @@ d("C12 background children in flight across a host restart", () => {
         // A parent wake FOR A after the restart = a parent request that arrived at/after the restart start AND newly carries A's envelope (its predecessor did not).
         const lastParent = allParentRequests.at(-1);
         const aOccurrencesInLastParentRequest = lastParent ? envelopeStates(bodyMessages(lastParent)).filter(e => e.sessionID === aID).length : 0;
-        const aWakesAfterRestart = allParentRequests.filter((r, i) => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt && carriesA(r) && (i === 0 || !carriesA(allParentRequests[i - 1]!))).map(r => r.index);
-        o.observed.parentAfterRestart = { lastParentRequestIndex: lastParent?.index, aOccurrencesInLastParentRequest, aWakesAfterRestart, parentRequestsArrivedAfterRestart: allParentRequests.filter(r => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt).map(r => r.index) };
+        // `restartStartedAt` is taken BEFORE `restart()` is called; the old host process dies a moment later (observed on 2.4.6: A's wake request reached the front 9 ms after the call and 30 s before the
+        // relaunched process loaded its plugin; it was A's ONLY delivery). A re-delivery by the host is a request that newly carries A's envelope and arrives once the NEW process runs (its second
+        // `loaded` line, else the end of `restart()`); one that arrives between the call and the old process's death is the first delivery, served by the old process (`aWakesDuringRestartCall`).
+        const relaunchedAt = loadedAfter?.t ?? restartEndedAt;
+        const newlyCarryingA = (r: CpxRequest, i: number): boolean => carriesA(r) && (i === 0 || !carriesA(allParentRequests[i - 1]!));
+        const aWakesAfterRestart = allParentRequests.filter((r, i) => (gates.stamps.get(r.index) ?? 0) >= relaunchedAt && newlyCarryingA(r, i)).map(r => r.index);
+        const aWakesDuringRestartCall = allParentRequests.filter((r, i) => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt && (gates.stamps.get(r.index) ?? 0) < relaunchedAt && newlyCarryingA(r, i)).map(r => r.index);
+        o.observed.parentAfterRestart = {
+          lastParentRequestIndex: lastParent?.index, aOccurrencesInLastParentRequest, aWakesAfterRestart, aWakesDuringRestartCall, relaunchedAt,
+          parentRequestsArrivedAfterRestart: allParentRequests.filter(r => (gates.stamps.get(r.index) ?? 0) >= restartStartedAt).map(r => r.index),
+        };
         o.observed.parent = {
           wokeBeforeRestart: wakeAt !== undefined && wakeAt < restartStartedAt, wokeAfterRestart: wakeAt !== undefined && wakeAt >= restartStartedAt, wakeArrivedAt: wakeAt, wakeRequestIndex: woke?.index,
           aEnvelopesStored: envelopeStates(after.envelopes).filter(e => e.sessionID === aID).length, aWireDeliveries, aWireRequestsCarrying: allParentRequests.filter(carriesA).map(r => r.index),
@@ -1384,9 +1393,12 @@ d("C13 concurrent background children, host cap, parent interrupt", () => {
           });
           const lines = await probeLines(s.probeFile);
           // 2.3+ (observed on 2.4.6): every `subagent` call is acknowledged `running` at once, so a call written without `background` is detached too; the acks of this root's calls tell which branch ran.
-          const acks = (await host.hooks()).filter(h => h.hook === "after" && h.tool === "subagent" && h.sessionID === root).map(h => str(obj(obj(h.result).output).status) ?? str(obj(h.result).status));
+          // The interrupt can land before the last call's `execute.after` was written (observed on 2.4.6: 3 calls started, 3 children created, 2 `after` records: the aborted step never wrote the third),
+          // so the acks are what was recorded, next to the number of calls seen in `before` records.
+          const subagentHooks = (await host.hooks()).filter(h => h.tool === "subagent" && h.sessionID === root);
+          const acks = subagentHooks.filter(h => h.hook === "after").map(h => str(obj(obj(h.result).output).status) ?? str(obj(h.result).status));
           interrupts[variant] = {
-            subagentAckStatuses: acks,
+            subagentAckStatuses: acks, subagentCallsSeen: subagentHooks.filter(h => h.hook === "before").length,
             children: ids, rootActiveBefore, activeChildrenBefore: activeBefore, interrupt: { api: "host.client.session.interrupt({ sessionID: parent })", at: interruptAt, result: clip(interruptResult, 400), error: interruptError },
             afterInterrupt, allEndedAfterRelease: ended !== undefined,
             perChild: await Promise.all(ids.map(async id => ({
@@ -2470,7 +2482,7 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     check(o, "C12/D2", at(ob, "parent", "aWireDeliveries") === 1, "A's completion must reach the model (a provider request newly carrying A's envelope) exactly once across the restart; a second delivery means the host re-processes a stored completion after a restart and D2 must dedupe");
     // QA-0.1-24a: "delivered once" measured on the LAST parent provider request (the history the model finally sees), and no parent wake for A after the restart.
     check(o, "C12/D2", at(ob, "parentAfterRestart", "aOccurrencesInLastParentRequest") === 1, `A's completion must occur exactly once in the LAST parent provider request (request ${String(at(ob, "parentAfterRestart", "lastParentRequestIndex"))}; occurrences ${String(at(ob, "parentAfterRestart", "aOccurrencesInLastParentRequest"))}); 0 = never delivered, 2+ = duplicated history`);
-    check(o, "C12/D2", Array.isArray(at(ob, "parentAfterRestart", "aWakesAfterRestart")) && list(at(ob, "parentAfterRestart", "aWakesAfterRestart")).length === 0, `no parent provider request that newly carries A's completion may arrive after the restart started (found: ${json(at(ob, "parentAfterRestart", "aWakesAfterRestart"))}); a post-restart wake for A means the host re-delivers a stored completion and D2 must dedupe`);
+    check(o, "C12/D2", Array.isArray(at(ob, "parentAfterRestart", "aWakesAfterRestart")) && list(at(ob, "parentAfterRestart", "aWakesAfterRestart")).length === 0, `no parent provider request that newly carries A's completion may arrive once the relaunched host process runs (found: ${json(at(ob, "parentAfterRestart", "aWakesAfterRestart"))}, relaunched at ${String(at(ob, "parentAfterRestart", "relaunchedAt"))}; a request between the restart() call and the old process's death, ${json(at(ob, "parentAfterRestart", "aWakesDuringRestartCall"))}, is A's first delivery by the old process and is judged by the exactly-once checks above); a wake for A by the new process means the host re-delivers a stored completion and D2 must dedupe (the router's journal dedupe: hasProcessed(attempt.key), src/compat/v2-hooks.ts)`);
     // QA-0.1-24b: B is only judged once the relaunched host is a NEW process whose probe plugin loaded (a second `loaded` line with a different pid).
     check(o, "C12/D16", at(ob, "restartProcess", "newProcess") === true, `after restart() the probe must log a second \`loaded\` line from a different process (pid before ${String(at(ob, "restartProcess", "pidBefore"))}, after ${String(at(ob, "restartProcess", "pidAfter"))}); otherwise the assertions about B describe a host that never restarted`);
   },
@@ -2492,9 +2504,11 @@ const DECISIONS: Record<string, (o: Observation) => void> = {
     // evidence (every one of the 3 acks is `running`); anything else must be the old behaviour.
     const fgKids = list(at(fg, "perChild"));
     const fgAcks = list(at(fg, "subagentAckStatuses"));
-    const fgDetached = fgAcks.length === 3 && fgAcks.every(s => s === "running");
+    // "Detached" is judged on what was recorded: at least one ack, every recorded ack `running`, none `completed`, and all 3 calls seen (the interrupt may land before the last call's `after` record).
+    const fgCalls = Number(at(fg, "subagentCallsSeen"));
+    const fgDetached = fgCalls === 3 && fgAcks.length >= 1 && fgAcks.length <= 3 && fgAcks.every(s => s === "running");
     const fgExpected = fgDetached ? TERMINAL.ok : TERMINAL.interrupted;
-    check(o, "C13/D14", at(fg, "interrupt", "result", "interrupted") === true && fgKids.length === 3 && fgKids.every(c => at(c, "terminal", "kind") === fgExpected), `interrupting an ACTIVE root with foreground children must interrupt all 3 children (hosts before 2.3), or, when every subagent call is acknowledged \`running\` (2.3+: calls are detached; acks ${json(fgAcks)}), leave all 3 running to \`${TERMINAL.ok}\` (D14: the interrupt does not stop detached children); observed ${json(fgKids.map(c => at(c, "terminal", "kind")))}`);
+    check(o, "C13/D14", at(fg, "interrupt", "result", "interrupted") === true && fgKids.length === 3 && fgKids.every(c => at(c, "terminal", "kind") === fgExpected), `interrupting an ACTIVE root with foreground children must interrupt all 3 children (hosts before 2.3), or, when every recorded ack is \`running\` and none is \`completed\` (2.3+: calls are detached; acks ${json(fgAcks)} of ${String(fgCalls)} calls seen), leave all 3 running to \`${TERMINAL.ok}\` (D14: the interrupt does not stop detached children); observed ${json(fgKids.map(c => at(c, "terminal", "kind")))}`);
     const act = at(ob, "parentInterrupt", "background-active");
     check(o, "C13/O4a", at(act, "interrupt", "result", "interrupted") === true, "O4a: interrupting an active root (a held turn) with background children must report interrupted=true");
     check(o, "C13/O4a", at(act, "allEndedAfterRelease") === true && list(at(act, "perChild")).length === 3, "O4a: every background child must reach a terminal event after an active-root interrupt (none may be orphaned); the observed fate is recorded in parentInterrupt.background-active");

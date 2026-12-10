@@ -770,6 +770,9 @@ toplevel is reconciled with host evidence. Each child is classified from `ctx.se
 - A child that finished, with its completion stored, before the restart had that completion delivered once, before the
   restart, and not again afterwards (`C12/D2`).
 - A completion stored but not yet delivered at the kill is unobserved (O10). D2's persisted dedupe covers both cases.
+  Observed on 2.4.6: the wake for a completion stored just before `restart()` can still reach the provider in the
+  milliseconds between the call and the old process's death (9 ms after, 30 s before the relaunched process loaded). It
+  is that completion's only delivery (stored once, carried once); the new process delivered nothing for it.
 - *Amended 2026-10-15 (Phase 6.1, C16).* The plugin, and every child it launches through the native `subagent`, runs in
   the server process: the probe's `process.pid` equals `client.server.info().pid`. Killing only that pid (no process
   tree) closes the held child's provider connection before the relaunch; afterwards the child has no terminal event, is
