@@ -296,6 +296,8 @@ function realRunner(calls: Array<{ file: string; args: readonly string[]; cwd: s
 interface Env {
   repo: string; ledger: LedgerV1; home: string; slotsDir: string; ops: GitOps; run: GitRunner; igit: IntegrateGit;
   guard: WriteGuard; pool: ReturnType<typeof createSlotPool>;
+  /** A new pool over the same markers and slots, not yet open: what a restarted process opens (a test may make it `pool`). */
+  newPool(): ReturnType<typeof createSlotPool>;
   /** Every git invocation of the hardened runner: [cwd, args]. */
   gitCalls: Array<{ cwd: string; args: readonly string[] }>;
 }
@@ -321,16 +323,18 @@ function makeEnv(tag: string, toplevel: string, baseBranch: string, c0: string, 
   ledger.repo = { key: `key-${tag}`, toplevel, baseBranch, baseCommit: c0 };
   ledger.integration = { branch: integrationBranchName(PLAN), worktree: join(slotsDir, "integration"), head: c0 };
   ledger.config.slotsDir = slotsDir;
-  const pool = createSlotPool({
+  const newPool = () => createSlotPool({
     planId: PLAN, repoKey: `key-${tag}`, toplevel, slotsDir, markersDir: join(home, "markers"), executorHome: home,
     maxParallel, git: ops, fs, clock: instantClock(), provisioner,
     // Special slots start at the ledger's integration head, read when they are acquired (a test may replace env.ledger).
     integrationHead: () => (box.env?.ledger ?? ledger).integration.head,
   });
+  const pool = newPool();
   const box: { env?: Env } = {};
-  const guard = createWriteGuard({ ledger: () => ledger, pool, realpath: (p) => fsp.realpath(p), platform: process.platform });
+  // The pool is read when the guard runs: a test that replaces env.pool (a restart) guards with the new one.
+  const guard = createWriteGuard({ ledger: () => ledger, get pool() { return box.env?.pool ?? pool; }, realpath: (p) => fsp.realpath(p), platform: process.platform });
   const igit = createIntegrateGit(run, guard);
-  const env: Env = { repo: toplevel, ledger, home, slotsDir, ops, run, igit, guard, pool, gitCalls };
+  const env: Env = { repo: toplevel, ledger, home, slotsDir, ops, run, igit, guard, pool, newPool, gitCalls };
   box.env = env;
   return env;
 }
@@ -389,7 +393,8 @@ interface Calls { commands: Array<{ file: string; args: readonly string[]; cwd: 
 /** The real checks of 3.2.2 over the env, running the fixtures' node scripts; the machine-wide verification slot is a stub. */
 function makeChecks(env: Env, calls: Calls, extraEnv: Readonly<Record<string, string>> = {}): IntegrationChecks {
   return createIntegrationChecks({
-    ledger: () => env.ledger, pool: env.pool, git: env.ops, igit: env.igit, resolver: nodeResolver(), spawn: realRunner(calls.commands, extraEnv),
+    // The pool is read when the checks run: a test that replaces env.pool (a restart) checks in the new one.
+    ledger: () => env.ledger, get pool() { return env.pool; }, git: env.ops, igit: env.igit, resolver: nodeResolver(), spawn: realRunner(calls.commands, extraEnv),
     guard: env.guard, background: new BackgroundRuns(), clock: instantClock(), logger: { warn: () => undefined },
     preemptForeground: async () => undefined,
     acquire: async () => ({ release: async () => undefined, lost: false }),
@@ -1148,9 +1153,10 @@ describe("an install that leaves a git operation in progress in the integration 
     // The reset quits what `checkoutDetach` knows how to quit; a bisect log is left alone (and is no obstacle to a fast-forward).
     const left = await fsp.lstat(join(r.gitdir, entry)).then(() => true, () => false);
     expect(left, `${entry} is ${left ? "still" : "no longer"} in ${r.gitdir}`).toBe(entry === "BISECT_LOG");
-    // Exactly one: the queue acquires the slot once (its lease is cached), the install of that acquisition leaves the state,
-    // the proof fails and the slot is reset once (BISECT_LOG included: the proof reads it), and the queue's own reset does not
-    // run (HEAD is the head it integrates onto and `git status --porcelain` is empty).
+    // Exactly one: the setup's acquisition creates the slot, its install leaves the state, the proof fails and the slot is
+    // reset once (BISECT_LOG included: the proof reads it). The queue's own acquisition is a hand-out of the leased slot by
+    // the pool that staged it, which reads nothing (its lease is then cached), and the queue's own reset does not run (HEAD
+    // is the head it integrates onto and `git status --porcelain` is empty).
     expect(integrationResets(r.s, r.worktree), "the integration slot was reset once the install left a state").toBe(1);
   });
 
@@ -1195,6 +1201,11 @@ describe("a plan paused by a merge in progress in its integration slot", SLOW, (
     expect((await s.env.pool.get("integration"))?.state).toBe("leased");
 
     s.env.pool.acquireSpecial = acquire;
+    // The restart: the pool that handed the slot out goes with its process, and the next process opens a new one over the
+    // same markers and the same slot (the queue, the checks and the write guard below all use it).
+    s.env.pool.close();
+    s.env.pool = s.env.newPool();
+    await s.env.pool.open();
     const w2 = instrumentedWriter(await s.store.open(PLAN, s.holder), s.afterBatch, null);
     const q2 = s.newQueue(w2);
     try {

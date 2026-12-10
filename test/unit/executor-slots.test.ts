@@ -1396,6 +1396,49 @@ describe("SlotPool special slots with a git operation in progress", () => {
     expect(h.prov.calls, "no install: nothing here is a provisioning").toEqual([]);
   });
 
+  /** After a hand-out: the reads and writes the next hand-out of the same pool must not make. */
+  const watch = (h: Harness, kind: "integration" | "ci") => {
+    const log = [...h.git.log], writes = h.fs.markerWrites.length;
+    const lstat = vi.spyOn(h.fs, "lstat");
+    const pointers = vi.spyOn(h.git, "verifySlotPointers");
+    const revParse = vi.spyOn(h.git, "revParse");
+    return async (): Promise<void> => {
+      expect(h.git.log, "no checkout and no clean").toEqual(log);
+      expect(h.fs.markerWrites, "no marker is written").toHaveLength(writes);
+      expect(pointers, "the git directory is not read").not.toHaveBeenCalled();
+      expect(lstat.mock.calls.map(([p]) => key(p)).filter(p => p.startsWith(`${key(GITDIR)}/`))).toEqual([]);
+      expect(revParse.mock.calls.filter(([cwd]) => key(cwd) === key(slotPath(kind))), "no rev-parse in the slot").toEqual([]);
+      expect(await merging(h), "the merge is left to its holder").toBe(true);
+    };
+  };
+
+  it.each(KINDS)("a leased %s slot is checked on the first hand-out of a pool only: a merge planted after it is not read or reset", async (kind) => {
+    const h = leasedSlot(kind);
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    quitsMergeOnCheckout(h);
+    await h.pool.open();
+    const lease = await h.pool.acquireSpecial(PLAN, kind);
+    expect(h.git.log, "precondition: the first hand-out reset the slot").toEqual([`checkout ${key(slotPath(kind))} 11`, `clean ${key(slotPath(kind))}`]);
+    expect(await merging(h)).toBe(false);
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    const untouched = watch(h, kind);
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    await untouched();
+  });
+
+  it.each(KINDS)("the %s slot staged by this pool itself is handed out again with no check: a merge planted after the stage is not read or reset", async (kind) => {
+    const h = harness();
+    h.git.files = { "README.md": "x" };
+    quitsMergeOnCheckout(h);
+    await h.pool.open();
+    const lease = await h.pool.acquireSpecial(PLAN, kind);
+    expect(h.states(kind), "precondition: this pool created the slot").toEqual(["creating", "provisioning", "leased"]);
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    const untouched = watch(h, kind);
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    await untouched();
+  });
+
   it.each(KINDS)("a leased %s slot with no operation in progress costs only the reads of the git directory", async (kind) => {
     const h = leasedSlot(kind);
     await h.pool.open();

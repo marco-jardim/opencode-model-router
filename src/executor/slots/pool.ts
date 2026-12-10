@@ -836,6 +836,8 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   const produced = new Map<string, string[]>();
   /** Slots an install ran in since their `work` began: the install is repository-controlled and may leave an operation in progress. */
   const installed = new Set<string>();
+  /** Special slots this pool has handed out (staged or checked): a later hand-out of one that is `leased` reads nothing. */
+  const handedOut = new Set<string>();
   /** The executable snapshot of each provisioned slot (path, size, mtime), registered with the slot environment. */
   const binsOf = new Map<string, SlotBin[]>();
 
@@ -1158,14 +1160,20 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   }
 
   /**
-   * A special slot that is already `leased` is handed out again without a stage (a resumed plan, a restarted process, the
-   * queue's next acquisition), so nothing in this process has proved it since the install. What `clearInstallState` writes
-   * in memory does not outlive the process, and a plan paused with an operation in progress in its integration slot, or
-   * one whose process died between the lease and that proof, must recover when it is next acquired. So the one thing the
-   * queue's reset condition cannot see is read: an operation in progress that the reset ends, i.e. the entries of
-   * GIT_OPERATION_STATES in the worktree's git directory (the slot-pointer verification gives it, then one `lstat` per
-   * entry, no git process). A BISECT_LOG is not read: `checkoutDetach` does not end a bisect, so a reset for it would run
-   * again at every acquisition, and a bisect does not stop the queue's fast-forward.
+   * A special slot that is already `leased` when this pool first hands it out (a restarted process) is handed out without
+   * a stage, and nothing in this process has proved it since its install: what `clearInstallState` proves does not outlive
+   * the process, and a plan paused with an operation in progress in its integration slot, or one whose process died
+   * between the lease and that proof, must recover when it is next acquired. So on that first hand-out, and only then
+   * (`work`, `handedOut`), the one thing the queue's reset condition cannot see is read: an operation in progress that the
+   * reset ends, i.e. the entries of GIT_OPERATION_STATES in the worktree's git directory (the slot-pointer verification
+   * gives it, then one `lstat` per entry, no git process). A BISECT_LOG is not read: `checkoutDetach` does not end a
+   * bisect, so a reset for it would run again at every check, and a bisect does not stop the queue's fast-forward.
+   *
+   * Once per pool is enough. An install this pool runs in the slot is followed by the proof of the acquisition it ran in
+   * (`clearInstallState`) or by a reset (`reset`; the checks reset a slot before `cleanForChecks`, or after it when it
+   * reports a drift), and the plugin's own operations in the slot (a revert being built, a fast-forward) are finished or
+   * aborted by their holder. A later hand-out of the leased slot by the same pool reads and resets nothing, so it never
+   * touches a slot its holder may be running git in (a revert between `revert --no-commit` and `commit`, a suite).
    *
    * - No entry: the slot is handed out as it is, nothing written.
    * - An entry: HEAD is read and the slot is reset there (the record's commit can lag HEAD in the integration slot, whose
@@ -1349,6 +1357,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   async function work(slot: string, mode: ClaimMode, spec: AcquireSpec): Promise<SlotAcquisition> {
     const acquired = (record: SlotRecord): SlotLease => {
       const lease = leaseOf(record);
+      if (spec.kind !== "task") handedOut.add(slot);
       observe("slot-acquire-result", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode,
         result: mode === "create" || mode === "recreate" ? "created" : "reused" }));
       return lease;
@@ -1378,7 +1387,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       }
       if (rec.state === "leased") {
         if (rec.owner !== spec.owner) throw unavailable();
-        return acquired(spec.kind === "task" ? rec : await clearOperation(rec));
+        return acquired(spec.kind === "task" || handedOut.has(slot) ? rec : await clearOperation(rec));
       }
       if (rec.state === "broken" || rec.state === "retired") {
         throw new ExecutorError("E_SLOT_BROKEN", `slot ${slot} is ${rec.state}`, { slot, state: rec.state });
@@ -1386,7 +1395,8 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       if (spec.kind !== "task" && rec.state === "resetting" && firstRun) {
         // A special slot is leased at its current HEAD; the queue resets it when that is not the head it integrates onto or
         // `git status` is not empty, and `afterInstall` below resets it when an install of this acquisition left it unclean
-        // or mid-operation (a leased one is checked for an operation in progress by `clearOperation`).
+        // or mid-operation (a leased one is checked for an operation in progress by `clearOperation` the first time this
+        // pool hands it out).
         rec = await save({ ...rec, commit: await d.git.revParse(rec.path, "HEAD") });
       }
       // A full reset in this acquisition proves launch cleanliness, and so does a task slot this acquisition added at the

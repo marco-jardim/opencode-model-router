@@ -1225,40 +1225,6 @@ describe("createExecutor assembly seams", () => {
     }
   }, 15_000);
 
-  // Each acquisition of a leased integration slot checks it for a git operation in progress and may reset it (pool.ts
-  // clearOperation). After a resume that did not halt, a queue's lanes may run git in that slot outside this call (a revert
-  // between `revert --no-commit` and `commit`), so the same queue never acquires it again here; a new queue (a restart) does.
-  it("queue resume acquires the integration slot until a resume of the queue did not halt; a new queue acquires it again", async () => {
-    const h = await queueRig();
-    await h.collab.queue.resume();
-    await h.collab.queue.resume();
-    expect(h.queue.resume).toHaveBeenCalledTimes(2);
-    expect(h.pool.acquireSpecial, "the second resume of the same queue acquired the slot again").toHaveBeenCalledOnce();
-    const listener = { onIntegrated() {}, onConflict() {}, onFailed() {}, onReverted() {}, onGate() {}, onInbox() {} };
-    const next = h.deps.collaborators({ writer: h.writer, leases: runtimeModule.createLeaseService(h.value.planId, h.deps.leaseRegistry),
-      waker: { wake: async () => "sent" }, listener });
-    // A halted resume latches no lane: the resume that retries it acquires the slot again (a broken slot is recreated there).
-    h.queue.resume.mockResolvedValueOnce({ completed: [], rolledBack: [], halted: true, entries: [] });
-    await next.queue.resume();
-    await next.queue.resume();
-    await next.queue.resume();
-    expect(h.queue.resume).toHaveBeenCalledTimes(5);
-    expect(h.pool.acquireSpecial).toHaveBeenCalledTimes(3);
-    expect(h.pool.acquireSpecial).toHaveBeenLastCalledWith("plan-a", "integration");
-    expect(h.pool.acquireSpecial.mock.invocationCallOrder[2]).toBeLessThan(h.queue.resume.mock.invocationCallOrder[3]!);
-  }, 15_000);
-
-  it("queue resume: concurrent first resumes share one acquisition and one queue resume; a failed one is tried again", async () => {
-    const h = await queueRig();
-    h.pool.acquireSpecial.mockRejectedValueOnce(new ExecutorError("E_SLOT_BROKEN", "slot integration is broken"));
-    await expect(h.collab.queue.resume()).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
-    expect(h.queue.resume, "no queue resume after a failed acquisition").not.toHaveBeenCalled();
-    const [a, b] = await Promise.all([h.collab.queue.resume(), h.collab.queue.resume()]);
-    expect(a).toBe(b);
-    expect(h.pool.acquireSpecial).toHaveBeenCalledTimes(2);
-    expect(h.queue.resume).toHaveBeenCalledOnce();
-  }, 15_000);
-
   it("queue facade delegates its actions and history reads only integration-step events", async () => {
     const h = await queueRig();
     h.collab.queue.enqueue(["T1"]); expect(h.queue.enqueue).toHaveBeenCalledWith(["T1"]);

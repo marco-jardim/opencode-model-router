@@ -36,14 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plan paused with a critical item, and unpausing failed the same way. This is not a 2.15.2 regression: the integration
   slot never had the check. Now every acquisition of an integration or `ci` slot in which an install ran (a new or
   recreated slot, a re-install after a manifest change, a repaired stage) gives the slot the same proof a new task slot
-  gets, and resets it when the proof fails. A slot that is already leased is handed out again only after a read of its
-  git directory (the slot-pointer verification, then one `lstat` per entry, no git process) shows no merge,
-  cherry-pick, revert or rebase in progress, and is reset otherwise; a bisect is left alone (the reset does not end it,
-  and it does not stop a fast-forward). A resume of a plan's integration queue no longer acquires its integration slot
-  once a resume of that queue did not halt, so the read never runs while the queue may be running git in it. So a plan
-  that was already paused this way, or whose process stopped before the proof ran, is repaired the first time a new
-  process acquires its integration slot (the integration resume after a restart, which taking up this fix needs
-  anyway), not by an unpause in the process that paused it.
+  gets, and resets it when the proof fails. A slot that is already leased is checked the first time the process's slot
+  pool hands it out: a read of its git directory (the slot-pointer verification, then one `lstat` per entry, no git
+  process) must show no merge, cherry-pick, revert or rebase in progress, and the slot is reset otherwise; a bisect is
+  left alone (the reset does not end it, and it does not stop a fast-forward). Once is enough: an install in this
+  process is followed by the proof at the acquisition where it ran, and the plugin's own git operations in the slot are
+  finished or aborted by whoever holds it, so a later hand-out reads and resets nothing. So a plan that was already
+  paused this way, or whose process stopped before the proof ran, is repaired the first time a new process acquires its
+  integration slot (the integration resume after a restart, which taking up this fix needs anyway), not by an unpause in
+  the process that paused it.
 
 ## [2.15.2] - 2026-12-10
 
