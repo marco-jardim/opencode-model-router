@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plan paused with a critical item, and unpausing failed the same way. This is not a 2.15.2 regression: the integration
   slot never had the check. Now every acquisition of an integration or `ci` slot in which an install ran (a new or
   recreated slot, a re-install after a manifest change, a repaired stage) gives the slot the same proof a new task slot
-  gets, and resets it when the proof fails. An acquisition without an install does no extra work.
+  gets, and resets it when the proof fails. A slot that is already leased is handed out again only after a read of its
+  git directory (a few `lstat` calls, no git process) shows no operation in progress, and is reset otherwise. So a plan
+  that was already paused this way recovers on unpause, and so does one whose process stopped before the proof ran.
 
 ## [2.15.2] - 2026-12-10
 

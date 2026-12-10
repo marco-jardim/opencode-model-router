@@ -1159,6 +1159,62 @@ describe("an install that leaves a git operation in progress in the integration 
   });
 });
 
+// A plan paused before the pool checked a leased special slot (or by a process that died before it did): its integration
+// slot is `leased`, has a MERGE_HEAD and an empty `git status`, and no pool holds a marker for it.
+describe("a plan paused by a merge in progress in its integration slot", SLOW, () => {
+  it("integrates after the unpause: the slot is repaired when the next queue acquires it, with one parent", async () => {
+    const s = await queueSetup({
+      tag: "paused-merge", fixture: "node-basic", base: { "src/value.txt": "base\n" }, ownerFile: "src/value.txt", batchMax: 1, phaseSuite: "off",
+      tasks: [{ id: "T1", files: { "src/t1.txt": "T1\n" } }],
+    });
+    const worktree = s.draft.integration.worktree;
+    const mergeHead = join(git(worktree, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD");
+    const merging = (): Promise<boolean> => fsp.lstat(mergeHead).then(() => true, () => false);
+    // The first queue gets the slot as an older pool handed it out: the merge is in it, the install that left it long gone.
+    const acquire = s.env.pool.acquireSpecial.bind(s.env.pool);
+    s.env.pool.acquireSpecial = async (planId, kind) => {
+      const lease = await acquire(planId, kind);
+      if (kind === "integration") writeFileSync(mergeHead, `${s.c0}\n`);
+      return lease;
+    };
+    const w1 = instrumentedWriter(await s.store.create(s.draft, s.holder), s.afterBatch, null);
+    const q1 = s.newQueue(w1);
+    try {
+      expectNotHalted(await q1.resume(), w1.ledger, s.warnings, s.listened);
+      q1.enqueue(["T1"]);
+      await until(() => w1.ledger.status === "paused", "the plan paused", () => describeQueue(w1.ledger, s.warnings, s.listened));
+    } finally {
+      await q1.dispose();
+      await w1.close();
+    }
+    expect(w1.ledger.integration.head, "nothing was integrated").toBe(s.c0);
+    expect(await merging(), "precondition: the merge is still in the slot").toBe(true);
+    expect((await s.env.pool.get("integration"))?.state).toBe("leased");
+
+    s.env.pool.acquireSpecial = acquire;
+    const w2 = instrumentedWriter(await s.store.open(PLAN, s.holder), s.afterBatch, null);
+    const q2 = s.newQueue(w2);
+    try {
+      await w2.append([{ type: "status-changed", from: "paused", to: "running", reason: "unpause" }]);
+      expectNotHalted(await q2.resume(), w2.ledger, s.warnings, s.listened);
+      q2.enqueue(["T1"]);
+      await until(() => settled(w2.ledger) && w2.openIntegration().length === 0, "T1 settled after the unpause",
+        () => describeQueue(w2.ledger, s.warnings, s.listened));
+      const tip = git(s.repo, "rev-parse", s.integrationBranch);
+      expect(w2.ledger.tasks["T1"]?.state, describeQueue(w2.ledger, s.warnings, s.listened)).toBe("integrated");
+      expect(w2.ledger.integration.head).toBe(tip);
+      expect(tip).not.toBe(s.c0);
+      expect(git(s.repo, "rev-list", "--parents", "-n", "1", tip).split(" ")).toHaveLength(2);
+      expect(await merging(), "MERGE_HEAD is gone").toBe(false);
+      expect(await integratedCounts(s.store)).toEqual({ T1: 1 });
+      expect(s.violations).toEqual([]);
+    } finally {
+      await q2.dispose();
+      await w2.close();
+    }
+  });
+});
+
 describe("the integration queue with the real LedgerStore on real git (3.2.3)", SLOW, () => {
   const ok = (id: string) => ({ id, files: { [`src/${id.toLowerCase()}.txt`]: `${id}\n` } });
 

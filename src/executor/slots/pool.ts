@@ -799,7 +799,7 @@ function isStage(rec: SlotRecord): rec is StageRecord {
 interface AcquireSpec {
   kind: SlotRecord["kind"];
   owner: string;
-  /** Canonical commit: the base for a task slot, the toplevel HEAD for a special slot (used only to create it). */
+  /** Canonical commit: the base for a task slot, the plan's integration head for a special slot (used only to create it). */
   base: string;
 }
 
@@ -1155,6 +1155,33 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     return (await stageReset(staged(resetting), true)).rec;
   }
 
+  /**
+   * A special slot that is already `leased` is handed out again without a stage (a resumed plan, a restarted process, the
+   * queue's next acquisition), so nothing in this process has proved it since the install. What `clearInstallState` writes
+   * in memory does not outlive the process, and a plan paused with an operation in progress in its integration slot, or
+   * one whose process died between the lease and that proof, must recover when it is next acquired. So the one thing the
+   * queue's reset condition cannot see is read: an operation in progress, as `cleanAt` reads it (the entries of the
+   * worktree's git directory, no git process). When there is one, or the read fails, the slot is reset at its current
+   * HEAD, as the queue's own reset would leave it; an unreadable slot is no proof (`cleanAt` says the same), and the
+   * reset then either repairs it or fails closed and breaks the slot.
+   */
+  async function clearOperation(rec: SlotRecord): Promise<SlotRecord> {
+    let head = need(rec.commit, "commit", rec.slot);
+    try {
+      const { gitdir } = await d.git.verifySlotPointers(rec.path);
+      let operation = false;
+      for (const entry of OPERATION_STATE_ENTRIES) {
+        if (await d.fs.lstat(api.join(gitdir, entry)) === null) continue;
+        operation = true;
+        break;
+      }
+      if (!operation) return rec;
+      head = await d.git.revParse(rec.path, "HEAD");
+    } catch { /* Unreadable: reset at the slot's own commit; the reset reads and fails what is really broken. */ }
+    const resetting = await save({ ...rec, state: "resetting", commit: head });
+    return (await stageReset(staged(resetting), true)).rec;
+  }
+
   /** `reset` routine (memo 4.3): pointers, link sweep, checkout, clean; HEAD and status verified; one retry. */
   async function resetRoutine(rec: SlotRecord): Promise<void> {
     const commit = need(rec.commit, "commit", rec.slot);
@@ -1336,14 +1363,15 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       }
       if (rec.state === "leased") {
         if (rec.owner !== spec.owner) throw unavailable();
-        return acquired(rec);
+        return acquired(spec.kind === "task" ? rec : await clearOperation(rec));
       }
       if (rec.state === "broken" || rec.state === "retired") {
         throw new ExecutorError("E_SLOT_BROKEN", `slot ${slot} is ${rec.state}`, { slot, state: rec.state });
       }
       if (spec.kind !== "task" && rec.state === "resetting" && firstRun) {
-        // A special slot is leased at its current HEAD; the queue resets it when that is not the head it integrates onto, and
-        // `afterInstall` below resets it when an install of this acquisition left it unclean or mid-operation.
+        // A special slot is leased at its current HEAD; the queue resets it when that is not the head it integrates onto or
+        // `git status` is not empty, and `afterInstall` below resets it when an install of this acquisition left it unclean
+        // or mid-operation (a leased one is checked for an operation in progress by `clearOperation`).
         rec = await save({ ...rec, commit: await d.git.revParse(rec.path, "HEAD") });
       }
       // A full reset in this acquisition proves launch cleanliness, and so does a task slot this acquisition added at the
