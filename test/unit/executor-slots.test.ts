@@ -1412,8 +1412,23 @@ describe("SlotPool special slots with a git operation in progress", () => {
     expect(h.git.log).toEqual([]);
     expect(h.fs.markerWrites, "no marker is written").toEqual([]);
     const inGitDir = lstat.mock.calls.map(([p]) => key(p)).filter(p => p.startsWith(`${key(GITDIR)}/`));
-    expect(inGitDir.sort()).toEqual(["CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer"].map(e => `${key(GITDIR)}/${e.toLowerCase()}`).sort());
+    // The entries of the states the reset ends (GIT_OPERATION_STATES), each once; BISECT_LOG is not one of them.
+    expect(inGitDir.sort()).toEqual(["CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"].map(e => `${key(GITDIR)}/${e.toLowerCase()}`).sort());
     expect(lstat.mock.calls.length, "a handful of reads and nothing else").toBeLessThanOrEqual(8);
+  });
+
+  it.each(KINDS)("a leased %s slot with a bisect log is handed out twice more with no reset: the reset would not end the bisect", async (kind) => {
+    const h = leasedSlot(kind);
+    const bisectLog = win32.join(GITDIR, "BISECT_LOG");
+    h.fs.put(bisectLog, "git bisect start\n");
+    await h.pool.open();
+    const lease = { slot: kind, path: slotPath(kind), planId: PLAN, owner: kind, commit: C1 };
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    expect(h.git.log, "no checkout and no clean ran in either acquisition").toEqual([]);
+    expect(h.fs.markerWrites, "no marker is written: the slot never left `leased`").toEqual([]);
+    expect(await h.fs.lstat(bisectLog), "the bisect log is left alone").not.toBeNull();
+    expect(h.warnings).toEqual([]);
   });
 
   it("the save of the reset that follows an install failing: the slot is not handed out, and the next acquisition repairs it", async () => {
@@ -1441,8 +1456,10 @@ describe("SlotPool special slots with a git operation in progress", () => {
     expect(h.prov.calls, "the repair is a reset, not an install").toHaveLength(1);
   });
 
-  it("an unreadable git directory entry is no proof: the slot is reset", async () => {
+  it("an unreadable git directory entry is no proof: the slot is reset at the record's commit, with one warning", async () => {
     const h = leasedSlot("integration");
+    // HEAD is not the record's commit, so the checkout below tells which of the two the reset went to.
+    h.git.heads.set(key(slotPath("integration")), C2);
     const lstat = h.fs.lstat.bind(h.fs);
     h.fs.lstat = async (p) => { if (key(p).endsWith("/sequencer")) throw errno("EACCES", p); return lstat(p); };
     await h.pool.open();
@@ -1450,6 +1467,7 @@ describe("SlotPool special slots with a git operation in progress", () => {
     expect(lease).toMatchObject({ slot: "integration", commit: C1 });
     expect(h.states("integration")).toEqual(["resetting", "leased"]);
     expect(h.git.log).toEqual([`checkout ${key(slotPath("integration"))} 11`, `clean ${key(slotPath("integration"))}`]);
+    expect(h.warnings).toEqual([expect.stringMatching(new RegExp(`^slot integration could not be checked for a git operation in progress \\(.*EACCES.*\\); resetting it at ${C1}$`))]);
   });
 
   it("a leased special slot whose pointers cannot be verified is reset, and the reset breaks it: it is never handed out", async () => {

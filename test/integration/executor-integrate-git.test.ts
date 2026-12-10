@@ -1148,7 +1148,10 @@ describe("an install that leaves a git operation in progress in the integration 
     // The reset quits what `checkoutDetach` knows how to quit; a bisect log is left alone (and is no obstacle to a fast-forward).
     const left = await fsp.lstat(join(r.gitdir, entry)).then(() => true, () => false);
     expect(left, `${entry} is ${left ? "still" : "no longer"} in ${r.gitdir}`).toBe(entry === "BISECT_LOG");
-    expect(integrationResets(r.s, r.worktree), "the integration slot was reset once the install left a state").toBeGreaterThanOrEqual(1);
+    // Exactly one: the queue acquires the slot once (its lease is cached), the install of that acquisition leaves the state,
+    // the proof fails and the slot is reset once (BISECT_LOG included: the proof reads it), and the queue's own reset does not
+    // run (HEAD is the head it integrates onto and `git status --porcelain` is empty).
+    expect(integrationResets(r.s, r.worktree), "the integration slot was reset once the install left a state").toBe(1);
   });
 
   it("an install that leaves nothing adds no reset of the integration slot: the fast path stays", async () => {

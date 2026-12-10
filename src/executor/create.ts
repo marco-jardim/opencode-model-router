@@ -577,6 +577,13 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
         locks: createRepoLockFactory({ stateRoot: join(home, "locks"), clock, pid: spawner.pid, hostname: spawner.hostname, isPidAlive: spawner.isAlive, logger }),
         guard, clock, logger,
       });
+      // Acquiring a leased integration slot checks it for a git operation in progress and may reset it (pool.ts
+      // clearOperation). Once a resume of this queue did not halt, its lanes may run git there outside this call (a revert
+      // between `revert --no-commit` and `commit`), so from then on a resume no longer acquires it. Until then no lane runs
+      // (the queue latches them on that resume only), and concurrent callers share one acquisition and queue resume, so
+      // none acquires while another's resume runs. A new queue (a restart) acquires it again.
+      let lanes = false;
+      let resuming: ReturnType<typeof queue.resume> | null = null;
       return {
         enqueue: (ids) => queue.enqueue(ids), checkPhase: (id) => queue.checkPhase(id), land: () => queue.land(),
         abort: () => queue.abort(), queued: () => queue.queued(), dispose: () => queue.dispose(),
@@ -586,8 +593,14 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
             const result = await git.run(["update-ref", ref, ledger.integration.head, "0".repeat(ledger.integration.head.length)], { cwd: toplevel, timeoutMs: 5_000 });
             if (result.code !== 0 && await igit.readRef(toplevel, ref) === null) throw new ExecutorError("E_GIT", "could not create the integration branch");
           }
-          await pool.acquireSpecial(planId, "integration");
-          return queue.resume();
+          if (lanes) return queue.resume();
+          resuming ??= (async () => {
+            await pool.acquireSpecial(planId, "integration");
+            const report = await queue.resume();
+            lanes = report.halted !== true;
+            return report;
+          })().finally(() => { resuming = null; });
+          return resuming;
         },
       };
     };

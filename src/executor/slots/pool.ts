@@ -83,8 +83,10 @@ function pathApi(platform: NodeJS.Platform): typeof win32 {
   return platform === "win32" ? win32 : posix;
 }
 
+/** Entries of a worktree's git directory that show an operation the reset ends (`checkoutDetach` quits it). */
+const QUIT_STATE_ENTRIES: readonly string[] = [...new Set(GIT_OPERATION_STATES.flatMap(state => state.files))];
 /** Entries of a worktree's git directory that show an operation in progress: what `checkoutDetach` quits, and a bisect. */
-const OPERATION_STATE_ENTRIES: readonly string[] = [...new Set([...GIT_OPERATION_STATES.flatMap(state => state.files), "BISECT_LOG"])];
+const OPERATION_STATE_ENTRIES: readonly string[] = [...QUIT_STATE_ENTRIES, "BISECT_LOG"];
 
 function shapeApi(p: string): typeof win32 {
   return /^[A-Za-z]:[\\/]|^[\\/]{2}/.test(p) ? win32 : posix;
@@ -1160,24 +1162,37 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
    * queue's next acquisition), so nothing in this process has proved it since the install. What `clearInstallState` writes
    * in memory does not outlive the process, and a plan paused with an operation in progress in its integration slot, or
    * one whose process died between the lease and that proof, must recover when it is next acquired. So the one thing the
-   * queue's reset condition cannot see is read: an operation in progress, as `cleanAt` reads it (the entries of the
-   * worktree's git directory, no git process). When there is one, or the read fails, the slot is reset at its current
-   * HEAD, as the queue's own reset would leave it; an unreadable slot is no proof (`cleanAt` says the same), and the
-   * reset then either repairs it or fails closed and breaks the slot.
+   * queue's reset condition cannot see is read: an operation in progress that the reset ends, i.e. the entries of
+   * GIT_OPERATION_STATES in the worktree's git directory (the slot-pointer verification gives it, then one `lstat` per
+   * entry, no git process). A BISECT_LOG is not read: `checkoutDetach` does not end a bisect, so a reset for it would run
+   * again at every acquisition, and a bisect does not stop the queue's fast-forward.
+   *
+   * - No entry: the slot is handed out as it is, nothing written.
+   * - An entry: HEAD is read and the slot is reset there (the record's commit can lag HEAD in the integration slot, whose
+   *   fast-forwards record no commit), so the reset quits the operation and cleans without moving the slot.
+   * - The pointers, an entry or HEAD cannot be read: one warning, and the slot is reset at the record's commit. An
+   *   unreadable slot is no proof (`cleanAt` says the same); the reset verifies the pointers first and either repairs the
+   *   slot or fails closed and breaks it. That commit may be behind HEAD, which is safe: HEAD is detached in a special
+   *   slot (`worktreeAdd --detach`, `checkoutDetach`), the reset runs only a detached checkout and a clean there, so no
+   *   branch ref moves (the integration branch least of all), and every user of the slot brings it to the commit it needs
+   *   before it uses it (the queue resets it before its fast-forward unless HEAD is already the head it integrates onto
+   *   and `git status` is empty; the checks' `prepare` resets it before a revert build or a suite).
    */
   async function clearOperation(rec: SlotRecord): Promise<SlotRecord> {
     let head = need(rec.commit, "commit", rec.slot);
     try {
       const { gitdir } = await d.git.verifySlotPointers(rec.path);
       let operation = false;
-      for (const entry of OPERATION_STATE_ENTRIES) {
+      for (const entry of QUIT_STATE_ENTRIES) {
         if (await d.fs.lstat(api.join(gitdir, entry)) === null) continue;
         operation = true;
         break;
       }
       if (!operation) return rec;
       head = await d.git.revParse(rec.path, "HEAD");
-    } catch { /* Unreadable: reset at the slot's own commit; the reset reads and fails what is really broken. */ }
+    } catch (error) {
+      logger?.warn(`slot ${rec.slot} could not be checked for a git operation in progress (${messageOf(error)}); resetting it at ${head}`);
+    }
     const resetting = await save({ ...rec, state: "resetting", commit: head });
     return (await stageReset(staged(resetting), true)).rec;
   }
