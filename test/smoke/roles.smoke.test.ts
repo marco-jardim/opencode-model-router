@@ -615,9 +615,11 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       await save("I3b-router-run-abort", { childID, pid, finalState: final, sources, hostEvents: (await host.eventsOf(childID)).map(e => e.type), routerWarnings: host.routerLogLines(), hostErrors: host.errorLines() });
       const said = `tool state ${describeState(final)} | after-hook records ${sources.afterHooks.slice(0, 400)}`;
 
-      expect(seen, `the tool says OpenCode aborted it: ${said}`).toMatch(/aborted by OpenCode \(the tool call's abort signal: the turn was interrupted or the call cancelled\)/);
-      expect(seen, `and that the command had started: ${said}`).toMatch(/after the command started/);
-      expect(seen, `and that its process tree was killed: ${said}`).toMatch(/process tree killed/);
+      // The host stores an aborted call whose tool returned text as `completed` with that text (observed on 2.4.6), not as an error.
+      expect(final.status, `the host stored the call as completed with the tool's text: ${said}`).toBe("completed");
+      // run-tools.ts keeps its wording in unexported constants (RUN_ABORTED_BY_HOST, RUN_ABORT_SOURCE): the sentence is spelled out here, in full.
+      expect(final.text, `the tool says OpenCode aborted it, that the command had started, and why: ${said}`).toMatch(
+        /\[router_run\] package\.json script "slow-marker": aborted by OpenCode after the command started \(the tool call's abort signal: the turn was interrupted or the call cancelled\), process tree killed; exit code: none/);
       expect(seen, `not the "before the command started; nothing ran" wording: ${said}`).not.toMatch(/before the command started|nothing ran/);
       // No orphan: the spawned command (the leaf of the script's process tree) is gone shortly after the abort, and never finished by itself.
       await waitFor(`the slow command (pid ${pid}) to be gone`, async () => (alive(pid!) ? undefined : true), 30_000, 250);
