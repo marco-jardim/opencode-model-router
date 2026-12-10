@@ -1502,8 +1502,9 @@ export interface SlotAcquisition extends SlotLease {
   /** Full reset at this base (pointer/link checks, checkout/clean, HEAD/status verification and provisioning drift), or a
    *  task slot this acquisition added at this base and provisioned, which passed the reset's whole-slot link sweep (real
    *  slot dir, links removed, entry cap not hit), whose HEAD is the base and whose status is empty. The created-slot proof
-   *  skips what the reset also does: no retry of a transient local LFS restore failure before the first task, and no quit of a
-   *  leftover MERGE_HEAD or sequencer state (neither can occur in a directory `worktree add` just made).
+   *  skips what the reset also does: no retry of a transient local LFS restore failure before the first task, and no restore of
+   *  a tracked file the install marked assume-unchanged or skip-worktree and then edited. It also requires that the
+   *  worktree's git directory holds no operation in progress (merge, cherry-pick, revert, rebase, sequencer, bisect).
    *  Absent for same-owner/recovery, recreate, an interrupted create or otherwise unproven acquisitions. This is not a
    *  persistent cleanliness guarantee: consume it immediately after acquire, and reset if the required base has changed. */
   readonly verifiedResetBase?: string;

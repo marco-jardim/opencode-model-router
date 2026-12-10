@@ -782,6 +782,17 @@ export type Conflict = { ok: false; conflicts: string[] };
 export interface WorktreeEntry { path: string; head: string | null; /** Full ref, e.g. `refs/heads/x`. */ branch: string | null; /** Lock reason ("" for none given). */ locked: string | null }
 export interface StatusEntry { xy: string; path: string; orig: string | null }
 
+/**
+ * The in-progress operations `checkoutDetach` quits before it checks out: the entries of the worktree's git directory that
+ * show each one, and the command that ends it. `git status --porcelain` shows none of them.
+ */
+export const GIT_OPERATION_STATES: ReadonlyArray<{ readonly files: readonly string[]; readonly quit: readonly string[] }> = [
+  { files: ["rebase-merge", "rebase-apply"], quit: ["rebase", "--quit"] },
+  { files: ["CHERRY_PICK_HEAD", "sequencer"], quit: ["cherry-pick", "--quit"] },
+  { files: ["REVERT_HEAD", "sequencer"], quit: ["revert", "--quit"] },
+  { files: ["MERGE_HEAD"], quit: ["merge", "--quit"] },
+];
+
 export interface GitOps {
   readonly planId: PlanId;
   /** The git version as `major.minor.patch`; E_GIT if it is below MIN_GIT_VERSION. */
@@ -1138,16 +1149,10 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   async function checkoutDetach(slot: string, commit: string): Promise<void> {
     requireCommit(commit, "commit");
     const { gitdir } = await verifySlotPointers(slot);
-    const states: Array<{ files: string[]; quit: string[] }> = [
-      { files: ["rebase-merge", "rebase-apply"], quit: ["rebase", "--quit"] },
-      { files: ["CHERRY_PICK_HEAD", "sequencer"], quit: ["cherry-pick", "--quit"] },
-      { files: ["REVERT_HEAD", "sequencer"], quit: ["revert", "--quit"] },
-      { files: ["MERGE_HEAD"], quit: ["merge", "--quit"] },
-    ];
-    for (const state of states) {
+    for (const state of GIT_OPERATION_STATES) {
       let present = false;
       for (const file of state.files) present = present || await exists(join(gitdir, file));
-      if (present) await ok(inSlot(slot, { op: state.quit.join(" "), args: state.quit }), state.quit.join(" "));
+      if (present) await ok(inSlot(slot, { op: state.quit.join(" "), args: [...state.quit] }), state.quit.join(" "));
     }
     await ok(inSlot(slot, { op: "checkout", identity: true, args: ["checkout", "--detach", "--force", commit, "--"] }), "checkout");
   }

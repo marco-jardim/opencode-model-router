@@ -710,13 +710,13 @@ describe("countPlanMarkers (QA-5.1-22)", () => {
  * The pool's physical-slot observations (observations.ts, the v2 diagnostic stream) while `run` drives it: each row's
  * action, detail and slot states, in order. Attached to the pool's clock and plan, as the runtime attaches them.
  */
-async function observed(h: Harness, run: () => Promise<void>): Promise<Array<{ action: string; detail: unknown; states: string[] }>> {
+async function observed(h: Harness, run: () => Promise<void>, onLine?: (line: string) => void): Promise<Array<{ action: string; detail: unknown; states: string[] }>> {
   const ledger = buildDraft(0, PLAN);
   const unexpected = async (): Promise<never> => { throw new Error("diagnostics must not use the writer"); };
   const writer: LedgerWriter = { planId: PLAN, ledger, append: unexpected, snapshot: unexpected, close: unexpected,
     openIntegration: () => { throw new Error("diagnostic query"); }, wakeKeys: () => { throw new Error("diagnostic query"); } };
   const lines: string[] = [];
-  const sink = createV2Observations({ write: (line) => { lines.push(line); } });
+  const sink = createV2Observations({ write: (line) => { lines.push(line); onLine?.(line); } });
   attachSlotObservations(sink, h.clock, writer);
   try {
     await run();
@@ -732,6 +732,33 @@ async function observed(h: Harness, run: () => Promise<void>): Promise<Array<{ a
 }
 
 describe("SlotPool observations of refusals and failures", () => {
+  it("a created slot's proof reads the slot before the row that says the acquire is done", async () => {
+    const h = harness();
+    await h.pool.open();
+    // The proof's status read moves the pool's clock; the sink writes its lines late, but each row carries the clock it was
+    // observed at, so a row observed before the proof ran shows an earlier time than the clock after the read.
+    let afterProof = 0;
+    const status = h.git.statusPorcelain.bind(h.git);
+    h.git.statusPorcelain = async (path) => { h.clock.tick(1_000_000); afterProof = h.clock.now(); return status(path); };
+    const resultClocks: number[] = [];
+    let lease: Awaited<ReturnType<typeof h.pool.acquire>> | undefined;
+    const rows = await observed(h, async () => { lease = await h.pool.acquire(PLAN, "task-1", C1); },
+      (line) => {
+        const row: unknown = JSON.parse(line);
+        const state = typeof row === "object" && row !== null ? Reflect.get(row, "state") : undefined;
+        if (typeof row === "object" && row !== null && Reflect.get(row, "action") === "slot-acquire-result" && typeof state === "object" && state !== null) {
+          resultClocks.push(Number(Reflect.get(state, "clockMs")));
+        }
+      });
+    expect(lease?.verifiedResetBase).toBe(C1);
+    expect(rows.filter((r) => r.action === "slot-acquire-result").map((r) => r.detail)).toEqual([
+      { slot: "slot-1", kind: "task", taskId: null, mode: "create", result: "created" },
+    ]);
+    expect(afterProof).toBeGreaterThan(0);
+    expect(resultClocks).toHaveLength(1);
+    expect(resultClocks[0]).toBeGreaterThanOrEqual(afterProof);
+  });
+
   it("#221: a release for another owner, of an unknown slot or of a ready one changes nothing and is observed as unchanged", async () => {
     const h = harness();
     h.git.files = { "README.md": "x" };

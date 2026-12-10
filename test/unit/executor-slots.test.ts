@@ -734,6 +734,101 @@ describe("SlotPool lifecycle", () => {
     expect(lease.verifiedResetBase).toBeUndefined();
   });
 
+  // The guards of the proof, reached with a task slot (a special slot is excluded by its kind alone). The tree is clean
+  // and HEAD is the base in each case: only the guard on the acquire mode and on the first run withholds the proof.
+  it.each([
+    ["an interrupted create whose directory is missing", "creating", false],
+    ["an interrupted create whose worktree is already there", "creating", true],
+    ["a recovered provisioning stage of the same owner", "provisioning", true],
+  ] as const)("gives no proof to an acquire that resumes %s", async (_name, state, withDir) => {
+    const h = seeded([record("slot-1", { state, owner: "task-1", commit: C1 })], withDir ? [slotPath("slot-1")] : []);
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease).toMatchObject({ slot: "slot-1", owner: "task-1", commit: C1 });
+    expect(lease.verifiedResetBase).toBeUndefined();
+    expect(h.marker("slot-1").state).toBe("leased");
+  });
+
+  it("gives no proof to a same-owner acquire of a leased slot, which skips the stages altogether", async () => {
+    const h = harness();
+    await h.pool.open();
+    expect((await h.pool.acquire(PLAN, "task-1", C1)).verifiedResetBase).toBe(C1);
+    const status = vi.spyOn(h.git, "statusPorcelain");
+    expect((await h.pool.acquire(PLAN, "task-1", C1)).verifiedResetBase).toBeUndefined();
+    expect(status).not.toHaveBeenCalled();
+  });
+
+  it.each(["the link sweep", "the HEAD read"] as const)("gives no proof when %s throws after the install, and leases the slot", async (what) => {
+    const h = harness();
+    const slot = slotPath("slot-1");
+    const status = vi.spyOn(h.git, "statusPorcelain");
+    const provision = h.prov.provision.bind(h.prov);
+    h.prov.provision = async (path, detection, opts) => {
+      await provision(path, detection, opts);
+      if (what === "the link sweep") {
+        const readdir = h.fs.readdir.bind(h.fs);
+        h.fs.readdir = async (p) => { if (key(p) === key(path)) throw errno("EIO", p); return readdir(p); };
+      } else {
+        const revParse = h.git.revParse.bind(h.git);
+        h.git.revParse = async (cwd, rev) => {
+          if (key(cwd) === key(path) && rev === "HEAD") throw new ExecutorError("E_GIT", "rev-parse failed", { op: "rev-parse", code: 128, stderr: "" });
+          return revParse(cwd, rev);
+        };
+      }
+    };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease).toMatchObject({ slot: "slot-1", path: slot, commit: C1 });
+    expect(lease.verifiedResetBase).toBeUndefined();
+    expect(status).not.toHaveBeenCalled();
+  });
+
+  // The install runs repository-controlled scripts: a git operation it leaves in the worktree's git directory is no
+  // proof. `git status --porcelain` shows none of them, and the task's commit would become a merge commit for MERGE_HEAD.
+  describe("the git directory of a created slot", () => {
+    const GITDIR = `${TOP}\\.git\\worktrees\\x`;
+    const STATE_ENTRIES = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] as const;
+    const plantAfterInstall = (h: Harness, entry: string): void => {
+      const provision = h.prov.provision.bind(h.prov);
+      h.prov.provision = async (path, detection, opts) => {
+        await provision(path, detection, opts);
+        if (/^(rebase|sequencer)/.test(entry)) h.fs.dir(win32.join(GITDIR, entry));
+        else h.fs.put(win32.join(GITDIR, entry), `${C2}\n`);
+      };
+    };
+
+    it.each(STATE_ENTRIES)("gives no proof when the install left %s, and launch's forced reset then runs", async (entry) => {
+      const h = harness();
+      plantAfterInstall(h, entry);
+      await h.pool.open();
+      const lease = await h.pool.acquire(PLAN, "task-1", C1);
+      expect(lease).toMatchObject({ slot: "slot-1", commit: C1 });
+      expect(lease.verifiedResetBase).toBeUndefined();
+      expect(await h.git.statusPorcelain(lease.path), "git status shows nothing: only the state file tells").toEqual([]);
+      await h.pool.reset(lease.slot, C1);
+      expect(h.git.log).toContain(`checkout ${key(slotPath("slot-1"))} 11`);
+    });
+
+    it("reads every state entry of a clean git directory and then gives the proof", async () => {
+      const h = harness();
+      const lstat = vi.spyOn(h.fs, "lstat");
+      await h.pool.open();
+      const lease = await h.pool.acquire(PLAN, "task-1", C1);
+      expect(lease.verifiedResetBase).toBe(C1);
+      for (const entry of STATE_ENTRIES) expect(lstat, entry).toHaveBeenCalledWith(win32.join(GITDIR, entry));
+    });
+
+    it("gives no proof when a state entry cannot be read for a reason other than its absence", async () => {
+      const h = harness();
+      const lstat = h.fs.lstat.bind(h.fs);
+      h.fs.lstat = async (p) => { if (key(p).endsWith("/cherry_pick_head")) throw errno("EACCES", p); return lstat(p); };
+      await h.pool.open();
+      const lease = await h.pool.acquire(PLAN, "task-1", C1);
+      expect(lease).toMatchObject({ slot: "slot-1", commit: C1 });
+      expect(lease.verifiedResetBase).toBeUndefined();
+    });
+  });
+
   it("reset moves a leased slot to another commit and re-provisions on drift", async () => {
     const h = harness();
     await h.pool.open();

@@ -51,7 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the serial code would have succeeded. The extra processes are the `config --blob` queries only (`rev-parse` always
   ran): both when the file exists, `HEAD`'s when the index's blob is read. A repository with no program configured
   still starts one process per listing.
-- **Plan executor: a task slot created and read clean at the launch base starts without launch's second reset.**
+- **Plan executor: a task slot created and read clean at the launch base starts without launch's forced reset.**
+  When an acquisition adds a task slot itself (`worktree add` at the launch base) and provisions it, it now proves the
+  slot clean once, and launch skips the forced reset and the work-in-progress save that precedes it. The proof is: the
+  slot directory is a real directory, the reset's whole-slot link sweep runs (links removed, entry cap not hit),
+  the worktree's git directory holds no operation in progress (merge, cherry-pick, revert, rebase, sequencer, bisect),
+  `HEAD` is the base, and `git status` is empty. Re-provisioning a slot (`reprovisionSlot`) uses the same proof.
+  Any failed or unreadable step means no proof, and launch resets the slot as before. A same-owner or recovered
+  acquisition, a recreated slot, an interrupted create and a special slot never carry the proof. What the skipped
+  reset no longer does: it does not retry a transient local LFS restore failure before the first task, and it does
+  not restore a tracked file that the install marked assume-unchanged or skip-worktree and then edited.
 
 ### Fixed
 
@@ -63,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a turn that succeeded leads to the entry, not a stopped or failed one. No entry follows when a request already
   showed the annotation or when the pending line was never shown. No timeout changed.
 - **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
+  A call whose driver listing fails now records a preparation span that ends in error, where it used to open a
+  service span pair.
 
 ## [2.15.1] - 2026-12-09
 

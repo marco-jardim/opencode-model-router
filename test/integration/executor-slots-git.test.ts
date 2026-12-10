@@ -385,6 +385,40 @@ describe("QA-2.4-1: the clean never reaches through a junction, at any depth or 
   });
 });
 
+// An install runs repository-controlled scripts. `git status --porcelain` shows no operation in progress, so a MERGE_HEAD
+// planted in the worktree's git directory would pass a clean-tree proof and turn the task's commit into a merge commit.
+describe("a created slot whose install left a merge in progress", () => {
+  it("gets no proof, and the launch reset quits the merge; a clean install still gets the proof", async () => {
+    const repo = newRepo("repo-merge-head", ["py-pip"]);
+    git(repo, "config", "user.name", "Slot Tester");
+    git(repo, "config", "user.email", "slot.tester@example.test");
+    git(repo, "config", "core.autocrlf", "false");
+    git(repo, "config", "core.eol", "lf");
+    const c1 = commitAll(repo, "c1");
+    const recording = recordingProvisioner([]);
+    const planting: Provisioner = {
+      detect: recording.detect,
+      async provision(slot, detection, o) {
+        await recording.provision(slot, detection, o);
+        writeFileSync(join(git(slot, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD"), `${c1}\n`);
+      },
+    };
+    const clean = makePool(repo, "mh-clean");
+    await clean.pool.open();
+    expect((await clean.pool.acquire(PLAN, "task-1", c1)).verifiedResetBase).toBe(c1);
+
+    const planted = makePool(repo, "mh-planted", planting);
+    await planted.pool.open();
+    const lease = await planted.pool.acquire(PLAN, "task-1", c1);
+    const mergeHead = join(git(lease.path, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD");
+    expect(existsSync(mergeHead)).toBe(true);
+    expect(await planted.ops.statusPorcelain(lease.path), "git status does not show the merge").toEqual([]);
+    expect(lease.verifiedResetBase).toBeUndefined();
+    await planted.pool.reset(lease.slot, c1);
+    expect(existsSync(mergeHead)).toBe(false);
+  });
+});
+
 describe("slot pool on real git", () => {
   let s: PoolSetup;
   let c1 = "";

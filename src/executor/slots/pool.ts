@@ -7,6 +7,7 @@
 import { posix, win32 } from "node:path";
 import { CLEANUP_RETRIES, CLEANUP_RETRY_BASE_MS, TRANSIENT_FS_CODES, isStrictlyInside } from "../../verify/reference";
 import type { ObservationValue } from "../../compat/v2-observations";
+import { GIT_OPERATION_STATES } from "../git";
 import type { GitOps } from "../git";
 import { observeSlotPool } from "../observations";
 import { ExecutorError, GIT_ID_PATTERN, PLAN_ID_PATTERN, isTaskId } from "../types";
@@ -81,6 +82,9 @@ export async function countPlanMarkers(x: { fs: FileSystem; markersDir: string; 
 function pathApi(platform: NodeJS.Platform): typeof win32 {
   return platform === "win32" ? win32 : posix;
 }
+
+/** Entries of a worktree's git directory that show an operation in progress: what `checkoutDetach` quits, and a bisect. */
+const OPERATION_STATE_ENTRIES: readonly string[] = [...new Set([...GIT_OPERATION_STATES.flatMap(state => state.files), "BISECT_LOG"])];
 
 function shapeApi(p: string): typeof win32 {
   return /^[A-Za-z]:[\\/]|^[\\/]{2}/.test(p) ? win32 : posix;
@@ -1108,10 +1112,17 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
    * slot that is itself a link, a sweep that stops at the cap and any error (a read error included) are no proof: launch
    * then runs the forced reset, which decides as it always did (it throws E_SLOT_BROKEN for the first two).
    *
+   * An operation in progress is no proof either, because the install can leave one and `git status --porcelain` shows none
+   * of them (a MERGE_HEAD would make the task's commit a merge commit). The proof reads the worktree's git directory
+   * (`verifySlotPointers` gives it) for every entry `checkoutDetach` quits (GIT_OPERATION_STATES: rebase, cherry-pick,
+   * revert, merge) and for BISECT_LOG, which `git status` also reports. An entry that exists, or a read of it that fails
+   * for any reason but its absence, gives no proof.
+   *
    * What the skipped reset no longer does, and this proof does not replace: it does not retry a transient local LFS
-   * restore failure before the first task, and it does not quit a leftover MERGE_HEAD or sequencer state (`checkoutDetach`
-   * does). Neither can come from `worktree add` into a new directory. The seam has no cheap read of that state (the check is
-   * private to `checkoutDetach`), so none is added here.
+   * restore failure before the first task, and it does not restore a tracked file the install marked assume-unchanged or
+   * skip-worktree and then edited (`git status` honours those flags, the reset's `checkout --detach --force` does not).
+   * Seeing that needs `git ls-files -v`, a new operation in the GitOps seam (its interface, the real implementation and
+   * every fake of it), which is out of proportion for a proof that runs once per created slot.
    */
   async function cleanAt(path: string, base: string): Promise<boolean> {
     try {
@@ -1119,6 +1130,8 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       const tracked = new Set(await d.git.trackedLinks(path));
       const sweep = await sweepLinks({ fs: d.fs, clock: d.clock, platform }, path, { skipDependencyDirs: true, tracked });
       if (sweep.truncated) return false;
+      const { gitdir } = await d.git.verifySlotPointers(path);
+      for (const entry of OPERATION_STATE_ENTRIES) if (await d.fs.lstat(pathApi(platform).join(gitdir, entry)) !== null) return false;
       return await d.git.revParse(path, "HEAD") === base && (await d.git.statusPorcelain(path)).length === 0;
     } catch {
       return false;
@@ -1323,8 +1336,11 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
         return reset.provisioned ? lease : { ...lease, verifiedResetBase: spec.base };
       }
       const added = mode === "create" && firstRun && spec.kind === "task" && rec.state === "creating" && rec.commit === spec.base;
-      const lease = acquired(await driveStage(staged(rec), firstRun));
-      return added && await cleanAt(lease.path, spec.base) ? { ...lease, verifiedResetBase: spec.base } : lease;
+      const done = await driveStage(staged(rec), firstRun);
+      // The proof reads the slot (the link sweep and git), so it runs before the row that says the acquire is done.
+      const proven = added && await cleanAt(done.path, spec.base);
+      const lease = acquired(done);
+      return proven ? { ...lease, verifiedResetBase: spec.base } : lease;
     } catch (error) {
       const failed = await failStage(slot, error);
       observe("slot-acquire-result", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode,
