@@ -832,6 +832,8 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   const abort = new AbortController();
   /** Paths provisioning produced besides the dependency dirs (for example `*.egg-info`), per slot: kept by every clean. */
   const produced = new Map<string, string[]>();
+  /** Slots an install ran in since their `work` began: the install is repository-controlled and may leave an operation in progress. */
+  const installed = new Set<string>();
   /** The executable snapshot of each provisioned slot (path, size, mtime), registered with the slot environment. */
   const binsOf = new Map<string, SlotBin[]>();
 
@@ -992,6 +994,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   }
 
   async function install(rec: SlotRecord, detection: Detection, fresh: boolean): Promise<void> {
+    installed.add(rec.slot);
     await d.provisioner.provision(rec.path, detection, { fresh, signal: abort.signal });
     await recordProduced(rec, detection.managers);
     await recordBins(rec, detection.managers);
@@ -1136,6 +1139,20 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * A special slot (integration, ci) is used where its acquisition leaves it, and the queue's own reset before its first
+   * git write is conditional on HEAD and `git status`, which show no operation in progress. So an acquisition in which an
+   * install ran (a new or recreated slot, a drift install on reuse, a repaired stage) hands it out only after the same
+   * proof a task slot gets: HEAD at the slot's commit, nothing to report, no operation in progress. When that fails the
+   * slot is reset, as `reset` does. Without an install in this acquisition nothing is read or run.
+   */
+  async function clearInstallState(rec: SlotRecord): Promise<SlotRecord> {
+    const commit = need(rec.commit, "commit", rec.slot);
+    if (await cleanAt(rec.path, commit)) return rec;
+    const resetting = await save({ ...rec, state: "resetting" });
+    return (await stageReset(staged(resetting), true)).rec;
   }
 
   /** `reset` routine (memo 4.3): pointers, link sweep, checkout, clean; HEAD and status verified; one retry. */
@@ -1294,6 +1311,9 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
         result: mode === "create" || mode === "recreate" ? "created" : "reused" }));
       return lease;
     };
+    installed.delete(slot);
+    // A task slot's launch resets it (or proves it clean, `cleanAt` below); a special slot has no launch step of its own.
+    const afterInstall = async (record: SlotRecord): Promise<SlotRecord> => (spec.kind !== "task" && installed.delete(slot) ? clearInstallState(record) : record);
     let rec = records.get(slot);
     if (rec === undefined) {
       observe("slot-acquire-result", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode, result: "failed" }));
@@ -1322,7 +1342,8 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
         throw new ExecutorError("E_SLOT_BROKEN", `slot ${slot} is ${rec.state}`, { slot, state: rec.state });
       }
       if (spec.kind !== "task" && rec.state === "resetting" && firstRun) {
-        // A special slot is leased at its current HEAD; the queue resets it afterwards.
+        // A special slot is leased at its current HEAD; the queue resets it when that is not the head it integrates onto, and
+        // `afterInstall` below resets it when an install of this acquisition left it unclean or mid-operation.
         rec = await save({ ...rec, commit: await d.git.revParse(rec.path, "HEAD") });
       }
       // A full reset in this acquisition proves launch cleanliness, and so does a task slot this acquisition added at the
@@ -1330,13 +1351,13 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       // remain unproven, even if their marker already names the requested base.
       if (mode === "reset" && rec.state === "resetting" && rec.commit === spec.base) {
         const reset = await stageReset(staged(rec));
-        const lease = acquired(reset.rec);
+        const lease = acquired(await afterInstall(reset.rec));
         // Install hooks can dirty tracked files or move HEAD after resetRoutine verified them.
         // Withhold the proof so launch's forced reset restores the requested base in that case.
         return reset.provisioned ? lease : { ...lease, verifiedResetBase: spec.base };
       }
       const added = mode === "create" && firstRun && spec.kind === "task" && rec.state === "creating" && rec.commit === spec.base;
-      const done = await driveStage(staged(rec), firstRun);
+      const done = await afterInstall(await driveStage(staged(rec), firstRun));
       // The proof reads the slot (the link sweep and git), so it runs before the row that says the acquire is done.
       const proven = added && await cleanAt(done.path, spec.base);
       const lease = acquired(done);

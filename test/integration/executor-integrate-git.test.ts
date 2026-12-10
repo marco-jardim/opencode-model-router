@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -34,7 +34,7 @@ import {
 import { createLedgerStore } from "../../src/executor/ledger";
 import { createSlotPool } from "../../src/executor/slots/pool";
 import { leaseHolderID } from "../../src/executor/types";
-import { detectManagers, type Provisioner } from "../../src/executor/slots/provision";
+import { detectManagers, type Detection, type Provisioner } from "../../src/executor/slots/provision";
 import type {
   Clock, ExecutorEventInput, FileSystem, FsStat, GitRunner, IntegrationEntry, IntegrationListener, IntegrationStep, LeaseService,
   LedgerV1, LedgerWriter, ProcessResult, Spawner,
@@ -304,7 +304,7 @@ interface Env {
  * The real stack for one temporary repository: GitOps and the slot pool over the repository at `toplevel` (the
  * owner checkout, which may be a linked worktree), a ledger shaped by `buildDraft`, the write guard of 3.2.2.
  */
-function makeEnv(tag: string, toplevel: string, baseBranch: string, c0: string, tasks = 1, maxParallel = 2): Env {
+function makeEnv(tag: string, toplevel: string, baseBranch: string, c0: string, tasks = 1, maxParallel = 2, provisioner: Provisioner = noProvisioner()): Env {
   const home = join(base, `home-${tag}`);
   const slotsDir = join(base, `slots-${tag}`, PLAN);
   const fs = nodeFs();
@@ -323,7 +323,7 @@ function makeEnv(tag: string, toplevel: string, baseBranch: string, c0: string, 
   ledger.config.slotsDir = slotsDir;
   const pool = createSlotPool({
     planId: PLAN, repoKey: `key-${tag}`, toplevel, slotsDir, markersDir: join(home, "markers"), executorHome: home,
-    maxParallel, git: ops, fs, clock: instantClock(), provisioner: noProvisioner(),
+    maxParallel, git: ops, fs, clock: instantClock(), provisioner,
     // Special slots start at the ledger's integration head, read when they are acquired (a test may replace env.ledger).
     integrationHead: () => (box.env?.ledger ?? ledger).integration.head,
   });
@@ -972,6 +972,8 @@ interface QueueSpec {
   phaseSuite: LedgerV1["config"]["phaseSuite"];
   /** Extra resolvable scripts for the suite's RunResolver double (script name -> node script). */
   scripts?: Readonly<Record<string, string>>;
+  /** The slot pool's provisioner (default: no install). */
+  provisioner?: Provisioner;
 }
 
 async function queueSetup(spec: QueueSpec) {
@@ -986,7 +988,7 @@ async function queueSetup(spec: QueueSpec) {
     branches.set(t.id, name);
   }
   git(repo, "checkout", "-q", "main");
-  const env = makeEnv(`queue-${spec.tag}`, repo, "main", c0, spec.tasks.length, Math.max(2, spec.tasks.length));
+  const env = makeEnv(`queue-${spec.tag}`, repo, "main", c0, spec.tasks.length, Math.max(2, spec.tasks.length), spec.provisioner);
   await env.pool.open();
   const draft = buildDraft(spec.tasks.length, PLAN);
   draft.repo = env.ledger.repo;
@@ -1083,6 +1085,79 @@ async function integratedCounts(store: ReturnType<typeof createLedgerStore>): Pr
   for (const e of events) if (e.type === "task-integrated") out[e.taskId] = (out[e.taskId] ?? 0) + 1;
   return out;
 }
+
+/**
+ * A repository-controlled install: it runs in every slot (the manifest digest is fixed, so it never drifts) and, in the
+ * integration slot only, leaves `entry` in the worktree's git directory. `git status --porcelain` shows none of them.
+ */
+function stateLeavingProvisioner(entry: string | null, wrote: string[]): Provisioner {
+  return {
+    detect: async (): Promise<Detection> => ({ managers: ["npm"], yarnBerry: false, editable: false, manifests: { "package.json": "0".repeat(64) }, python: null }),
+    provision: async (slot) => {
+      if (entry === null || basename(slot) !== "integration") return;
+      const gitdir = git(slot, "rev-parse", "--absolute-git-dir");
+      if (/^(?:rebase-merge|rebase-apply|sequencer)$/.test(entry)) mkdirSync(join(gitdir, entry), { recursive: true });
+      else writeFileSync(join(gitdir, entry), entry === "BISECT_LOG" ? "git bisect start\n" : `${git(slot, "rev-parse", "HEAD")}\n`);
+      wrote.push(entry);
+    },
+  };
+}
+
+/** The git operation states `cleanAt` knows (pool.ts OPERATION_STATE_ENTRIES). BISECT_LOG is no state `checkoutDetach` quits. */
+const OPERATION_STATES = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"] as const;
+
+/** Resets of the integration slot: `checkout --detach` runs in its worktree (the only git call a reset makes there). */
+function integrationResets(s: { env: Env }, worktree: string): number {
+  return s.env.gitCalls.filter((c) => c.cwd.toLowerCase() === worktree.toLowerCase() && c.args.includes("checkout") && c.args.includes("--detach")).length;
+}
+
+describe("an install that leaves a git operation in progress in the integration slot", SLOW, () => {
+  const task = { id: "T1", files: { "src/t1.txt": "T1\n" } };
+  const run = async (tag: string, entry: string | null) => {
+    const wrote: string[] = [];
+    const s = await queueSetup({
+      tag, fixture: "node-basic", base: { "src/value.txt": "base\n" }, ownerFile: "src/value.txt", batchMax: 1, phaseSuite: "off",
+      tasks: [task], provisioner: stateLeavingProvisioner(entry, wrote),
+    });
+    const worktree = s.draft.integration.worktree;
+    const gitdir = git(worktree, "rev-parse", "--absolute-git-dir");
+    const inner = await s.store.create(s.draft, s.holder);
+    const writer = instrumentedWriter(inner, s.afterBatch, null);
+    const q = s.newQueue(writer);
+    try {
+      expectNotHalted(await q.resume(), writer.ledger, s.warnings, s.listened);
+      q.enqueue(["T1"]);
+      // A paused plan never settles: stop at once and let the assertions below describe it.
+      await until(() => settled(writer.ledger) || writer.ledger.status !== "running", "T1 settled or the plan paused", () => describeQueue(writer.ledger, s.warnings, s.listened));
+      return { s, wrote, worktree, gitdir, ledger: writer.ledger, account: describeQueue(writer.ledger, s.warnings, s.listened) };
+    } finally {
+      await q.dispose();
+      await writer.close();
+    }
+  };
+
+  it.each(OPERATION_STATES)("%s: the slot is reset before the fast-forward, which succeeds with a one-parent commit", async (entry) => {
+    const r = await run(`op-${entry}`, entry);
+    expect(r.wrote, "precondition: the install ran in the integration slot and left the state").toEqual([entry]);
+    expect(r.ledger.status, r.account).toBe("running");
+    expect(r.ledger.tasks["T1"]?.state, r.account).toBe("integrated");
+    const tip = git(r.s.repo, "rev-parse", r.s.integrationBranch);
+    expect(r.ledger.integration.head).toBe(tip);
+    expect(tip).not.toBe(r.s.c0);
+    expect(git(r.s.repo, "rev-list", "--parents", "-n", "1", tip).split(" ")).toHaveLength(2);
+    // The reset quits what `checkoutDetach` knows how to quit; a bisect log is left alone (and is no obstacle to a fast-forward).
+    const left = await fsp.lstat(join(r.gitdir, entry)).then(() => true, () => false);
+    expect(left, `${entry} is ${left ? "still" : "no longer"} in ${r.gitdir}`).toBe(entry === "BISECT_LOG");
+    expect(integrationResets(r.s, r.worktree), "the integration slot was reset once the install left a state").toBeGreaterThanOrEqual(1);
+  });
+
+  it("an install that leaves nothing adds no reset of the integration slot: the fast path stays", async () => {
+    const r = await run("op-none", null);
+    expect(r.wrote).toEqual([]);
+    expect(r.ledger.tasks["T1"]?.state, r.account).toBe("integrated");
+    expect(integrationResets(r.s, r.worktree), "no checkout --detach ran in the integration worktree").toBe(0);
+  });
+});
 
 describe("the integration queue with the real LedgerStore on real git (3.2.3)", SLOW, () => {
   const ok = (id: string) => ({ id, files: { [`src/${id.toLowerCase()}.txt`]: `${id}\n` } });
