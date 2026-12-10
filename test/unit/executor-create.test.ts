@@ -655,6 +655,17 @@ describe("createExecutor assembly seams", () => {
     return { executor, host, deps: captured.runtime, compiler: captured.compiler, inner: captured.inner };
   }
 
+  it("resolves the git executable once and hands that resolution to the hardened runner, the listing wrapper and the user runner", () => {
+    const shared = () => "git-shared";
+    const resolution = vi.spyOn(gitModule, "executorGitExecutable").mockReturnValue(shared);
+    const runners = vi.spyOn(gitModule, "createGitRunner");
+    const wrappers = vi.spyOn(gitModule, "withRepositoryDrivers");
+    capture();
+    expect(resolution).toHaveBeenCalledOnce();
+    expect(runners.mock.calls.map(([options]) => [options.mode, options.executable])).toEqual([["hardened", shared], ["user", shared]]);
+    expect(wrappers.mock.calls.map(([, , executable]) => executable)).toEqual([shared]);
+  });
+
   it("wires the user-mode identity resolver into assembled runtime commits without weakening hardening", async () => {
     const raw = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => ({
       code: 0, signal: null, stdout: args.includes("status") ? " M a.ts\n" : args.includes("rev-parse") ? "c".repeat(40) : "",

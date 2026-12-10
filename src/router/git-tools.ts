@@ -697,19 +697,26 @@ function unsettled<T>(outcome: Settled<T>): T {
  * work tree's `.lfsconfig` when it exists, else the index's (`:.lfsconfig`), else `HEAD:.lfsconfig` (a bare repository, or a
  * call outside a work tree, starts at the index). The work tree's file must be a regular file git reads with exit 0 (else
  * this fails closed); a blob git cannot read is skipped, as git-lfs skips it, keeping whatever git printed before it failed.
- * `rev-parse` and both blob queries start together (see the body): only what the precedence reads can fail the call.
- * Throws for a work-tree `.lfsconfig` that is a link, and for an include directive in the file read: git-lfs has git read `.lfsconfig` with
- * `--includes`, so git would open the included file (on Windows a network path there sends the user's credentials).
+ * `rev-parse` and both blob queries start together (see the body). Only what the precedence reads can fail the call with
+ * its own error; but all three share the listing's deadline and are awaited together, so a blob query that is not read and
+ * hangs (a very large blob) delays the listing to the deadline and then fails it with the timeout error, where asking them one
+ * after the other would have succeeded. Every read here passes `--no-includes`: none opens an include's target.
+ * Throws for a work-tree `.lfsconfig` that is a link, and for an include directive in the file read (the `include.path` entry is
+ * still listed): git-lfs has git read `.lfsconfig` with `--includes`, so git would open the included file (on Windows a network
+ * path there sends the user's credentials).
  * `deadline` bounds the work tree's lstat as it bounds the include checks.
  */
 async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined): Promise<ConfigEntry[]> {
   // The toplevel and both blobs are started together, before it is known whether the work tree holds the file (each is a git
   // process, so asking one after the other costs three process times). All three are awaited, so none is left running and
   // none rejects unobserved; their results are then taken in the order git-lfs picks the file, and a failure of one that is
-  // not read (the blobs, when the work tree's file is) is not raised, as when they were not asked at all.
+  // not read (the blobs, when the work tree's file is) is not raised. Not the same as asking them one after the other: a
+  // query that hangs holds all three to the shared deadline (no cancellation).
   const [topProbe, ...blobProbes] = await Promise.all([
     settled(() => query(["rev-parse", "--show-toplevel"], { anyExit: true })),
-    ...LFSCONFIG_BLOBS.map(blob => settled(() => query(["config", "--blob", blob, "-z", "--list"], { anyExit: true }))),
+    // `--no-includes`: git follows an include in a blob by default (not in a `--file`), and would open its target (a network path
+    // sends the user's credentials) before the check below, which looks only at the listed `include.path` entry, could refuse it.
+    ...LFSCONFIG_BLOBS.map(blob => settled(() => query(["config", "--blob", blob, "--no-includes", "-z", "--list"], { anyExit: true }))),
   ]);
   const top = unsettled(topProbe);
   const worktree = top.code === 0 ? top.stdout.replace(/\r?\n$/, "") : "";
@@ -719,7 +726,7 @@ async function lfsconfigEntries(query: DriverQuery, deadline: number | undefined
   if (stats !== undefined && !stats.isFile()) throw new Error("Refusing to run git: the work tree's .lfsconfig is not a regular file");
   const entries: ConfigEntry[] = [];
   if (file !== undefined && stats !== undefined) {
-    const read = await query(["config", "--file", file, "-z", "--list"]);
+    const read = await query(["config", "--file", file, "--no-includes", "-z", "--list"]);
     if (read.code !== 0) throw new Error(`Cannot read the work tree's .lfsconfig (exit ${read.code})`);
     entries.push(...configEntries(read.stdout));
   } else {
@@ -929,7 +936,7 @@ const GIT_FOR_WINDOWS_LAYOUTS = ["mingw64", "clangarm64", "mingw32"] as const;
  * them), so the difference stays. `sh`, `git`, `git-lfs` and the exec path resolve to the same files either way.
  */
 export function realGitExecutable(selected: string, guards: readonly string[], platform: NodeJS.Platform = process.platform,
-  host: { real?: (path: string) => string | undefined; outside?: (real: string, guards: readonly string[]) => boolean } = {}): string {
+  host: { real?: (path: string) => string | undefined; outside?: (real: string, guards: readonly string[]) => boolean; home?: string } = {}): string {
   if (platform !== "win32" || !win32.isAbsolute(selected)) return selected;
   const [file, directory] = [win32.basename(selected).toLowerCase(), win32.basename(win32.dirname(selected)).toLowerCase()];
   if (file !== "git.exe" || directory !== "cmd") return selected;
@@ -944,6 +951,19 @@ export function realGitExecutable(selected: string, guards: readonly string[], p
   }
   const [only] = found;
   if (found.length !== 1 || only === undefined || only.real.toLowerCase() !== only.path.toLowerCase() || !outside(only.real, guards)) return selected;
+  // The real git.exe puts `$HOME/bin` before the install's own directories in the PATH of the shells git starts (the redirector
+  // after them). When a work-root guard is the home directory, contains it, or lies at or above `<home>\bin`, that directory is
+  // repository content: keep the redirector. Same resolution of home and of the guards as `guardable` and `firstOutside`.
+  let home = host.home;
+  if (home === undefined) {
+    try { home = realpath(homedir()); } catch { home = homedir(); }
+  }
+  const homeBin = win32.join(home, "bin");
+  for (const guard of guards) {
+    const dir = existsSync(guard) ? realpath(guard) : guard;
+    const relation = win32.relative(dir, homeBin);
+    if (relation === "" || (!relation.startsWith("..") && !win32.isAbsolute(relation))) return selected;
+  }
   return only.real;
 }
 

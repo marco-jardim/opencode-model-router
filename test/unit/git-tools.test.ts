@@ -870,8 +870,10 @@ describe("shell-free git inspection", () => {
     // whether the work tree has the file: the listing is the only query started alone, and what a result is used for is decided
     // afterwards, in the order git-lfs picks the file.
     const top = { args: ["rev-parse", "--show-toplevel"], anyExit: true };
-    const index = { args: ["config", "--blob", ":.lfsconfig", "-z", "--list"], anyExit: true };
-    const headBlob = { args: ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"], anyExit: true };
+    // F1: none of the three reads follows an include (git does for a blob by default, and the target would be opened, a network
+    // path included, before the refusal of the directive below can look at it).
+    const index = { args: ["config", "--blob", ":.lfsconfig", "--no-includes", "-z", "--list"], anyExit: true };
+    const headBlob = { args: ["config", "--blob", "HEAD:.lfsconfig", "--no-includes", "-z", "--list"], anyExit: true };
     const indexReply = { code: 0, stdout: "lfs.storage\nx\0" };
     const headReply = { code: 0, stdout: "lfs.customtransfer.u.args\nevil\0" };
     // The work tree's .lfsconfig (where rev-parse puts the work tree): read with --file; the blobs, asked anyway, are not used.
@@ -880,7 +882,7 @@ describe("shell-free git inspection", () => {
     expect(await collectRepositoryDriverArgs(fake(program, { file: { code: 0, stdout: "lfs.customtransfer.t.path.access\nevil\0lfs.url\nhttps://h\0" },
       blobs: { ":.lfsconfig": indexReply, "HEAD:.lfsconfig": headReply } }), root, { forwardUser: true }))
       .toEqual([...forwarded, "-c", "lfs.customtransfer.t.path.access="]);
-    expect(asked.slice(1)).toEqual([top, index, headBlob, { args: ["config", "--file", lfsconfig, "-z", "--list"], anyExit: false }]);
+    expect(asked.slice(1)).toEqual([top, index, headBlob, { args: ["config", "--file", lfsconfig, "--no-includes", "-z", "--list"], anyExit: false }]);
     // Without it: the index's (HEAD's, asked together with it, is not used); when git cannot read that blob, HEAD's
     // (keeping what git printed before failing).
     rmSync(lfsconfig);
@@ -1077,7 +1079,7 @@ describe("shell-free git inspection", () => {
       finish(0, 0, program);
       await vi.waitFor(() => expect(spawned).toHaveLength(4));
       expect(spawned.map((_, index) => tail(index))).toEqual([["config", "-z", "--show-scope", "--show-origin", "--list"], ["rev-parse", "--show-toplevel"],
-        ["config", "--blob", ":.lfsconfig", "-z", "--list"], ["config", "--blob", "HEAD:.lfsconfig", "-z", "--list"]]);
+        ["config", "--blob", ":.lfsconfig", "--no-includes", "-z", "--list"], ["config", "--blob", "HEAD:.lfsconfig", "--no-includes", "-z", "--list"]]);
       for (const { args, env, cwd } of spawned) {
         expect(args.slice(0, hardeningArgs().length)).toEqual(hardeningArgs());
         expect(env).toBe(spawned[0]?.env);
@@ -1134,6 +1136,60 @@ describe("shell-free git inspection", () => {
     // A hook listing that cannot be read fails closed.
     await expect(collectRepositoryDriverArgs(fake(entry("local", "filter.x.clean", "evil"), { hooks: { code: 128, stdout: "" } }), root))
       .rejects.toThrow(/Cannot read the repository's hook configuration \(exit 128\)/);
+  });
+  it("collectRepositoryDriverArgs forwardUser (#184, F1): no .lfsconfig read opens an include's target; the directive is still refused where it is read", async () => {
+    const included = join(outside, "included.lfsconfig");
+    writeFileSync(included, "[lfs]\n\turl = https://included.invalid/lfs\n");
+    repository();
+    git("config", "filter.zz.clean", "cat"); // a program: the .lfsconfig reads start
+    const lfsconfig = join(root, ".lfsconfig");
+    const withInclude = `[include]\n\tpath = ${slash(included)}\n`;
+    const log: { args: string[]; stdout: string }[] = [];
+    const query: DriverQuery = async (args, options) => {
+      const r = childProcess.spawnSync(gitExecutable(), [...hardeningArgs(), ...args], { cwd: root, env: driverListingEnvironment(), encoding: "utf8" });
+      log.push({ args: [...args], stdout: r.stdout });
+      if (r.status !== 0 && r.status !== 1 && options?.anyExit !== true) throw new Error(`exit ${String(r.status)}`);
+      return { code: r.status, stdout: r.stdout };
+    };
+    const list = () => { log.length = 0; return collectRepositoryDriverArgs(query, root, { forwardUser: true }); };
+    const lfsReads = () => log.filter(q => q.args.includes("--blob") || q.args.includes("--file"));
+    // What git printed for these reads: the directive itself is listed, the included file's key never.
+    const sawTarget = () => lfsReads().some(q => q.stdout.includes("included.invalid"));
+    const refusal = /\.lfsconfig includes another file/;
+    // 1. The work tree's file (committed, so the index and HEAD hold the directive too).
+    writeFileSync(lfsconfig, withInclude); git("add", ".lfsconfig"); git("commit", "-qm", "lfsconfig");
+    await expect(list()).rejects.toThrow(refusal);
+    expect(lfsReads().length).toBe(3); // the file and both blobs
+    expect(lfsReads().every(q => q.args.includes("--no-includes"))).toBe(true);
+    expect(lfsReads().some(q => q.stdout.includes("include.path"))).toBe(true);
+    expect(sawTarget()).toBe(false);
+    // 2. Only HEAD's blob (no file, nothing in the index).
+    git("rm", "-q", "--cached", ".lfsconfig"); rmSync(lfsconfig);
+    await expect(list()).rejects.toThrow(refusal);
+    expect(sawTarget()).toBe(false);
+    // 3. A clean index blob, the include only in HEAD's: the index blob is the one read, nothing refuses (HEAD's is not looked at).
+    writeFileSync(lfsconfig, "[lfs]\n\tstorage = clean\n"); git("add", ".lfsconfig"); rmSync(lfsconfig);
+    expect(await list()).toContain("lfs.storage=");
+    expect(sawTarget()).toBe(false);
+    // 4. Only the index's blob (HEAD has none).
+    git("rm", "-q", "--cached", ".lfsconfig"); git("commit", "-qm", "drop");
+    writeFileSync(lfsconfig, withInclude); git("add", ".lfsconfig"); rmSync(lfsconfig);
+    await expect(list()).rejects.toThrow(refusal);
+    expect(sawTarget()).toBe(false);
+  }, 60_000);
+  it("collectRepositoryDriverArgs forwardUser (F2): a blob query the precedence does not read still ends the listing at the deadline when it hangs", async () => {
+    const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
+    writeFileSync(join(root, ".lfsconfig"), "");
+    const queryWith = (hangMs: number): DriverQuery => async args => {
+      if (args.includes("--show-scope")) return { code: 0, stdout: program };
+      if (args[0] === "rev-parse") return { code: 0, stdout: `${slash(root)}\n` };
+      if (args.includes("--file")) return { code: 0, stdout: "" };
+      await new Promise(done => setTimeout(done, hangMs)); // a blob query: not read, the work tree's file is
+      return { code: 128, stdout: "" };
+    };
+    expect(await collectRepositoryDriverArgs(queryWith(0), root, { forwardUser: true, deadline: performance.now() + 5_000 }))
+      .toEqual(["-c", "filter.lfs.process=git-lfs filter-process"]);
+    await expect(collectRepositoryDriverArgs(queryWith(120), root, { forwardUser: true, deadline: performance.now() + 40 })).rejects.toThrow(/query timed out/);
   });
   it("collectRepositoryDriverArgs forwardUser (#184): the work tree's .lfsconfig must be a regular file git reads with exit 0", async () => {
     const program = "global\0file:x\0filter.lfs.process\ngit-lfs filter-process\0";
@@ -1681,6 +1737,21 @@ describe("shell-free git inspection", () => {
       // The same trust check as the redirector's: outside every work-root guard.
       expect(resolveWith(redirector, [sibling("mingw64")], {}, [`${root}\\mingw64`]).result).toBe(redirector);
       expect(resolveWith(redirector, [sibling("mingw64")], {}, [root]).result).toBe(redirector);
+    });
+    it("F3: keeps the redirector when the user's home directory (its bin) is, or is inside, a work-root guard", () => {
+      const home = "C:\\Users\\u";
+      const resolveHome = (dirs: readonly string[]) => {
+        const fs = system([sibling("mingw64")]);
+        return realGitExecutable(redirector, dirs, "win32", { real: fs.real, outside: outsideGuards, home });
+      };
+      expect(resolveHome(["D:\\work\\repo"])).toBe(sibling("mingw64")); // a work root elsewhere
+      expect(resolveHome(["C:\\Users\\u\\other"])).toBe(sibling("mingw64")); // a sibling directory of home\bin
+      expect(resolveHome(["C:\\Users\\u\\bin\\sub"])).toBe(sibling("mingw64")); // below home\bin: not above it
+      expect(resolveHome([home])).toBe(redirector); // the work root is the home directory (a dotfiles repository)
+      expect(resolveHome(["C:\\Users"])).toBe(redirector); // contains it
+      expect(resolveHome(["c:\\users\\U\\"])).toBe(redirector); // the same path rules as the guards: case-insensitive
+      expect(resolveHome(["C:\\Users\\u\\bin"])).toBe(redirector); // at home\bin itself
+      expect(resolveHome(["D:\\work\\repo", "C:\\"])).toBe(redirector); // any guard
     });
     it("is a redirector only as <install>\\cmd\\git.exe: a shim, a bin\\git.exe, another name, a relative path or no path keeps what was selected", () => {
       const present = [sibling("mingw64"), "C:\\Users\\u\\scoop\\apps\\git\\current\\mingw64\\bin\\git.exe", `${root}\\mingw64\\git.exe`];

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The executor's driver listing no longer lets git open the target of an include in a committed `.lfsconfig`.** On
+  Windows, with a filter or merge program configured (for example a global git-lfs), the listing reads the repository's
+  `.lfsconfig` from the index and from `HEAD` when the work tree has none. git follows an `include.path` in such a
+  blob by default, so a repository whose committed `.lfsconfig` includes a file could make git open that path (on
+  Windows a network path can send the user's credentials) before the router's own check, which refuses the include,
+  had looked at it. Releases up to 2.15.1 did this when the work tree had no `.lfsconfig`. All three `.lfsconfig`
+  reads (both blobs and the work-tree file) now pass `--no-includes`; the `include.path` entry is still listed, so the
+  refusal is unchanged.
+
 ### Changed
 
 - **The plan executor starts Git for Windows' real `git.exe`, not its `cmd\git.exe` redirector.** On Windows with a
@@ -14,8 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cmd\git.exe`, which starts `mingw64\bin\git.exe` as a child: a second process, about 15 ms, per call. The runners
   now start the real file when `cmd\git.exe` is the selected git and exactly one of `mingw64`, `clangarm64` or
   `mingw32` has a regular `bin\git.exe` outside every work-root guard and without a link on its path. Anything else
-  (a scoop shim, a portable or MSYS2 git, a missing, ambiguous or linked sibling, any other platform) keeps today's
-  executable. A call and its listing share one resolution. Measured with a global git-lfs, medians of 6:
+  Installs with that layout are switched too (PortableGit, MinGit, scoop's `apps\git\<version>\cmd`). Not switched: a
+  shim (scoop's `shims\git.exe`), `bin\git.exe`, an MSYS2 or Cygwin git, a missing, ambiguous or linked sibling, any
+  other platform, and any run whose work-root guard is the user's home directory, contains it or lies at or above its
+  `bin` (there `$HOME/bin` would be repository content). A call and its listing share one resolution.
+  Measured with a global git-lfs, medians of 6:
   `pool.reset` 1.83 s to 1.25 s, `cleanForChecks` 1.60 s to 1.24 s, a reused acquire 1.78 s to 1.35 s, a clean WIP
   snapshot 0.58 s to 0.42 s (3 runs), one listing 122 ms to 100 ms (9 runs). The environment is unchanged. The only
   difference seen in the shells git starts (aliases, filters) is the order of `PATH`: `$HOME/bin` comes before
@@ -26,11 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   git processes in series on top of the `git config` listing. They now start together, so the three cost the wall time
   of one. On Windows with a global git-lfs, one listing went from about 185 ms (median of 9) to about 102 ms, a slot
   `reset` from about 2.4 s to 1.7 s, `cleanForChecks` from about 2.1 s to 1.5 s, and a clean WIP snapshot from about
-  0.74 s to 0.46 s. A listing still reads the configuration afresh before every git process and still picks the
-  `.lfsconfig` in the same order (the work tree's file, else the index's blob, else `HEAD`'s); its result and its errors
-  are the same. A repository with no program configured still starts one process per listing. When the work tree has
-  the `.lfsconfig` file, or the index has the blob, the queries that order would not have read are now also started
-  (and their result ignored): up to two extra short `git config`/`rev-parse` processes, running beside the others.
+  0.74 s to 0.46 s. The gain exists where the work tree has no `.lfsconfig` (the usual case): the serial code then ran
+  `rev-parse` and up to two blob queries in series. Where the work tree has the file it ran `rev-parse` and the file
+  read, and now runs the same two stages with two blob queries beside `rev-parse`: no gain, two more processes. A
+  listing still reads the configuration afresh before every git process and picks the `.lfsconfig` in the same order
+  (the work tree's file, else the index's blob, else `HEAD`'s); its result is the same. Its errors are the same except
+  when a query hangs: the three share the listing's deadline and are awaited together, so a blob query that is not
+  read and hangs (a very large blob) holds the listing to the deadline and then fails it with the timeout error, where
+  the serial code would have succeeded. The extra processes are the `config --blob` queries only (`rev-parse` always
+  ran): both when the file exists, `HEAD`'s when the index's blob is read. A repository with no program configured
+  still starts one process per listing.
 
 ### Fixed
 
