@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { createGoalLoop, type GoalLoopPorts, type GoalVerifyResult } from "../../src/goal/loop";
+import { FOREIGN_GOAL_REASON, createGoalLoop, type GoalLoopPorts, type GoalVerifyResult } from "../../src/goal/loop";
 import { createGoalStore, type GoalStorage } from "../../src/goal/store";
 import { pickGrader, type GraderCandidate } from "../../src/goal/grader";
 import { MAX_ACTIVE_MS, MAX_GOAL_TOKENS, MAX_ROUNDS, MAX_STALLS, start, type GoalState } from "../../src/goal/state";
@@ -510,6 +510,42 @@ describe("goal loop: command", () => {
     expect(res.text).toMatch(/independent grader/i);
     expect(res.prompt).toBeUndefined();
     expect(h.writes).toEqual([]);
+  });
+
+  it("start is refused while the built-in /goal is active: the foreign-goal reason, no prompt, nothing written", async () => {
+    const { h, loop, state } = harness();
+    h.foreign = true;
+    const res = await loop.command(SID, "do it");
+    expect(res.text).toBe(`Router goal refused: ${FOREIGN_GOAL_REASON}`);
+    expect(res.prompt).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    expect(await state()).toBeNull();
+    // `/goal clear` (the probe now answers false): the same start goes through.
+    h.foreign = false;
+    expect((await loop.command(SID, "do it")).text).toMatch(/started/i);
+  });
+
+  it("a refused start leaves the goal that is running as it was, and the per-round check still blocks it", async () => {
+    const { h, loop, idle, state } = await started();
+    const before = await state();
+    h.foreign = true;
+    h.writes.length = 0;
+    const res = await loop.command(SID, "another objective");
+    expect(res.text).toContain(FOREIGN_GOAL_REASON);
+    expect(res.prompt).toBeUndefined();
+    expect(h.writes).toEqual([]);
+    expect(await state()).toEqual(before);
+    await idle();
+    expect(h.verifyCalls).toEqual([]);
+    expect((await state())?.status).toBe("blocked");
+  });
+
+  it("start asks the foreign-goal port after the child-session check, before the grader", async () => {
+    const { h, loop } = harness();
+    h.foreign = true;
+    expect((await loop.command("ses_child", "do it")).text).toMatch(/child session/);
+    h.candidates = [CANDIDATES[0] as GraderCandidate];
+    expect((await loop.command(SID, "do it")).text).toContain(FOREIGN_GOAL_REASON);
   });
 
   it("pause and resume: resume sets the goal active and returns a continuing prompt", async () => {

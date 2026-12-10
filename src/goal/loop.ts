@@ -357,6 +357,8 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     if (!(await ports.isRoot(sessionID))) {
       return { text: "Router goal refused: /router-goal runs in a root session only, not in a child session." };
     }
+    // The host's built-in /goal drives this session: a start would only be blocked at its first round. Nothing is touched.
+    if (await ports.foreignGoal(sessionID)) return { text: `Router goal refused: ${FOREIGN_GOAL_REASON}` };
     const grader = await ports.graderModel(sessionID);
     if (grader === null) {
       return {

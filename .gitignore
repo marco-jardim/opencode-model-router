@@ -12,3 +12,5 @@ coverage/
 
 # Local real-host probe artifacts (OpenCode smoke runs); never commit
 /.probe-*/
+
+.smoke-out/
