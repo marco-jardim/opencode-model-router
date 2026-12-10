@@ -9,7 +9,9 @@
  * TTL window. No network/SDK beyond a single `fetch`; the live provider list
  * and clock are injected so the resolver is unit-testable.
  */
-import type { RouterConfig } from "./config";
+import type { Preset, RouterConfig } from "./config";
+import { getActiveTiers } from "./protocol";
+import { presetTierOrder } from "./roles";
 
 export type TierHealth = "up" | "down" | "unknown";
 
@@ -107,10 +109,14 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
     const url = `${baseURL.replace(/\/+$/, "")}/models`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // The abort timer must not keep the process alive on its own.
+    if (typeof timer === "object" && typeof timer.unref === "function") timer.unref();
     try {
       const headers: Record<string, string> = {};
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      const res = await doFetch(url, { method: "GET", headers, signal: controller.signal });
+      // `redirect: "error"`: the Authorization header never follows a redirect to another URL. A redirect fails the fetch,
+      // which the catch below reads as unreachable ("down").
+      const res = await doFetch(url, { method: "GET", headers, signal: controller.signal, redirect: "error" });
       if (!res.ok) return { reachable: true, httpStatus: res.status };
       let body: unknown;
       try {
@@ -203,4 +209,35 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
   }
 
   return { tierHealth, resolveTier, modelDown };
+}
+
+/**
+ * The ladder the preflight walks (dispatch and grader alike): the active preset's tiers in `presetTierOrder` (cheapest first by
+ * `costRatio` when every tier has one, else as listed, the order role ranges use), without a tier an override removed (`null`),
+ * so a preset that lists `heavy` before `fast` still escalates upward.
+ */
+export function healthLadder(cfg: RouterConfig): string[] {
+  const tiers = getActiveTiers(cfg);
+  const live: Preset = {};
+  for (const name of Object.keys(tiers)) if (tiers[name] != null) live[name] = tiers[name];
+  return presetTierOrder(live);
+}
+
+/** The resolver for a config: `undefined` while `healthCheck` is off. */
+export type HealthResolverSource = (cfg: RouterConfig) => HealthResolver | undefined;
+
+/**
+ * One resolver source per activation (#319 item 2): every caller handed the same source shares one resolver, so one TTL cache
+ * and one in-flight dedup. While `healthCheck` is off it returns `undefined` and lists, probes and builds nothing. A config
+ * whose `healthCheck` block differs from the one the resolver was built with (a reload changing `probe`, `ttlMs`,
+ * `timeoutMs`) gets a new resolver, and the old cache goes with the old one.
+ */
+export function createHealthResolverSource(deps: Omit<HealthResolverDeps, "cfg">): HealthResolverSource {
+  let built: { key: string; resolver: HealthResolver } | undefined;
+  return (cfg) => {
+    if (cfg.healthCheck?.enabled !== true) return undefined;
+    const key = JSON.stringify(cfg.healthCheck);
+    if (built === undefined || built.key !== key) built = { key, resolver: createHealthResolver({ ...deps, cfg }) };
+    return built.resolver;
+  };
 }

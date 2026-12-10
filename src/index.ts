@@ -1287,6 +1287,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     client: ctx.client,
     observations: isV2Host ? ctx.routerObservations : undefined,
     childRunner: ctx.routerChildRunner,
+    healthResolver: ctx.routerHealthResolver,
     onChildSessionCreated: (sid, creator) => depthTracker.recordPluginChild(sid, creator),
     directory: ctx.directory,
     getConfig: () => cfg,

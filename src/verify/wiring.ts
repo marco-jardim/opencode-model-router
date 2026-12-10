@@ -62,8 +62,7 @@ import {
   type VerificationResult,
 } from "./pending";
 import { assessRisk, FULL_SCOPE_PLAN, type FullScopePlan, type RiskAssessment } from "./risk";
-import { getActiveTiers } from "../router/protocol";
-import { createHealthResolver, type HealthResolver } from "../router/health";
+import { healthLadder, type HealthResolver, type HealthResolverSource } from "../router/health";
 import { resolveBaseDir } from "./paths";
 import { DEFAULT_IDLE_TTL_MS } from "../router/idle-sweep";
 import { gitExecutable, hardeningArgs, workRootGuards } from "../router/git-tools";
@@ -1273,8 +1272,11 @@ export function createVerificationWiring(deps: {
   observations?: V2Observations;
   client: any;
   childRunner?: ChildSessionRunner;
-  /** Test seam: the grader's health resolver (production builds one from `client.provider.list`). */
-  healthResolver?: (cfg: RouterConfig) => HealthResolver | undefined;
+  /**
+   * The grader's endpoint health resolver source (`healthCheck`): on OpenCode v2 the activation's shared source (src/v2.ts →
+   * `routerHealthResolver`), the one the dispatch preflight uses. Absent (OpenCode v1): the grader preflight is inert.
+   */
+  healthResolver?: HealthResolverSource;
   /** Project root; relative paths in checks resolve against it. */
   directory: string;
   getConfig: () => RouterConfig;
@@ -1616,41 +1618,16 @@ export function createVerificationWiring(deps: {
     };
     // The grader goes through the host's native runner, which fires no plugin tool hook, so the
     // dispatch preflight cannot cover it. With healthCheck enabled, resolve its tier through the
-    // same resolver before the single attempt; with the feature off nothing here changes a byte.
-    let graderHealthResolver: HealthResolver | undefined;
-    const getGraderHealthResolver = (cfg: RouterConfig): HealthResolver | undefined => {
-      if (cfg.healthCheck?.enabled !== true) return undefined;
-      const seam = deps.healthResolver;
-      if (seam !== undefined) return seam(cfg);
-      if (graderHealthResolver === undefined) {
-        const providerList = (client as any)?.provider?.list;
-        if (typeof providerList !== "function") return undefined;
-        graderHealthResolver = createHealthResolver({
-          cfg,
-          listProviders: async () => {
-            const listed = await providerList({ location: { directory } });
-            return (listed.data ?? []).map((p: any) => {
-              const settings = (p.settings ?? {}) as { baseURL?: unknown; apiKey?: unknown };
-              return {
-                providerId: p.id,
-                baseURL: typeof settings.baseURL === "string" ? settings.baseURL : undefined,
-                apiKey: typeof settings.apiKey === "string" ? settings.apiKey : undefined,
-              };
-            });
-          },
-          log: (message) => logger.warn(message),
-        });
-      }
-      return graderHealthResolver;
-    };
+    // activation's shared resolver before the single attempt; with the feature off nothing here changes a byte.
+    const getGraderHealthResolver = (cfg: RouterConfig): HealthResolver | undefined =>
+      cfg.healthCheck?.enabled === true ? deps.healthResolver?.(cfg) : undefined;
     if (deps.childRunner) {
       cancel?.throwIfAborted();
       const cfg = getConfig();
       let graderTier = req.tier;
       const health = getGraderHealthResolver(cfg);
       if (health !== undefined) {
-        const tiers = getActiveTiers(cfg);
-        const ladder = Object.keys(tiers).filter((name) => tiers[name] != null);
+        const ladder = healthLadder(cfg);
         const resolved = await health.resolveTier(req.tier, ladder, (tier) =>
           resolveCandidates(tier, cfg).map((rung) => rung.model),
         );

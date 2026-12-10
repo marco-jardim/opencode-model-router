@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin";
 import type { PluginInput } from "@opencode-ai/plugin";
 import ModelRouterPlugin from "./index";
 import { createV2Runtime } from "./compat/v2-client";
-import { registerV2Hooks } from "./compat/v2-hooks";
+import { createV2HealthResolverSource, registerV2Hooks } from "./compat/v2-hooks";
 import type { Ingest } from "./routing/outcomes/ingest";
 import type { BudgetSnapshot } from "./guard/enforce";
 import type { PlanTaskVerifier } from "./executor/runtime";
@@ -58,11 +58,16 @@ export default {
       const hostGenerate = ctx.experimental?.generate ?? ctx.generate;
       // Publishes executor child rounds/caps process-wide; the slot-location plugin consumes each new round locally.
       let executorChildGuard: ExecutorChildGuardPort | undefined;
+      // #319 item 2: one endpoint health resolver source per activation, from this context's provider listing. The grader
+      // preflight (verification wiring, through the plugin input) and the dispatch preflight (the adapter) share its cache and
+      // in-flight dedup. Inert while `healthCheck` is off: no resolver, no listing, no probe.
+      const healthResolver = createV2HealthResolverSource(ctx);
       const input = {
         directory: ctx.location.directory,
         worktree: ctx.location.project.directory,
         client: runtime.client,
         routerChildRunner: runtime.childRunner,
+        routerHealthResolver: healthResolver,
         routerHost: "v2" as const,
         routerObservations: observations,
         routerExecutor: access,
@@ -99,6 +104,7 @@ export default {
       if (prepared.ok && runtime.childRunner === undefined) access.clear("the child runner is not available");
       const registration = registerV2Hooks(ctx, hooks, runtime, {
         observations,
+        healthResolver,
         executor: (host) => createExecutor({ routerHost: "v2", directory }, { host, prepared, access, observations, ...(annotate ? { annotate } : {}) }) ?? null,
         ...(ingest ? { ingest } : {}), ...(isBypassed ? { isBypassed } : {}), ...(budgetSnapshot ? { budgetSnapshot } : {}),
         ...(verifyEnabled ? { routerVerifyEnabled: verifyEnabled } : {}),

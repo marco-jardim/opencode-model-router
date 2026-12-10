@@ -13,7 +13,7 @@ import type { Hooks } from "@opencode-ai/plugin";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { registerV2Hooks } from "../../src/compat/v2-hooks";
+import { createV2HealthResolverSource, registerV2Hooks, resetPinnedModelNotice } from "../../src/compat/v2-hooks";
 import ModelRouterPlugin from "../../src/index";
 import { invalidateConfigCache, overridePath } from "../../src/router/config";
 import { rememberDispatch, resetDispatchRegistry } from "../../src/router/sessions";
@@ -37,6 +37,7 @@ beforeEach(() => {
   vi.stubEnv("HOME", home);
   vi.stubEnv("USERPROFILE", home);
   invalidateConfigCache();
+  resetPinnedModelNotice(); // logged once per process: each test starts as a fresh process would
 });
 
 afterEach(async () => {
@@ -122,8 +123,10 @@ async function host(directory: string, fetchImpl: typeof fetch, override: Record
     } },
   };
   const client = { session: { get: async ({ path }: { path: { id: string } }) => ({ data: info(path.id) }) } };
-  const hooks = await ModelRouterPlugin({ directory, worktree: directory, client, routerHost: "v2" } as unknown as RouterPluginInput);
-  cleanups.push(await registerV2Hooks(ctx as unknown as Context, hooks as Hooks));
+  // As src/v2.ts wires it: one health resolver source over this context, for the grader (plugin input) and the dispatch (adapter).
+  const healthResolver = createV2HealthResolverSource(ctx as unknown as Context);
+  const hooks = await ModelRouterPlugin({ directory, worktree: directory, client, routerHost: "v2", routerHealthResolver: healthResolver } as unknown as RouterPluginInput);
+  cleanups.push(await registerV2Hooks(ctx as unknown as Context, hooks as Hooks, undefined, { healthResolver }));
   // `event.input` is reassigned by the adapter (nativeArgs), so the call's outcome is read from the event.
   return async (input: Record<string, unknown>) => {
     const event: Record<string, unknown> = { sessionID: "root", agent: "build", messageID: "m", id: `t${++id}`, tool: "subagent", input };
@@ -207,6 +210,43 @@ describe("health preflight — a resume runs on the escalated tier's model", () 
     expect(input.model).toBeUndefined();
     expect(input.agent).toBe("medium");
   });
+
+  it("the caller-pinned model is logged once per process, its control characters escaped and its length clipped", async () => {
+    const call = await host(home, gatewayWithoutGroot());
+    const pinned = `${GROOT}\u001b[31m\nFORGED LOG LINE ${"x".repeat(500)}`;
+    await call({ agent: "fast", prompt: "do the thing", description: "task", model: pinned });
+    await call({ agent: "fast", prompt: "do the other thing", description: "task", model: pinned });
+    const lines = vi.mocked(console.warn).mock.calls.map(([line]) => String(line)).filter((line) => line.includes("the caller pinned"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(lines[0]!.length).toBeLessThan(300);
+  });
+
+  it("a preset that lists its tiers out of order still escalates up the cost order: @fast → @medium, not by key order", async () => {
+    // Keys: medium, fast, heavy. By key order @fast's next tier would be @heavy; by cost it is @medium (live: unprobed remote).
+    const call = await host(home, gatewayWithoutGroot(), {
+      ...OVERRIDE,
+      presets: { local: {
+        medium: { model: KIMI, costRatio: 3, steps: 50 },
+        fast: { model: GROOT, costRatio: 1, steps: 30, readOnly: true },
+        heavy: { model: DEEPSEEK, costRatio: 9, steps: 120 },
+      } },
+    });
+    const input = await call({ agent: "fast", prompt: "do the thing", description: "task" });
+    expect(input.agent).toBe("fast");
+    expect(input.model).toBe(KIMI);
+  });
+
+  it("a config reload that turns @fast's probe off is honoured by the next dispatch (#319 item 2)", async () => {
+    const call = await host(home, gatewayWithoutGroot());
+    const before = await call({ agent: "fast", prompt: "do the thing", description: "task" });
+    expect(before.model).toBe(DEEPSEEK);
+    writeFileSync(overridePath(), JSON.stringify({ ...OVERRIDE, healthCheck: { ...OVERRIDE.healthCheck, probe: { fast: false, heavy: false } } }));
+    invalidateConfigCache();
+    const after = await call({ agent: "fast", prompt: "do the thing", description: "task" });
+    expect(after.agent).toBe("fast");
+    expect(after.model).toBeUndefined(); // never probed ⇒ never escalated
+  });
 });
 
 /** The gateway lists the box's model: every tier on it is up. */
@@ -287,7 +327,7 @@ async function seedFastEvidence(outcomes: string): Promise<void> {
   for (let i = 0; i < 2; i++) bundle.store.recordVerdict(key, "fail", { attemptID: `${key}:f${i}`, step: "dispatch" });
 }
 
-describe("health preflight under `enforce`: after route() only the model is re-asserted, and only when the routed tier's model is down or off the escalate ladder (#319 item 3)", () => {
+describe("health preflight under `enforce`: after route() only the model is re-asserted, and only when the model the dispatch carries is down (#319 item 3)", () => {
   it("a floorTier lift whose model is up is kept: the engine's agent, model and variant (the variant is not part of the probed id)", async () => {
     const outcomes = join(home, "outcomes");
     // @heavy on the box too, and the box lists its model: the lift lands on a live model.
@@ -344,12 +384,12 @@ describe("health preflight under `enforce`: after route() only the model is re-a
     expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @heavy's endpoint is not down for gpu-b\/llama-70b#high, so the engine's dispatch is kept$/);
   });
 
-  it("a resume `enforce` sends to a child agent off the escalate ladder gets the escalated model re-asserted, whatever that model's health", async () => {
-    // The escalate ladder skips @medium; the child runs @medium on a model that is not down (unprobed remote).
+  /** A resume naming @fast of a child that runs @medium on `model`, with an escalate ladder that skips @medium. */
+  async function resumeOffEscalateLadder(model: string) {
     resetDispatchRegistry();
     rememberDispatch("child-9", {
       facts: { class: "implement", risk: "low", scope: "single", needs: [], confidence: 0.5, source: "test" },
-      agent: "medium", model: "opencode-go/glm-5", picked: "fast", parentSessionID: "root",
+      agent: "medium", model, picked: "fast", parentSessionID: "root",
     });
     const outcomes = join(home, "outcomes");
     const call = await host(home, gatewayWithoutGroot(), {
@@ -357,12 +397,27 @@ describe("health preflight under `enforce`: after route() only the model is re-a
       enforcement: { escalate: { ladder: ["fast", "heavy"] } },
     }, ALLOW_ALL);
     const input = await call({ agent: "fast", prompt: ROUTED, sessionID: "child-9" });
-    expect(input.agent).toBe("medium"); // A30: sent to where the child runs
-    expect(input.model).toBe(KIMI);
     const row = (await decisionRows(outcomes)).at(-1);
-    expect(String(row?.reason)).toMatch(/^kept:resume:running: /);
-    expect(String(row?.reason)).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @medium is not on the escalate ladder, so @medium's model opencode-go\/kimi-k3 is re-asserted$/);
     resetDispatchRegistry();
+    return { input, reason: String(row?.reason) };
+  }
+
+  it("a resume `enforce` sends to a child agent off the escalate ladder, on a model that is not down, keeps the engine's dispatch", async () => {
+    // The child runs @medium on an unprobed remote: not down, so the escalate ladder's opinion of @medium does not matter.
+    const { input, reason } = await resumeOffEscalateLadder("opencode-go/glm-5");
+    expect(input.agent).toBe("medium"); // A30: sent to where the child runs
+    expect(input.model).toBe("opencode-go/glm-5");
+    expect(reason).toMatch(/^kept:resume:running: /);
+    expect(reason).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @medium's endpoint is not down for opencode-go\/glm-5, so the engine's dispatch is kept$/);
+  });
+
+  it("a resume `enforce` sends to a child agent off the escalate ladder, on a model that IS down, gets the escalated model re-asserted", async () => {
+    // The child runs @medium on the dead box (its model absent from the gateway's list).
+    const { input, reason } = await resumeOffEscalateLadder("custom-gpu/glm-5");
+    expect(input.agent).toBe("medium");
+    expect(input.model).toBe(KIMI);
+    expect(reason).toMatch(/^kept:resume:running: /);
+    expect(reason).toMatch(/; health: @fast's endpoint is down \(escalated to @medium\); @medium's endpoint is down for custom-gpu\/glm-5, so @medium's model opencode-go\/kimi-k3 is re-asserted$/);
   });
 
   it("a resume that `enforce` sends back to the child's agent on the box gets the escalated model re-asserted, and the row says why", async () => {
