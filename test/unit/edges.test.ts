@@ -905,23 +905,53 @@ describe("QA-1 M2: bounds the reading cannot bypass", () => {
       expect(finderMappingValues(`${"'\\'".repeat(200_000 * k)}`).length).toBe(0);
     };
     // G-24: a wall-clock bound measured the runner (255 ms against 200 on a loaded Windows CI runner with coverage).
-    // Linearity is the property: doubling every input gives ~2x the time, quadratic work ~4x. The bound sits between them,
-    // with room for scheduler noise (2.56 was seen on a CI runner under the 2.5 bound). The best of five runs per size filters noise.
-    const timeOf = (k: number): number => {
-      let best = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < 5; i++) {
-        const started = performance.now();
-        run(k);
-        best = Math.min(best, performance.now() - started);
-      }
-      return best;
-    };
+    // Linearity is the property: growing every input by LINEAR_GROWTH gives ~LINEAR_GROWTH x the time, quadratic work its
+    // square. The bound is their geometric mean, so scheduler noise has a 2x margin on both sides (a doubling left 1.25x:
+    // 2.56 against a 2.5 bound, then 3.26 against 3.2, were seen on windows-latest). The best of several runs per size filters noise.
     run(1); // warm-up (JIT)
-    const single = timeOf(1);
-    const double = timeOf(2);
-    expect(double / Math.max(single, 1)).toBeLessThan(3.2);
+    const ratio = growthOf(run);
+    expect(ratio).toBeLessThan(LINEAR_GROWTH_BOUND);
+  }, 30_000);
+
+  it("the growth measure of that bound tells linear work from quadratic work", () => {
+    // A deliberately quadratic stand-in, sized like the real inputs: if the measure could not see it, the bound above would
+    // pass a quadratic finder too. (The regular expressions the finder replaced take minutes on these inputs.)
+    let sink = 0;
+    const quadratic = (k: number): void => {
+      const n = 3_000 * k;
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) sink = (sink + i * j) | 0;
+    };
+    const linear = (k: number): void => {
+      const n = 9_000_000 * k;
+      for (let i = 0; i < n; i++) sink = (sink + i) | 0;
+    };
+    quadratic(1);
+    linear(1);
+    expect(growthOf(quadratic)).toBeGreaterThan(LINEAR_GROWTH_BOUND);
+    expect(growthOf(linear)).toBeLessThan(LINEAR_GROWTH_BOUND);
+    expect(typeof sink).toBe("number");
   }, 30_000);
 });
+
+/** Every input grows this many times: linear work takes ~this much longer, quadratic work its square. */
+const LINEAR_GROWTH = 4;
+/** Between linear (4) and quadratic (16): the geometric mean, 2x of room on each side. */
+const LINEAR_GROWTH_BOUND = 8;
+
+/** `work(LINEAR_GROWTH)`'s best wall time over `work(1)`'s best (the floor of 1 ms keeps a tiny run from inflating the ratio). */
+function growthOf(work: (k: number) => void, runs = 7): number {
+  const best = (k: number): number => {
+    let fastest = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < runs; i++) {
+      const started = performance.now();
+      work(k);
+      fastest = Math.min(fastest, performance.now() - started);
+    }
+    return fastest;
+  };
+  const small = best(1);
+  return best(LINEAR_GROWTH) / Math.max(small, 1);
+}
 
 describe("UNC and device specs (SD-P3c-3)", () => {
   it("flags a UNC or device spec of every kind and never touches it", () => {

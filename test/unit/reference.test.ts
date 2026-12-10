@@ -1773,11 +1773,17 @@ describe("materialize / dispose", { timeout: 60_000 }, () => {
     await git(repo, "add", ".gitattributes", "slow.txt");
     await git(repo, "commit", "-q", "-m", "slow");
     const ref = await capture();
-    // Short: the MSYS `sleep` escapes `taskkill /T` and holds git's stderr until it exits.
-    await git(repo, "config", "filter.slow.smudge", "sleep 3; cat");
+    // The filter holds the checkout until the test opens its gate (a file next to the worktree: the filter runs with the new
+    // worktree as its cwd), not for a fixed `sleep 3`: a poll that a loaded runner delayed past 3 s then still finds the
+    // checkout under way, and once the test aborted the escaped MSYS shell (it escapes `taskkill /T`, holds git's stderr and
+    // the worktree as its cwd) ends within a poll, not at the end of a clock the cleanup's retries must outlast.
+    const gateFile = join(tmp, "smudge.gate");
+    const slowSmudge = "while [ ! -e ../smudge.gate ]; do sleep 0.2; done; cat";
+    await git(repo, "config", "filter.slow.smudge", slowSmudge);
     // The user's filter (global, with its identical repository copy): a repository-only one is blanked for the checkout.
-    const restoreGlobal = await userGlobalConfig('[filter "slow"]\n\tsmudge = "sleep 3; cat"\n');
+    const restoreGlobal = await userGlobalConfig(`[filter "slow"]\n\tsmudge = "${slowSmudge}"\n`);
     onTestFinished(restoreGlobal);
+    onTestFinished(() => fsp.writeFile(gateFile, "").catch(() => undefined)); // a test that died before its abort leaves no waiting shell
     const admin = join(repo, ".git", "worktrees");
     const controller = new AbortController();
     let lockSeen = false;
@@ -1796,6 +1802,7 @@ describe("materialize / dispose", { timeout: 60_000 }, () => {
         return false;
       }, 15_000);
       controller.abort(); // tree-kills `git worktree add` in the middle of its checkout
+      await fsp.writeFile(gateFile, ""); // whatever the kill missed (the escaped filter shell) now ends
       return running;
     };
     const result = await materialize(ref, undefined, controller.signal, deps({ argv: aborting }));
@@ -1808,7 +1815,7 @@ describe("materialize / dispose", { timeout: 60_000 }, () => {
     expect(await refDirsIn(tmp)).toEqual([]);
     expect(warnings).toEqual([]);
     // G-17: this test spawns real git and tree-kills it mid-checkout. Its own bounds add up past the describe's 60 s: the
-    // lock wait above (15 s), the kill and the escaped MSYS `sleep 3`, then materialize's abort cleanup, whose git calls
+    // lock wait above (15 s), the kill and the escaped MSYS filter shell (until the gate), then materialize's abort cleanup, whose git calls
     // (`worktree list`, `unlock`, `remove --force`) are each bounded by CLEANUP_GIT_TIMEOUT_MS (15 s), plus about 3.1 s of
     // CLEANUP_RETRIES backoff (src/verify/reference.ts). On a loaded windows-latest runner (PR #116, win22) it ran out at
     // 60 s, and the afterEach then saw the still-registered omr-ref entry (`expected 2 to be 1`). It passed in 4.2 s on

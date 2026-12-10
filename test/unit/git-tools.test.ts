@@ -17,6 +17,7 @@ import { sensitiveGitPathspecs, SENSITIVE_PATH_PATTERNS } from "../../src/router
 import { createGitRunner, withRepositoryDrivers } from "../../src/executor/git";
 import { setTreeKillSnapshotForTests } from "../../src/verify/exec";
 import { claimAsChild } from "../helpers/reused-parent";
+import { removeDirWhenReleased, waitUntil } from "../helpers/remove-dir";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -46,16 +47,18 @@ beforeEach(() => {
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   delete process.env.GIT_CONFIG_SYSTEM;
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   for (const name of INHERITED_ENV) {
     const value = savedEnv[name];
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
-  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-});
+  // Windows frees a directory only once the processes that had it as their cwd are really gone, which on a loaded runner can
+  // outlast `rmSync`'s own ~2 s of retries (EBUSY/EPERM on rmdir, windows-latest): retry within a 20 s budget, name the path.
+  await removeDirWhenReleased(root, { deadlineMs: 20_000 });
+  await removeDirWhenReleased(outside, { deadlineMs: 20_000 });
+}, 60_000);
 
 const slash = (path: string) => path.replaceAll("\\", "/");
 function gitIn(cwd: string, ...args: string[]): string {
@@ -1585,6 +1588,17 @@ describe("shell-free git inspection", () => {
       older.kill();
       controller.abort();
       await settled;
+      // The aborted parent and the descendant had `root` as their cwd, and Windows frees a directory only once the processes
+      // are really gone: `settled` and `alive(pid)` can come first (EBUSY on rmdir, windows-latest). The spawned processes
+      // are awaited through their handles, and the removal retries within the shared 20 s budget, not the afterEach's ~2 s.
+      const processes = vi.mocked(childProcess.spawn).mock.results
+        .flatMap(result => result.type === "return" ? [result.value as childProcess.ChildProcess] : []);
+      // The abort settles after SETTLE_GRACE_MS, not when the kill's PowerShell ended: its report (and the warning a failed
+      // kill logs) arrives on its `close`. Wait for it here, or it lands in the next test's `console.warn` spy (#256 L1).
+      const killers = processes.slice(2);
+      await waitUntil(() => killers.every(killer => killer.exitCode !== null && (killer.stdout?.closed ?? true)), 20_000);
+      await new Promise(done => setImmediate(done));
+      await removeDirWhenReleased(root, { children: processes.slice(0, 2), deadlineMs: 20_000 });
     }
   }, 60_000);
   it.runIf(WIN)("#256 L1: a stop after the child's exit spawns no tree kill and kills nothing (its pid may be another process's)", async () => {
@@ -1599,7 +1613,7 @@ describe("shell-free git inspection", () => {
     await new Promise(done => setTimeout(done, 100));
     expect(vi.mocked(childProcess.spawn)).toHaveBeenCalledTimes(1);
     expect(child.kill).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
+    expect(warn.mock.calls).toEqual([]);
   });
   it("a second `error` of the child (a failing kill) finds a listener instead of throwing", async () => {
     const child = Object.assign(new childProcess.ChildProcess(), { pid: undefined, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => true) });
