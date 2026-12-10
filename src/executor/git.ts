@@ -256,6 +256,10 @@ export function withRepositoryDrivers(inner: GitRunner, toplevel: string, execut
       await restore({ prefix: [...prefix], cwd }, o);
     },
     async run(args: readonly string[], p: ProcOpts): Promise<ProcessResult> {
+      // The driver listing is this call's preparation: claim it first (ServiceExecution.prepare is idempotent, the inner
+      // runner's claim is then a no-op). Claimed after the listing, the preparation row carries the call's earlier start
+      // clock but lands after the rows other operations wrote meanwhile, and the stream's service clock goes backwards.
+      try { p.service?.prepare(); } catch { /* Diagnostics only. */ }
       const { cwd, location } = gitCallLocation(args, p.cwd);
       const env = { ...(p.env ?? {}), ...EXECUTOR_GIT_ENV };
       let drivers: string[];
@@ -386,7 +390,45 @@ export async function slotCommitIdentityArgs(
   }
 }
 
+/**
+ * The user's `core.autocrlf` / `core.eol` (the DV6 snapshot) as `-c` arguments, from the same read GitOps takes its own
+ * conversion from ({@link readConversion}, cached per runner and toplevel, shared with {@link readCommitIdentity}). The runtime's
+ * own slot work (the work-in-progress save, the task commit) runs on the bare hardened runner, and a hardened git ignores the
+ * user's configuration: a checkout GitOps made with `core.autocrlf=true` has CRLF files that the bare runner reads as CRLF
+ * content, which it does for a file whose stat git does not trust (a file written in the same second as the index, on a git
+ * built without sub-second times), and the save or the commit takes the converted checkout as a change of its own. The runner
+ * of that work carries the same conversion as GitOps. It fails closed: a read that fails, or a value GitOps would refuse, rejects
+ * the call for every caller (as GitOps' own read does) and is not kept, so the next call reads again.
+ */
+export function lineEndingArgs(userGit: GitRunner, toplevel: string): () => Promise<string[]> {
+  return async () => {
+    const conversion = await readConversion(userGit, toplevel);
+    return [
+      ...(conversion.autocrlf === null ? [] : ["-c", `core.autocrlf=${conversion.autocrlf}`]),
+      ...(conversion.eol === null ? [] : ["-c", `core.eol=${conversion.eol}`]),
+    ];
+  };
+}
+
 const identityCache = new WeakMap<GitRunner, Map<string, Promise<CommitIdentity & { conversion: GitContext["conversion"] }>>>();
+const conversionCache = new WeakMap<GitRunner, Map<string, Promise<GitContext["conversion"]>>>();
+
+/** Once per runner and toplevel (cached, a failed read is not): `core.autocrlf` / `core.eol`, each value validated. */
+function readConversion(userGit: GitRunner, toplevel: string): Promise<GitContext["conversion"]> {
+  let perRunner = conversionCache.get(userGit);
+  if (perRunner === undefined) { perRunner = new Map(); conversionCache.set(userGit, perRunner); }
+  const key = foldCase(toplevel);
+  const cached = perRunner.get(key);
+  if (cached !== undefined) return cached;
+  const pending = (async () => {
+    const [autocrlf, eol] = await Promise.all([readConfig(userGit, toplevel, "core.autocrlf"), readConfig(userGit, toplevel, "core.eol")]);
+    return { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") };
+  })();
+  perRunner.set(key, pending);
+  // The callers see the rejection; this handler only forgets the failed read (nothing replaces the entry before it runs).
+  pending.catch(() => { perRunner.delete(key); });
+  return pending;
+}
 
 async function readConfig(userGit: GitRunner, toplevel: string, key: string): Promise<string | null> {
   const r = await userGit.run(["config", "--includes", "--get", key], { cwd: toplevel, timeoutMs: GIT_OP_TIMEOUT_MS, maxOutputBytes: 64 * 1024 });
@@ -427,14 +469,10 @@ export function readCommitIdentity(userGit: GitRunner, toplevel: string): Promis
   const cached = perRunner.get(key);
   if (cached !== undefined) return cached;
   const pending = (async () => {
-    const [name, email, autocrlf, eol] = await Promise.all([
-      readConfig(userGit, toplevel, "user.name"), readConfig(userGit, toplevel, "user.email"),
-      readConfig(userGit, toplevel, "core.autocrlf"), readConfig(userGit, toplevel, "core.eol"),
+    const [name, email, conversion] = await Promise.all([
+      readConfig(userGit, toplevel, "user.name"), readConfig(userGit, toplevel, "user.email"), readConversion(userGit, toplevel),
     ]);
-    return {
-      name: identityValue(name, "user.name", toplevel), email: identityValue(email, "user.email", toplevel),
-      conversion: { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") },
-    };
+    return { name: identityValue(name, "user.name", toplevel), email: identityValue(email, "user.email", toplevel), conversion };
   })();
   perRunner.set(key, pending);
   pending.catch(() => { perRunner.delete(key); });
@@ -777,6 +815,17 @@ export interface GitOpsDeps {
 export type Conflict = { ok: false; conflicts: string[] };
 export interface WorktreeEntry { path: string; head: string | null; /** Full ref, e.g. `refs/heads/x`. */ branch: string | null; /** Lock reason ("" for none given). */ locked: string | null }
 export interface StatusEntry { xy: string; path: string; orig: string | null }
+
+/**
+ * The in-progress operations `checkoutDetach` quits before it checks out: the entries of the worktree's git directory that
+ * show each one, and the command that ends it. `git status --porcelain` shows none of them.
+ */
+export const GIT_OPERATION_STATES: ReadonlyArray<{ readonly files: readonly string[]; readonly quit: readonly string[] }> = [
+  { files: ["rebase-merge", "rebase-apply"], quit: ["rebase", "--quit"] },
+  { files: ["CHERRY_PICK_HEAD", "sequencer"], quit: ["cherry-pick", "--quit"] },
+  { files: ["REVERT_HEAD", "sequencer"], quit: ["revert", "--quit"] },
+  { files: ["MERGE_HEAD"], quit: ["merge", "--quit"] },
+];
 
 export interface GitOps {
   readonly planId: PlanId;
@@ -1134,16 +1183,10 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   async function checkoutDetach(slot: string, commit: string): Promise<void> {
     requireCommit(commit, "commit");
     const { gitdir } = await verifySlotPointers(slot);
-    const states: Array<{ files: string[]; quit: string[] }> = [
-      { files: ["rebase-merge", "rebase-apply"], quit: ["rebase", "--quit"] },
-      { files: ["CHERRY_PICK_HEAD", "sequencer"], quit: ["cherry-pick", "--quit"] },
-      { files: ["REVERT_HEAD", "sequencer"], quit: ["revert", "--quit"] },
-      { files: ["MERGE_HEAD"], quit: ["merge", "--quit"] },
-    ];
-    for (const state of states) {
+    for (const state of GIT_OPERATION_STATES) {
       let present = false;
       for (const file of state.files) present = present || await exists(join(gitdir, file));
-      if (present) await ok(inSlot(slot, { op: state.quit.join(" "), args: state.quit }), state.quit.join(" "));
+      if (present) await ok(inSlot(slot, { op: state.quit.join(" "), args: [...state.quit] }), state.quit.join(" "));
     }
     await ok(inSlot(slot, { op: "checkout", identity: true, args: ["checkout", "--detach", "--force", commit, "--"] }), "checkout");
   }

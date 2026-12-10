@@ -530,14 +530,19 @@ describe("createExecutor assembly seams", () => {
   beforeEach(() => { vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue([]); });
 
   it("every assembled executor git call carries the repository-only driver blanking, read for that call (required, the call's location and environment)", async () => {
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      { code: args.includes("--includes") ? 1 : 0, signal: null, stdout: args.includes("--includes") ? "" : "output", stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const listing = vi.spyOn(gitToolsModule, "repositoryDriverArgs").mockResolvedValue(["-c", "filter.evil.clean=", "-c", "filter.evil.required=true"]);
     const h = capture();
     await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
     await h.compiler.git.run(["status"], prepared.toplevel);
-    expect(run).toHaveBeenNthCalledWith(1, [...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
-      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } });
+    // The runner also reads the user's line-ending configuration (`config --includes --get`) before its first call; that is
+    // not one of the calls under test.
+    const commands = run.mock.calls.filter(([args]) => !args.includes("--includes"));
+    expect(commands[0]).toEqual([[...gitToolsModule.hardeningArgs(), "-c", "filter.evil.clean=", "-c", "filter.evil.required=true",
+      "rev-parse", "HEAD"], { cwd: prepared.toplevel, timeoutMs: 5_000, env: { GIT_LFS_SKIP_SMUDGE: "1" } }]);
     expect(listing).toHaveBeenCalledTimes(2); // read again for every call
     expect(listing.mock.calls[0]?.[0]).toBe(prepared.toplevel);
     expect(listing.mock.calls[0]?.[1]).toMatchObject({ required: true, location: [], env: gitModule.hardenedEnvironment({ GIT_LFS_SKIP_SMUDGE: "1" }) });
@@ -705,7 +710,9 @@ describe("createExecutor assembly seams", () => {
       clearTimer: handle => { timers.delete(handle.id); } };
     vi.spyOn(ledgerModule, "createNodeClock").mockReturnValue(clock);
     const raw = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "c".repeat(40), stderr: "", truncated: false, durationMs: 0 }));
-    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run: raw });
+    // `raw` is every call the tests inspect; the user's line-ending configuration read (`config --includes --get`) answers "not set".
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run: (args, opts) => args.includes("--includes")
+      ? Promise.resolve({ code: 1, signal: null, stdout: "", stderr: "", truncated: false, durationMs: 0 }) : raw(args, opts) });
     vi.spyOn(configModule, "validateSlotsDir").mockReturnValue({ ok: true });
     const pool = slotsDouble(), poolFactory = vi.spyOn(poolModule, "createSlotPool").mockReturnValue(pool);
     const provisioner = vi.spyOn(provisionModule, "createProvisioner").mockReturnValue({
@@ -820,8 +827,40 @@ describe("createExecutor assembly seams", () => {
     await expect(h.deps.checkSlotsDir?.(expected, prepared.toplevel, value.planId)).rejects.toThrow("slots point into repo");
   }, 15_000);
 
+  it("every assembled executor git call carries the user's line-ending conversion, read once (the WIP save and the commit see the checkout as GitOps made it)", async () => {
+    const answer = (args: readonly string[]) => args.includes("--includes")
+      ? { code: args.at(-1) === "core.autocrlf" ? 0 : 1, stdout: args.at(-1) === "core.autocrlf" ? "true\n" : "" }
+      : { code: 0, stdout: "output" };
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => ({ ...answer(args), signal: null, stderr: "", truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel);
+    await h.compiler.git.run(["status"], prepared.toplevel);
+    expect(run.mock.calls.filter(([args]) => !args.includes("--includes")).map(([args]) => args)).toEqual([
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "rev-parse", "HEAD"],
+      [...gitToolsModule.hardeningArgs(), "-c", "core.autocrlf=true", "status"],
+    ]);
+    expect(run.mock.calls.filter(([args]) => args.includes("--includes")).map(([args]) => args.at(-1))).toEqual(["core.autocrlf", "core.eol"]);
+  });
+
+  it("an executor git call whose line-ending configuration cannot be read fails with the read's error, and the next call reads again", async () => {
+    let broken = true;
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      args.includes("--includes")
+        ? { code: broken ? 128 : 1, signal: null, stdout: "", stderr: broken ? "fatal: bad config" : "", truncated: false, durationMs: 0 }
+        : { code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
+    const h = capture();
+    await expect(h.compiler.git.run(["status"], prepared.toplevel)).rejects.toMatchObject({ code: "E_GIT", message: expect.stringContaining("config core.autocrlf") });
+    expect(run.mock.calls.filter(([args]) => !args.includes("--includes"))).toHaveLength(0); // the call itself never ran
+    broken = false;
+    expect(await h.compiler.git.run(["status"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
+  });
+
   it("compiler git is hardened and bounded; missing exit codes fail closed", async () => {
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 0, signal: null, stdout: "output", stderr: "", truncated: false, durationMs: 0 }));
+    // `config --includes --get` (the user's line-ending configuration) answers "not set"; every other call prints "output".
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (
+      { code: args.includes("--includes") ? 1 : 0, signal: null, stdout: args.includes("--includes") ? "" : "output", stderr: "", truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
     expect(await h.compiler.git.run(["rev-parse", "HEAD"], prepared.toplevel)).toEqual({ code: 0, stdout: "output", stderr: "" });
@@ -833,7 +872,10 @@ describe("createExecutor assembly seams", () => {
   it("#288: the compiler git seam forwards stderr, so git's ownership refusal fails compile with the safe.directory advice", async () => {
     const refusal = "fatal: detected dubious ownership in repository at 'D:/x'\nTo add an exception for this directory, call:\n\n"
       + "\tgit config --global --add safe.directory D:/x\n";
-    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async () => ({ code: 128, signal: null, stdout: "", stderr: refusal, truncated: false, durationMs: 0 }));
+    // The ownership refusal answers every call but the line-ending configuration read (`config --includes --get`, "not set").
+    const run = vi.fn<ReturnType<typeof gitModule.createGitRunner>["run"]>(async args => (args.includes("--includes")
+      ? { code: 1, signal: null, stdout: "", stderr: "", truncated: false, durationMs: 0 }
+      : { code: 128, signal: null, stdout: "", stderr: refusal, truncated: false, durationMs: 0 }));
     vi.spyOn(gitModule, "createGitRunner").mockReturnValue({ run });
     const h = capture();
     expect(await h.compiler.git.run(["rev-parse", "--show-toplevel"], prepared.toplevel)).toEqual({ code: 128, stdout: "", stderr: refusal });

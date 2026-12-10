@@ -51,6 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the serial code would have succeeded. The extra processes are the `config --blob` queries only (`rev-parse` always
   ran): both when the file exists, `HEAD`'s when the index's blob is read. A repository with no program configured
   still starts one process per listing.
+- **Plan executor: a task slot created and read clean at the launch base starts without launch's forced reset.**
+  When an acquisition adds a task slot itself (`worktree add` at the launch base) and provisions it, it now proves the
+  slot clean once, and launch skips the forced reset and the work-in-progress save that precedes it. The proof is: the
+  slot directory is a real directory, the reset's whole-slot link sweep runs (links removed, entry cap not hit),
+  the worktree's git directory holds no operation in progress (merge, cherry-pick, revert, rebase, sequencer, bisect),
+  `HEAD` is the base, and `git status` is empty. Re-provisioning a slot (`reprovisionSlot`) uses the same proof.
+  Any failed or unreadable step means no proof, and launch resets the slot as before. A same-owner or recovered
+  acquisition, a recreated slot, an interrupted create and a special slot never carry the proof. What the skipped
+  reset no longer does: it does not retry a transient local LFS restore failure before the first task, and it does
+  not restore a tracked file that the install marked assume-unchanged or skip-worktree and then edited.
 
 ### Fixed
 
@@ -61,6 +71,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry that resumes the parent, when the child's processing ends (at the turn's end, if processing ended first). Only
   a turn that succeeded leads to the entry, not a stopped or failed one. No entry follows when a request already
   showed the annotation or when the pending line was never shown. No timeout changed.
+- **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
+  A call whose driver listing fails now records a preparation span that ends in error, where it used to open a
+  service span pair.
+- **Plan executor: the work-in-progress save and the task commit read a slot's files as the checkout wrote them.**
+  A slot is checked out with the user's `core.autocrlf` / `core.eol` (the executor's own git calls apply them), but the
+  runtime's save and commit ran a hardened git that ignores the user's configuration. When `core.autocrlf=true` came
+  from the system or global configuration and the repository set no `text` attribute, the task commit stored a tracked
+  CRLF file that git read by content as CRLF bytes, so a file the agent edited could land with every line ending
+  changed. That showed whenever git read a file by content instead of its stat: a file edited by the agent, or one
+  written in the same second as the index on a git without sub-second stat times (the save then also counted an
+  untouched CRLF file as a change of the task). The save and the commit now carry the same conversion, and those blobs
+  are normalised as the user's own git would do. A restored work-in-progress file is written as the rest of the slot
+  is (CRLF under `core.autocrlf=true`). The lander's and the compiler's git reads use the same conversion. The
+  conversion is read once and shared with the executor's own calls. If it cannot be read, a git call fails with that
+  error and the next call reads again, so a slot release that needs a work-in-progress save keeps the slot leased and
+  raises a blocking item until the configuration can be read.
 
 ## [2.15.1] - 2026-12-09
 

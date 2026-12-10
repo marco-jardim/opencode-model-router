@@ -2748,6 +2748,56 @@ describe("launch slot preparation", () => {
     }
   });
 
+  it("launches a slot it just created clean at the launch base without saving or resetting it again", async () => {
+    const h = await mk(planOf([task("T1")], { config: { maxParallel: 1 } }));
+    const { pool, git, provisioner } = await physicalPool(h, 1);
+    provisioner.detect = async () => ({ managers: ["npm"], manifests: {}, yarnBerry: false, editable: false, python: null });
+    try {
+      const add = vi.spyOn(git, "worktreeAdd"), checkout = vi.spyOn(git, "checkoutDetach"), clean = vi.spyOn(git, "cleanTracked");
+      const provision = vi.spyOn(provisioner, "provision");
+      await h.begin();
+      const run = await h.runOf("T1", 1);
+
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.mock.calls[0]?.[1]).toBe(SHA);
+      expect(provision).toHaveBeenCalledTimes(1);
+      expect(checkout, "the add checked out the launch base: no forced reset").not.toHaveBeenCalled();
+      expect(clean).not.toHaveBeenCalled();
+      expect(run.req.workRoot).toBe(add.mock.calls[0]?.[0]);
+      expect(run.req.prompt).toContain(`Base commit: ${SHA}`);
+      expect(await pool.get("slot-1")).toMatchObject({ state: "leased", owner: `plan:${PLAN_ID}:T1`, commit: SHA });
+    } finally {
+      await h.close(); pool.close();
+    }
+  });
+
+  it.each(["untracked file", "moved HEAD"] as const)("still resets a slot it just created when provisioning left a %s", async (mutation) => {
+    const h = await mk(planOf([task("T1")], { config: { maxParallel: 1 } }));
+    const { pool, git, heads, provisioner } = await physicalPool(h, 1);
+    const dirty = new Set<string>();
+    provisioner.detect = async () => ({ managers: ["npm"], manifests: {}, yarnBerry: false, editable: false, python: null });
+    provisioner.provision = async (path) => {
+      if (mutation === "moved HEAD") heads.set(path, "e".repeat(40));
+      else dirty.add(path);
+    };
+    git.statusPorcelain = async (path) => dirty.has(path) ? [{ xy: "??", path: "postinstall.log", orig: null }] : [];
+    git.cleanTracked = async (path) => { dirty.delete(path); };
+    try {
+      const add = vi.spyOn(git, "worktreeAdd"), checkout = vi.spyOn(git, "checkoutDetach"), clean = vi.spyOn(git, "cleanTracked");
+      await h.begin();
+      const run = await h.runOf("T1", 1);
+
+      const path = add.mock.calls[0]?.[0];
+      expect(checkout.mock.calls, "launch's forced reset restores the base").toEqual([[path, SHA]]);
+      expect(clean).toHaveBeenCalledTimes(1);
+      expect(heads.get(path!)).toBe(SHA);
+      expect(dirty.size).toBe(0);
+      expect(run.req.workRoot).toBe(path);
+    } finally {
+      await h.close(); pool.close();
+    }
+  });
+
   it.each([
     ["tracked file", false], ["HEAD", false], ["tracked file", true], ["HEAD", true],
   ] as const)("launches a clean requested base when drift provisioning changes %s after reset (integration advanced=%s)", async (mutation, advanceHead) => {
@@ -3248,9 +3298,11 @@ describe("physical slot observations", () => {
       sink?.flush();
       if (mode === "on") {
         for (const action of ["slot-acquire-start", "slot-claim", "slot-acquire-result", "slot-state",
-          "slot-provision-start", "slot-provision-end", "slot-reset-start", "slot-reset-end", "slot-release-start", "slot-release-complete"]) {
+          "slot-provision-start", "slot-provision-end", "slot-release-start", "slot-release-complete"]) {
           expect(rows.some(r => r.family === "scheduler" && r.action === action), action).toBe(true);
         }
+        // The slot was created clean at the launch base: launch does not reset it (reset rows: the reused-slot test).
+        expect(rows.some(r => r.family === "scheduler" && r.action === "slot-reset-start"), "no reset of a proven created slot").toBe(false);
         expect(rows.filter(r => r.family === "scheduler" && r.action === "slot-acquire-result")).toContainEqual(expect.objectContaining({
           state: expect.objectContaining({ detail: { slot: "slot-1", kind: "task", taskId: "T1", mode: "create", result: "created" } }),
         }));
