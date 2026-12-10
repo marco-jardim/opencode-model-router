@@ -17,6 +17,7 @@ import type { Attempt, ExecutorConfig, ExecutorEvent, LedgerV1 } from "../../src
 import { createLedgerStore, createNodeFileSystem } from "../../src/executor/ledger";
 import { detectManagers, planProvision } from "../../src/executor/slots/provision";
 import { isSlotRecord } from "../../src/executor/slots/pool";
+import { isCommitFailure } from "../../src/executor/unattended";
 import { spawnBounded } from "../../src/router/git-tools";
 import { observeFull } from "../../src/executor/integrate/checks";
 import { LATE_ANNOTATION_HEADING, PENDING_GUARANTEES_TEXT } from "../../src/compat/background";
@@ -571,6 +572,51 @@ describe("CPX e2e assertion negative controls", () => {
     expect(succeededEnd("end of x", [{ type: "session.execution.succeeded" }])).toEqual({ type: "session.execution.succeeded" });
     expect(succeededEnd("end of x", [{ type: "session.created" }])).toBeUndefined();
   });
+  describe("G9 normalized ledger leaves out an evidenced commit-failed attempt", () => {
+    const at = "2026-12-10T00:00:00.000Z";
+    const attempt = (n: number, verdict: Attempt["verdict"], outcome: Attempt["outcome"] = "succeeded"): Attempt =>
+      ({ n, nonce: `n${n}`, callID: null, childSessionID: `child-${n}`, startedAt: at, endedAt: at, outcome, verdict, context: "" });
+    const task = (id: string, state: LedgerV1["tasks"][string]["state"], attempts: Attempt[]): LedgerV1["tasks"][string] => ({
+      id, title: id, phase: null, kind: "task", text: id, subtasks: [], route: { line: "", role: "", tier: null, pin: false }, verify: "required", acceptance: null,
+      footprint: { writes: ["a.json"], reads: [], confidence: "explicit", sources: ["path"] }, estimate: { p50: 0, p90: 0, source: "test" },
+      state, attempts, slot: null, branch: null, integrated: null });
+    const ledger = (...tasks: LedgerV1["tasks"][string][]) => ({ status: "completed" as const, phases: [], edges: [], inbox: [],
+      tasks: Object.fromEntries(tasks.map(entry => [entry.id, entry])) });
+    const frame = (seq: number) => ({ seq, at, batch: seq, last: true });
+    /** What the executor journals for a commit failure: attempt 1 started, completed -> failed (commit-failed), failed -> ready (retry), attempt 2. */
+    const commitFailedEvents = (id: string, withRetry = true): ExecutorEvent[] => [
+      { ...frame(1), type: "attempt-started", taskId: id, attempt: attempt(1, null, null) },
+      { ...frame(2), type: "task-transition", taskId: id, from: "completed", to: "failed", trigger: "commit-failed", detail: "git driver configuration could not be read" },
+      ...(withRetry ? [{ ...frame(3), type: "task-transition" as const, taskId: id, from: "failed" as const, to: "ready" as const, trigger: "retry" as const, detail: null }] : []),
+      { ...frame(4), type: "attempt-started", taskId: id, attempt: attempt(2, null, null) },
+    ];
+    it("two ledgers that differ only by one evidenced commit-failed attempt compare equal, and the run records it", () => {
+      const withFailure = ledger(task("2.2.4", "integrated", [attempt(1, "pass")]), task("2.2.5", "integrated", [attempt(1, null), attempt(2, "pass")]));
+      const without = ledger(task("2.2.4", "integrated", [attempt(1, "pass")]), task("2.2.5", "integrated", [attempt(1, "pass")]));
+      const leftOut: CommitFailedAttempt[] = [];
+      expect(normalizedLedger(withFailure, commitFailedEvents("2.2.5"), leftOut)).toEqual(normalizedLedger(without, []));
+      expect(leftOut).toEqual([{ taskId: "2.2.5", attempt: 1, detail: "git driver configuration could not be read" }]);
+      expect(normalizedLedger(without, []), "the comparison still sees a real difference").not.toEqual(normalizedLedger(ledger(task("2.2.4", "integrated", [attempt(1, "pass")]), task("2.2.5", "failed", [attempt(1, "pass")])), []));
+    });
+    it("fails naming the task and attempt when the verdict-less attempt has no commit-failed transition followed by a retry", () => {
+      const lost = ledger(task("2.2.5", "integrated", [attempt(1, null), attempt(2, "pass")]));
+      expect(() => normalizedLedger(lost, [])).toThrow(/2\.2\.5#1 succeeded without a verdict/);
+      expect(() => normalizedLedger(lost, commitFailedEvents("2.2.5", false)), "a commit failure that was never retried").toThrow(/2\.2\.5#1/);
+      expect(() => normalizedLedger(lost, commitFailedEvents("2.2.6")), "the evidence of another task").toThrow(/2\.2\.5#1/);
+    });
+    it("does not leave out a verdict-less succeeded attempt that is the latest", () => {
+      const latest = ledger(task("2.2.5", "failed", [attempt(1, null)]));
+      const leftOut: CommitFailedAttempt[] = [];
+      expect(normalizedLedger(latest, commitFailedEvents("2.2.5"), leftOut)).toMatchObject({ tasks: [{ id: "2.2.5", successfulAttempts: 1, verdicts: [null] }] });
+      expect(leftOut).toEqual([]);
+    });
+    it("still counts two attempts that have verdicts", () => {
+      const leftOut: CommitFailedAttempt[] = [];
+      const both = ledger(task("2.2.5", "integrated", [attempt(1, "fail"), attempt(2, "pass")]));
+      expect(normalizedLedger(both, commitFailedEvents("2.2.5"), leftOut)).toMatchObject({ tasks: [{ id: "2.2.5", successfulAttempts: 2, verdicts: ["fail", "pass"] }] });
+      expect(leftOut).toEqual([]);
+    });
+  });
   describe("the held request's wait follows the restart drive", () => {
     const FAR = Number.MAX_SAFE_INTEGER; // a watchdog that is not near
     it("completes when the restart completes after a slow drive that kept progressing, past 30 s from the request", () => {
@@ -1083,15 +1129,54 @@ function assertFinal(ledger: LedgerV1, script: PlanScript, events: readonly Exec
   expect(new Set(verdicts.map(event => `${event.taskId}:${event.n}`)).size, "G2: verification exactly once per attempt").toBe(verdicts.length);
 }
 
-function normalizedLedger(ledger: LedgerV1): unknown {
+/** An attempt the normalized ledger leaves out: the child succeeded, then its task commit failed and the task was retried. */
+interface CommitFailedAttempt { taskId: string; attempt: number; detail: string | null }
+/**
+ * The attempts whose events show `completed -> failed` with trigger `commit-failed` followed by `failed -> ready` with trigger
+ * `retry` for the same task. A task-transition names no attempt: it belongs to the task's latest `attempt-started` before it.
+ */
+function commitFailedWithRetry(events: readonly ExecutorEvent[]): Map<string, CommitFailedAttempt> {
+  const current = new Map<string, number>();
+  const failed = new Map<string, CommitFailedAttempt>();
+  const evidenced = new Map<string, CommitFailedAttempt>();
+  for (const event of events) {
+    if (event.type === "attempt-started") current.set(event.taskId, event.attempt.n);
+    else if (event.type === "task-transition" && event.from === "completed" && event.to === "failed" && event.trigger === "commit-failed") {
+      const n = current.get(event.taskId);
+      if (n !== undefined) failed.set(event.taskId, { taskId: event.taskId, attempt: n, detail: event.detail });
+    } else if (event.type === "task-transition" && event.from === "failed" && event.to === "ready" && event.trigger === "retry") {
+      const pending = failed.get(event.taskId);
+      if (pending) { evidenced.set(`${pending.taskId}#${pending.attempt}`, pending); failed.delete(event.taskId); }
+    }
+  }
+  return evidenced;
+}
+/**
+ * The ledger as G9 compares it. An attempt the product itself counts as a commit failure (`isCommitFailure`, src/executor/
+ * unattended.ts: succeeded, no verdict, not the task's latest attempt, so a retry followed) is a transient environmental
+ * failure that one run can meet and the other not; it integrated nothing, so the tree and commit comparisons still see any
+ * duplicate or missing integration. It is left out of `successfulAttempts` and `verdicts` only when `events` show its
+ * `commit-failed` transition followed by a `retry`; without that evidence the check fails, so a lost verdict stays a finding.
+ * What was left out is appended to `leftOut` (the evidence).
+ */
+function normalizedLedger(ledger: Pick<LedgerV1, "status" | "phases" | "tasks" | "edges" | "inbox">, events: readonly ExecutorEvent[], leftOut: CommitFailedAttempt[] = []): unknown {
+  const evidenced = commitFailedWithRetry(events);
+  const counted = (task: LedgerV1["tasks"][string]) => task.attempts.filter(attempt => {
+    if (attempt.outcome !== "succeeded") return false;
+    if (attempt === task.attempts[task.attempts.length - 1] || !isCommitFailure(task, attempt)) return true;
+    const evidence = evidenced.get(`${task.id}#${attempt.n}`);
+    if (!evidence) throw new Error(`G9: ${task.id}#${attempt.n} succeeded without a verdict and a later attempt exists, but the ledger events show no commit-failed transition followed by a retry for it`);
+    leftOut.push(evidence);
+    return false;
+  });
   return {
     status: ledger.status,
     phases: ledger.phases.map(phase => ({ id: phase.id, gate: phase.gate, qaRound: phase.qaRound, paused: phase.paused })),
-    tasks: Object.values(ledger.tasks).sort((a, b) => a.id.localeCompare(b.id)).map(task => ({
-      id: task.id, state: task.state, writes: task.footprint.writes, reads: task.footprint.reads,
-      successfulAttempts: task.attempts.filter(attempt => attempt.outcome === "succeeded").length,
-      verdicts: task.attempts.filter(attempt => attempt.outcome === "succeeded").map(attempt => attempt.verdict),
-    })),
+    tasks: Object.values(ledger.tasks).sort((a, b) => a.id.localeCompare(b.id)).map(task => {
+      const successful = counted(task);
+      return { id: task.id, state: task.state, writes: task.footprint.writes, reads: task.footprint.reads,
+        successfulAttempts: successful.length, verdicts: successful.map(attempt => attempt.verdict) };
+    }),
     edges: ledger.edges.map(edge => ({ from: edge.from, to: edge.to, kind: edge.kind })).sort((a, b) => json(a).localeCompare(json(b))),
     inbox: ledger.inbox.map(item => ({ kind: item.kind, taskId: item.taskId, answer: item.answer })),
   };
@@ -2231,7 +2316,9 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       // the scratch root) and claims none of the completion obligations of the uninterrupted and G9 runs.
       expect(restarted, "m-B: the restart-while-verifying checkpoint was reached").toBe(true);
       expect(verifyingDone, "m-B: the re-verified task integrated").toBe(true);
-      result = { ledger: normalizedLedger(final), tree: final.integration.head, commits: [], metrics: { verifyingHold: observations.verifyingHold, regradedAfterCrash: observations.regradedAfterCrash }, tailAudit };
+      const leftOut: CommitFailedAttempt[] = [];
+      result = { ledger: normalizedLedger(final, (await store.exportPlan(immutableId)).events, leftOut), tree: final.integration.head, commits: [], metrics: { verifyingHold: observations.verifyingHold, regradedAfterCrash: observations.regradedAfterCrash }, tailAudit };
+      observations.commitFailedAttemptsLeftOut = leftOut;
       return result;
     }
     expect(restarted, "G9: requested restart checkpoint was reached").toBe(restart);
@@ -2415,7 +2502,10 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       obligation("no-abandoned-leases", !slotRecords.some(slot => String(slot.slot).startsWith("slot-") && slot.state === "leased") && arr(leaseSnapshot.leases).length === 0);
       obligation("no-live-leases-or-background-calls", arr(leaseSnapshot.leases).length === 0 && backgroundRoots.length === 3 && backgroundSessions.every(session => !Object.hasOwn(activeSessions, session)));
     }
-    result = { ledger: normalizedLedger(final), tree, commits, metrics, tailAudit };
+    const leftOut: CommitFailedAttempt[] = [];
+    result = { ledger: normalizedLedger(final, (await store.exportPlan(immutableId)).events, leftOut), tree, commits, metrics, tailAudit };
+    // Evidence: attempts whose commit failed and was retried are not compared (a run that needed the rule says so).
+    observations.commitFailedAttemptsLeftOut = leftOut;
     // Inventory again just before purge, including late metric writes. The sealed oracle also requires
     // this export's high-water mark to match its last ledger snapshot, so no unseen tail can pass coverage.
     const idleInventory = name === "throughput" ? await store.exportPlan(immutableId) : undefined;
