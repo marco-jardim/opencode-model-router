@@ -16,7 +16,7 @@ import { hardeningArgs, spawnBounded, workRootGuards } from "../router/git-tools
 import { onDrvfs, UNKNOWN_DRVFS_ROOT, wslDrvfsRoot, type CommonDirDeps } from "../router/common-dir";
 import { createCapacityController } from "./capacity";
 import { createPlanCompiler, type CompilerDeps } from "./compile";
-import { createGitOps, createGitRunner, executorGitExecutable, lineEndingArgs, readCommitIdentity, withRepositoryDrivers } from "./git";
+import { createGitOps, createGitRunner, executorGitExecutable, readCommitIdentity, sharedRunnerPrefix, withRepositoryDrivers } from "./git";
 import { BackgroundRuns, createIntegrateGit, createIntegrationChecks, createWriteGuard } from "./integrate/checks";
 import { createLander } from "./integrate/land";
 import { createPhaseSuiteRunner } from "./integrate/phase-suite";
@@ -450,11 +450,12 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
     // hardening, then the repository-only driver blanking read afresh for that call (required=true: git refuses rather than
     // writing unfiltered content).
     const userGit = createGitRunner({ mode: "user", toplevel, executable });
-    // The user's line-ending conversion goes to every call too, not only to GitOps: a checkout GitOps made with
-    // `core.autocrlf=true` must read the same to the runtime's WIP save and commit (lineEndingArgs).
-    const lineEndings = lineEndingArgs(userGit, toplevel);
+    // What GitOps sees of a slot (the slot excludes, long paths, no submodule recursion) and the user's line-ending conversion
+    // go to every call too, not only to GitOps: a slot GitOps checked out must read the same to the runtime's WIP save and
+    // commit (sharedRunnerPrefix).
+    const prefix = sharedRunnerPrefix(userGit, toplevel, home);
     const git: RuntimeDeps["git"] = withRepositoryDrivers(
-      { run: async (args, opts) => rawGit.run([...hardeningArgs(), ...await lineEndings(), ...args], opts) }, toplevel, executable);
+      { run: async (args, opts) => rawGit.run([...await prefix(), ...args], opts) }, toplevel, executable);
     const store = createLedgerStore({ home, observations: options.observations });
     const opsOf = (planId: PlanId) => createGitOps({ git, userGit, fs, planId, toplevel, executorHome: home });
     pools = new PlanSlotPools({

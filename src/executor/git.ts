@@ -160,6 +160,33 @@ export function executorGitArgs(c: GitContext): string[] {
   return args;
 }
 
+/** `<home>\git\slot-excludes`: the file GitOps writes ({@link SLOT_EXCLUDES_CONTENT}) and names as `core.excludesFile`. */
+export function slotExcludesPath(executorHome: string): string {
+  return join(executorHome, "git", "slot-excludes");
+}
+
+/**
+ * What {@link executorGitArgs} carries that decides which files a call reads or sees in a slot, for the runner of the runtime's
+ * own slot work (the WIP save, the task commit, a reset): long paths, the slot excludes (`add -A` must not stage the `.omr-lfs-*`
+ * leftovers or the dependency directories a repository does not ignore itself) and no recursion into submodules. A test pins
+ * that each pair is also in `executorGitArgs`. The rest of that prefix (hooks, editors, signing, rebase, merge, rerere, advice,
+ * identity) does not change what a call reads, and stays with GitOps.
+ */
+export function slotViewArgs(excludesFile: string): string[] {
+  return ["-c", "core.longpaths=true", "-c", `core.excludesFile=${excludesFile}`, "-c", "submodule.recurse=false"];
+}
+
+/**
+ * The prefix of every call on the shared runner (the runtime's slot work, the lander, the compiler, GitOps): the hardening, what
+ * GitOps sees of a slot ({@link slotViewArgs}) and the user's line-ending conversion ({@link lineEndingArgs}, one read shared
+ * with GitOps). It rejects when the conversion cannot be read.
+ */
+export function sharedRunnerPrefix(userGit: GitRunner, toplevel: string, executorHome: string): () => Promise<string[]> {
+  const view = slotViewArgs(slotExcludesPath(executorHome));
+  const lineEndings = lineEndingArgs(userGit, toplevel);
+  return async () => [...hardeningArgs(), ...view, ...await lineEndings()];
+}
+
 /** Bound of one driver listing (its include reads included) before an executor git call. */
 const DRIVER_LISTING_TIMEOUT_MS = 15_000;
 
@@ -391,35 +418,44 @@ export async function slotCommitIdentityArgs(
 }
 
 /**
- * The user's `core.autocrlf` / `core.eol` (the DV6 snapshot GitOps applies) as `-c` arguments, read once per resolver; a failed
- * read, or a value GitOps would refuse, gives no conversion for that call and is not kept (GitOps fails the same read with its
- * own error before it touches a slot). The runtime's own slot work (the work-in-progress save, the task commit) runs on the bare hardened runner,
- * and a hardened git ignores the user's configuration: a checkout GitOps made with `core.autocrlf=true` has CRLF files that the
- * bare runner reads as changed whenever git compares content, which it does for a file whose stat is not trusted (a file
- * written in the same second as the index, on a git built without sub-second times). The save and the commit then take the
- * converted checkout as a change of its own. The runner of that work carries the same conversion as GitOps.
+ * The user's `core.autocrlf` / `core.eol` (the DV6 snapshot) as `-c` arguments, from the same read GitOps takes its own
+ * conversion from ({@link readConversion}, cached per runner and toplevel, shared with {@link readCommitIdentity}). The runtime's
+ * own slot work (the work-in-progress save, the task commit) runs on the bare hardened runner, and a hardened git ignores the
+ * user's configuration: a checkout GitOps made with `core.autocrlf=true` has CRLF files that the bare runner reads as CRLF
+ * content, which it does for a file whose stat git does not trust (a file written in the same second as the index, on a git
+ * built without sub-second times), and the save or the commit takes the converted checkout as a change of its own. The runner
+ * of that work carries the same conversion as GitOps. It fails closed: a read that fails, or a value GitOps would refuse, rejects
+ * the call for every caller (as GitOps' own read does) and is not kept, so the next call reads again.
  */
 export function lineEndingArgs(userGit: GitRunner, toplevel: string): () => Promise<string[]> {
-  let pending: Promise<string[]> | undefined;
-  return () => {
-    if (pending !== undefined) return pending;
-    const read = (async (): Promise<string[]> => {
-      const [autocrlf, eol] = await Promise.all([readConfig(userGit, toplevel, "core.autocrlf"), readConfig(userGit, toplevel, "core.eol")]);
-      const conversion = { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") };
-      return [
-        ...(conversion.autocrlf === null ? [] : ["-c", `core.autocrlf=${conversion.autocrlf}`]),
-        ...(conversion.eol === null ? [] : ["-c", `core.eol=${conversion.eol}`]),
-      ];
-    })();
-    pending = read;
-    return read.catch(() => {
-      if (pending === read) pending = undefined;
-      return [];
-    });
+  return async () => {
+    const conversion = await readConversion(userGit, toplevel);
+    return [
+      ...(conversion.autocrlf === null ? [] : ["-c", `core.autocrlf=${conversion.autocrlf}`]),
+      ...(conversion.eol === null ? [] : ["-c", `core.eol=${conversion.eol}`]),
+    ];
   };
 }
 
 const identityCache = new WeakMap<GitRunner, Map<string, Promise<CommitIdentity & { conversion: GitContext["conversion"] }>>>();
+const conversionCache = new WeakMap<GitRunner, Map<string, Promise<GitContext["conversion"]>>>();
+
+/** Once per runner and toplevel (cached, a failed read is not): `core.autocrlf` / `core.eol`, each value validated. */
+function readConversion(userGit: GitRunner, toplevel: string): Promise<GitContext["conversion"]> {
+  let perRunner = conversionCache.get(userGit);
+  if (perRunner === undefined) { perRunner = new Map(); conversionCache.set(userGit, perRunner); }
+  const key = foldCase(toplevel);
+  const cached = perRunner.get(key);
+  if (cached !== undefined) return cached;
+  const pending = (async () => {
+    const [autocrlf, eol] = await Promise.all([readConfig(userGit, toplevel, "core.autocrlf"), readConfig(userGit, toplevel, "core.eol")]);
+    return { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") };
+  })();
+  perRunner.set(key, pending);
+  // The callers see the rejection; this handler only forgets the failed read.
+  pending.catch(() => { if (perRunner.get(key) === pending) perRunner.delete(key); });
+  return pending;
+}
 
 async function readConfig(userGit: GitRunner, toplevel: string, key: string): Promise<string | null> {
   const r = await userGit.run(["config", "--includes", "--get", key], { cwd: toplevel, timeoutMs: GIT_OP_TIMEOUT_MS, maxOutputBytes: 64 * 1024 });
@@ -460,14 +496,10 @@ export function readCommitIdentity(userGit: GitRunner, toplevel: string): Promis
   const cached = perRunner.get(key);
   if (cached !== undefined) return cached;
   const pending = (async () => {
-    const [name, email, autocrlf, eol] = await Promise.all([
-      readConfig(userGit, toplevel, "user.name"), readConfig(userGit, toplevel, "user.email"),
-      readConfig(userGit, toplevel, "core.autocrlf"), readConfig(userGit, toplevel, "core.eol"),
+    const [name, email, conversion] = await Promise.all([
+      readConfig(userGit, toplevel, "user.name"), readConfig(userGit, toplevel, "user.email"), readConversion(userGit, toplevel),
     ]);
-    return {
-      name: identityValue(name, "user.name", toplevel), email: identityValue(email, "user.email", toplevel),
-      conversion: { autocrlf: conversionValue(autocrlf, "core.autocrlf"), eol: conversionValue(eol, "core.eol") },
-    };
+    return { name: identityValue(name, "user.name", toplevel), email: identityValue(email, "user.email", toplevel), conversion };
   })();
   perRunner.set(key, pending);
   pending.catch(() => { perRunner.delete(key); });
@@ -893,7 +925,7 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   const gitHome = join(d.executorHome, "git");
   // #215: a regular file, not the former `no-hooks` directory (an old home keeps that one, unused).
   const hooksPath = join(gitHome, "hooks-off");
-  const excludesFile = join(gitHome, "slot-excludes");
+  const excludesFile = slotExcludesPath(d.executorHome);
   const refFormatCache = new Map<string, boolean>();
   let versionCache: string | undefined;
   let contextPromise: Promise<OpsContext> | undefined;

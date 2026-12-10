@@ -74,14 +74,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **v2 observations: an executor git call's preparation row no longer lands behind later rows of its stream.**
   A call whose driver listing fails now records a preparation span that ends in error, where it used to open a
   service span pair.
-- **Plan executor: the work-in-progress save and the task commit see a slot's files as the checkout made them.**
-  A slot is
-  checked out with the user's `core.autocrlf` / `core.eol` (GitOps applies them), but the runtime's own git calls ran
-  without them. When git compared a file's content because its stat was not trusted (a file written in the
-  same second as the index, on a git without sub-second stat times), a CRLF file of an `autocrlf=true` checkout
-  looked modified, and the save or the commit
-  took it as a change of the task. Every executor git call now carries the same conversion, so a restored work file is
-  written the way the other files of the slot are (CRLF under `core.autocrlf=true`).
+- **Plan executor: the work-in-progress save and the task commit read a slot's files as the checkout wrote them.**
+  A slot is checked out with the user's `core.autocrlf` / `core.eol` (the executor's own git calls apply them), but the
+  runtime's save and commit ran a hardened git that ignores the user's configuration. When `core.autocrlf=true` came
+  from the system or global configuration and the repository set no `text` attribute, the task commit stored a tracked
+  CRLF file that git read by content as CRLF bytes, so a file the agent edited could land with every line ending
+  changed. That showed whenever git read a file by content instead of its stat: a file edited by the agent, or one
+  written in the same second as the index on a git without sub-second stat times (the save then also counted an
+  untouched CRLF file as a change of the task). The save and the commit now carry the same conversion, and those blobs
+  are normalised as the user's own git would do. A restored work-in-progress file is written as the rest of the slot
+  is (CRLF under `core.autocrlf=true`). The lander's and the compiler's git reads use the same conversion. The
+  conversion is read once and shared with the executor's own calls; if it cannot be read, the call fails with the
+  read's error and the next call reads again.
+- **Plan executor: the task commit and the work-in-progress save no longer stage what the slot excludes keep out.**
+  They ran `status` and `add -A` without the executor's `core.excludesFile`, so they could stage the `.omr-lfs-*`
+  leftovers of the local LFS restore and dependency directories (`node_modules/`, `.venv/`) in a repository that does
+  not ignore them itself. The runtime's git calls now carry what the executor's own calls see of a slot: the slot
+  excludes, `core.longpaths=true` and `submodule.recurse=false`.
 
 ## [2.15.1] - 2026-12-09
 
