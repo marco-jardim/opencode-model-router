@@ -1711,7 +1711,7 @@ describe("shell-free git inspection", () => {
     const outsideGuards = (real: string, dirs: readonly string[]) => !dirs.some(dir => real.toLowerCase().startsWith(`${dir.toLowerCase()}\\`));
     const resolveWith = (selected: string, present: readonly string[], overrides: Record<string, string> = {}, dirs: readonly string[] = guards, platform: NodeJS.Platform = "win32") => {
       const fs = system(present, overrides);
-      return { result: realGitExecutable(selected, dirs, platform, { real: fs.real, outside: outsideGuards }), asked: fs.asked };
+      return { result: realGitExecutable(selected, dirs, platform, { real: fs.real, outside: outsideGuards, homes: ["C:\\Users\\nobody"], realDir: dir => dir }), asked: fs.asked };
     };
     it("a redirector with the one git.exe of its install's layout resolves to it (mingw64, clangarm64, mingw32)", () => {
       for (const layout of ["mingw64", "clangarm64", "mingw32"]) {
@@ -1742,7 +1742,7 @@ describe("shell-free git inspection", () => {
       const home = "C:\\Users\\u";
       const resolveHome = (dirs: readonly string[]) => {
         const fs = system([sibling("mingw64")]);
-        return realGitExecutable(redirector, dirs, "win32", { real: fs.real, outside: outsideGuards, home });
+        return realGitExecutable(redirector, dirs, "win32", { real: fs.real, outside: outsideGuards, homes: [home], realDir: dir => dir });
       };
       expect(resolveHome(["D:\\work\\repo"])).toBe(sibling("mingw64")); // a work root elsewhere
       expect(resolveHome(["C:\\Users\\u\\other"])).toBe(sibling("mingw64")); // a sibling directory of home\bin
@@ -1752,6 +1752,52 @@ describe("shell-free git inspection", () => {
       expect(resolveHome(["c:\\users\\U\\"])).toBe(redirector); // the same path rules as the guards: case-insensitive
       expect(resolveHome(["C:\\Users\\u\\bin"])).toBe(redirector); // at home\bin itself
       expect(resolveHome(["D:\\work\\repo", "C:\\"])).toBe(redirector); // any guard
+    });
+    it("N1: every home git may build $HOME/bin from is checked (HOME, HOMEDRIVE+HOMEPATH, homedir()); unusable candidates are ignored", () => {
+      const fs = system([sibling("mingw64")]);
+      const run = (homes: readonly (string | undefined)[], dirs: readonly string[]) =>
+        realGitExecutable(redirector, dirs, "win32", { real: fs.real, outside: outsideGuards, homes, realDir: dir => dir });
+      const at = ["C:\\Users\\a"];
+      expect(run(["C:\\Users\\a", undefined, "C:\\Users\\b"], at)).toBe(redirector); // HOME
+      expect(run(["C:\\Users\\b", "C:\\Users\\a", "C:\\Users\\c"], at)).toBe(redirector); // HOMEDRIVE + HOMEPATH
+      expect(run(["C:\\Users\\b", undefined, "C:\\Users\\a"], at)).toBe(redirector); // homedir()
+      expect(run(["", "relative\\dir", undefined], at)).toBe(sibling("mingw64")); // empty, relative, unset: ignored
+      expect(run(["C:\\Users\\b", "C:\\Users\\c"], at)).toBe(sibling("mingw64")); // every candidate away from the guards
+      // From the environment the runner's git gets (process.env): HOME, else HOMEDRIVE + HOMEPATH.
+      const saved = { HOME: process.env.HOME, HOMEDRIVE: process.env.HOMEDRIVE, HOMEPATH: process.env.HOMEPATH };
+      const fromEnv = () => realGitExecutable(redirector, at, "win32", { real: fs.real, outside: outsideGuards, realDir: dir => dir });
+      try {
+        delete process.env.HOME; process.env.HOMEDRIVE = "C:"; process.env.HOMEPATH = "\\Users\\a";
+        expect(fromEnv()).toBe(redirector);
+        delete process.env.HOMEDRIVE; delete process.env.HOMEPATH; process.env.HOME = "C:\\Users\\a";
+        expect(fromEnv()).toBe(redirector);
+        process.env.HOME = "C:\\Users\\b";
+        expect(fromEnv()).toBe(sibling("mingw64"));
+      } finally {
+        for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+      }
+    });
+    it("N2: a home or a guard that cannot be resolved keeps the redirector and never throws", () => {
+      const fs = system([sibling("mingw64")]);
+      const run = (realDir: (dir: string) => string) =>
+        realGitExecutable(redirector, ["D:\\work\\repo"], "win32", { real: fs.real, outside: outsideGuards, homes: ["C:\\Users\\a"], realDir });
+      expect(run(dir => dir)).toBe(sibling("mingw64"));
+      expect(run(dir => { if (dir === "C:\\Users\\a") throw new Error("EIO"); return dir; })).toBe(redirector);
+      expect(run(dir => { if (dir === "D:\\work\\repo") throw new Error("EIO"); return dir; })).toBe(redirector);
+    });
+    it("N3: a home path component that only starts with two dots is below a guard, not outside it", () => {
+      const fs = system([sibling("mingw64")]);
+      const run = (home: string) => realGitExecutable(redirector, ["C:\\Users"], "win32", { real: fs.real, outside: outsideGuards, homes: [home], realDir: dir => dir });
+      expect(run("C:\\Users\\..x")).toBe(redirector);
+      expect(run("C:\\Other\\a")).toBe(sibling("mingw64"));
+    });
+    it("N4: with everything injected the only file system reads are the injected ones", () => {
+      const fs = system([sibling("mingw64")]);
+      const realDir = vi.fn((dir: string) => dir);
+      expect(realGitExecutable(redirector, ["D:\\work\\other", "D:\\work\\repo"], "win32", { real: fs.real, outside: outsideGuards, homes: ["C:\\Users\\a", undefined], realDir }))
+        .toBe(sibling("mingw64"));
+      expect(realDir.mock.calls.map(([dir]) => dir)).toEqual(["C:\\Users\\a", "D:\\work\\other", "D:\\work\\repo"]);
+      expect(fs.asked).toEqual([sibling("mingw64"), sibling("clangarm64"), sibling("mingw32")]);
     });
     it("is a redirector only as <install>\\cmd\\git.exe: a shim, a bin\\git.exe, another name, a relative path or no path keeps what was selected", () => {
       const present = [sibling("mingw64"), "C:\\Users\\u\\scoop\\apps\\git\\current\\mingw64\\bin\\git.exe", `${root}\\mingw64\\git.exe`];

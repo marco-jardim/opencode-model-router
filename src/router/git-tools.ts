@@ -936,7 +936,9 @@ const GIT_FOR_WINDOWS_LAYOUTS = ["mingw64", "clangarm64", "mingw32"] as const;
  * them), so the difference stays. `sh`, `git`, `git-lfs` and the exec path resolve to the same files either way.
  */
 export function realGitExecutable(selected: string, guards: readonly string[], platform: NodeJS.Platform = process.platform,
-  host: { real?: (path: string) => string | undefined; outside?: (real: string, guards: readonly string[]) => boolean; home?: string } = {}): string {
+  host: { real?: (path: string) => string | undefined; outside?: (real: string, guards: readonly string[]) => boolean;
+    /** Candidate homes (default: HOME, HOMEDRIVE + HOMEPATH, `homedir()`), and the real path of a home or guard directory. */
+    homes?: readonly (string | undefined)[]; realDir?: (dir: string) => string } = {}): string {
   if (platform !== "win32" || !win32.isAbsolute(selected)) return selected;
   const [file, directory] = [win32.basename(selected).toLowerCase(), win32.basename(win32.dirname(selected)).toLowerCase()];
   if (file !== "git.exe" || directory !== "cmd") return selected;
@@ -954,16 +956,24 @@ export function realGitExecutable(selected: string, guards: readonly string[], p
   // The real git.exe puts `$HOME/bin` before the install's own directories in the PATH of the shells git starts (the redirector
   // after them). When a work-root guard is the home directory, contains it, or lies at or above `<home>\bin`, that directory is
   // repository content: keep the redirector. Same resolution of home and of the guards as `guardable` and `firstOutside`.
-  let home = host.home;
-  if (home === undefined) {
-    try { home = realpath(homedir()); } catch { home = homedir(); }
-  }
-  const homeBin = win32.join(home, "bin");
-  for (const guard of guards) {
-    const dir = existsSync(guard) ? realpath(guard) : guard;
-    const relation = win32.relative(dir, homeBin);
-    if (relation === "" || (!relation.startsWith("..") && !win32.isAbsolute(relation))) return selected;
-  }
+  // Git builds `$HOME/bin` from the HOME it sees, else HOMEDRIVE + HOMEPATH, else USERPROFILE (`homedir()`): all three are
+  // checked, read from this process's environment (what the runner's git gets, `gitEnvironment` keeps them). A candidate that is
+  // unset, empty or not absolute is ignored. Any failure to resolve a home or a guard keeps the redirector: this never throws.
+  try {
+    const drive = envValue(process.env, "HOMEDRIVE");
+    const homePath = envValue(process.env, "HOMEPATH");
+    const candidates = host.homes ?? [envValue(process.env, "HOME"), drive && homePath ? `${drive}${homePath}` : undefined, homedir()];
+    const resolveDir = host.realDir ?? ((dir: string) => (existsSync(dir) ? realpath(dir) : dir));
+    const homeBins = candidates.filter((home): home is string => home !== undefined && home !== "" && win32.isAbsolute(home))
+      .map(home => win32.join(resolveDir(home), "bin"));
+    for (const guard of guards) {
+      const dir = resolveDir(guard);
+      for (const homeBin of homeBins) {
+        const relation = win32.relative(dir, homeBin);
+        if (relation === "" || (relation !== ".." && !relation.startsWith("..\\") && !win32.isAbsolute(relation))) return selected;
+      }
+    }
+  } catch { return selected; }
   return only.real;
 }
 

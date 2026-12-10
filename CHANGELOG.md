@@ -9,12 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **The executor's driver listing no longer lets git open the target of an include in a committed `.lfsconfig`.** On
-  Windows, with a filter or merge program configured (for example a global git-lfs), the listing reads the repository's
-  `.lfsconfig` from the index and from `HEAD` when the work tree has none. git follows an `include.path` in such a
-  blob by default, so a repository whose committed `.lfsconfig` includes a file could make git open that path (on
-  Windows a network path can send the user's credentials) before the router's own check, which refuses the include,
-  had looked at it. Releases up to 2.15.1 did this when the work tree had no `.lfsconfig`. All three `.lfsconfig`
+- **The driver listing no longer lets git open the target of an include in a committed `.lfsconfig`.**
+  On every platform, with a filter or merge program configured (for example a global git-lfs), the listing reads the
+  repository's `.lfsconfig` from the index and from `HEAD` when the work tree has none. git follows an `include.path`
+  in such a blob by default, so a repository whose committed `.lfsconfig` includes a file could make git open that
+  path before the router's own check, which refuses the include, had looked at it. On Windows an included network
+  path sends the user's credentials. Releases up to 2.15.1 did this when the work tree had no `.lfsconfig`.
+  All three `.lfsconfig`
   reads (both blobs and the work-tree file) now pass `--no-includes`; the `include.path` entry is still listed, so the
   refusal is unchanged.
 
@@ -24,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   standard Git for Windows install, every executor git call and the driver listing before it went through
   `cmd\git.exe`, which starts `mingw64\bin\git.exe` as a child: a second process, about 15 ms, per call. The runners
   now start the real file when `cmd\git.exe` is the selected git and exactly one of `mingw64`, `clangarm64` or
-  `mingw32` has a regular `bin\git.exe` outside every work-root guard and without a link on its path. Anything else
-  Installs with that layout are switched too (PortableGit, MinGit, scoop's `apps\git\<version>\cmd`). Not switched: a
+  `mingw32` has a regular `bin\git.exe` outside every work-root guard and without a link on its path. Installs with
+  that layout are switched too (PortableGit, MinGit, scoop's `apps\git\<version>\cmd`). Not switched: a
   shim (scoop's `shims\git.exe`), `bin\git.exe`, an MSYS2 or Cygwin git, a missing, ambiguous or linked sibling, any
   other platform, and any run whose work-root guard is the user's home directory, contains it or lies at or above its
   `bin` (there `$HOME/bin` would be repository content). A call and its listing share one resolution.
