@@ -99,14 +99,14 @@ vi.mock("../../src/verify/slot", async importOriginal => ({
       // Wait for a hand-off: the holder's release passes its hold on, so holds never drops between.
       // The wait ends at waitMs or at the signal, as the real slot's does.
       const granted = await new Promise<boolean>(resolve => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
+        let cancel: () => void = () => {};
         const go = (): void => {
-          clearTimeout(timer);
+          cancel();
           opts.signal?.removeEventListener("abort", stop);
           resolve(true);
         };
         const stop = (): void => {
-          clearTimeout(timer);
+          cancel();
           opts.signal?.removeEventListener("abort", stop);
           const i = state.queue.indexOf(go);
           if (i >= 0) state.queue.splice(i, 1);
@@ -114,7 +114,8 @@ vi.mock("../../src/verify/slot", async importOriginal => ({
         };
         state.queue.push(go);
         opts.signal?.addEventListener("abort", stop, { once: true });
-        if (opts.waitMs !== undefined) timer = setTimeout(stop, opts.waitMs);
+        // A scenario delay: with the scenario clock on, the wait ends at its time on that clock.
+        if (opts.waitMs !== undefined) cancel = after(opts.waitMs, stop);
       });
       if (!granted) return { busy: true as const };
     } else {
@@ -173,7 +174,11 @@ async function fakeVitest(args: readonly string[]): Promise<ExecOut> {
   if (state.hang !== undefined) await state.hang;
   await state.runGate?.(state.runs.length - 1);
   const runMs = state.runMsFor?.(inputs.length) ?? state.runMs;
-  if (runMs > 0) await new Promise(resolve => setTimeout(resolve, runMs));
+  if (runMs > 0) {
+    await new Promise<void>(resolve => {
+      after(runMs, resolve);
+    });
+  }
   const letters = [...new Set(inputs.map(a => /[\\/]([a-z])(?:\.test)?\.ts$/.exec(a)?.[1]).filter((x): x is string => x !== undefined))].sort();
   const testResults = letters.map(x => {
     const failing = failingNow[x] ?? [];
@@ -202,7 +207,9 @@ function config(verify: NonNullable<NonNullable<RouterConfig["enforcement"]>["ve
 
 function wiringWith(verify: NonNullable<NonNullable<RouterConfig["enforcement"]>["verify"]>, batch: Parameters<typeof createVerificationWiring>[0]["batch"] = {}): VerificationWiring {
   const cfg = config(verify);
-  return createVerificationWiring({ client: {}, directory: state.root, getConfig: () => cfg, logger: { warn: () => {} }, batch: { maxBatchSize: 5, ...batch } });
+  // With the scenario clock on, the coordinator's run estimates, windows and schedules read it too.
+  const scenario = clock.on ? { now: scenarioNow, timers: scenarioTimers } : {};
+  return createVerificationWiring({ client: {}, directory: state.root, getConfig: () => cfg, logger: { warn: () => {} }, batch: { maxBatchSize: 5, ...scenario, ...batch } });
 }
 
 function tree(x: string): TreeSnapshot {
@@ -241,7 +248,8 @@ async function gate(wiring: VerificationWiring, x: string, o: GateOptions = {}):
     reference: o.reference ?? NONE,
     snapshot: o.snapshot,
   };
-  const deadline = createDeadline(o.budgetMs ?? 120_000);
+  // The deadline cases spend this budget on the scenario clock, the others on Date.now.
+  const deadline = createDeadline(o.budgetMs ?? 120_000, clock.on ? { now: scenarioNow } : {});
   try {
     const deps = wiring.buildGateDeps(undefined, undefined, prepared, deadline);
     const r = await accept({ dod: DOD }, { ...prepared, finalReturnText: "done", declaredOutputs: [], producerSessionID: `p-${x}`, producerTier: "medium" }, deps);
@@ -306,7 +314,90 @@ function holdPlanning(x: string): () => void {
   return release;
 }
 
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+/** One pending scenario delay: due at `at` on the scenario clock; `seq` orders equal times by scheduling. */
+interface ScenarioDelay {
+  readonly at: number;
+  readonly seq: number;
+  readonly fire: () => void;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+/**
+ * The scenario clock of the deadline cases (QA-2.2-17, QA-2.2-23 to QA-2.2-25). Their verdicts turn
+ * on how much of a gate's budget is left when it reaches its recheck (RECHECK_MIN_REMAINING_MS, 10
+ * s), so with `on` their gate deadlines and the coordinator read this clock instead of Date.now. It
+ * stands still while the code under test plans, opens scopes and reads or writes files, and moves
+ * only when one of the scenario's own delays ends (a run, another check's hold, a slot wait, a
+ * window, a test sleep), to the time that delay was due. A loaded machine makes a case slower but
+ * never leaves a gate less budget: what is left at each step is the budget minus the scenario's
+ * delays, so the ordering of events decides the verdicts, not the machine's speed.
+ */
+const clock = { on: false, now: 0, seq: 0, pending: [] as ScenarioDelay[] };
+const scenarioNow = (): number => clock.now;
+
+function dropDelay(delay: ScenarioDelay): void {
+  clearTimeout(delay.timer);
+  const i = clock.pending.indexOf(delay);
+  if (i >= 0) clock.pending.splice(i, 1);
+}
+
+/**
+ * Calls `fire` after `ms`; returns the canceller. With the scenario clock off, a plain timer. With
+ * it on, a scenario delay due at clock.now + ms: its real timer of `ms` says when it may fire, and
+ * it then fires the earliest pending delay first, one per macrotask (so each one's continuation
+ * runs before the clock moves on). A delay whose real timer started late, behind real overhead,
+ * thus still fires in due order, and the clock never runs backwards.
+ */
+function after(ms: number, fire: () => void): () => void {
+  if (!clock.on) {
+    const timer = setTimeout(fire, ms);
+    return () => clearTimeout(timer);
+  }
+  const delay: ScenarioDelay = { at: clock.now + Math.max(0, ms), seq: clock.seq++, fire, timer: undefined };
+  const due = (): void => {
+    const first = clock.pending.reduce((a, b) => (b.at < a.at || (b.at === a.at && b.seq < a.seq) ? b : a), delay);
+    dropDelay(first);
+    clock.now = Math.max(clock.now, first.at);
+    first.fire();
+    if (first !== delay) delay.timer = setTimeout(due, 0);
+  };
+  clock.pending.push(delay);
+  delay.timer = setTimeout(due, Math.max(0, ms));
+  return () => dropDelay(delay);
+}
+
+/** The coordinator's timers (its windows, the stale grace) as scenario delays. */
+const scenarioTimers = {
+  setTimeout: (callback: () => void, ms: number): unknown => after(ms, callback),
+  clearTimeout: (handle: unknown): void => {
+    if (typeof handle === "function") handle();
+  },
+};
+
+/** In a describe: each of its tests runs on the scenario clock, from 0. */
+function useScenarioClock(): void {
+  const reset = (on: boolean): void => {
+    for (const delay of [...clock.pending]) dropDelay(delay);
+    Object.assign(clock, { on, now: 0, seq: 0 });
+  };
+  beforeEach(() => reset(true));
+  afterEach(() => reset(false));
+}
+
+/** Resolves when scoped run `index` (0 = the first since resetCounters) starts its work. */
+function runStarted(index: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    state.runGate = i => {
+      if (i === index) resolve();
+      return undefined;
+    };
+  });
+}
+
+const sleep = (ms: number) =>
+  new Promise<void>(resolve => {
+    after(ms, resolve);
+  });
 
 /**
  * Another gate's check: it takes one FIFO slot now and releases it after `ms` (QA-2.2-23, N1).
@@ -315,14 +406,14 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 function occupySlot(ms: number): Promise<void> {
   state.holds++;
   state.maxHolds = Math.max(state.maxHolds, state.holds);
-  return new Promise<void>(released =>
-    setTimeout(() => {
+  return new Promise<void>(released => {
+    after(ms, () => {
       const next = state.queue.shift();
       if (next !== undefined) next();
       else state.holds--;
       released();
-    }, ms),
-  );
+    });
+  });
 }
 
 /** A verdict and whether the gate accepted it: what the deadline cases compare. */
@@ -640,6 +731,8 @@ describe("batch coordinator behind the verification wiring (2.2.3)", () => {
 });
 
 describe("batched gates under deadline pressure are never weaker than batchWindowMs: 0 (QA-2.2-17)", () => {
+  useScenarioClock();
+
   it("R6, QA-2.2-18: a lone gate does not wait for its window, so its recheck still fits and the introduced failure is rejected", async () => {
     exactReference();
     state.failing = { c: ["t2"] };
@@ -689,15 +782,20 @@ describe("batched gates under deadline pressure are never weaker than batchWindo
     state.failing = { c: ["t2"] };
     state.fifo = true;
     state.runMs = 1_000;
-    // 15.5 s each; c arrives 30 ms after the others. Alone (one FIFO slot): c runs 5th, 4-5 s, and
-    // rechecks with 10.5 s left.
+    // 15.5 s each on the scenario clock; c arrives 30 ms into the first run (batched, the others'
+    // union: a batch runs). Alone (one FIFO slot): c runs at worst 5th, 4-5 s, and rechecks with
+    // 15.5 - 4.97 = 10.53 s left, 0.53 s above the 10 s threshold. Batched, c runs after the union,
+    // 1-2 s, and rechecks with 13.53 s left; joined to a failing union, its own run would come 6th
+    // and its recheck with 15.5 - 5.97 = 9.53 s left: the unverifiable verdict this test refuses.
     const run = async (verify: Parameters<typeof wiringWith>[0]) => {
       resetCounters();
       const wiring = wiringWith(verify);
       const others = ["a", "b", "d", "e"];
+      const running = runStarted(0);
       const released = barrier(others.length);
       const first = others.map(x => gate(wiring, x, { reference: captured(), budgetMs: 15_500 }));
       await released;
+      await running;
       await sleep(30);
       const c = await gate(wiring, "c", { reference: captured(), budgetMs: 15_500 });
       const rest = await Promise.all(first);
@@ -747,6 +845,8 @@ describe("batched gates under deadline pressure are never weaker than batchWindo
  * the gate.
  */
 describe("QA-2.2-23 to QA-2.2-25: batched gates keep the verdict of batchWindowMs: 0", () => {
+  useScenarioClock();
+
   /** f's lone run (the 1 s estimate), then `body` on the same wiring. */
   const twice = async <T>(body: (wiring: VerificationWiring) => Promise<T>) => {
     const once = async (verify: Parameters<typeof wiringWith>[0]) => {
@@ -844,9 +944,12 @@ describe("QA-2.2-23 to QA-2.2-25: batched gates keep the verdict of batchWindowM
     state.capacity = 2;
     state.runMs = 1_000;
     // g (test file e) is alone, so it runs at once (W7) on one slot, with a run and a recheck.
-    // c and d arrive 100 ms later. Alone, c runs beside g, and d takes g's slot when g is done.
+    // c and d arrive 100 ms into g's run (g has gone direct). Alone, c runs beside g, and d takes
+    // g's slot when g is done.
     const { batched, alone } = await twice(async wiring => {
+      const going = runStarted(state.runs.length);
       const g = gate(wiring, "e", { reference: captured(), budgetMs: 60_000 });
+      await going;
       await sleep(100);
       const verdicts = await Promise.all([
         gate(wiring, "c", { reference: captured(), budgetMs: 14_000 }),
@@ -895,11 +998,10 @@ describe("QA-2.2-23 to QA-2.2-25: batched gates keep the verdict of batchWindowM
     // Both members fit the pooled schedule when the window closes (21.5 s - 11 s floor - 5 e = 5.5
     // s of slack), but another check holds the one slot for 6.5 s, so the pooled wait is cut at
     // 5.5 s and the members run alone. Alone, d's recheck (two distinct references: two rechecks)
-    // starts at 9.5 s with 12 s left, 2 s above the 10 s threshold: the wall-clock overhead of
-    // planning, scopes and report files can use that 2 s without changing the scenario. Had the
-    // batch waited and pooled, d's recheck would start at 6.5 + 4 (union) + 3 = 13.5 s with 8 s
-    // left, 2 s below it: the unverifiable verdict this test refuses. The budget is derived from
-    // this schedule (hold + runs + threshold + margin), so machine speed does not decide the case.
+    // starts at 9.5 s with 12 s left, 2 s above the 10 s threshold. Had the batch waited and pooled,
+    // d's recheck would start at 6.5 + 4 (union) + 3 = 13.5 s with 8 s left, 2 s below it: the
+    // unverifiable verdict this test refuses. These times are on the scenario clock, where planning,
+    // scopes and report files cost nothing, so machine speed does not decide the case.
     const { batched, alone } = await twice(async wiring => {
       const held = occupySlot(6_500);
       void barrier(2);
