@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { RoutingHost, ROOT, arr, obj, jsonl, redact, stopAllHosts, waitFor as waitForHost, type HostOptions, type Obj } from "./helpers/routing-host";
+import { RoutingHost, ROOT, HOST_START_MS, arr, obj, jsonl, redact, stopAllHosts, waitFor as waitForHost, type HostOptions, type Obj } from "./helpers/routing-host";
 import { CpxTimings, collectTimingJournal, timedWrapperSource, timingJournalSource, timingObserverSource, TIMING_DIRECTORY, type TimingRecord } from "./helpers/cpx-timing";
 import { assertG8IdleEpisodes, collectObservationFiles, G8_IDLE_CEILING_MS, reconstructIdleEpisodes, type IdleEpisode } from "./helpers/cpx-idle-oracle";
 import { buildVerifyTimeline, firstWaveRows } from "./helpers/cpx-verify-timeline";
@@ -571,6 +571,74 @@ describe("CPX e2e assertion negative controls", () => {
     expect(succeededEnd("end of x", [{ type: "session.execution.succeeded" }])).toEqual({ type: "session.execution.succeeded" });
     expect(succeededEnd("end of x", [{ type: "session.created" }])).toBeUndefined();
   });
+  describe("the held request's wait follows the restart drive", () => {
+    const FAR = Number.MAX_SAFE_INTEGER; // a watchdog that is not near
+    it("completes when the restart completes after a slow drive that kept progressing, past 30 s from the request", () => {
+      const drive = newRestartDrive();
+      // Fake time, in ms from the request's arrival. Every phase stays inside its own bound; the drive in all takes 112 s.
+      const marks: Array<[number, RestartPhase]> = [[0, "request-arrived"], [10_000, "checkpoint-seen"], [29_000, "diagnostics-collected"], [41_000, "host-stopping"],
+        [52_000, "host-stopped"], [53_000, "host-booting"], [90_000, "host-booting"], [100_000, "host-booting"], [110_000, "host-ready"]];
+      let decided: RestartWait = { state: "wait" };
+      for (let now = 0; now <= 112_000; now += 500) {
+        for (const [at, phase] of marks) if (at === now) markRestartPhase(drive, phase, now);
+        if (now === 112_000) drive.completed = true;
+        decided = restartWaitDecision(drive, now, FAR);
+        if (now < 112_000) expect(decided, `waiting at ${now} ms`).toEqual({ state: "wait" });
+      }
+      expect(decided).toEqual({ state: "done" });
+      expect(112_000, "the drive outlasted the old fixed bound").toBeGreaterThan(HOST_SLACK_MS);
+      expect(drive.history.map(entry => entry.phase)).toEqual(marks.map(([, phase]) => phase));
+    });
+    it("fails with the cause and the phase when the drive rejects, before any bound passes", async () => {
+      const drive = newRestartDrive();
+      markRestartPhase(drive, "checkpoint-seen", 1_000);
+      await expect(runRestartDrive(drive, async () => { throw new Error("collectDiagnostics: EBUSY observation file"); })).rejects.toThrow(/EBUSY/);
+      const decided = restartWaitDecision(drive, 1_100, FAR);
+      expect(decided.state).toBe("fail");
+      expect(decided.state === "fail" && decided.message).toMatch(/restart drive failed at phase checkpoint-seen: collectDiagnostics: EBUSY observation file/);
+      const booting = newRestartDrive();
+      markRestartPhase(booting, "host-booting", 5_000);
+      await expect(runRestartDrive(booting, async () => { throw new Error("opencode-model-router plugin is failed: boom"); })).rejects.toThrow(/boom/);
+      expect(restartWaitDecision(booting, 5_001, FAR)).toEqual({ state: "fail", message: "the restart drive failed at phase host-booting: opencode-model-router plugin is failed: boom" });
+    });
+    it("fails when the driver leaves the checkpoint without restarting, but not when it restarted", async () => {
+      const left = newRestartDrive();
+      markRestartPhase(left, "checkpoint-seen", 0);
+      await runRestartDrive(left, async () => undefined);
+      expect(restartWaitDecision(left, 1, FAR)).toEqual({ state: "fail", message: "the driver left the restart checkpoint at phase checkpoint-seen without restarting the host" });
+      const done = newRestartDrive();
+      markRestartPhase(done, "host-ready", 0);
+      await runRestartDrive(done, async () => { done.completed = true; });
+      expect(restartWaitDecision(done, 1, FAR)).toEqual({ state: "done" });
+    });
+    it("fails naming the phase that stalls past its own bound, and a repeated mark is progress", () => {
+      for (const phase of Object.keys(RESTART_PHASE_BOUND_MS) as RestartPhase[]) {
+        const bound = RESTART_PHASE_BOUND_MS[phase];
+        const drive = newRestartDrive();
+        markRestartPhase(drive, phase, 100_000);
+        expect(restartWaitDecision(drive, 100_000 + bound, FAR), `${phase} at its bound`).toEqual({ state: "wait" });
+        const stalled = restartWaitDecision(drive, 100_000 + bound + 1, FAR);
+        expect(stalled.state, `${phase} past its bound`).toBe("fail");
+        expect(stalled.state === "fail" && stalled.message).toContain(`restart phase ${phase} made no progress for ${bound} ms`);
+      }
+      expect(RESTART_PHASE_BOUND_MS["host-booting"], "a boot step has the helper's own bound").toBe(HOST_START_MS);
+      expect(Math.max(...Object.values(RESTART_PHASE_BOUND_MS)), "no phase is bounded above the helper's boot step").toBe(HOST_START_MS);
+      const booting = newRestartDrive();
+      markRestartPhase(booting, "host-booting", 0);
+      markRestartPhase(booting, "host-booting", 39_000); // a boot step completed
+      expect(restartWaitDecision(booting, 39_000 + HOST_START_MS, FAR)).toEqual({ state: "wait" });
+    });
+    it("fails when the run is stopped, the watchdog fires or its deadline passes, naming where the restart was", () => {
+      const drive = newRestartDrive();
+      markRestartPhase(drive, "host-booting", 0);
+      expect(restartWaitDecision(drive, 1_000, FAR, "stopped")).toEqual({ state: "fail", message: "the run was stopped while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 1_000, FAR, "watchdog")).toEqual({ state: "fail", message: "the stage watchdog fired while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 1_000, FAR, "disposed")).toEqual({ state: "fail", message: "the drive ended while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 1_000, 1_000)).toEqual({ state: "fail", message: "the stage watchdog's deadline passed while the restart was at phase host-booting" });
+      expect(restartWaitDecision(drive, 999, 1_000)).toEqual({ state: "wait" });
+      expect(restartWaitDecision(newRestartDrive(), 5, FAR, "stopped")).toEqual({ state: "fail", message: "the run was stopped while the restart was at phase no phase" });
+    });
+  });
   it("the stages run cheapest first and end with the composition", () => {
     expect(STAGES).toEqual(["launch", "first-integration", "phase-gate", "completion"]);
   });
@@ -719,6 +787,73 @@ class DriveStopped extends Error {}
 interface WaitAllow { readonly paused?: boolean }
 /** How often a driver wait re-reads the ledger for a terminal or contradictory state (`liveCheck`). */
 const LIVE_CHECK_MS = 500;
+
+/**
+ * The driver's restart drive at the G9 "running" checkpoint, in the order the driver goes through it. `request-arrived` is the
+ * handler's own mark (the held request came before the driver saw the checkpoint); the rest are set by the driver, the last
+ * four through `RoutingHost.restart`'s `onPhase`.
+ */
+type RestartPhase = "request-arrived" | "checkpoint-seen" | "diagnostics-collected" | "host-stopping" | "host-stopped" | "host-booting" | "host-ready";
+/**
+ * How long one phase may go without a mark. Each bound is the one that already governs the step: the diagnostics read, the
+ * hooks and ledger reads, the kill (10 s) plus the old port's close (10 s) and the instant between them fit one HOST_SLACK_MS;
+ * a boot step (listening line, catalog, each plugin) has the helper's own HOST_START_MS, and each completed step marks
+ * `host-booting` again, so a slow boot that keeps completing steps never trips it.
+ */
+const RESTART_PHASE_BOUND_MS: Readonly<Record<RestartPhase, number>> = {
+  "request-arrived": HOST_SLACK_MS, "checkpoint-seen": HOST_SLACK_MS, "diagnostics-collected": HOST_SLACK_MS,
+  "host-stopping": HOST_SLACK_MS, "host-stopped": HOST_SLACK_MS, "host-booting": HOST_START_MS, "host-ready": HOST_SLACK_MS,
+};
+interface RestartDrive {
+  phase: RestartPhase | undefined;
+  /** When `phase` was last marked (a repeated mark of the same phase is progress). */
+  phaseAt: number;
+  /** The restart returned and the driver set `restarted`. */
+  completed: boolean;
+  /** The drive threw (diagnostics collection, a ledger read, `restart()`), with what it threw. */
+  rejected: { error: unknown } | undefined;
+  /** The driver left the checkpoint branch without restarting and without throwing. */
+  left: boolean;
+  history: Array<{ phase: RestartPhase; at: number }>;
+}
+const newRestartDrive = (): RestartDrive => ({ phase: undefined, phaseAt: 0, completed: false, rejected: undefined, left: false, history: [] });
+function markRestartPhase(drive: RestartDrive, phase: RestartPhase, at: number): void {
+  drive.phase = phase;
+  drive.phaseAt = at;
+  if (drive.history.length < 64) drive.history.push({ phase, at });
+}
+/** Runs the driver's restart steps: a throw or a return without a completed restart is recorded for the held request's wait. */
+async function runRestartDrive<T>(drive: RestartDrive, body: () => Promise<T>): Promise<T> {
+  try { return await body(); }
+  catch (error) { drive.rejected = { error }; throw error; }
+  finally { if (!drive.completed) drive.left = true; }
+}
+/** Why the run can no longer finish the restart: the stop request, the stage watchdog (`deadlineAt`) or a disposal at the end. */
+type RestartHalt = "stopped" | "watchdog" | "disposed";
+const describeHalt = (halt: RestartHalt): string => halt === "stopped" ? "the run was stopped"
+  : halt === "watchdog" ? "the stage watchdog fired" : "the drive ended";
+type RestartWait = { state: "done" } | { state: "wait" } | { state: "fail"; message: string };
+/**
+ * What the provider handler's hold of the first 2.1.4 request does now (pure; `now` is injected). It ends when the restart
+ * completed. It fails, naming the cause, when the drive threw, left without restarting, the run was stopped or disposed, the
+ * stage watchdog's deadline passed, or the current phase made no mark for its own bound (named). A slow drive that keeps
+ * marking phases never fails here: its ceiling is the watchdog (`deadlineAt`), not the time since the request arrived.
+ */
+function restartWaitDecision(drive: RestartDrive, now: number, deadlineAt: number, halt?: RestartHalt): RestartWait {
+  if (drive.completed) return { state: "done" };
+  const at = drive.phase ?? "no phase";
+  if (drive.rejected) {
+    const error = drive.rejected.error;
+    return { state: "fail", message: `the restart drive failed at phase ${at}: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (drive.left) return { state: "fail", message: `the driver left the restart checkpoint at phase ${at} without restarting the host` };
+  if (halt !== undefined) return { state: "fail", message: `${describeHalt(halt)} while the restart was at phase ${at}` };
+  if (now >= deadlineAt) return { state: "fail", message: `the stage watchdog's deadline passed while the restart was at phase ${at}` };
+  if (drive.phase !== undefined && now - drive.phaseAt > RESTART_PHASE_BOUND_MS[drive.phase]) {
+    return { state: "fail", message: `restart phase ${drive.phase} made no progress for ${RESTART_PHASE_BOUND_MS[drive.phase]} ms (${now - drive.phaseAt} ms since its last mark)` };
+  }
+  return { state: "wait" };
+}
 
 /**
  * What no wait can outlast, given the plan's script: a paused or aborted plan, a paused throughput phase, an open circuit
@@ -1051,7 +1186,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     let checkedAt = 0;
     try {
       return await waitForHost(label, async () => {
-        if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label}`);
+        if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label} (${describeHalt(haltCause())})`);
         if (liveCheck && Date.now() - checkedAt >= LIVE_CHECK_MS) {
           checkedAt = Date.now();
           await liveCheck(label, allow);
@@ -1149,6 +1284,10 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   const verifyTimeline = (files: unknown, timings: unknown, ledgerEvents: unknown) => buildVerifyTimeline({ planId: planId ?? name,
     observationFiles: arr(files), outcomeTimings: arr(timings), ledgerEvents: arr(ledgerEvents), logicalCores: availableParallelism() });
   let stopRequested = false;
+  /** Why the waits were aborted: the stop request, the watchdog (it records `deadlineAt` first) or the end of the drive. */
+  const haltCause = (): RestartHalt => stopRequested ? "stopped" : observations.deadlineAt !== undefined ? "watchdog" : "disposed";
+  /** The restart drive at the G9 "running" checkpoint; the held 2.1.4 request waits on it (`restartWaitDecision`). */
+  const restartDrive = newRestartDrive();
   // Like the watchdog: abort the waits, then stop the host so a pending SDK call cannot hold the drive.
   const onStop = (): void => {
     stopRequested = true;
@@ -1571,7 +1710,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         observations.leaseRefusal = refused.body;
       }
       if (restart && checkpointAt === "running" && identity.id === "2.1.4" && !restarted) {
-        await waitFor("restart at observed running checkpoint", () => restarted ? true : undefined, HOST_SLACK_MS);
+        // Follows the driver's restart drive, not the time since this request arrived (30 s measured the machine: ~22 s quiet,
+        // ~44 s loaded, with the restart progressing). The watchdog (hostDeadlineAt) is the ceiling; HOST_RUN_CEILING_MS only backs it.
+        if (restartDrive.phase === undefined) markRestartPhase(restartDrive, "request-arrived", Date.now());
+        await waitFor("restart at observed running checkpoint", () => {
+          const decision = restartWaitDecision(restartDrive, Date.now(), hostDeadlineAt, controller.signal.aborted ? haltCause() : undefined);
+          if (decision.state === "fail") throw new Error(`restart at observed running checkpoint: ${decision.message}`);
+          return decision.state === "done" ? true : undefined;
+        }, HOST_RUN_CEILING_MS, 50);
       }
       if (request.durationMs !== undefined) return; // The killed host cannot advance this attempt's turn cursor.
       const frame = attempt.turns[0];
@@ -1978,25 +2124,34 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         if (verifyingDone) return store.read(immutableId);
       }
       if (restart && checkpointAt === "running" && checkpoint && !restarted && ledger.tasks["2.1.1"]?.state === "integrated" && ledger.tasks[checkpoint.task]?.state === "running") {
-        observations.restartCheckpoint = ledger;
-        const interrupted = ledger.tasks[checkpoint.task]!.attempts.at(-1)!;
-        expect(interrupted.outcome, "G9: checkpoint attempt is still in flight before the crash").toBeNull();
-        expect(interrupted.childSessionID, "G9: checkpoint has an actual child before the crash").not.toBeNull();
-        // Do not release the orphan's provider response until its original process has been killed.
-        await collectDiagnostics(activeHost, "before-restart");
-        const restartHookIndex = (await activeHost.hooks()).length;
-        await timing.span("host.restart", async () => {
-          // Refresh after diagnostics: only this last pre-crash inventory may excuse a lost attempt.
-          const crashLedger = await store.read(immutableId);
-          restartAttempts = captureRestartAttempts(crashLedger);
-          observations.restartAttemptCheckpoint = crashLedger;
-          observations.restartAttempts = restartAttempts;
-          // Arm at the crash boundary: the new host's wake may arrive before restart() finishes booting.
-          restartWakeFromIndex = front.requests.length;
-          restartContext.firstFreshRequestIndex = restartWakeFromIndex;
-          return activeHost.restart();
+        // The held 2.1.4 request follows these phase marks (restartWaitDecision); a throw or an early return is recorded too.
+        const mark = (phase: RestartPhase): void => markRestartPhase(restartDrive, phase, Date.now());
+        mark("checkpoint-seen");
+        observations.restartDrive = restartDrive.history;
+        const { interrupted, restartHookIndex } = await runRestartDrive(restartDrive, async () => {
+          observations.restartCheckpoint = ledger;
+          const interrupted = ledger.tasks[checkpoint.task]!.attempts.at(-1)!;
+          expect(interrupted.outcome, "G9: checkpoint attempt is still in flight before the crash").toBeNull();
+          expect(interrupted.childSessionID, "G9: checkpoint has an actual child before the crash").not.toBeNull();
+          // Do not release the orphan's provider response until its original process has been killed.
+          await collectDiagnostics(activeHost, "before-restart");
+          const restartHookIndex = (await activeHost.hooks()).length;
+          mark("diagnostics-collected");
+          await timing.span("host.restart", async () => {
+            // Refresh after diagnostics: only this last pre-crash inventory may excuse a lost attempt.
+            const crashLedger = await store.read(immutableId);
+            restartAttempts = captureRestartAttempts(crashLedger);
+            observations.restartAttemptCheckpoint = crashLedger;
+            observations.restartAttempts = restartAttempts;
+            // Arm at the crash boundary: the new host's wake may arrive before restart() finishes booting.
+            restartWakeFromIndex = front.requests.length;
+            restartContext.firstFreshRequestIndex = restartWakeFromIndex;
+            return activeHost.restart(undefined, mark);
+          });
+          restarted = true;
+          restartDrive.completed = true;
+          return { interrupted, restartHookIndex };
         });
-        restarted = true;
         const recovered = await timing.span("host.recovery-wait", () => waitFor("G9 automatic recovery reconciles the checkpoint and launches its replacement", async () => {
           const current = await store.read(immutableId);
           recordProgress(current);
