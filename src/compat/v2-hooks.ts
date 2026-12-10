@@ -10,8 +10,9 @@ import { assistantStepCompleted, lastAssistantReply, messageText } from "./child
 import { DEPTH_BANNER, SESSION_DIRECTORY, TASK_VERIFICATION, type SessionDirectory } from "./child-session";
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
-import { loadConfig, resolveRolesRouting } from "../router/config";
+import { loadConfig, resolveRolesRouting, resolveCandidates } from "../router/config";
 import { getActiveTiers } from "../router/protocol";
+import { createHealthResolver, resumeModelRef, type HealthResolver } from "../router/health";
 import { DEFER_MISSING_SUBAGENT_NOTICE, HOST_SEED_AGENTS, resolveSubagentOverrides } from "../router/subagents";
 import { warnAgentOptionsEffortOnce } from "../router/agent-options";
 import { pluginAgentMarker } from "../router/plugin-agents";
@@ -2129,6 +2130,33 @@ export async function registerV2Hooks(
   const startRouting = resolveRouting(loadConfig(ctx.location.directory), "v2", ingestLogger);
   const outcomesDir = resolveOutcomesDir(startRouting.outcomes.path, { tmpdir: tmpdir(), homedir: homedir() });
   const nowMs = (): number => Date.now();
+  // Opt-in endpoint health preflight (src/router/health.ts). Created once; the
+  // provider list and each probe are TTL-cached inside it, so a dispatch does at
+  // most one host call + one probe per window. Inert unless healthCheck.enabled.
+  let healthResolver: HealthResolver | undefined;
+  const getHealthResolver = (cfg: RouterConfig): HealthResolver | undefined => {
+    if (cfg.healthCheck?.enabled !== true) return undefined;
+    if (healthResolver === undefined) {
+      healthResolver = createHealthResolver({
+        cfg,
+        listProviders: async () => {
+          const location = { directory: ctx.location.directory };
+          const listed = await ctx.provider.list({ location });
+          return listed.data.map((p) => {
+            const settings = (p.settings ?? {}) as { baseURL?: unknown; apiKey?: unknown };
+            return {
+              providerId: p.id,
+              baseURL: typeof settings.baseURL === "string" ? settings.baseURL : undefined,
+              apiKey: typeof settings.apiKey === "string" ? settings.apiKey : undefined,
+            };
+          });
+        },
+        now: nowMs,
+        log: (message) => ingestLogger.warn(message),
+      });
+    }
+    return healthResolver;
+  };
   /** Memo §4.1 step 3: the pending journal reload is awaited at most this long before the context hook registers (fail closed after, §12). */
   const PENDING_RELOAD_BOUND_MS = 5_000;
   /** Disposers run by `cleanup` (timers, shared registries, installed filters), in reverse order. */
@@ -4015,6 +4043,54 @@ export async function registerV2Hooks(
             };
           }
         }
+        // Opt-in endpoint health preflight: if the requested tier's provider is
+        // unreachable (GPU pod down), escalate the dispatch to the next tier up
+        // before routing runs. Roles and `probe:false` tiers are left untouched.
+        // A resume is covered too: the resumed child keeps the model it was pinned
+        // to when it was created, so a tier whose box went away would otherwise
+        // abort the resumed turn. A fresh dispatch escalates its tier (routing
+        // then fills that tier's model); a resume keeps its agent but carries the
+        // escalated tier's model for this turn.
+        const health = getHealthResolver(cfg);
+        // Whether this call resumes an existing session: the re-assert after `route()` branches on it.
+        const resumed = typeof args.sessionID === "string" && args.sessionID !== "";
+        // A model this block chose: the endpoint said the tier is unreachable, so it outranks what the router later
+        // restores from the child's dispatch record (see the re-assert after `route()`). For a fresh dispatch it is
+        // the escalated tier's first candidate; for a resume, the model the resumed turn carries.
+        let healthModel: string | undefined;
+        // The tier a fresh dispatch escalated to: `enforce` may switch it to a cheaper rung inside `route()`, and the
+        // re-assert below puts it back, so the fresh turn cannot land back on the dead box.
+        let healthTier: string | undefined;
+        if (health !== undefined && !roles.has(args.agent)) {
+          // A fresh dispatch whose caller pinned a model skips the whole preflight — no probe, no escalation; the
+          // pin wins. A resume keeps probing: its model came from the router, not the caller.
+          if (!resumed && typeof args.model === "string" && args.model !== "") {
+            ingestLogger.warn(`[router] health: the caller pinned ${args.model}; the pin wins — the health preflight is skipped`);
+          } else {
+            const tiers = getActiveTiers(cfg);
+            const ladder = Object.keys(tiers).filter((name) => tiers[name] != null);
+            if (ladder.includes(args.agent)) {
+              const resolved = await health.resolveTier(
+                args.agent,
+                ladder,
+                (tier) => resolveCandidates(tier, cfg).map((rung) => rung.model),
+              );
+              if (resolved.changed) {
+                if (!resumed) {
+                  args.agent = resolved.tier;
+                  args.subagent_type = resolved.tier;
+                  healthTier = resolved.tier;
+                  healthModel = resumeModelRef(resolveCandidates(resolved.tier, cfg));
+                  delete args.model; // let routing fill the escalated tier's model
+                } else {
+                  const escalated = resumeModelRef(resolveCandidates(resolved.tier, cfg));
+                  if (escalated !== undefined) { args.model = escalated; healthModel = escalated; }
+                  else ingestLogger.warn(`[router] health: @${resolved.tier} has no candidate model to resume on; the turn keeps the child's own`);
+                }
+              }
+            }
+          }
+        }
         const routed = await dispatchRouter.route({
           callID: event.id, sessionID: event.sessionID, agent: event.agent, args, tierModel, cfg,
           ...(widened === undefined ? {} : { widened }),
@@ -4039,6 +4115,13 @@ export async function registerV2Hooks(
         if (routed.agent !== undefined) { args.agent = routed.agent; args.subagent_type = routed.agent; }
         if (routed.model !== undefined) args.model = routed.model;
         if (args.model === undefined && tierModel !== undefined) args.model = tierModel;
+        // A fresh escalation `enforce` switched to a cheaper rung inside `route()` gets its escalated tier back:
+        // a fresh turn must not land back on the dead box.
+        if (!resumed && healthTier !== undefined) { args.agent = healthTier; args.subagent_type = healthTier; }
+        // A resume in `enforce` restores the child's own model from its record; when the preflight measured that tier's
+        // endpoint unreachable, the escalated model wins, or the turn goes straight back to the dead box. A fresh
+        // escalation carries the same assert for the escalated tier's first candidate.
+        if (healthModel !== undefined) args.model = healthModel;
       }
       // After routing: the prompt the legacy hook starts from is the one the engine left (a stripped route line is not "added" text).
       try {

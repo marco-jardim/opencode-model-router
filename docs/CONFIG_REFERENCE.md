@@ -164,6 +164,21 @@ first prompt and refreshes once when a pending name appears; the "no such agent"
 that first check. Existing agents still get the tier model: on v1 the host built-ins (`general`, `explore`, `build`, `plan`, `title`, `summary`, `compaction`) are known to the router even though they are absent from the config record, so `subagentTiers: { "explore": "fast" }` works; `opencode.json` custom agents do too.
 ---
 
+## `healthCheck` (OpenCode v2)
+
+Opt-in live health checks for delegation targets. On OpenCode v1 this block is inert: the feature is v2-only, like roles mode, and the v1 freeze rule forbids new config keys with v1 behaviour. Validation accepts only the known keys below and throws at load on a wrong-typed value, like the rest of `tiers.json`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `healthCheck.enabled` | `boolean` | `false` | Turns the feature on. Off by default — with the block absent or disabled nothing is probed and routing ignores health entirely. |
+| `healthCheck.ttlMs` | `number` | `45000` | How long a probe verdict is reused before the next delegation re-probes. Must be a finite number > 0. |
+| `healthCheck.timeoutMs` | `number` | `1500` | Per-probe deadline; a probe that outlives it counts as unhealthy. Must be a finite number > 0. |
+| `healthCheck.probe` | `object` | — | Per-tier map (`tier` → `boolean`). A tier set to `false` is never probed and is treated as an always-up floor — e.g. a remote tier whose health cannot be measured from here. |
+
+When health steers routing, escalation walks `fast` → `medium` → `heavy`: a dispatch aimed at a tier found unhealthy moves on to the next tier in that order instead of failing outright.
+
+**Limitation:** the health preflight runs only when `args.agent` is a tier name. Agents reached through `subagentTiers` (e.g. `tester → fast`) do not pass through the preflight — a `@tester` dispatch skips the health check even though it lands on the `fast` tier.
+
 ## `falseRefusalDetection`
 
 Defaults to `true`; set `falseRefusalDetection: false` to disable. Non-boolean
