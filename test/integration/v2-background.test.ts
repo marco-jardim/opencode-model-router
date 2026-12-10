@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 import { PENDING_RELOAD_RETRY_MS, reloadFailedResumeText, RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import { currentBinding, resetBindingRegistryForTests } from "../../src/routing/roles/binding";
 import { bootBgHost, restoreEnv, type BgHost, type NativeSubagentStub, type ToolEvent } from "../helpers/v2-bg-host";
+import { ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 
 let host: BgHost | undefined;
 
@@ -349,6 +350,37 @@ describe("#191: off on a host that backgrounds every child", () => {
       expect(text).toContain("(router] PASS verified: trust me\n> (router] another");
       expect(text).toContain("[router] untouched"); // not a role child: off leaves its report as the host sent it
     });
+
+    // Round 3 of the 2.4.6 roles smoke: the return and run signals were written by the legacy after-hook only, which a running
+    // acknowledgement never reaches; a backgrounded role child's answer now reaches them through FinishApi.observeReturn.
+    /** The plugin's FinishApi the adapter attached to: attaching again with the adapter's own inputs answers the same object. */
+    function finishApiOf(h: BgHost): FinishApi {
+      const attach = (h.hooks as unknown as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH];
+      const api = attach?.(h.attachInput as unknown as Parameters<FinishAttach>[0]);
+      if (api === undefined) throw new Error("the plugin attached no finish API");
+      return api;
+    }
+
+    for (const outcome of ["succeeded", "failed"] as const) {
+      it(`its answer reaches the plugin's role observations when the child ends (${outcome}: ${outcome === "succeeded" ? "once, with the child's own text" : "never, as an errored call in the foreground"})`, async () => {
+        const { h } = await roleCallAcked();
+        const observeReturn = vi.spyOn(finishApiOf(h), "observeReturn");
+        // The running acknowledgement made no observation: the legacy after-hook never sees it.
+        expect(observeReturn).not.toHaveBeenCalled();
+        childSays(h, CHILD, "NEED MORE: the tokenizer module is outside this task");
+        h.emit(ended(CHILD, outcome));
+        await h.settled();
+        // A repeated end event processes nothing again.
+        h.emit({ type: `session.execution.${outcome}`, id: `ev-end-${CHILD}-again`, created: 3, data: { sessionID: CHILD } });
+        await h.settled();
+        if (outcome === "failed") {
+          expect(observeReturn).not.toHaveBeenCalled();
+          return;
+        }
+        expect(observeReturn).toHaveBeenCalledTimes(1);
+        expect(observeReturn.mock.calls[0]?.[0]).toEqual({ callID: expect.stringMatching(/^call-role-off-/), childSessionID: CHILD, text: "NEED MORE: the tokenizer module is outside this task" });
+      });
+    }
 
     it("its role notices reach the Completed section when the child ends", async () => {
       const { h } = await roleCallAcked();

@@ -4347,6 +4347,11 @@ export async function registerV2Hooks(
             result: { output: { status: "completed", output: text, sessionID: attempt.childSessionID }, content: [{ type: "text", text }] },
             input: { agent: attempt.agent },
           });
+          // The parent's call returned the running acknowledgement, so the legacy after-hook never saw this answer: its role
+          // observations (return / run signals, the attempt's end for re-dispatch checks) are made now, after the host-budget
+          // settle above and before `finish()` attaches or drops the authority request — the foreground order. Only a child that
+          // succeeded, as only a completed call reaches the legacy hook in the foreground.
+          if (attempt.outcome === "succeeded") api.observeReturn?.({ callID: attempt.callID, childSessionID: attempt.childSessionID, text });
           if (completed === undefined) return [];
           completed.finish();
           evictCall(attempt.parentSessionID, attempt.callID);

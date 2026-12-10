@@ -305,6 +305,14 @@ export interface FinishApi {
    * written with its `inflight` and `hold` records; undefined when the plugin does not know the call.
    */
   dispatchOf(callID: string): RestoredDispatch | undefined;
+  /**
+   * The role observations the plugin's legacy `tool.execute.after` makes when a role child's `task` call returns (the return and run
+   * signals, the attempt's end for later re-dispatch checks): on a host that backgrounds the child (OpenCode 2.3+) the call returned
+   * a `running` acknowledgement and the legacy hook never saw the child's answer, so the completion processor reports it here, with
+   * the child's own text, once, BEFORE the role call's authority request is attached or dropped (the foreground order). A call the
+   * plugin does not know as a role dispatch is ignored. Never throws. Absent: an older plugin (nothing is observed).
+   */
+  observeReturn?(input: { readonly callID: string; readonly childSessionID: string; readonly text: string }): void;
   finish(input: FinishInput): Promise<FinishResult>;
   /**
    * The ONE journal (memo §11): `pending.jsonl`, shared by the pending store, the in-flight registry and the held results.

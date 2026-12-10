@@ -1,9 +1,24 @@
 import { expect, it } from "vitest";
-import { RoutingProvider, reportsIn, scriptLine, type WireRequest } from "../smoke/helpers/routing-host";
+import { RoutingProvider, answeredWithoutAfter, reportsIn, scriptLine, type WireRequest } from "../smoke/helpers/routing-host";
 
 const requestWith = (seq: number, texts: string[]): WireRequest => ({
   seq, protocol: "anthropic", stream: true, system: "", toolNames: [], toolDefs: [], payload: {}, inputTokens: 1, lastText: "", toolResult: false, reply: "text",
   messages: texts.map(text => ({ role: "user", content: [{ type: "text", text }] })),
+});
+
+it("answeredWithoutAfter: the root's model got the result of the call it emitted (the fail-fast signal of a call refused before it ran)", () => {
+  const provider = new RoutingProvider();
+  const emitted: WireRequest = { ...requestWith(7, ["SPIKE_CALL={}"]), reply: "tool" };
+  const refused: WireRequest = {
+    ...requestWith(8, []), toolResult: true,
+    messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_smoke_7", is_error: true, content: "[router] Refused: session ses_c1 is held for verification (vrf_1)." }] }],
+  };
+  // Not answered yet: only the emitting request.
+  expect(answeredWithoutAfter([emitted], provider)).toBeUndefined();
+  expect(answeredWithoutAfter([emitted, refused], provider)).toEqual({ callID: "toolu_smoke_7", seq: 8, text: "[router] Refused: session ses_c1 is held for verification (vrf_1)." });
+  // A tool result of an EARLIER call (not emitted in these requests) is not this call's answer.
+  const older: WireRequest = { ...refused, messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_smoke_3", content: "old" }] }] };
+  expect(answeredWithoutAfter([emitted, older], provider)).toBeUndefined();
 });
 
 it("reportsIn finds the report about a background child, never the running acknowledgement or the held placeholder", () => {

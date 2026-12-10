@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `/router-goal <objective>` is refused at start while the built-in `/goal` is active, not only at the first round.
 
+### Fixed
+
+- **Roles mode on OpenCode 2.3+ (every child runs in the background): binding rows, parent notices and outcome signals
+  are recorded again (found by the roles smoke on OpenCode 2.4.6).** A role child that binds after the parent's call
+  returned its `running` acknowledgement now gets its `note:binding:*` decision row. The router's notices about a held
+  child (an authority request, a budget stop, an empty tool catalog) are appended to the child's `<router-verdict>`,
+  the only report the parent gets. The return, run and re-dispatch signals (`note:signal:authority`, `budget`,
+  `incomplete`, `run`, `redispatch`) are written when the child ends, instead of never.
+
 ## [2.15.0] - 2026-12-09
 
 ### Added

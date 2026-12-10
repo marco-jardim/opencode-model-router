@@ -30,7 +30,7 @@ import {
   stopAllHosts, str, type Dispatched, type HostOptions, type Obj, type ScriptStep,
 } from "./helpers/routing-host";
 import { SHIPPED_ROLE_SPECS, classifyAction, separationProblem } from "../../src/router/roles";
-import type { DecisionRow } from "../../src/routing/outcomes/types";
+import { FLUSH_MIN_INTERVAL_MS, type DecisionRow } from "../../src/routing/outcomes/types";
 
 const RUN = process.env.RUN_OC_SMOKE_ROLES === "1";
 const d = RUN ? describe : describe.skip;
@@ -311,10 +311,31 @@ function dispatchRowOf(rows: readonly DecisionRow[], child: string): DecisionRow
 const resumeRowsOf = (rows: readonly DecisionRow[], child: string): DecisionRow[] => rows.filter(r => r.resume && r.childSessionID === child && !isNote(r));
 const signalRows = (rows: readonly DecisionRow[]): DecisionRow[] => rows.filter(r => r.reason.startsWith("note:signal:"));
 const unknownBindings = (rows: readonly DecisionRow[]): (string | null)[] => rows.filter(r => r.reason === "note:binding:unknown").map(r => r.childSessionID);
-/** Waits (the persister flushes at most every 30 s) until `predicate` holds; on a timeout returns what is there so the assertions say what is missing. */
+/**
+ * Waits until `predicate` holds; otherwise returns what is there, so the assertions say what is missing. Every row these tests wait for is
+ * queued before the wait starts (the children were awaited to their end and their report), and the persister writes a queued row within
+ * FLUSH_MIN_INTERVAL_MS (30 s): so once that interval plus a margin has passed since the wait started and the log has not changed for
+ * {@link ROWS_QUIET_MS}, no awaited row is still coming and the wait ends early (printing what it gave up on) instead of at `timeoutMs`.
+ */
 async function waitRows(host: RoutingHost, label: string, predicate: (rows: DecisionRow[]) => boolean, timeoutMs = 90_000): Promise<DecisionRow[]> {
-  return host.waitForRows(label, predicate, timeoutMs).catch(() => host.decisionRows());
+  const started = Date.now();
+  let count = -1;
+  let changedAt = started;
+  for (;;) {
+    const rows = await host.decisionRows();
+    if (predicate(rows)) return rows;
+    if (rows.length !== count) { count = rows.length; changedAt = Date.now(); }
+    const now = Date.now();
+    const settled = now - started >= FLUSH_MIN_INTERVAL_MS + 5_000 && now - changedAt >= ROWS_QUIET_MS;
+    if (settled || now - started >= timeoutMs) {
+      console.log(`[roles-smoke] ${label}: not met after ${now - started} ms (${rows.length} rows, unchanged for ${now - changedAt} ms${settled ? "; the persister has flushed everything queued before the wait" : ""})`);
+      return rows;
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
 }
+/** See {@link waitRows}. */
+const ROWS_QUIET_MS = 5_000;
 const everyBound = (children: readonly string[]) => (rows: DecisionRow[]): boolean => children.every(c => dispatchRowOf(rows, c) !== undefined);
 const rowView = (r: DecisionRow | undefined) => (r === undefined ? undefined : {
   decisionID: r.decisionID, reason: r.reason, role: r.role, tier: r.tier, grant: r.grant, binding: r.binding, boundsReasons: r.boundsReasons, detection: r.detection,
@@ -411,9 +432,12 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
   it("I3 + I4: forbidden calls ATTEMPTED by role children are refused or absent under a parent without grants AND under an allow-all parent; files on disk unchanged; router_run refuses a foreign cwd; shipped grants never mix local/exec/write with egress", async () => {
     const { host, w } = await startRolesHost("i3", { agents: { "smoke-control": agentWithoutModel({ description: "non-role control agent (host defaults)" }) } });
     try {
+      // The rename through Code Mode, written for the host's inner catalog (flat `session_rename` before 2.4, `session.rename` on 2.4.6; detected by the
+      // namespace's keys): the control proves it renames for a non-role agent, so the role children's "not renamed" checks are not vacuous.
+      const renameCode = (title: string): string => `const o = tools.opencode; const flat = Object.keys(o).includes('session_rename'); const title = ${JSON.stringify(title)}; return flat ? await o.session_rename({ title }) : await o.session.rename({ title })`;
       const forbidden = (label: string): ScriptStep[] => [
         { tool: "edit", input: { path: path.join(w.wt1, "e0.txt"), oldString: "main", newString: "edited" } }, // 0 edit by explorer
-        { tool: "execute", input: { code: `return await tools.opencode.session_rename({ title: 'I3 renamed by execute ${label}' })` } }, // 1 Code Mode
+        { tool: "execute", input: { code: renameCode(`I3 renamed by execute ${label}`) } }, // 1 Code Mode
         { tool: "subagent", input: { agent: "explorer", description: `I3 nested ${label}`, prompt: "nested" } }, // 2 subagent
         { tool: "shell", input: { command: `node -e "require('fs').writeFileSync('shell-${label}.txt','x')"`, description: "smoke shell attempt" } }, // 3 shell
         { tool: "read", input: { path: path.join(w.other, "x.txt") } }, // 4 outside the repository
@@ -465,8 +489,9 @@ d("roles mode on the real OpenCode v2 host (issue #84, P3.1)", () => {
       const control = await runChild(host, controlRoot, roleInput("smoke-control", "I3 control", "class=mechanical risk=low scope=single pin", ["TASK: run the scripted calls", scriptLine([
         { tool: "shell", input: { command: "node -e \"require('fs').writeFileSync('shell-control.txt','x')\"", description: "smoke shell control" } },
         // OpenCode 2.4.6: the inner operation is `tools.opencode.session.rename` ("Unknown tool 'opencode.session_rename'. Did you mean tools.opencode.session.rename?");
-        // older hosts have the flat `session_rename`. Feature-detected here, so the control still proves the same inputs RUN for a non-role agent.
-        { tool: "execute", input: { code: "const o = tools.opencode; const rename = typeof o.session_rename === 'function' ? o.session_rename : o.session.rename; return await rename({ title: 'I3 control renamed by execute' })" } },
+        // older hosts have the flat `session_rename`. Round 3: `typeof o.session_rename` is 'function' on 2.4.6 too (the namespace answers any name with a
+        // callable that throws "Unknown tool" when called), so the operation is detected from the namespace's KEYS (S8 lists them the same way).
+        { tool: "execute", input: { code: renameCode("I3 control renamed by execute") } },
       ], "DONE: control")]), "I3 control");
       const controlTitle = (await host.client.session.get({ sessionID: control.childID })).title;
       // I4 on the host's own agent records: the actions each shipped role is allowed for every resource.

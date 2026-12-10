@@ -1158,11 +1158,23 @@ export class RoutingHost {
     // A resume continues a stored conversation: the new run is the one that grows it past this many messages.
     const resumeOf = str(input.sessionID);
     const baseline = this.awaitBackgroundChildren && resumeOf !== undefined ? (await this.client.session.context({ sessionID: resumeOf })).length : 0;
+    const requestsBefore = this.requestsOf(rootID).length;
     await this.client.session.prompt({ sessionID: rootID, text: `${tool === "subagent" ? "SPIKE_CALL" : "SPIKE_DELEGATE"}=${JSON.stringify(input)}` });
     // A scripted-provider error (a 400 to the host) fails the wait at once with its text, as `callMany` does; only errors that arrived since THIS call count.
+    // Fail fast too on the contradictory state: the root's model already got the call's tool result but no execute.after was recorded — the call was
+    // rejected before it ran (an execute.before refusal, e.g. the resume of a child still held for verification), so no after will ever come.
+    let answeredAt: number | undefined;
     const after = await waitFor(`${tool} execute.after of ${rootID}`, async () => {
       if (this.provider.errors.length > errorsBefore) throw new Error(`scripted provider error while waiting for ${tool} execute.after of ${rootID}: ${this.provider.errors.at(-1)}`);
-      return (await this.hooks()).find(h => h.hook === "after" && h.sessionID === rootID && h.tool === tool && !seen.has(h.callID));
+      const found = (await this.hooks()).find(h => h.hook === "after" && h.sessionID === rootID && h.tool === tool && !seen.has(h.callID));
+      if (found !== undefined) return found;
+      const answered = answeredWithoutAfter(this.requestsOf(rootID).slice(requestsBefore), this.provider);
+      if (answered !== undefined) {
+        answeredAt ??= Date.now();
+        // execute.after is written (synchronously) before the host sends the next request; the grace only covers a slow file read here.
+        if (Date.now() - answeredAt > 3_000) throw new Error(`${tool} call ${answered.callID} of ${rootID} ended without execute.after (refused before it ran): the root's model got this tool result in request #${answered.seq}: ${answered.text.slice(0, 600)}`);
+      }
+      return undefined;
     }, timeoutMs).catch(async (error: unknown) => {
       // A timeout names what the hooks did see: a `before` without an `after` is a call that started and never ended; no `before` at all is a call that never reached the probe
       // (refused by an earlier hook, or never made). The root's own requests say whether its model answered at all.
@@ -1200,11 +1212,21 @@ export class RoutingHost {
   async awaitBackground(rootID: string, children: readonly { childID: string; baseline: number }[], timeoutMs = 90_000, deliveryMs = 45_000): Promise<void> {
     for (const { childID, baseline } of children) {
       const started = Date.now();
-      await waitFor(`background child ${childID} to finish its run (stored messages past ${baseline}, last one idle)`, async () => {
-        if (Object.hasOwn(await this.client.session.active(), childID)) return undefined;
+      // The last state seen, for the timeout message; a run that ENDED failed or interrupted since the call fails at once with its event.
+      let last = "not polled yet";
+      const label = `background child ${childID} to finish its run (stored messages past ${baseline}, last one idle)`;
+      await waitFor(label, async () => {
+        const ended = (await this.eventsOf(childID)).find(e => (e.__t ?? 0) >= started && /^session\.execution\.(failed|interrupted)$/.test(e.type));
+        if (ended !== undefined) throw new Error(`${label}: the run ended ${ended.type.slice("session.execution.".length)}: ${JSON.stringify(clip(ended.data, 600))}`);
+        const active = Object.hasOwn(await this.client.session.active(), childID);
         const context = await this.client.session.context({ sessionID: childID });
+        last = `active=${active}, ${context.length} stored messages, last ${String(obj(context.at(-1)).type ?? "none")}`;
+        if (active) return undefined;
         return context.length > baseline && obj(context.at(-1)).type === "idle" ? true : undefined;
-      }, timeoutMs, 200);
+      }, timeoutMs, 200).catch((error: unknown) => {
+        if (error instanceof Error && error.message.startsWith("Timed out waiting for")) throw new Error(`${error.message} [last seen: ${last}]`);
+        throw error;
+      });
       const ran = Date.now() - started;
       const delivered = await waitFor(`the report about ${childID} in ${rootID}`, () => (this.reportsAbout(rootID, childID).length > 0 ? true : undefined), deliveryMs, 250).then(() => true, () => false);
       this.backgroundNotes.push(`${childID}: run finished after ${ran} ms; report to the root ${delivered ? `seen after ${Date.now() - started} ms` : `NOT seen within ${deliveryMs} ms`}`);
@@ -1384,6 +1406,22 @@ export function reportsIn(requests: readonly WireRequest[], childID: string): st
     if (found.length > 0) return [...new Set(found)];
   }
   return [];
+}
+
+/**
+ * The root's tool call that its model got a tool result for, in `requests` (the root's provider requests since a `call`, oldest first): the scripted
+ * provider names its tool calls `toolu_smoke_<seq>` (Anthropic) / `call_smoke_<seq>` (Responses) after the request that emitted them, so the call
+ * is the one a `tool` reply emitted, and its result the `tool_result` / `function_call_output` naming it in a later request. Undefined when no
+ * such result exists yet.
+ */
+export function answeredWithoutAfter(requests: readonly WireRequest[], provider: Pick<RoutingProvider, "toolResultsOf">): { callID: string; seq: number; text: string } | undefined {
+  const ids = new Set(requests.filter(r => r.reply === "tool").flatMap(r => [`toolu_smoke_${r.seq}`, `call_smoke_${r.seq}`]));
+  for (const r of requests) {
+    if (!r.toolResult) continue;
+    const result = provider.toolResultsOf(r.messages).find(x => x.id !== undefined && ids.has(x.id));
+    if (result !== undefined && result.id !== undefined) return { callID: result.id, seq: r.seq, text: result.text };
+  }
+  return undefined;
 }
 
 /** Kills whatever a failed test left running. */
