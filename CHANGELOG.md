@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are recorded again (found by the roles smoke on OpenCode 2.4.6).** A role child that binds after the parent's call
   returned its `running` acknowledgement now gets its `note:binding:*` decision row. The router's notices about a held
   child (an authority request, a budget stop, an empty tool catalog) are appended to the child's `<router-verdict>`,
-  the only report the parent gets. The return, run and re-dispatch signals (`note:signal:authority`, `budget`,
-  `incomplete`, `run`, `redispatch`) are written when the child ends, instead of never.
+  the only report the parent gets, also when the child failed or was interrupted. When the child succeeds, its return
+  and run signals (`note:signal:authority`, `budget`, `incomplete`, `run`) are written instead of never, and the
+  dispatch's end is recorded, so a later dispatch of the same task to a higher tier writes `note:signal:redispatch`.
 
 ## [2.15.0] - 2026-12-09
 

@@ -2717,8 +2717,13 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
       try {
         if (notedBindings.has(childSessionID)) return;
         const decisionID = binding.decisionID ?? lookupDispatch(childSessionID)?.decisionID ?? null;
-        const entry = [...entries.values()].find((e) => e.roleRow !== undefined
-          && ((decisionID !== null && e.input.decisionID === decisionID) || e.claimedChild === childSessionID || e.resumeID === childSessionID));
+        // PR #306 L1: the decision id decides first, so an earlier entry that (wrongly) claimed this child cannot take its row.
+        const withRow = [...entries.values()].filter((e) => e.roleRow !== undefined);
+        const entry = (decisionID === null ? undefined : withRow.find((e) => e.input.decisionID === decisionID))
+          ?? withRow.find((e) => e.claimedChild === childSessionID || e.resumeID === childSessionID);
+        // PR #306 L1: an unknown binding names no decision id, and the registry keeps a misclaimed child registered under the dispatch
+        // that wrongly claimed it (only marked): that decision id is not this child's, so its row is never credited to it.
+        if (entry === undefined && binding.decisionID == null && misclaimed.has(childSessionID)) return;
         // The entry is gone once the parent's `execute.after` ran (a background `running` acknowledgement comes before the child binds):
         // the row kept by decision id answers then. A child no dispatch of this router knows (no decision id) is still not noted.
         const kept = entry?.roleRow ?? (decisionID === null ? undefined : roleRowsByDecision.get(decisionID));

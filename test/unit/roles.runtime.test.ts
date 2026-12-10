@@ -658,6 +658,31 @@ describe("signals with the real guard state (handoffs 15, 23)", () => {
     expect(plainSignal?.mock.calls ?? []).toEqual([]);
   });
 
+  // PR #306 review L2: after a location handover this instance has neither the call's arguments nor the child's role; the journaled
+  // dispatch stands in for the arguments, as it does for `finish`.
+  it("FinishApi.observeReturn after a location handover: the journaled dispatch stands in for the lost call arguments", async () => {
+    const { dir, cfg } = home(ROLES, { MODEL_ROUTER_ENFORCE: "1" });
+    const { hooks, ingest } = await plugin(dir);
+    const onSignal = vi.spyOn(ingest!, "onSignal");
+    const roles = resolveRoles(cfg, "v2");
+    // Both children asked for authority (a planted record, as above); neither ever made a call through this instance.
+    for (const child of ["hand-1", "hand-2"]) {
+      requestAuthority(child, { actions: ["edit"], reason: "patch" }, {
+        roleOf: () => roles.get("general"), roles: () => roles,
+        bindingOf: () => ({ childSessionID: child, kind: "exact", grant: { actions: new Set(), notes: [], workRoot: dir }, candidates: ["c"], decisionID: null, budget: 1 }),
+      });
+    }
+    const api = (hooks as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH]?.({ host: "v2", held: { verdict: async () => undefined } });
+    expect(api?.observeReturn).toBeDefined();
+    const text = "ESCALATE: authority\nedit is needed to patch e1.txt";
+    // Without the journaled dispatch nothing names the role: no observation (as before).
+    api!.observeReturn!({ callID: "hand-call-1", childSessionID: "hand-1", text });
+    expect(onSignal.mock.calls.filter(([child]) => child === "hand-1")).toEqual([]);
+    // With it, its subagent type names the role: the authority signal.
+    api!.observeReturn!({ callID: "hand-call-2", childSessionID: "hand-2", text, restored: { subagentType: "general", prompt: "patch e1.txt", cwd: dir } });
+    expect(onSignal.mock.calls.filter(([child]) => child === "hand-2").map(([, observation]) => observation.kind)).toEqual(["authority"]);
+  });
+
   it("enforcement off: the budget guard is unobserved, so an ESCALATE writes no incomplete signal (I7)", async () => {
     const { dir } = home(ROLES, { MODEL_ROUTER_ENFORCE: "0" });
     const { hooks, ingest } = await plugin(dir);
