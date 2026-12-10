@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `/router-goal <objective>` is refused at start while the built-in `/goal` is active, not only at the first round.
+- **Plan executor: a task slot created and read clean at the launch base starts without launch's second reset.**
 
 ### Fixed
 

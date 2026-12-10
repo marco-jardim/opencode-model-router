@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { runArgv } from "../../src/verify/exec";
 import type { GitOps, StatusEntry } from "../../src/executor/git";
 import { BackgroundRuns, createIntegrationChecks } from "../../src/executor/integrate/checks";
@@ -429,7 +429,8 @@ describe("SlotPool lifecycle", () => {
     const h = harness();
     await h.pool.open();
     const lease = await h.pool.acquire(PLAN, "task-1", C1);
-    expect(lease).toEqual({ slot: "slot-1", path: slotPath("slot-1"), planId: PLAN, owner: "task-1", commit: C1 });
+    // Added at C1 and provisioned with a clean tree: the lease carries the proof that spares launch its reset.
+    expect(lease).toEqual({ slot: "slot-1", path: slotPath("slot-1"), planId: PLAN, owner: "task-1", commit: C1, verifiedResetBase: C1 });
     expect(h.states("slot-1")).toEqual(["creating", "provisioning", "leased"]);
     expect(h.git.log).toEqual([`add ${key(slotPath("slot-1"))}`]);
     expect(h.prov.calls).toEqual([{ slot: slotPath("slot-1"), managers: ["pip"], fresh: false }]);
@@ -611,9 +612,47 @@ describe("SlotPool lifecycle", () => {
     await h.pool.open();
     const first = await h.pool.acquire(PLAN, "task-1", C1);
     const second = await h.pool.acquire(PLAN, "task-1", C1);
-    expect(second).toEqual(first);
+    // A same-owner lease is unproven (its task may have left work in it): only the create carried the proof.
+    const { verifiedResetBase, ...unproven } = first;
+    expect(verifiedResetBase).toBe(C1);
+    expect(second).toEqual(unproven);
     expect(await h.pool.list()).toHaveLength(1);
     expect(h.prov.calls).toHaveLength(1);
+  });
+
+  it("proves a slot it just added and provisioned clean at its base, with two reads and no reset", async () => {
+    const h = harness();
+    await h.pool.open();
+    const revParse = vi.spyOn(h.git, "revParse"), status = vi.spyOn(h.git, "statusPorcelain");
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease.verifiedResetBase).toBe(C1);
+    expect(h.git.log, "no checkout or clean after the add").toEqual([`add ${key(slotPath("slot-1"))}`]);
+    expect(revParse).toHaveBeenCalledWith(slotPath("slot-1"), "HEAD");
+    expect(status).toHaveBeenCalledWith(slotPath("slot-1"));
+    expect(h.states("slot-1")).toEqual(["creating", "provisioning", "leased"]);
+  });
+
+  it.each(["tracked change", "untracked file", "moved HEAD"] as const)("withholds the proof from a created slot whose provisioning left a %s", async (mutation) => {
+    const h = harness();
+    const provision = h.prov.provision.bind(h.prov);
+    h.prov.provision = async (slot, detection, opts) => {
+      await provision(slot, detection, opts);
+      if (mutation === "moved HEAD") h.git.heads.set(key(slot), C3);
+      else h.git.status = [{ xy: mutation === "tracked change" ? " M" : "??", path: mutation === "tracked change" ? "requirements.txt" : "install.log", orig: null }];
+    };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease.verifiedResetBase, "launch resets it, as before").toBeUndefined();
+    expect(lease).toMatchObject({ slot: "slot-1", commit: C1 });
+  });
+
+  it("withholds the proof when the tree cannot be read, and never proves a special slot", async () => {
+    const h = harness();
+    h.git.statusPorcelain = async () => { throw new ExecutorError("E_GIT", "status failed", { op: "status", code: 128, stderr: "" }); };
+    await h.pool.open();
+    expect((await h.pool.acquire(PLAN, "task-1", C1)).verifiedResetBase).toBeUndefined();
+    h.git.statusPorcelain = async () => [];
+    expect((await h.pool.acquireSpecial(PLAN, "integration")).verifiedResetBase).toBeUndefined();
   });
 
   it("reset moves a leased slot to another commit and re-provisions on drift", async () => {
@@ -1056,7 +1095,11 @@ describe("SlotPool concurrency", () => {
     const h = harness();
     await h.pool.open();
     const [a, b] = await Promise.all([h.pool.acquire(PLAN, "same", C1), h.pool.acquire(PLAN, "same", C1)]);
-    expect(a).toEqual(b);
+    const { verifiedResetBase: proofA, ...leaseA } = a;
+    const { verifiedResetBase: proofB, ...leaseB } = b;
+    expect(leaseA).toEqual(leaseB);
+    // Only the acquisition that added the slot proves it; the other is a same-owner lease.
+    expect([proofA, proofB].filter(proof => proof === C1)).toHaveLength(1);
     expect(await h.pool.list()).toHaveLength(1);
   });
 });

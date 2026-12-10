@@ -1499,9 +1499,10 @@ export interface SlotLease {
 
 /** A lease returned by one acquisition, with optional proof of that acquisition's completed reset. */
 export interface SlotAcquisition extends SlotLease {
-  /** Full reset at this base: pointer/link checks, checkout/clean, HEAD/status verification and provisioning drift.
-   *  Absent for same-owner/recovery, create/recreate or otherwise unproven acquisitions. This is not a persistent
-   *  cleanliness guarantee: consume it immediately after acquire, and reset if the required base has changed. */
+  /** Full reset at this base (pointer/link checks, checkout/clean, HEAD/status verification and provisioning drift), or a
+   *  task slot this acquisition added at this base and provisioned, whose HEAD is the base and whose status is empty.
+   *  Absent for same-owner/recovery, recreate, an interrupted create or otherwise unproven acquisitions. This is not a
+   *  persistent cleanliness guarantee: consume it immediately after acquire, and reset if the required base has changed. */
   readonly verifiedResetBase?: string;
 }
 

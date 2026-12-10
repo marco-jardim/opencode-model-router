@@ -1094,6 +1094,23 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     return stageProvision(rec, !firstRun);
   }
 
+  /**
+   * The proof of a task slot this acquisition just added (`worktree add` at `base` into a new directory) and provisioned:
+   * HEAD is `base` and `git status` reports nothing (no tracked change, no untracked file that is not ignored). That is
+   * the end state resetRoutine verifies, and on this tree a reset would change nothing: its checkout targets the HEAD the
+   * slot already has, and its clean keeps the dependency dirs and everything the install produced (recordProduced lists
+   * every path `clean -x` would delete right after the install), so it deletes nothing. Its link sweeps only protect that
+   * checkout and clean. An install that moved HEAD, changed a tracked file or left an untracked file fails the proof,
+   * and launch resets the slot as before. A read error is no proof either.
+   */
+  async function cleanAt(path: string, base: string): Promise<boolean> {
+    try {
+      return await d.git.revParse(path, "HEAD") === base && (await d.git.statusPorcelain(path)).length === 0;
+    } catch {
+      return false;
+    }
+  }
+
   /** `reset` routine (memo 4.3): pointers, link sweep, checkout, clean; HEAD and status verified; one retry. */
   async function resetRoutine(rec: SlotRecord): Promise<void> {
     const commit = need(rec.commit, "commit", rec.slot);
@@ -1281,7 +1298,8 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
         // A special slot is leased at its current HEAD; the queue resets it afterwards.
         rec = await save({ ...rec, commit: await d.git.revParse(rec.path, "HEAD") });
       }
-      // Only a full reset in this acquisition proves launch cleanliness. Same-owner/recovery and create/recreate
+      // A full reset in this acquisition proves launch cleanliness, and so does a task slot this acquisition added at the
+      // requested base, provisioned, and then read clean (below). Same-owner/recovery, recreate and an interrupted create
       // remain unproven, even if their marker already names the requested base.
       if (mode === "reset" && rec.state === "resetting" && rec.commit === spec.base) {
         const reset = await stageReset(staged(rec));
@@ -1290,7 +1308,9 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
         // Withhold the proof so launch's forced reset restores the requested base in that case.
         return reset.provisioned ? lease : { ...lease, verifiedResetBase: spec.base };
       }
-      return acquired(await driveStage(staged(rec), firstRun));
+      const added = mode === "create" && firstRun && spec.kind === "task" && rec.state === "creating" && rec.commit === spec.base;
+      const lease = acquired(await driveStage(staged(rec), firstRun));
+      return added && await cleanAt(lease.path, spec.base) ? { ...lease, verifiedResetBase: spec.base } : lease;
     } catch (error) {
       const failed = await failStage(slot, error);
       observe("slot-acquire-result", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode,

@@ -343,6 +343,33 @@ describe("CPX e2e assertion negative controls", () => {
     expect(executionWatchdogMs(59_000, 156_000, 4, entries) + 15_000, "derived budget fits the host ceiling").toBeLessThanOrEqual(HOST_RUN_CEILING_MS);
     expect(RUN_BUDGET_MS).toBe(HOST_RUNS * HOST_RUN_CEILING_MS + 90_000);
   });
+  it("every wait fails fast on a paused or aborted plan, an open breaker or critical item, or an unscripted attempt end", () => {
+    const attempt = (n: number, outcome: string | null, verdict: string | null) => ({ n, outcome, verdict });
+    const ledger = (over: Partial<LedgerView> = {}): LedgerView => ({ status: "running", phases: [{ id: "1.1", paused: false }], inbox: [],
+      tasks: { "1.1.1": { id: "1.1.1", attempts: [attempt(1, "succeeded", "pass")] } }, ...over });
+    expect(contradictoryState(ledger(), "throughput", {})).toBeUndefined();
+    expect(contradictoryState(ledger({ status: "paused" }), "resilience", {})).toMatch(/paused/);
+    expect(contradictoryState(ledger({ status: "paused" }), "resilience", { paused: true }), "recovery and the explicit pause expect it").toBeUndefined();
+    expect(contradictoryState(ledger({ status: "aborted" }), "resilience", { paused: true })).toMatch(/aborted/);
+    expect(contradictoryState(ledger({ phases: [{ id: "2.1", paused: true }] }), "throughput", {})).toMatch(/phase is paused.*2\.1/);
+    expect(contradictoryState(ledger({ phases: [{ id: "2.1", paused: true }] }), "resilience", {}), "only throughput fails on a paused phase, as before the split").toBeUndefined();
+    expect(contradictoryState(ledger({ inbox: [{ kind: "breaker", severity: "critical", answer: null }] }), "resilience", {})).toMatch(/circuit breaker/);
+    expect(contradictoryState(ledger({ inbox: [{ kind: "failure", severity: "critical", answer: null }] }), "throughput", {})).toMatch(/critical inbox item/);
+    expect(contradictoryState(ledger({ inbox: [{ kind: "question", severity: "blocking", answer: null }] }), "resilience", {}), "the scripted human question").toBeUndefined();
+    expect(contradictoryState(ledger({ inbox: [{ kind: "breaker", severity: "critical", answer: "resume" }] }), "throughput", {}), "an answered item").toBeUndefined();
+    const ended = (outcome: string | null, verdict: string | null) => ledger({ tasks: { "2.1.2": { id: "2.1.2", attempts: [attempt(1, outcome, verdict)] } } });
+    expect(contradictoryState(ended("succeeded", "unverifiable"), "throughput", {})).toMatch(/2\.1\.2#1 outcome=succeeded verdict=unverifiable/);
+    expect(contradictoryState(ended("succeeded", "unverifiable"), "resilience", {})).toMatch(/never produces/);
+    expect(contradictoryState(ended("interrupted", null), "throughput", {})).toMatch(/outcome=interrupted/);
+    expect(contradictoryState(ended("interrupted", null), "resilience", {}), "the human escalation and the restart interrupt attempts").toBeUndefined();
+    expect(contradictoryState(ended(null, null), "throughput", {}), "a running attempt").toBeUndefined();
+    expect(() => succeededEnd("end of x", [{ type: "session.created" }, { type: "session.execution.failed" }])).toThrow(/end of x: the child ended session\.execution\.failed/);
+    expect(succeededEnd("end of x", [{ type: "session.execution.succeeded" }])).toEqual({ type: "session.execution.succeeded" });
+    expect(succeededEnd("end of x", [{ type: "session.created" }])).toBeUndefined();
+  });
+  it("the stages run cheapest first and end with the composition", () => {
+    expect(STAGES).toEqual(["launch", "first-integration", "phase-gate", "completion"]);
+  });
   it("G8 accepts 10,000 ms idle but rejects 10,001 ms independently of makespan", () => {
     expect(() => assertIdleFragments([0, 10_000])).not.toThrow();
     expect(() => assertIdleFragments([10_001])).toThrow(/G8: idle with ready work/);
@@ -460,7 +487,103 @@ export default {id:'cpx-e2e-g6-leases',async setup(ctx){
 const fixtureRoot = path.join(ROOT, "test", "fixtures", "cpx", "e2e");
 const HOST_SLACK_MS = 30_000;
 const TERMINAL = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]);
+/** The child's end event once it ended; a failed or interrupted end fails the wait at once (no scripted ad hoc child fails). */
+function succeededEnd<E extends { type: string }>(label: string, events: readonly E[]): E | undefined {
+  const end = events.find(event => TERMINAL.has(event.type));
+  if (end !== undefined && end.type !== "session.execution.succeeded") throw new Error(`${label}: the child ended ${end.type}: ${json(end)}`);
+  return end;
+}
 interface RunResult { ledger: unknown; tree: string; commits: string[]; metrics: unknown; tailAudit: Record<string, string> }
+
+/**
+ * The stages of one `/plan run`, cheapest first. Each ends at a state the driver sees: `launch` after the G1 checks (the
+ * first plan child is running and the orchestrator took its next turn), `first-integration` when a task first shows
+ * `integrated`, `phase-gate` when a phase gate first shows `passed`, `completion` when the whole drive returned with all
+ * of its assertions.
+ */
+const STAGES = ["launch", "first-integration", "phase-gate", "completion"] as const;
+type Stage = typeof STAGES[number];
+interface DriveHooks {
+  /** Called once when the drive reaches a stage before `completion`. */
+  readonly stage?: (stage: Exclude<Stage, "completion">) => void;
+  /** Aborting it stops the drive where it is: teardown and evidence as usual, then the drive rejects with DriveStopped. */
+  readonly stop?: AbortSignal;
+}
+/** A drive stopped on request (`DriveHooks.stop`): not a finding. */
+class DriveStopped extends Error {}
+/** Waits allow states that are otherwise contradictory: the post-restart recovery and the explicit pause see `paused`. */
+interface WaitAllow { readonly paused?: boolean }
+/** How often a driver wait re-reads the ledger for a terminal or contradictory state (`liveCheck`). */
+const LIVE_CHECK_MS = 500;
+
+/**
+ * What no wait can outlast, given the plan's script: a paused or aborted plan, a paused throughput phase, an open circuit
+ * breaker or another critical inbox item, or an attempt that ended in a state the script never produces. Throughput is a
+ * clean run (every attempt succeeds with a `pass` verdict). Resilience scripts interrupted and retried attempts, a failing
+ * phase suite and a human question, but never an `unverifiable` verdict.
+ */
+/** The part of a ledger contradictoryState reads (a LedgerV1 is one). */
+interface LedgerView {
+  readonly status: string;
+  readonly phases: readonly { readonly id: string; readonly paused: boolean }[];
+  readonly inbox: readonly { readonly kind: string; readonly severity: string; readonly answer: string | null }[];
+  readonly tasks: Readonly<Record<string, { readonly id: string; readonly attempts: readonly { readonly n: number; readonly outcome: string | null; readonly verdict: string | null }[] }>>;
+}
+function contradictoryState(ledger: LedgerView, plan: typeof plans[number], allow: WaitAllow): string | undefined {
+  if (ledger.status === "aborted") return "the plan was aborted";
+  if (ledger.status === "paused" && !allow.paused) return "the plan is paused";
+  if (plan === "throughput" && !allow.paused && ledger.phases.some(phase => phase.paused)) {
+    return `a throughput phase is paused: ${json(ledger.phases.filter(phase => phase.paused).map(phase => phase.id))}`;
+  }
+  const open = ledger.inbox.filter(item => item.answer === null && (item.kind === "breaker" || item.severity === "critical"));
+  if (open.length) return `unscripted ${open.some(item => item.kind === "breaker") ? "circuit breaker" : "critical inbox item"}: ${json(open)}`;
+  const wrong = Object.values(ledger.tasks).flatMap(task => task.attempts.filter(attempt => plan === "throughput"
+    ? (attempt.outcome !== null && attempt.outcome !== "succeeded") || (attempt.verdict !== null && attempt.verdict !== "pass")
+    : attempt.verdict === "unverifiable").map(attempt => `${task.id}#${attempt.n} outcome=${attempt.outcome} verdict=${attempt.verdict}`));
+  if (wrong.length) return `a plan child ended in a state the script never produces: ${wrong.join(", ")}`;
+  return undefined;
+}
+
+/**
+ * One `/plan run` shared by its stage tests. Run in order, the stage tests are ONE drive: each waits for its stage while
+ * the drive goes on, and the last awaits the full drive with all of its assertions. A stage run alone (`-t`) drives the
+ * earlier stages again from a fresh host: nothing carries over between drives, since the host, its ledger, its slots and
+ * the scripted provider's cursors live only inside one. `stop()` (the suite's afterAll) ends a drive no later stage needs.
+ */
+class StagedRun {
+  private readonly stages = new Map<Stage, { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void }>();
+  private readonly stopper = new AbortController();
+  private run: Promise<RunResult> | undefined;
+  constructor(private readonly plan: typeof plans[number], private readonly repository: typeof repositories[number]) {}
+  private deferred(stage: Stage) {
+    let entry = this.stages.get(stage);
+    if (!entry) {
+      let resolve!: () => void, reject!: (error: unknown) => void;
+      const promise = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+      promise.catch(() => undefined); // A stage nobody awaits must not surface as an unhandled rejection.
+      entry = { promise, resolve, reject };
+      this.stages.set(stage, entry);
+    }
+    return entry;
+  }
+  result(): Promise<RunResult> {
+    if (!this.run) {
+      this.run = drive(this.plan, this.repository, false, "running", { stage: stage => this.deferred(stage).resolve(), stop: this.stopper.signal });
+      this.run.then(() => this.deferred("completion").resolve(), error => { for (const stage of STAGES) this.deferred(stage).reject(error); });
+    }
+    return this.run;
+  }
+  async reach(stage: Stage): Promise<void> {
+    const entry = this.deferred(stage);
+    void this.result().catch(() => undefined);
+    await entry.promise;
+  }
+  async stop(): Promise<void> {
+    if (!this.run) return;
+    this.stopper.abort();
+    await this.run.catch(() => undefined);
+  }
+}
 function assertTailObligation(audit: Record<string, string>, name: string, observed: boolean): void {
   expect(observed, `tail obligation: ${name}`).toBe(true);
   audit[name] = "asserted from host/ledger observations";
@@ -659,7 +782,11 @@ async function command(host: RoutingHost, root: string, text: string, input: Obj
   timing?.mark("plan.command.send", { action, sessionID: root });
   await host.client.session.command({ sessionID: root, name: "plan", text });
   timing?.mark("plan.command.returned", { action, sessionID: root });
-  const after = await waitFor(`/plan ${text}`, async () => (await host.hooks()).find(hook => hook.sessionID === root && hook.tool === "router_plan" && hook.hook === "after" && !seen.has(hook.callID)), HOST_SLACK_MS);
+  const after = await waitFor(`/plan ${text}`, async () => {
+    // The scripted reply never comes once the front or the provider failed: fail now, not after HOST_SLACK_MS.
+    if (front.frontErrors.length || host.provider.errors.length) throw new Error(`/plan ${text}: the scripted provider failed: ${json([front.frontErrors, host.provider.errors])}`);
+    return (await host.hooks()).find(hook => hook.sessionID === root && hook.tool === "router_plan" && hook.hook === "after" && !seen.has(hook.callID));
+  }, HOST_SLACK_MS);
   expect(json(after), `real /plan ${text} succeeds`).not.toMatch(/refused \(E_|\[router_plan\].* failed/);
   timing?.mark("plan.command.after-observed", { action, sessionID: root, callID: after.callID, hookAt: after.__t });
   await host.settle(root);
@@ -704,7 +831,7 @@ async function observeCompactionPlugin(root: string): Promise<string> {
  * running. `verifying`: the checkpoint task's grader request is held unanswered, so the task is `verifying` at the kill;
  * recovery must re-verify it exactly once, on the same attempt, to a verdict.
  */
-async function drive(name: typeof plans[number], repository: typeof repositories[number], restart: boolean, checkpointAt: "running" | "verifying" = "running"): Promise<RunResult> {
+async function drive(name: typeof plans[number], repository: typeof repositories[number], restart: boolean, checkpointAt: "running" | "verifying" = "running", hooks: DriveHooks = {}): Promise<RunResult> {
   if (Date.now() >= runDeadline) throw new Error(`The ${RUN_BUDGET_MS / 60_000}-minute e2e run budget is exhausted`);
   const driverStartedAt = Date.now();
   const timing = new CpxTimings(driverStartedAt);
@@ -714,10 +841,17 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   const controller = new AbortController();
   let diagnosticStore: ReturnType<typeof createLedgerStore> | undefined;
   let deadlineLedger: LedgerV1 | undefined;
-  const waitFor = async <T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = HOST_SLACK_MS, stepMs = 100): Promise<T> => {
+  /** Set once the host, the store and the scripted front exist; every wait below runs it (see contradictoryState). */
+  let liveCheck: ((label: string, allow: WaitAllow) => Promise<void>) | undefined;
+  const waitFor = async <T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = HOST_SLACK_MS, stepMs = 100, allow: WaitAllow = {}): Promise<T> => {
+    let checkedAt = 0;
     try {
       return await waitForHost(label, async () => {
         if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label}`);
+        if (liveCheck && Date.now() - checkedAt >= LIVE_CHECK_MS) {
+          checkedAt = Date.now();
+          await liveCheck(label, allow);
+        }
         return probe();
       }, timeoutMs, stepMs);
     } catch (error) {
@@ -799,6 +933,24 @@ async function drive(name: typeof plans[number], repository: typeof repositories
   let planId: string | undefined;
   let failure: unknown;
   let result: RunResult | undefined;
+  const reached: string[] = [];
+  const reach = (stage: Exclude<Stage, "completion">): void => {
+    if (reached.includes(stage)) return;
+    reached.push(stage);
+    timing.mark(`stage.${stage}`);
+    observations.stages = [...reached];
+    hooks.stage?.(stage);
+  };
+  let stopRequested = false;
+  // Like the watchdog: abort the waits, then stop the host so a pending SDK call cannot hold the drive.
+  const onStop = (): void => {
+    stopRequested = true;
+    timing.mark("driver.stop-requested", { reached: reached.at(-1) ?? "setup" });
+    controller.abort();
+    void host?.stop().catch(() => undefined);
+  };
+  if (hooks.stop?.aborted) onStop();
+  else hooks.stop?.addEventListener("abort", onStop, { once: true });
   const backgroundRoots: string[] = [];
   const backgrounds: Promise<void>[] = [];
   let backgroundRejection: BackgroundRejection | undefined;
@@ -1006,6 +1158,21 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     };
     const store = createLedgerStore({ home: path.join(activeHost.project, ".git", "omr-executor") });
     diagnosticStore = store;
+    // Every driver wait fails at once on what it cannot outlast, naming what it awaited; the waitFor wrapper then appends
+    // the last observed ledger, slots and progress. A failed background call surfaces here too, not at the next probe.
+    liveCheck = async (label, allow) => {
+      throwBackgroundRejection(backgroundRejection);
+      if (front.frontErrors.length || activeHost.provider.errors.length) {
+        throw new Error(`${label}: the scripted provider failed: ${json([front.frontErrors, activeHost.provider.errors])}`);
+      }
+      if (!planId) return;
+      const ledger = await store.read(planId).catch(() => undefined);
+      if (!ledger) return;
+      recordProgress(ledger);
+      observations.lastLedger = ledger;
+      const contradiction = contradictoryState(ledger, name, allow);
+      if (contradiction) throw new Error(`${label}: ${contradiction} (ledger seq ${ledger.seq}, status ${ledger.status})`);
+    };
     const assignedSlotPath = async (ledger: LedgerV1, taskID: string): Promise<string> => {
       const slot = ledger.tasks[taskID]?.slot;
       if (!slot) throw new Error(`No assigned slot for ${taskID}`);
@@ -1315,6 +1482,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       timing.mark("g1.parent.prompt.end", { sessionID: root });
       expect((await activeHost.eventsOf(g1Child!)).some(event => TERMINAL.has(event.type)), "G1: parent finished its independent step before the held child ended").toBe(false);
     } finally { g1Released = true; timing.mark("g1.end"); }
+    reach("launch");
 
     let launchedBackgrounds = false;
     let humanAnswered = false;
@@ -1332,12 +1500,17 @@ async function drive(name: typeof plans[number], repository: typeof repositories
      * The stall bound is two host slacks: one queue step (revert checks) ran about 20 s without a journal line on 2.4.2.
      */
     const VERIFYING_STALL_MS = 2 * HOST_SLACK_MS;
-    const waitWhileProgressing = async <T>(label: string, probe: (current: LedgerV1) => T | undefined): Promise<T> => {
+    const waitWhileProgressing = async <T>(label: string, probe: (current: LedgerV1) => T | undefined, allow: WaitAllow = {}): Promise<T> => {
       let seq = -1;
       let requests = -1;
       let progressAt = Date.now();
+      let checkedAt = 0;
       for (;;) {
         if (controller.signal.aborted) throw new Error(`Disposed while awaiting ${label}`);
+        if (Date.now() - checkedAt >= LIVE_CHECK_MS) {
+          checkedAt = Date.now();
+          await liveCheck?.(label, allow);
+        }
         const current = await store.read(immutableId);
         recordProgress(current);
         observations.lastLedger = current;
@@ -1401,7 +1574,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         const now = current.tasks[taskId];
         const attempt = now?.attempts.find(candidate => candidate.n === open.n);
         return now !== undefined && now.state !== "verifying" && attempt !== undefined && attempt.verdict !== null ? current : undefined;
-      }));
+      }, { paused: true })); // Startup recovery may leave the plan paused until the resume below.
       const decidedAt = Date.now();
       observations.restartRecovery = recovered;
       const reverified = recovered.tasks[taskId]!;
@@ -1456,13 +1629,13 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           expect(json(call.after.result), "G2: deferred acknowledgement promises an unverified result").toContain("Its result will arrive unverified");
           expect(json(call.after.result), "G2: deferred result is not held").not.toContain("held until");
         }
-        const childEnd = await waitFor(`actual end event of ${dispatch.id}`, async () => (await activeHost.eventsOf(call.childID)).find(event => TERMINAL.has(event.type)));
+        const childEnd = await waitFor(`actual end event of ${dispatch.id}`, async () => succeededEnd(`actual end event of ${dispatch.id}`, await activeHost.eventsOf(call.childID)));
         expect(call.after.__t, "G1: real acknowledgement timestamp precedes child end").toBeLessThan(Number(childEnd.__t));
         const next = front.requests.filter(request => header(request, "x-proof-session") === parent && header(request, "x-proof-kind") === "primary").find(request => (arrivals.get(request.index) ?? 0) >= call.after.__t);
         expect(next, "G1: actual next orchestrator request").toBeDefined();
         expect(arrivals.get(next!.index), "G1: orchestrator next step before child end").toBeLessThan(Number(childEnd.__t));
       }
-      await waitFor(`end of ${dispatch.id}`, async () => (await activeHost.eventsOf(call.childID)).find(event => TERMINAL.has(event.type)), HOST_SLACK_MS);
+      await waitFor(`end of ${dispatch.id}`, async () => succeededEnd(`end of ${dispatch.id}`, await activeHost.eventsOf(call.childID)), HOST_SLACK_MS);
       if (required && canHold) {
         observations.heldGraderRequest = await waitFor("G3 held grader request intercepted", () => heldGraderRequest, HOST_SLACK_MS);
         const requests = () => front.requests.filter(request => header(request, "x-proof-session") === parent);
@@ -1574,16 +1747,10 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       const ledger = await store.read(immutableId);
       recordProgress(ledger);
       observations.lastLedger = ledger;
-      if (ledger.status === "paused" || (name === "throughput" && ledger.phases.some(phase => phase.paused))) {
-        throw new Error(`Plan paused unexpectedly before lease sampling: ${json({ phases: ledger.phases, inbox: ledger.inbox })}\n${activeHost.tail()}`);
-      }
-      // Neither plan scripts a circuit breaker: an open one stops its phase until a human answers, while the other phases
-      // keep the stall watch moving, so the run would only end at the watchdog.
-      const breakers = ledger.inbox.filter(item => item.kind === "breaker" && item.answer === null);
-      if (breakers.length) {
-        const verdicts = Object.values(ledger.tasks).flatMap(task => task.attempts.filter(attempt => attempt.verdict !== null && attempt.verdict !== "pass").map(attempt => `${task.id}#${attempt.n}:${attempt.verdict}`));
-        throw new Error(`Plan opened an unscripted circuit breaker: ${json(breakers)}; non-pass verdicts: ${verdicts.join(", ")}`);
-      }
+      // A paused plan, an open breaker or a wrong attempt state fail here too, through the wrapper's liveCheck: an open
+      // breaker stops only its phase, so the other phases would keep the stall watch moving until the watchdog.
+      if (Object.values(ledger.tasks).some(task => task.state === "integrated")) reach("first-integration");
+      if (ledger.phases.some(phase => phase.gate === "passed")) reach("phase-gate");
       try {
         const snapshot = await readLeaseSnapshot();
         expect(Array.isArray(snapshot.leases), "G6: real lease snapshot").toBe(true);
@@ -1622,7 +1789,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
           recordProgress(current);
           observations.lastLedger = current;
           return checkpointRecovered(current, checkpoint.task, interrupted) ? current : undefined;
-        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50));
+        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50, { paused: true }));
         observations.restartRecovery = recovered;
         const closed = recovered.tasks[checkpoint.task]!.attempts.find(attempt => attempt.n === interrupted.n && attempt.childSessionID === interrupted.childSessionID)!;
         const replacement = recovered.tasks[checkpoint.task]!.attempts.find(attempt => attempt.n > interrupted.n && attempt.childSessionID !== null && attempt.childSessionID !== interrupted.childSessionID)!;
@@ -1654,13 +1821,13 @@ async function drive(name: typeof plans[number], repository: typeof repositories
         const paused = await waitFor("explicit post-recovery pause observed before resume", async () => {
           const current = await store.read(immutableId);
           return current.status === "paused" ? current : undefined;
-        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50);
+        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50, { paused: true });
         observations.explicitPause = paused;
         await resumeObservedPlan(paused.status, "deliberate-pause", resume);
         observations.explicitResume = await waitFor("explicit post-recovery resume observed running", async () => {
           const current = await store.read(immutableId);
           return current.status === "running" ? current : undefined;
-        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50);
+        }, Math.min(HOST_SLACK_MS, Math.max(0, hostDeadlineAt - Date.now())), 50, { paused: true });
         completion.moved();
       }
       // m-B (#193): a verifying run answers the human question only after the restart, so the approved 2.1.3 attempt never
@@ -1900,10 +2067,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     expect(Object.keys(tailAudit).sort(), "Every sidecar tail assertion has an assertion or explicit conditional/comparison disposition").toEqual([...script.tailAssertions].sort());
     observations.tailAudit = tailAudit;
   } catch (error) {
-    failure = error;
-    timing.mark("driver.failure");
-    observations.productFinding = error instanceof Error ? error.stack ?? error.message : String(error);
-    if (host) {
+    if (stopRequested) {
+      // Stopped on request (a stage run alone): the waits it cut are not findings.
+      observations.stopped = { after: reached.at(-1) ?? "setup", cut: error instanceof Error ? error.message.split("\n")[0] : String(error) };
+      failure = new DriveStopped(`${name} on ${repository}: stopped after ${reached.at(-1) ?? "setup"}`);
+    } else failure = error;
+    timing.mark(stopRequested ? "driver.stopped" : "driver.failure");
+    if (!stopRequested) observations.productFinding = error instanceof Error ? error.stack ?? error.message : String(error);
+    if (host && !stopRequested) {
       observations.hostLog = host.tail(12_000);
       observations.requests = host.front?.requests;
       if (planId) {
@@ -1914,6 +2085,7 @@ async function drive(name: typeof plans[number], repository: typeof repositories
       await collectDiagnostics(host, "failure");
     }
   } finally {
+    hooks.stop?.removeEventListener("abort", onStop);
     clearTimeout(watchdog);
     controller.abort();
     releaseVerdict = true;
@@ -1921,12 +2093,14 @@ async function drive(name: typeof plans[number], repository: typeof repositories
     if (host) {
       observations.teardown = await host.stop();
       const teardown = obj(observations.teardown);
+      // A stop (like the watchdog) already called stop() once: the second report is not a leak check.
       if (!failure && (!teardown.hostPortClosed || !teardown.providerStopped || !teardown.rootRemoved)) failure = new Error(`Leaked host/process: ${json(teardown)}`);
     }
     await Promise.allSettled(backgrounds); // Killing the host first releases SDK waits of failed foreground calls.
     observations.driverElapsedMs = Date.now() - driverStartedAt;
-    timing.mark("driver.end", { failed: failure !== undefined });
-    await writeEvidence(`${name}-${repository}-${restart ? (checkpointAt === "verifying" ? "restart-verifying" : "restart") : "baseline"}`, observations);
+    timing.mark("driver.end", { failed: failure !== undefined && !(failure instanceof DriveStopped) });
+    const kind = restart ? (checkpointAt === "verifying" ? "restart-verifying" : "restart") : "baseline";
+    await writeEvidence(`${name}-${repository}-${kind}${stopRequested ? `-stopped-after-${reached.at(-1) ?? "setup"}` : ""}`, observations);
   }
   if (failure) throw failure;
   if (!result) throw new Error("Driver produced no result");
@@ -1950,12 +2124,36 @@ describe.skipIf(!enabled || !process.env.OPENCODE_V2_BIN)("CPX e2e: both plans o
       expect(check.code, `G12: ${args.join(" ")}\n${check.output.toString("utf8")}\n${check.stderr.toString("utf8")}`).toBe(0);
     }
   }, 95_000);
-  for (const repository of repositories) {
-    it(`throughput /plan run on ${repository}: G1–G8/G10/G12`, async () => {
-      await drive("throughput", repository, false);
+  // Stage tests, cheapest first (see StagedRun): in order they are one drive per plan and repository, ending with the
+  // composition (`stage 4 completion`, and for resilience `stage 5 restart equivalence`) that asserts everything a single
+  // run asserted before the split. Alone (`-t "<plan> /plan run on <repository>: stage 2"`), a stage drives the earlier ones
+  // again; afterAll stops what no later stage awaits.
+  const runs: StagedRun[] = [];
+  /**
+   * The stages of one run are contiguous in file order, so a stage of another run means no later test awaits the earlier
+   * runs: stop them first, so at most one host runs (a `-t "stage 1 launch"` filter would otherwise leave every matched
+   * run going in the background).
+   */
+  const exclusive = async <T>(run: StagedRun, body: () => Promise<T>): Promise<T> => {
+    await Promise.all(runs.filter(other => other !== run).map(other => other.stop()));
+    return body();
+  };
+  // A stop is the drive's teardown (diagnostics, host kill, evidence): 17.6-20.4 s on 2.4.6 under load (runs 8-11), one
+  // live run at most (exclusive). Twice HOST_SLACK_MS leaves room for a slow kill without hiding a hung one.
+  afterAll(async () => { await Promise.all(runs.map(run => run.stop())); }, 2 * HOST_SLACK_MS);
+  for (const repository of repositories) for (const plan of plans) {
+    const run = new StagedRun(plan, repository);
+    runs.push(run);
+    const title = `${plan} /plan run on ${repository}`;
+    it(`${title}: stage 1 launch (compile, approve, first plan child running, next orchestrator turn: G1, G5)`, () => exclusive(run, () => run.reach("launch")), HOST_RUN_CEILING_MS + 30_000);
+    it(`${title}: stage 2 first integration`, () => exclusive(run, () => run.reach("first-integration")), HOST_RUN_CEILING_MS + 30_000);
+    it(`${title}: stage 3 phase gate`, () => exclusive(run, () => run.reach("phase-gate")), HOST_RUN_CEILING_MS + 30_000);
+    it(`${title}: stage 4 completion: ${plan === "throughput" ? "G1–G8/G10/G12" : "G1–G7/G10–G12 (baseline)"}`, async () => {
+      await exclusive(run, () => run.result());
     }, HOST_RUN_CEILING_MS + 30_000);
-    it(`resilience /plan run on ${repository}: G1–G7/G9–G12 and restart equivalence`, async () => {
-      const baseline = await drive("resilience", repository, false);
+    if (plan === "throughput") continue;
+    it(`${title}: stage 5 restart equivalence: G9`, async () => {
+      const baseline = await exclusive(run, () => run.result());
       const recovered = await drive("resilience", repository, true);
       expect(recovered.ledger, "G9: normalized final ledger matches uninterrupted run").toEqual(baseline.ledger);
       expect(recovered.tree, "G9: same integration branch tree").toBe(baseline.tree);
