@@ -51,6 +51,11 @@ session is live, and in child sessions. In order:
 
 The session stays busy, and interruptible, while a round runs. An interrupt pauses the goal.
 
+The end state (complete, blocked, paused) is stored inside the round, but its notice is posted only after the run that ran the
+round has ended (the session's `session.execution.succeeded` or `.failed` event, or after 15 s if the host sends none), when the
+session is idle: OpenCode 2.4.6 turns a `resume: false` entry posted inside the idle hook into one more model turn, which
+answered the notice (and, after a token-cap stop, spent tokens past the cap). A goal restarted, resumed or cleared meanwhile gets no notice.
+
 ### The hard gate
 
 When the goal starts, the router records the session directory's `HEAD` commit as the goal's base ref. Each round:
@@ -127,7 +132,9 @@ complete are not added. The totals are part of the goal's stored state, so they 
 
 The cap is checked at the start of each round, with the other caps: a goal at 2 000 000 tokens is blocked with the reason
 `token cap reached (<used>/2000000 tokens)` and does not run the hard gate. The session is never interrupted in the middle of a
-turn, so the last turn before the check can go past the cap. The same event reaches the plugin once per live OpenCode location;
+turn, so the last turn before the check can go past the cap. A step's usage can also reach the router a few milliseconds after the
+idle hook that starts the round, so on a real host (OpenCode 2.4.6) the goal can run one more turn than the totals at the check
+justify, and the stop notice's `used` can lag the status total by that turn (observed: notice 2406006 tokens, status 3210k). The same event reaches the plugin once per live OpenCode location;
 the router counts an event id once. The cost is the host's figure: a model with no catalog price reports `0`, and a subscription
 provider's catalog prices are not what is billed, so treat it as an estimate. A goal stored by an older router loads with zero
 usage.

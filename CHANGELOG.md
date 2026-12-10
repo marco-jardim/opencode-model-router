@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenCode v2 `/router-goal`: on OpenCode 2.4.6 every goal end (complete, blocked, paused) cost an extra model turn.
+  The router posted the end notice inside the `experimental.idle` hook, and the host turned it into a turn in which
+  the model answered the notice. The goal did not count that turn, and after a token-cap stop it spent tokens past the
+  cap (805k in a smoke run). The end state is still stored inside the round, but the notice is now posted when the
+  session's run ends (`session.execution.succeeded` or `.failed`; after 15 s if the host sends neither), when the
+  session is idle. A goal restarted, resumed, cleared or deleted before then gets no notice.
+  Continuations are unchanged.
+- `docs/GOAL.md`: the token cap is checked when a round starts, and usage can reach the router after the idle hook.
+  The goal can then run one turn past the cap, and the stop notice's `used` can lag the status total by that turn.
+
 ## [2.15.2] - 2026-12-10
 
 ### Security

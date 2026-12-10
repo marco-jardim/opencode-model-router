@@ -296,6 +296,8 @@ function graderRule(root: string, answers: readonly boolean[], graded: WireReque
 }
 /** The usage the provider reports for the n-th turn (1-based) of the worker: ~800k tokens, input and output, no cache fields; distinct per turn so a prefix sum names the turns counted. */
 const scriptedUsage = (turn: number): { readonly input: number; readonly output: number } => ({ input: 790_000 + 1_000 * turn, output: 10_000 + turn });
+/** The text of a goal's end notice (loop.ts `endNotice`): a worker request whose last user text is one answers the notice. */
+const END_NOTICE_TEXT = /^\s*Router goal (?:complete after|blocked:|paused:)/;
 const CONTINUATION_TEXT = /\[router goal \u00b7 round (\d+)\/\d+\] The hard gate (?:passed|failed)/;
 /** The rounds the session was given a continuation for: the host's synthetic messages and what the worker's requests carried, as distinct round numbers. */
 async function continuationRounds(host: RoutingHost, sessionID: string): Promise<number[]> {
@@ -303,6 +305,12 @@ async function continuationRounds(host: RoutingHost, sessionID: string): Promise
   const rounds = new Set<number>();
   for (const text of texts) for (const found of text.matchAll(new RegExp(CONTINUATION_TEXT, "g"))) rounds.add(Number(found[1]));
   return [...rounds].sort((a, b) => a - b);
+}
+/** Failure text: every provider request in order (the worker's by `*`, with the text its last user message carries) and the goal's notices of the session. */
+async function turnTrace(host: RoutingHost, sessionID: string): Promise<string> {
+  const requests = host.provider.requests.map(r => `#${r.seq} ${r.session === sessionID ? "*" : "-"}${r.kind ?? "?"} ${r.reportedUsage === undefined ? "" : `usage=${r.reportedUsage.input + r.reportedUsage.output} `}"${oneLine(r.lastText, 110)}"`);
+  const goalNotes = (await notes(host, sessionID)).filter(n => n.source === "event" && /router goal/i.test(n.text)).map(n => oneLine(n.text, 140));
+  return `\n  provider requests in order (* = the worker's session): ${JSON.stringify(requests)}\n  goal notices of the session in order: ${JSON.stringify(goalNotes)}`;
 }
 const hostSteps = async (host: RoutingHost, sessionID: string) => (await host.events()).filter(e => e.type === "session.step.ended" && obj(e.data).sessionID === sessionID);
 /** input + output + reasoning of a `session.step.ended` event: what the goal counts (cache excluded). */
@@ -558,7 +566,9 @@ d("/router-goal on the real OpenCode v2 host", () => {
       // Agreement: complete after exactly two rounds, the first continued, the second not.
       await must(host, root, JSON.stringify(rounds) === "[1]", `exactly one continuation, for round 1 only, was expected; rounds continued: ${JSON.stringify(rounds)}`);
       await must(host, root, continuations.length >= 1, "the continuation of round 1 is not among the session's messages");
-      expect(primaries.length, `worker turns: the start prompt and the one continuation (requests: ${JSON.stringify(primaries.map(r => r.seq))})`).toBe(2);
+      // The end notice starts no model turn (OpenCode 2.4.6 turned a notice posted inside the idle hook into one: the worker answered it).
+      expect(host.requestsOf(root).filter(r => r.kind === "primary" && END_NOTICE_TEXT.test(r.lastText)).map(r => r.seq), `worker requests that answer the goal's end notice${await turnTrace(host, root)}`).toEqual([]);
+      expect(primaries.length, `worker turns: the start prompt and the one continuation (requests: ${JSON.stringify(primaries.map(r => r.seq))})${await turnTrace(host, root)}`).toBe(2);
       expect(gradeRequests.length, "the grader judged twice: round 1 (not done) and round 2 (done)").toBe(2);
       expect(graded.length, "both grader requests were answered by the scripted rule").toBe(2);
       expect(final.status, `the status shows the goal complete: ${oneLine(finalText)}`).toBe("complete");
@@ -578,6 +588,7 @@ d("/router-goal on the real OpenCode v2 host", () => {
       // Nothing after completion: no notice, continuation, turn or grader call (also not after the status answer).
       expect(afterEnd.map(n => oneLine(n.text, 200)), "messages the goal posted after its completion notice").toEqual([]);
       expect(roundsAfter, "a continuation appeared after the goal completed").toEqual([1]);
+      expect(host.requestsOf(root).filter(r => r.kind === "primary" && END_NOTICE_TEXT.test(r.lastText)).map(r => r.seq), "a worker request answered the end notice after the status answer").toEqual([]);
       expect(gradedAfter, "the grader was asked again after the goal completed").toBe(2);
       expect(host.provider.errors, "scripted provider errors").toEqual([]);
     } finally { await finish(host); }
@@ -651,12 +662,19 @@ d("/router-goal on the real OpenCode v2 host", () => {
       // Not vacuous: the goal ran rounds and CONTINUED before the cap stopped it (the round before it was continued), and stopped at the cap, not at a stall.
       expect(rounds.length, `continuations posted before the stop: ${JSON.stringify(rounds)}`).toBeGreaterThanOrEqual(2);
       expect(rounds, "the continued rounds are 1..the goal's recorded rounds").toEqual(Array.from({ length: final.rounds }, (_, i) => i + 1));
-      expect(primaries.length, "one worker turn for the start and one per continuation").toBe(rounds.length + 1);
+      // The cap notice starts no model turn: the stop must not buy one more turn (805k tokens here) that the goal does not count.
+      expect(host.requestsOf(root).filter(r => r.kind === "primary" && END_NOTICE_TEXT.test(r.lastText)).map(r => r.seq), `worker requests that answer the goal's cap notice${await turnTrace(host, root)}`).toEqual([]);
+      expect(primaries.length, `one worker turn for the start and one per continuation (continued rounds ${JSON.stringify(rounds)})${await turnTrace(host, root)}`).toBe(rounds.length + 1);
       // The status: blocked at the token cap, with the total of the counted turns (a turn that ended after the stop is not counted).
       expect(final.status, `the status shows the goal blocked: ${oneLine(finalText)}`).toBe("blocked");
       expect(final.reason, `the status reason: ${oneLine(finalText)}`).toBe(`token cap reached (${used}/${MAX_GOAL_TOKENS} tokens)`);
       expect(final.stalls, `the goal stopped at the cap, not at the stall cap: ${oneLine(finalText)}`).toBeLessThan(3);
-      expect(shownAt.some(k => k >= counted), `the status shows ${JSON.stringify(final.shownTokens)} tokens; the reported usage over the first ${steps.length} turn(s) sums to ${JSON.stringify(totals.slice(0, steps.length).map((_, i) => prefix(i + 1)))} (the first ${counted} are what the stop counted): ${oneLine(finalText)}`).toBe(true);
+      // With no turn after the notice, the status total is the sum of the turns that ran: all of them (the last turn's usage reached the goal
+      // before the stop was stored, as on the real host: used 2406006 < status 3210k), or all but the last when that usage arrived after the stop
+      // (a turn that ends after the goal stopped is not counted). Never the notice's own turn, never a double count.
+      const ran = primaries.length;
+      expect(shownAt.some(k => k === ran || k === ran - 1), `the status shows ${JSON.stringify(final.shownTokens)} tokens; ${ran} turn(s) ran, the reported usage sums to ${JSON.stringify(totals.map((_, i) => prefix(i + 1)))} (the notice named ${used} = the first ${counted}); expected the sum of the ${ran - 1} or ${ran} turns: ${oneLine(finalText)}`).toBe(true);
+      expect(shownAt.every(k => k >= counted), `the status total is below what the stop counted (${used}): ${oneLine(finalText)}`).toBe(true);
       // Nothing continued after the stop: no continuation event after the notice, none later (also after the status answer), no grader call for the capped round.
       expect(afterEnd.map(n => oneLine(n.text, 200)), "continuations posted after the cap notice").toEqual([]);
       expect(roundsAfter, "a continuation appeared after the goal was blocked").toEqual(rounds);

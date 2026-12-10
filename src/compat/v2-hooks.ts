@@ -1061,7 +1061,9 @@ const GOAL_VERIFY_DISABLED =
   "Router goal refused: it needs router verification (router_verify), which this configuration disables " +
   "(enforcement.verify.require is never, or delegation is off without the delegate tool).";
 /** The host events the goal loop, its token budget and its foreign-goal flag follow. */
-const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set(["session.execution.interrupted", "session.deleted", "session.synthetic", "session.step.ended"]);
+const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "session.execution.interrupted", "session.execution.succeeded", "session.execution.failed", "session.deleted", "session.synthetic", "session.step.ended",
+]);
 /** The tokens a step counts against a goal's budget: input + output + reasoning (cache reads and writes excluded). */
 function stepTokens(tokens: unknown): number {
   if (tokens === null || typeof tokens !== "object") return 0;
@@ -3297,6 +3299,8 @@ export async function registerV2Hooks(
         }));
         return;
       }
+      // The end of a run releases the goal's end notice (loop.ts: a notice posted inside the idle hook becomes a model turn). A child has no goal.
+      if ((type === "session.execution.succeeded" || type === "session.execution.failed") && sessionKinds.get(sessionID) === "child") return;
       if (type === "session.synthetic") {
         const metadata: unknown = data.metadata;
         if (metadata !== null && typeof metadata === "object" && Reflect.get(metadata, "source") === "goal") noteForeignGoal(sessionID);

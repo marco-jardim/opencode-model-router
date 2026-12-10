@@ -124,6 +124,13 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 /** `950`, `12.3k`, `2000k`. */
 const tokenText = (tokens: number): string => (tokens < 1000 ? String(tokens) : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
 
+/**
+ * How long an end notice waits for the terminal `session.execution.*` event of its session before it is posted anyway. The event
+ * follows the idle hook within milliseconds on OpenCode 2.4.6; this only keeps the notice from being lost on a host that never
+ * sends it. A notice posted late goes to an idle session (no turn), or steers into whatever the session is running by then.
+ */
+export const GOAL_NOTICE_FALLBACK_MS = 15_000;
+
 /** The most usage event ids remembered for the de-duplication (process scope, like the outcome ingest's). */
 const USAGE_SEEN_CAP = 2000;
 const countedUsage = new Set<string>();
@@ -232,6 +239,49 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
   const live = (round: Round): boolean => !disposed && !round.signal.aborted && epochOf(round.sessionID) === round.epoch;
 
   /**
+   * An end notice (complete, blocked, paused) waiting for its run to end. OpenCode 2.4.6 steers an entry posted with `resume: false`
+   * while the `experimental.idle` hook runs into the run, where it becomes one more model turn (the model answers the notice); posted
+   * to an idle session it starts nothing. So the end state is stored inside the hook, and the notice is posted when the session's
+   * terminal `session.execution.*` event arrives (or, failing that, after {@link GOAL_NOTICE_FALLBACK_MS}).
+   */
+  interface PendingNotice {
+    readonly text: string;
+    readonly state: GoalState;
+    readonly timer: ReturnType<typeof setTimeout>;
+  }
+  const pendingNotices = new Map<string, PendingNotice>();
+
+  function dropNotice(sessionID: string): void {
+    const pending = pendingNotices.get(sessionID);
+    if (pending === undefined) return;
+    clearTimeout(pending.timer);
+    pendingNotices.delete(sessionID);
+  }
+
+  /** Posts the session's pending end notice, once, if the stored goal is still the one the notice describes. */
+  async function releaseNotice(sessionID: string): Promise<void> {
+    const pending = pendingNotices.get(sessionID);
+    if (pending === undefined) return;
+    dropNotice(sessionID);
+    if (disposed) return;
+    const current = await exclusive(sessionID, () => store.load(sessionID));
+    // A restart, resume, clear or deleted session in between: the notice is stale.
+    if (disposed || current === null || current.status !== pending.state.status || current.startedAt !== pending.state.startedAt || current.rounds !== pending.state.rounds) return;
+    await post(sessionID, pending.text, pending.state, false);
+  }
+
+  function deferNotice(sessionID: string, text: string, state: GoalState): void {
+    dropNotice(sessionID);
+    const timer = setTimeout(() => {
+      releaseNotice(sessionID).catch((error: unknown) => {
+        logger.warn(`router goal: posting the end notice to session ${sessionID} failed: ${errorText(error)}`);
+      });
+    }, GOAL_NOTICE_FALLBACK_MS);
+    timer.unref?.();
+    pendingNotices.set(sessionID, { text, state, timer });
+  }
+
+  /**
    * Every read-modify-write of a session's stored goal (a usage step, a round's save, a command, an interrupt) runs one at a
    * time, in call order: a usage write must never overwrite a pause that landed between its read and its write.
    */
@@ -285,7 +335,10 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
       }
       return merged;
     });
-    if (written !== null) await post(round.sessionID, text, written, resumeSession);
+    if (written === null) return;
+    // A continuation resumes the session, so it is posted at once. A notice must not: it waits for the end of the run.
+    if (resumeSession) await post(round.sessionID, text, written, true);
+    else deferNotice(round.sessionID, text, written);
   }
 
   async function stop(round: Round, next: GoalState): Promise<void> {
@@ -373,6 +426,7 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     }
     abortRound(sessionID, "a new goal started");
     supersede(sessionID);
+    dropNotice(sessionID);
     const now = ports.clock();
     const next = start(objective, baseRef, store.bootId, now);
     const previous = await exclusive(sessionID, async () => {
@@ -406,11 +460,13 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
   async function clearGoal(sessionID: string): Promise<GoalCommandResult> {
     abortRound(sessionID, "cleared");
     supersede(sessionID);
+    dropNotice(sessionID);
     await exclusive(sessionID, () => store.remove(sessionID));
     return { text: "Router goal cleared." };
   }
 
   async function resumeGoal(sessionID: string): Promise<GoalCommandResult> {
+    dropNotice(sessionID);
     return exclusive(sessionID, async () => {
       const state = await store.load(sessionID);
       if (state === null) return { text: NO_GOAL };
@@ -453,11 +509,16 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
             const state = await store.load(sessionID);
             if (state !== null && state.status === "active") await store.save(sessionID, pause(state, "interrupted", ports.clock()));
           });
+          await releaseNotice(sessionID);
         } else if (type === "session.deleted") {
           abortRound(sessionID, "session deleted");
           supersede(sessionID);
+          dropNotice(sessionID);
           await exclusive(sessionID, () => store.remove(sessionID));
           epochs.delete(sessionID);
+        } else if (type === "session.execution.succeeded" || type === "session.execution.failed") {
+          // The run that ran the round ended: the session is idle, so the end notice starts no turn.
+          await releaseNotice(sessionID);
         }
       } catch (error) {
         logger.warn(`router goal: handling ${type} for session ${sessionID} failed: ${errorText(error)}`);
@@ -499,6 +560,7 @@ export function createGoalLoop<B = unknown>(ports: GoalLoopPorts<B>): GoalLoop<B
     dispose() {
       disposed = true;
       for (const sessionID of [...inFlight.keys()]) abortRound(sessionID, "the plugin was unloaded");
+      for (const sessionID of [...pendingNotices.keys()]) dropNotice(sessionID);
     },
   };
 }
