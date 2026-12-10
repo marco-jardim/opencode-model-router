@@ -1982,9 +1982,10 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
         if (a.state === "annotated" && a.shownInTurn !== undefined) a.state = "released";
         else if (a.hold === undefined && a.pendingShown) {
           // Only a turn that succeeded leads to a wake: after a stop or a failure the next request shows the annotation, and an
-          // owed wake of an earlier turn is dropped.
-          if (outcome !== "succeeded") a.owedWake = false;
-          else if (a.state === "child-ended" || a.state === "processing") a.owedWake = true;
+          // owed wake of an earlier turn is dropped. `false` stays "a post was attempted": a later turn may still owe a wake.
+          if (outcome !== "succeeded") {
+            if (a.owedWake === true) a.owedWake = undefined;
+          } else if (a.state === "child-ended" || a.state === "processing") a.owedWake = true;
           else if (a.state === "annotated" && a.shownInTurn === undefined && a.owedWake !== false) void wakeLate(a);
         }
         refresh(a);
@@ -2032,10 +2033,11 @@ export function renderCompleted(lines: readonly CompletedLine[]): string | undef
 }
 
 /**
- * The late entry (`CompletionDeps.wakeParent`): the router's annotation for a background child that finished processing after the
- * parent's turn ended. It stays in the parent's history, so its heading says what it is; the lines are those of `renderCompleted`.
+ * The late entry (`CompletionDeps.wakeParent`): the router's annotation for a background child that the parent's last turn did not
+ * see (processing ended after its last request). It stays in the parent's history, so its heading says what it is and holds on both
+ * paths (processing ended after the turn, or before it); the lines are those of `renderCompleted`.
  */
-export const LATE_ANNOTATION_HEADING = "[router] Annotation for a background child that finished processing after your turn ended:";
+export const LATE_ANNOTATION_HEADING = "[router] Annotation for a background child that your last turn did not see:";
 
 export function renderLateAnnotation(lines: readonly CompletedLine[]): string | undefined {
   if (lines.length === 0) return undefined;

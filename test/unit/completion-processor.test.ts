@@ -1227,7 +1227,7 @@ describe("completed provider: completedFor / endTurn", () => {
       expect(r.wakes[0]?.callID).toBe("c1");
       expect(r.wakes[0]?.text).toBe(renderLateAnnotation([{ child: "ses_c1", label: attemptLabel(a), text: "[router] ok" }]));
       expect(r.wakes[0]?.text).not.toContain("Completed since your last turn");
-      expect(r.wakes[0]?.text).toContain("finished processing after your turn ended");
+      expect(r.wakes[0]?.text.split("\n")[0]).toBe("[router] Annotation for a background child that your last turn did not see:");
       expect(r.wakes[0]?.text).toContain(`- ${attemptLabel(a)} (ses_c1): [router] ok`);
       expect(r.proc.completedFor(PARENT)).toEqual([]);
       expect(r.reg.byChild("ses_c1")?.state).toBe("released");
@@ -1423,15 +1423,65 @@ describe("completed provider: completedFor / endTurn", () => {
       expect(a.state).toBe("released");
     });
 
-    it.each(["rejects", "resolves"] as const)("a post that %s after the attempt was closed meanwhile leaves the closing state untouched", async (how) => {
+    it.each(["rejects", "resolves"] as const)("a post that %s after the attempt was cancelled meanwhile keeps the cancelled state", async (how) => {
       const r = rig();
       const wake = { ...noWake };
       const { a, p } = await postInFlight(r, wake);
-      a.state = "closed-unknown";
+      r.reg.cancel("c1");
+      expect(a.state).toBe("cancelled");
       if (how === "rejects") wake.reject(new Error("synthetic refused"));
       else wake.resolve();
       await p;
-      expect(a.state).toBe("closed-unknown");
+      expect(a.state).toBe("cancelled");
+    });
+
+    it("an interrupted turn drops the owed wake without blocking the next turn's: it ends on the pending line, one wake", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      r.proc.endTurn(PARENT, "interrupted");
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toHaveLength(1);
+      expect(r.wakes[0]?.text).toContain("[router] ok");
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("an interrupted turn does not block the next turn's wake when processing ends before that turn's end", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "interrupted");
+      expect(r.proc.completedFor(PARENT).map((l) => l.text)).toEqual([PENDING_GUARANTEES_TEXT]);
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes).toEqual([]);
+      r.proc.endTurn(PARENT, "succeeded");
+      await flush();
+      expect(r.wakes).toHaveLength(1);
+    });
+
+    it("the late entry's heading is the literal text, true on both paths", async () => {
+      const r = rig();
+      const gate = gated(r);
+      await launch(r, "c1", "ses_c1");
+      const p = r.proc.process("ses_c1", completion());
+      r.proc.completedFor(PARENT);
+      r.proc.endTurn(PARENT, "succeeded");
+      await untilFinishing(r);
+      gate.release(finishResult());
+      await p;
+      expect(r.wakes[0]?.text.split("\n")[0]).toBe("[router] Annotation for a background child that your last turn did not see:");
     });
 
     it("settled() for the child does not wait for the post", async () => {

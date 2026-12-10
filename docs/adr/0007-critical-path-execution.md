@@ -173,11 +173,12 @@ Annotations:
   then, the section says "router guarantees pending" and the annotation appears in the next request. If the parent's
   turn ends while the line is pending, the router posts the annotation once, as an entry that resumes the parent: when
   processing ends, or at the turn's end if processing ended before the turn did. Only a turn that succeeded leads to
-  the entry: after a stop (`interrupted`) or a failed turn the annotation waits for the next request. Each such child
-  gets its own entry (no batching), under its own heading, "Annotation for a background child that finished processing
-  after your turn ended". No entry follows when a request already showed the annotation or when the pending line was
-  never shown. `COMPLETION_SETTLE_MS` equals `DEFERRED_FINISH_MS`, so a deferred finish that uses its whole deadline
-  produces the pending line: the case is not rare under load.
+  the entry: after a stop (`interrupted`) or a failed turn the annotation waits for the next request, and a later turn
+  that succeeds on the pending line can still owe the entry. Each such child gets its own entry (no batching), under
+  its own heading, "Annotation for a background child that your last turn did not see". No entry follows when a
+  request already showed the annotation or when the pending line was never shown. `COMPLETION_SETTLE_MS` equals
+  `DEFERRED_FINISH_MS`, so a deferred finish that uses its whole deadline produces the pending line: the case is not
+  rare under load.
 - Past messages are never rewritten for annotations. Nothing is appended to history for them, except that one late
   entry.
 

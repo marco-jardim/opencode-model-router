@@ -69,6 +69,8 @@ export interface BgHost {
   deliveries: { steer: number; wake: number };
   /** From now on a `synthetic` call is recorded at once but answers only when the returned function is called. */
   holdSynthetic(): () => void;
+  /** From now on a `synthetic` call is recorded, then rejects with `error` (the host refused the entry). */
+  failSynthetic(error?: Error): void;
   /** Marks a session as mid-turn (busy) or idle for the delivery of `synthetic` entries. */
   setBusy(sessionID: string, busy: boolean): void;
   /** The held store the plugin's gate posts verdicts through (the sink the adapter attached). */
@@ -176,6 +178,7 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   const childContext = new Map<string, unknown[]>();
   const synthetic: SyntheticCall[] = [];
   let syntheticGate: Promise<void> | undefined;
+  let syntheticFailure: Error | undefined;
   const busy = new Set<string>();
   const deliveries = { steer: 0, wake: 0 };
   const sessionHooks: Record<string, (event: never) => Promise<void>> = {};
@@ -221,6 +224,7 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
       if (input.resume === true) deliveries[delivery] += 1;
       synthetic.push({ ...input, delivery });
       if (syntheticGate !== undefined) await syntheticGate;
+      if (syntheticFailure !== undefined) throw syntheticFailure;
     };
   }
 
@@ -361,6 +365,9 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
         syntheticGate = undefined;
         open();
       };
+    },
+    failSynthetic(error = new Error("synthetic refused")) {
+      syntheticFailure = error;
     },
     setBusy(sessionID, isBusy) {
       if (isBusy) busy.add(sessionID);

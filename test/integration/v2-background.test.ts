@@ -1221,7 +1221,7 @@ describe("late annotation wake: a deferred child whose finish outlasts the settl
     await h.settled();
     const wakes = lateWakes(h);
     expect(wakes).toHaveLength(1);
-    expect(wakes[0]?.text).toContain("finished processing after your turn ended");
+    expect(wakes[0]?.text.split("\n")[0]).toBe("[router] Annotation for a background child that your last turn did not see:");
     expect(wakes[0]?.text).not.toContain("Completed since your last turn");
     expect(wakes[0]?.text).toContain(`(${CHILD})`);
     expect(wakes[0]?.metadata).toMatchObject({ router: { kind: "late-annotation" } });
@@ -1267,6 +1267,36 @@ describe("late annotation wake: a deferred child whose finish outlasts the settl
     release();
     await waiting;
     expect(settled).toBe(true);
+    expect(lateWakes(h)).toHaveLength(1);
+  }, 60_000);
+
+  it("a late post the host rejects: one warning, no unhandled rejection, the seam settles, the next request shows the annotation", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    const open = gateFinish(h);
+    h.emit(ended(CHILD));
+    await untilPending(h);
+    rootEnds(h, "ev-end-orch-refused");
+    await h.drain();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      h.failSynthetic();
+      open();
+      await h.settled();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(lateWakes(h)).toHaveLength(1);
+      expect(warn.mock.calls.map((c) => String(c[0])).filter((line) => line.includes("late annotation not posted to the parent"))).toHaveLength(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      warn.mockRestore();
+    }
+    expect(allText(await request(h, [user("continue")]))).toContain("[router] unverified · vrf_");
+    rootEnds(h, "ev-end-orch-refused-2");
+    await h.settled();
     expect(lateWakes(h)).toHaveLength(1);
   }, 60_000);
 
