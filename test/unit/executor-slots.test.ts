@@ -655,6 +655,85 @@ describe("SlotPool lifecycle", () => {
     expect((await h.pool.acquireSpecial(PLAN, "integration")).verifiedResetBase).toBeUndefined();
   });
 
+  it("sweeps the links an install left in a created slot as the reset would, and still proves it", async () => {
+    const h = harness();
+    const slot = slotPath("slot-1");
+    h.git.links = ["tracked-link"];
+    const provision = h.prov.provision.bind(h.prov);
+    h.prov.provision = async (path, detection, opts) => {
+      await provision(path, detection, opts);
+      h.fs.nodes.set(key(win32.join(path, "tracked-link")), "symlink");
+      h.fs.nodes.set(key(win32.join(path, "dist-link")), "symlink"); // untracked and ignored: not in the status
+      h.fs.dir(win32.join(path, "build"));
+      h.fs.nodes.set(key(win32.join(path, "build", "out-link")), "junction");
+      h.fs.dir(win32.join(path, "node_modules"));
+      h.fs.nodes.set(key(win32.join(path, "node_modules", "dep-link")), "junction"); // dependency dirs are skipped
+    };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease.verifiedResetBase).toBe(C1);
+    expect(h.fs.removed.filter(r => r.path.startsWith(slot))).toEqual([
+      { path: win32.join(slot, "dist-link"), recursive: false },
+      { path: win32.join(slot, "build", "out-link"), recursive: false },
+    ]);
+    expect(await h.fs.lstat(win32.join(slot, "dist-link"))).toBeNull();
+    expect(await h.fs.lstat(win32.join(slot, "build", "out-link"))).toBeNull();
+    expect(await h.fs.lstat(win32.join(slot, "tracked-link")), "a tracked link stays").not.toBeNull();
+    expect(await h.fs.lstat(win32.join(slot, "node_modules", "dep-link")), "node_modules stays").not.toBeNull();
+    expect(h.git.log, "no checkout or clean after the add").toEqual([`add ${key(slot)}`]);
+  });
+
+  it("gives no proof when the link sweep stops at its entry cap", async () => {
+    const h = harness();
+    const slot = slotPath("slot-1");
+    const status = vi.spyOn(h.git, "statusPorcelain");
+    const provision = h.prov.provision.bind(h.prov);
+    h.prov.provision = async (path, detection, opts) => {
+      await provision(path, detection, opts);
+      const readdir = h.fs.readdir.bind(h.fs);
+      // One entry more than the cap, none of them real: the sweep counts them and stops before it reads git.
+      h.fs.readdir = async (p) => key(p) === key(path) ? Array.from({ length: SLOT_SWEEP_MAX_ENTRIES + 1 }, () => "x") : readdir(p);
+    };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease).toMatchObject({ slot: "slot-1", path: slot, commit: C1 });
+    expect(lease.verifiedResetBase, "launch resets it, as before").toBeUndefined();
+    expect(status).not.toHaveBeenCalled();
+  }, 60_000); // the real cap is two million entries: the sweep walks all of them
+
+  it("gives no proof when the created slot directory is itself a link; the forced reset then refuses it", async () => {
+    const h = harness();
+    const slot = slotPath("slot-1");
+    const status = vi.spyOn(h.git, "statusPorcelain");
+    const provision = h.prov.provision.bind(h.prov);
+    h.prov.provision = async (path, detection, opts) => {
+      await provision(path, detection, opts);
+      h.fs.nodes.set(key(path), "junction");
+      h.fs.targets.set(key(path), "d:/elsewhere");
+    };
+    await h.pool.open();
+    const lease = await h.pool.acquire(PLAN, "task-1", C1);
+    expect(lease).toMatchObject({ slot: "slot-1", path: slot, commit: C1 });
+    expect(lease.verifiedResetBase).toBeUndefined();
+    expect(status).not.toHaveBeenCalled();
+    // The reset's own sweep asserts the same real slot dir and throws: launch's fallback does not run on a linked slot.
+    await expect(h.pool.reset(lease.slot, C1)).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
+  });
+
+  it("never proves a recreated slot, even when HEAD is the base and the tree is clean", async () => {
+    const h = harness();
+    await h.pool.open();
+    h.prov.error = new Error("boom");
+    await expect(h.pool.acquireSpecial(PLAN, "ci")).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
+    expect(h.marker("ci").state).toBe("broken");
+    h.prov.error = null;
+    const lease = await h.pool.acquireSpecial(PLAN, "ci"); // claimSpecial answers "recreate" for a broken special slot
+    expect(h.git.log).toContain(`remove ${key(slotPath("ci"))}`);
+    expect(await h.git.revParse(lease.path, "HEAD")).toBe(C1);
+    expect(await h.git.statusPorcelain(lease.path)).toEqual([]);
+    expect(lease.verifiedResetBase).toBeUndefined();
+  });
+
   it("reset moves a leased slot to another commit and re-provisions on drift", async () => {
     const h = harness();
     await h.pool.open();

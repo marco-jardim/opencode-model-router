@@ -1099,12 +1099,26 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
    * HEAD is `base` and `git status` reports nothing (no tracked change, no untracked file that is not ignored). That is
    * the end state resetRoutine verifies, and on this tree a reset would change nothing: its checkout targets the HEAD the
    * slot already has, and its clean keeps the dependency dirs and everything the install produced (recordProduced lists
-   * every path `clean -x` would delete right after the install), so it deletes nothing. Its link sweeps only protect that
-   * checkout and clean. An install that moved HEAD, changed a tracked file or left an untracked file fails the proof,
-   * and launch resets the slot as before. A read error is no proof either.
+   * every path `clean -x` would delete right after the install), so it deletes nothing. An install that moved HEAD,
+   * changed a tracked file or left an untracked file fails the proof, and launch resets the slot as before.
+   *
+   * The proof is no weaker than the reset on links: before it reads git it does what the reset's whole-slot sweep does
+   * (`assertRealSlotDir`, then `sweepLinks` with the same options, so an install-created untracked or ignored link outside
+   * node_modules/.venv is removed, every directory's real path must stay inside the slot, and the entry cap applies). A
+   * slot that is itself a link, a sweep that stops at the cap and any error (a read error included) are no proof: launch
+   * then runs the forced reset, which decides as it always did (it throws E_SLOT_BROKEN for the first two).
+   *
+   * What the skipped reset no longer does, and this proof does not replace: it does not retry a transient local LFS
+   * restore failure before the first task, and it does not quit a leftover MERGE_HEAD or sequencer state (`checkoutDetach`
+   * does). Neither can come from `worktree add` into a new directory. The seam has no cheap read of that state (the check is
+   * private to `checkoutDetach`), so none is added here.
    */
   async function cleanAt(path: string, base: string): Promise<boolean> {
     try {
+      await assertRealSlotDir(d.fs, path, platform);
+      const tracked = new Set(await d.git.trackedLinks(path));
+      const sweep = await sweepLinks({ fs: d.fs, clock: d.clock, platform }, path, { skipDependencyDirs: true, tracked });
+      if (sweep.truncated) return false;
       return await d.git.revParse(path, "HEAD") === base && (await d.git.statusPorcelain(path)).length === 0;
     } catch {
       return false;

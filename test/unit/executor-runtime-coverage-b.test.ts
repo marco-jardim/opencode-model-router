@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCapacityController } from "../../src/executor/capacity.js";
-import { taskBranchName } from "../../src/executor/git.js";
-import { createLedgerStore } from "../../src/executor/ledger.js";
+import { taskBranchName, type GitOps } from "../../src/executor/git.js";
+import { createLedgerStore, createNodeFileSystem } from "../../src/executor/ledger.js";
 import type { PlanBindInput, PlanRoleBindings } from "../../src/executor/launch.js";
 import {
   createExecutorRuntime,
@@ -23,6 +23,8 @@ import {
 } from "../../src/executor/runtime.js";
 import type { ReconcileFeed } from "../../src/executor/recovery.js";
 import { createScheduler } from "../../src/executor/schedule.js";
+import { createSlotPool } from "../../src/executor/slots/pool.js";
+import type { Provisioner } from "../../src/executor/slots/provision.js";
 import {
   ExecutorError,
   formatInboxId,
@@ -1130,6 +1132,58 @@ describe("reprovisionSlot", () => {
     expect(h.state("T1")).toBe("verifying");
     expect(h.task("T1").slot).toBe(stale);
     expect(h.verifier.calls).toEqual([]);
+  });
+
+  it("a slot the real pool just created at the branch tip carries its proof: no save, no reset, only the detach", async () => {
+    const h = await mk(planOf([task("T1")]));
+    await verifyingAfterCrash(h);
+    const TIP = "d".repeat(40);
+    h.git.answers.set("rev-parse", () => ({ stdout: `${TIP}\n` }));
+    // The pool is real (marker I/O, worktree add, proof); only its git and provisioning are doubles.
+    const fs = createNodeFileSystem(), heads = new Map<string, string>();
+    const root = await fs.realpath(h.root);
+    const unused = async (): Promise<never> => { throw new Error("unexpected pool git operation"); };
+    const poolGit: GitOps = {
+      planId: PLAN_ID, version: unused, checkRefFormat: unused, worktreeList: unused, worktreeRemove: unused,
+      addAll: unused, commit: unused, rebaseOnto: unused, rebaseAbort: unused, cherryPick: unused, revert: unused,
+      mergeFfOnly: unused, isAncestor: unused, tag: unused, deleteRefs: unused, branchForce: unused,
+      async worktreeAdd(path, commit) { await fs.mkdir(path); heads.set(path, commit); },
+      async verifySlotPointers() { return { gitdir: "unused", common: "unused" }; },
+      async checkoutDetach(path, commit) { heads.set(path, commit); },
+      async revParse(path, rev) { return rev === "HEAD" ? heads.get(path) ?? SHA : rev; },
+      async cleanTracked() {}, async cleanForChecks() {}, async cleanPreview() { return []; },
+      async trackedLinks() { return []; }, async lsFiles() { return []; }, async statusPorcelain() { return []; },
+      async diffNames() { return []; },
+    };
+    const provisioner: Provisioner = {
+      detect: async () => ({ managers: [], manifests: {}, yarnBerry: false, editable: false, python: null }),
+      provision: async () => {},
+    };
+    const pool = createSlotPool({ planId: PLAN_ID, repoKey: "repo-key", toplevel: REPO,
+      slotsDir: join(root, "physical-slots"), markersDir: join(root, "markers"), executorHome: root,
+      maxParallel: 1, fs, git: poolGit, clock: h.clock, provisioner });
+    await pool.open();
+    h.deps.slots = pool;
+    const add = vi.spyOn(poolGit, "worktreeAdd"), checkout = vi.spyOn(poolGit, "checkoutDetach");
+    const clean = vi.spyOn(poolGit, "cleanTracked"), reset = vi.spyOn(pool, "reset");
+    try {
+      await h.reattach();
+      await h.runtime.settled();
+      await until(() => h.state("T1") === "verified", "T1 verified on its re-provisioned slot");
+
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.mock.calls[0]?.[1], "created at the branch tip").toBe(TIP);
+      expect(checkout).not.toHaveBeenCalled();
+      expect(clean).not.toHaveBeenCalled();
+      expect(reset, "the proof of the tip spares the pool reset").not.toHaveBeenCalled();
+      const slotPath = need(add.mock.calls[0]?.[0], "created slot path");
+      // No save of the (empty) new slot either: the only git command run in it is the detach at the tip.
+      expect(h.git.calls.filter((c) => c.cwd === slotPath).map((c) => c.args.join(" "))).toEqual([`switch --detach ${TIP}`]);
+      expect(await pool.get("slot-1")).toMatchObject({ state: "leased", commit: TIP });
+    } finally {
+      await h.close();
+      pool.close();
+    }
   });
 
   it("an unavailable pool leaves nothing to return (line 2855 without a slot)", async () => {
