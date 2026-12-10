@@ -1175,6 +1175,69 @@ describe("static engine: timing rows feed the background decision", () => {
   }, 30_000);
 });
 
+/**
+ * The pending line (`router guarantees pending`) is what a request shows while a finished child's processing outlasts the context
+ * hook's settle wait. A parent whose turn ends on that line gets the annotation once, as an entry that resumes it.
+ */
+describe("late annotation wake: a deferred child whose finish outlasts the settle wait", () => {
+  const deferred = { background: true, prompt: "VERIFY:deferred\nChange the code.\n[acceptance]\ncheck: testsPass command=\"npm test\"\n[/acceptance]" };
+  const lateWakes = (h: BgHost) => h.synthetic.filter((s) => s.resume === true && s.sessionID === ORCH && s.text.includes("[router] unverified · vrf_"));
+  const rootEnds = (h: BgHost, id: string): void => h.emit({ type: "session.execution.succeeded", id, created: 5, data: { sessionID: ORCH } });
+
+  async function launched(h: BgHost): Promise<void> {
+    h.emit(created(CHILD, ORCH));
+    const call = await h.before(dispatch(deferred));
+    await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    await request(h, [user("continue")]); // the root request that teaches the adapter the parent is a root
+    childSays(h, CHILD, "the child's answer");
+  }
+
+  it("the pending line was shown and the parent's turn ended: one resume entry carries the annotation", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    const api = finishApiOf(h);
+    const original = api.finish.bind(api);
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    vi.spyOn(api, "finish").mockImplementation(async (...args: Parameters<typeof original>) => {
+      await gate;
+      return original(...args);
+    });
+    h.emit(ended(CHILD));
+    await vi.waitFor(async () => {
+      expect(allText(await request(h, [user("continue")]))).toContain("router guarantees pending");
+    }, { timeout: 15_000, interval: 50 });
+    rootEnds(h, "ev-end-orch-late");
+    await h.drain();
+    expect(lateWakes(h)).toEqual([]);
+    open();
+    await h.settled();
+    const wakes = lateWakes(h);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.text).toContain("[router] Completed since your last turn:");
+    expect(wakes[0]?.text).toContain(`(${CHILD})`);
+    expect(wakes[0]?.metadata).toMatchObject({ router: { kind: "late-annotation" } });
+    // The annotation was handed over: the next request does not show it again.
+    const next = allText(await request(h, [user("continue")]));
+    expect(next).not.toContain("[router] unverified · vrf_");
+    expect(next).not.toContain("router guarantees pending");
+    expect(lateWakes(h)).toHaveLength(1);
+  }, 60_000);
+
+  it("the finish is fast: the annotation is in the request, the parent's turn end posts nothing", async () => {
+    const h = await boot("auto");
+    await launched(h);
+    h.emit(ended(CHILD));
+    await h.settled();
+    const state = allText(await request(h, [user("continue")]));
+    expect(state).toContain("[router] unverified · vrf_");
+    expect(state).not.toContain("router guarantees pending");
+    rootEnds(h, "ev-end-orch-fast");
+    await h.settled();
+    expect(lateWakes(h)).toEqual([]);
+  }, 60_000);
+});
+
 describe("a restart between the ack and the end (R18)", () => {
   it("an inflight record without processed is recovered when its parent is seen: finished -> processed", async () => {
     const journal = `${JSON.stringify({ v: 1, kind: "inflight", key: `${CHILD}\u0000call-old`, callID: "call-old", parentSessionID: ORCH, childSessionID: CHILD, label: "fast \"x\"", agent: "fast", description: "x", verifying: false, verificationMode: "none", hold: null, at: Date.now() })}\n`;

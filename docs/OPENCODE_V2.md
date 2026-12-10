@@ -277,7 +277,10 @@ running, and the line `Do not report the task done while dispatches are listed h
 section with nothing to list is left out, and under `routing.background.mode: "off"` none
 of the three is rendered, unless a call with verification or a role call ran in the background
 anyway (#191, see **`off` and v1** above). Like the rest of the state they exist only on a root
-orchestrator session and are never written to its history.
+orchestrator session and are never written to its history. One exception: when the parent's
+turn ends while a child's line still says `router guarantees pending`, the router posts that
+child's annotation once, as an entry that resumes the parent, when its processing ends (not
+if a request already showed the annotation, and not if the pending line was never shown).
 
 ## Child sessions, cancellation and verification
 

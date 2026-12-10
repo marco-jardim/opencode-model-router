@@ -170,8 +170,13 @@ Annotations:
 - **Background** dispatches get their annotations (budget, authority, depth banner, verification handle) in the
   "completed" section of the turn-state tail, on every request of the parent's next turn. When the context hook builds
   the first request after a completion, it waits up to 2000 ms for `settled(child)`. If the child is not settled by
-  then, the section says "router guarantees pending" and the annotation appears in the next request.
-- Past messages are never rewritten for annotations, and nothing is appended to history for them.
+  then, the section says "router guarantees pending" and the annotation appears in the next request. If the parent's
+  turn ends while the line is pending, the router posts the annotation once, as an entry that resumes the parent, when
+  processing ends. No wake follows when a request already showed the annotation or when the pending line was never
+  shown. `COMPLETION_SETTLE_MS` equals `DEFERRED_FINISH_MS`, so a deferred finish that uses its whole deadline produces
+  the pending line: the case is not rare under load.
+- Past messages are never rewritten for annotations. Nothing is appended to history for them, except that one late
+  entry.
 
 **What the contracts change.**
 

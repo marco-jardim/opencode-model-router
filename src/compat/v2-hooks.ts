@@ -4376,6 +4376,18 @@ export async function registerV2Hooks(
           restoredDispatches.delete(attempt.callID);
           return dispatch;
         },
+        // The parent's turn ended on the pending line: the annotation resumes it once. A failed post rejects; the processor logs it.
+        ...(typeof syntheticRaw !== "function" ? {} : {
+          wakeParent: async (attempt: Attempt, text: string): Promise<void> => {
+            await Reflect.apply(syntheticRaw, ctx.session, [{
+              sessionID: attempt.parentSessionID,
+              text,
+              description: "Model router notice",
+              metadata: { router: { kind: "late-annotation", child: attempt.childSessionID, callID: attempt.callID } },
+              resume: true,
+            }]);
+          },
+        }),
       });
       const closing = processor;
       closeAttempt = (attempt, cause) => closing.closeUnknown(attempt, cause);

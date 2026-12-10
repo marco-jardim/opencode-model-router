@@ -448,6 +448,8 @@ export interface Attempt extends CallRecord {
   pendingShown: boolean;
   waitedOnce: boolean;
   shownInTurn?: number;
+  /** The parent's turn ended while the pending line was shown: the annotation is posted once, as a resume entry, when processing ends. */
+  owedWake?: boolean;
 }
 
 export interface EndFact {
@@ -1543,6 +1545,11 @@ export interface CompletionDeps {
    * UNVERIFIABLE when it has nothing to verify with).
    */
   restoredDispatch?(a: Attempt): RestoredDispatch | undefined;
+  /**
+   * Posts `text` (the rendered `Completed since your last turn` block) to the attempt's parent as an entry that resumes it. Rejects
+   * when the post failed; the processor logs that and keeps the annotation for the parent's next request.
+   */
+  wakeParent?(a: Attempt, text: string): Promise<void>;
 }
 
 export interface CompletedLine {
@@ -1692,6 +1699,33 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     if (a.state === "held" && !deps.held.isHeld(a.childSessionID)) a.state = "released";
   }
 
+  function annotationText(a: Attempt): string {
+    return a.annotations.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * An attempt whose pending line was shown and whose parent's turn ended before it saw the annotation: the annotation is posted
+   * once, as an entry that resumes the parent. True when it was posted (the attempt is then released). Never throws: a failed post is
+   * logged and the attempt keeps its state, so the next request still shows the line.
+   */
+  async function wakeLate(a: Attempt): Promise<boolean> {
+    if (deps.wakeParent === undefined || a.annotations.length === 0) return false;
+    a.owedWake = false;
+    const text = renderCompleted([{ child: a.childSessionID, label: attemptLabel(a), text: annotationText(a) }]);
+    if (text === undefined) return false;
+    const prior = a.state;
+    a.state = "processing"; // a request that arrives meanwhile shows no second copy of the line
+    try {
+      await deps.wakeParent(a, text);
+      a.state = "released";
+      return true;
+    } catch (error) {
+      a.state = prior;
+      warnSafe(deps.logger, "[router] late annotation not posted to the parent", { callID: a.callID, child: a.childSessionID, error: errorText(error) });
+      return false;
+    }
+  }
+
   async function readSafe(child: string): Promise<{ outcome?: EndFact["outcome"]; text?: string } | undefined> {
     try {
       return await deps.readChildResult(child);
@@ -1791,6 +1825,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
 
     if (handle === undefined) {
       a.state = "annotated";
+      if (a.owedWake === true) await wakeLate(a);
       return;
     }
     if (holdForGate !== undefined && result.verification.kind === "held") {
@@ -1833,6 +1868,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       releaseHandleSafe(handle);
     }
     a.state = deps.held.isHeld(a.childSessionID) ? "held" : handle !== undefined ? "released" : "annotated";
+    if (a.state === "annotated" && a.owedWake === true) await wakeLate(a);
   }
 
   async function run(child: string, trigger: Trigger): Promise<void> {
@@ -1919,7 +1955,8 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
         } else if (a.state === "annotated" || (a.state === "closed-unknown" && a.annotations.length > 0)) {
           if (a.shownInTurn !== undefined && a.shownInTurn !== turn) continue;
           a.shownInTurn = turn;
-          const text = a.annotations.join(" ").replace(/\s+/g, " ").trim();
+          a.owedWake = false;
+          const text = annotationText(a);
           lines.push({ at, line: line(text.length > 0 ? text : "completed"), attempt: a, annotated: true });
         }
       }
@@ -1935,6 +1972,10 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     endTurn(parent) {
       for (const a of reg.listForParent(parent)) {
         if (a.state === "annotated" && a.shownInTurn !== undefined) a.state = "released";
+        else if (a.hold === undefined && a.pendingShown) {
+          if (a.state === "child-ended" || a.state === "processing") a.owedWake = true;
+          else if (a.state === "annotated" && a.shownInTurn === undefined && a.owedWake !== false) void wakeLate(a);
+        }
         refresh(a);
       }
       turns.delete(parent);
