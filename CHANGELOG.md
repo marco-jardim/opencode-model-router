@@ -30,6 +30,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolver and the same cached probes as dispatches, and the grader runs on the next tier that is not down; its
   timeout follows that tier and the verdict records the model used.
 
+### Fixed
+
+- **A plan whose repository's install step leaves a git operation in progress no longer pauses at its first
+  integration.** The install runs in every slot, the integration and `ci` slots included. When it left a merge or a
+  cherry-pick in progress (a `MERGE_HEAD` or `CHERRY_PICK_HEAD` in the worktree's git directory) with a clean tree, only
+  task slots were checked: the queue reset the integration slot when its HEAD differed or `git status` was not empty,
+  and neither shows an operation in progress. The first fast-forward then failed (`git merge failed (exit 128)`), the
+  plan paused with a critical item, and unpausing failed the same way. This is not a 2.15.2 regression: the integration
+  slot never had the check. Now every acquisition of an integration or `ci` slot in which an install ran (a new or
+  recreated slot, a re-install after a manifest change, a repaired stage) gives the slot the same proof a new task slot
+  gets, and resets it when the proof fails. A slot that is already leased is checked the first time it is handed out
+  after the plugin starts, in a new process or after a reload of the plugin in a running one: a read of its git
+  directory (the slot-pointer verification, then one `lstat` per entry, no git process) must show no merge,
+  cherry-pick, revert or rebase in progress, and the slot is reset otherwise; a bisect is left alone (the reset does
+  not end it, and it does not stop a fast-forward). Once is enough: an install is followed by the proof at the
+  acquisition where it ran or by a second reset, and a git operation the plugin starts in the slot is finished or
+  aborted by whoever holds it, or reset by the next step that uses the slot, so a later hand-out reads and resets
+  nothing. After a reload of the plugin in a running process, that first check can meet a revert the previous instance
+  is still building (one that outlived its shutdown wait): the slot is reset under it, the revert's commit fails or is
+  left on no branch, and the integration branch does not move. So a plan that was already paused this way, or whose
+  process stopped before the proof ran, is repaired the first time a new process acquires its integration slot (the
+  integration resume after a restart, which taking up this fix needs anyway), not by an unpause in the process that
+  paused it.
+
 ## [2.15.2] - 2026-12-10
 
 ### Security

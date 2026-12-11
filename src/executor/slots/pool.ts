@@ -83,8 +83,10 @@ function pathApi(platform: NodeJS.Platform): typeof win32 {
   return platform === "win32" ? win32 : posix;
 }
 
+/** Entries of a worktree's git directory that show an operation the reset ends (`checkoutDetach` quits it). */
+const QUIT_STATE_ENTRIES: readonly string[] = [...new Set(GIT_OPERATION_STATES.flatMap(state => state.files))];
 /** Entries of a worktree's git directory that show an operation in progress: what `checkoutDetach` quits, and a bisect. */
-const OPERATION_STATE_ENTRIES: readonly string[] = [...new Set([...GIT_OPERATION_STATES.flatMap(state => state.files), "BISECT_LOG"])];
+const OPERATION_STATE_ENTRIES: readonly string[] = [...QUIT_STATE_ENTRIES, "BISECT_LOG"];
 
 function shapeApi(p: string): typeof win32 {
   return /^[A-Za-z]:[\\/]|^[\\/]{2}/.test(p) ? win32 : posix;
@@ -799,7 +801,7 @@ function isStage(rec: SlotRecord): rec is StageRecord {
 interface AcquireSpec {
   kind: SlotRecord["kind"];
   owner: string;
-  /** Canonical commit: the base for a task slot, the toplevel HEAD for a special slot (used only to create it). */
+  /** Canonical commit: the base for a task slot, the plan's integration head for a special slot (used only to create it). */
   base: string;
 }
 
@@ -832,6 +834,10 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   const abort = new AbortController();
   /** Paths provisioning produced besides the dependency dirs (for example `*.egg-info`), per slot: kept by every clean. */
   const produced = new Map<string, string[]>();
+  /** Slots an install ran in since their `work` began: the install is repository-controlled and may leave an operation in progress. */
+  const installed = new Set<string>();
+  /** Special slots this pool has handed out (staged or checked): a later hand-out of one that is `leased` reads nothing. */
+  const handedOut = new Set<string>();
   /** The executable snapshot of each provisioned slot (path, size, mtime), registered with the slot environment. */
   const binsOf = new Map<string, SlotBin[]>();
 
@@ -992,6 +998,7 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   }
 
   async function install(rec: SlotRecord, detection: Detection, fresh: boolean): Promise<void> {
+    installed.add(rec.slot);
     await d.provisioner.provision(rec.path, detection, { fresh, signal: abort.signal });
     await recordProduced(rec, detection.managers);
     await recordBins(rec, detection.managers);
@@ -1136,6 +1143,81 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * A special slot (integration, ci) is used where its acquisition leaves it, and the queue's own reset before its first
+   * git write is conditional on HEAD and `git status`, which show no operation in progress. So an acquisition in which an
+   * install ran (a new or recreated slot, a drift install on reuse, a repaired stage) hands it out only after the same
+   * proof a task slot gets: HEAD at the slot's commit, nothing to report, no operation in progress. When that fails the
+   * slot is reset, as `reset` does. Without an install in this acquisition nothing is read or run.
+   */
+  async function clearInstallState(rec: SlotRecord): Promise<SlotRecord> {
+    const commit = need(rec.commit, "commit", rec.slot);
+    if (await cleanAt(rec.path, commit)) return rec;
+    const resetting = await save({ ...rec, state: "resetting" });
+    return (await stageReset(staged(resetting), true)).rec;
+  }
+
+  /**
+   * A special slot that is already `leased` when this pool first hands it out is handed out without a stage, and nothing
+   * in this pool has proved it since its install. A pool is opened per plan per executor: a restarted process opens a new
+   * one, and so does a new executor in the same process (a plugin reload) or a plan id compiled again after a purge. What
+   * an earlier pool proved is not known here, and a plan paused with an operation in progress in its integration slot, or
+   * one whose process died between the lease and that proof, must recover when it is next acquired. So on that first
+   * hand-out, and only then (`work`, `handedOut`), the one thing the queue's reset condition cannot see is read: an
+   * operation in progress that the reset ends, i.e. the entries of GIT_OPERATION_STATES in the worktree's git directory
+   * (the slot-pointer verification gives it, then one `lstat` per entry, no git process). A BISECT_LOG is not read:
+   * `checkoutDetach` does not end a bisect, so a reset for it would run again at every check, and a bisect does not stop
+   * the queue's fast-forward.
+   *
+   * Once per pool is enough. An install this pool runs in a special slot is followed by the proof of the acquisition it
+   * ran in (`clearInstallState`) or, when it ran inside a reset (`reset`, this function), by a second reset; the checks
+   * run `cleanForChecks` in a special slot right after such a reset (`prepare`), so it finds no drift to install. The
+   * plugin's own operation in such a slot, a revert being built, is finished or aborted by its holder, or reset by the
+   * next step that uses the slot: a `commit` that fails after `revert --no-commit` leaves REVERT_HEAD, and a failing
+   * conflict listing throws before the abort; the retry's `prepare` then resets the slot, or the rollback of the entry
+   * aborts the revert and resets it. A later hand-out of the leased slot by the same pool reads and resets nothing, so it
+   * never touches a slot its holder may be running git in (a revert between `revert --no-commit` and `commit`, a suite).
+   *
+   * That holds per pool only. A new pool in the same process still checks on its first hand-out. When an executor is
+   * replaced while a lane of the old one outlives the bounded wait of its dispose (the runtime waits for the queue's
+   * dispose at most QUEUE_DISPOSE_MS, the queue for its lanes at most 30 s, then releases the repository lock), the new
+   * pool's check can find the REVERT_HEAD of a revert that lane is building and reset the slot under it. The lane's
+   * `commit` then fails (the reset left nothing to commit) or its commit is left unreferenced. It does not move the
+   * integration branch: the new pool exists only after the old executor's dispose, which aborted the lane's signal
+   * first, and the branch update is preceded by a check of that signal.
+   *
+   * - No entry: the slot is handed out as it is, nothing written.
+   * - An entry: HEAD is read and the slot is reset there (the record's commit can lag HEAD in the integration slot, whose
+   *   fast-forwards record no commit), so the reset quits the operation and cleans without moving the slot.
+   * - The pointers, an entry or HEAD cannot be read: one warning, and the slot is reset at the record's commit. An
+   *   unreadable slot is no proof (`cleanAt` says the same); the reset verifies the pointers first and either repairs the
+   *   slot or fails closed and breaks it. That commit may be behind HEAD, which is safe: HEAD is detached in a special
+   *   slot (`worktreeAdd --detach`, `checkoutDetach`). The reset quits the operation states (`<operation> --quit`, which
+   *   moves neither HEAD nor a ref), checks out detached and cleans, and after a drift install does all of it once more:
+   *   none of its git commands moves a branch ref (the integration branch least of all), and every user of the slot
+   *   brings it to the commit it needs before it uses it (the queue resets it before its fast-forward unless HEAD is
+   *   already the head it integrates onto and `git status` is empty; the checks' `prepare` resets it before a revert
+   *   build or a suite).
+   */
+  async function clearOperation(rec: SlotRecord): Promise<SlotRecord> {
+    let head = need(rec.commit, "commit", rec.slot);
+    try {
+      const { gitdir } = await d.git.verifySlotPointers(rec.path);
+      let operation = false;
+      for (const entry of QUIT_STATE_ENTRIES) {
+        if (await d.fs.lstat(api.join(gitdir, entry)) === null) continue;
+        operation = true;
+        break;
+      }
+      if (!operation) return rec;
+      head = await d.git.revParse(rec.path, "HEAD");
+    } catch (error) {
+      logger?.warn(`slot ${rec.slot} could not be checked for a git operation in progress (${messageOf(error)}); resetting it at ${head}`);
+    }
+    const resetting = await save({ ...rec, state: "resetting", commit: head });
+    return (await stageReset(staged(resetting), true)).rec;
   }
 
   /** `reset` routine (memo 4.3): pointers, link sweep, checkout, clean; HEAD and status verified; one retry. */
@@ -1290,10 +1372,14 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
   async function work(slot: string, mode: ClaimMode, spec: AcquireSpec): Promise<SlotAcquisition> {
     const acquired = (record: SlotRecord): SlotLease => {
       const lease = leaseOf(record);
+      if (spec.kind !== "task") handedOut.add(slot);
       observe("slot-acquire-result", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode,
         result: mode === "create" || mode === "recreate" ? "created" : "reused" }));
       return lease;
     };
+    installed.delete(slot);
+    // A task slot's launch resets it (or proves it clean, `cleanAt` below); a special slot has no launch step of its own.
+    const afterInstall = async (record: SlotRecord): Promise<SlotRecord> => (spec.kind !== "task" && installed.delete(slot) ? clearInstallState(record) : record);
     let rec = records.get(slot);
     if (rec === undefined) {
       observe("slot-acquire-result", () => ({ slot, kind: spec.kind, taskId: taskIdOf(spec.owner), mode, result: "failed" }));
@@ -1316,13 +1402,16 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       }
       if (rec.state === "leased") {
         if (rec.owner !== spec.owner) throw unavailable();
-        return acquired(rec);
+        return acquired(spec.kind === "task" || handedOut.has(slot) ? rec : await clearOperation(rec));
       }
       if (rec.state === "broken" || rec.state === "retired") {
         throw new ExecutorError("E_SLOT_BROKEN", `slot ${slot} is ${rec.state}`, { slot, state: rec.state });
       }
       if (spec.kind !== "task" && rec.state === "resetting" && firstRun) {
-        // A special slot is leased at its current HEAD; the queue resets it afterwards.
+        // A special slot is leased at its current HEAD; the queue resets it when that is not the head it integrates onto or
+        // `git status` is not empty, and `afterInstall` below resets it when an install of this acquisition left it unclean
+        // or mid-operation (a leased one is checked for an operation in progress by `clearOperation` the first time this
+        // pool hands it out).
         rec = await save({ ...rec, commit: await d.git.revParse(rec.path, "HEAD") });
       }
       // A full reset in this acquisition proves launch cleanliness, and so does a task slot this acquisition added at the
@@ -1330,13 +1419,13 @@ export function createSlotPool(d: SlotPoolDeps): OpenSlotPool {
       // remain unproven, even if their marker already names the requested base.
       if (mode === "reset" && rec.state === "resetting" && rec.commit === spec.base) {
         const reset = await stageReset(staged(rec));
-        const lease = acquired(reset.rec);
+        const lease = acquired(await afterInstall(reset.rec));
         // Install hooks can dirty tracked files or move HEAD after resetRoutine verified them.
         // Withhold the proof so launch's forced reset restores the requested base in that case.
         return reset.provisioned ? lease : { ...lease, verifiedResetBase: spec.base };
       }
       const added = mode === "create" && firstRun && spec.kind === "task" && rec.state === "creating" && rec.commit === spec.base;
-      const done = await driveStage(staged(rec), firstRun);
+      const done = await afterInstall(await driveStage(staged(rec), firstRun));
       // The proof reads the slot (the link sweep and git), so it runs before the row that says the acquire is done.
       const proven = added && await cleanAt(done.path, spec.base);
       const lease = acquired(done);

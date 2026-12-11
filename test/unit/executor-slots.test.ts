@@ -1351,6 +1351,226 @@ describe("SlotPool special slots", () => {
   });
 });
 
+// An install can leave a merge in progress, and the integration queue's own reset is conditional on HEAD and `git status`,
+// which show none. A leased special slot is handed out again without a stage (resume, restart, the queue's next
+// acquisition), so what an earlier acquisition proved lives in no pool that comes later.
+describe("SlotPool special slots with a git operation in progress", () => {
+  const GITDIR = `${TOP}\\.git\\worktrees\\x`;
+  const MERGE_HEAD = win32.join(GITDIR, "MERGE_HEAD");
+  const KINDS = ["integration", "ci"] as const;
+  const merging = async (h: Harness): Promise<boolean> => await h.fs.lstat(MERGE_HEAD) !== null;
+  /** A pool over a leased special slot, as a process that never ran its install finds it (no tracked manifest: no drift install). */
+  const leasedSlot = (kind: "integration" | "ci", over: Partial<SlotRecord> = {}): Harness => {
+    const h = seeded([record(kind, { state: "leased", owner: kind, commit: C1, ...over })], [slotPath(kind)]);
+    h.git.files = { "README.md": "x" };
+    return h;
+  };
+  /** What real `git checkout --detach` does first: it quits the merge. The fake otherwise leaves the git directory alone. */
+  const quitsMergeOnCheckout = (h: Harness): void => {
+    const checkout = h.git.checkoutDetach.bind(h.git);
+    h.git.checkoutDetach = async (slot, commit) => {
+      await checkout(slot, commit);
+      await h.fs.rm(MERGE_HEAD, { recursive: false }).catch(() => undefined);
+    };
+  };
+  const plantsMergeOnInstall = (h: Harness): void => {
+    const provision = h.prov.provision.bind(h.prov);
+    h.prov.provision = async (path, detection, opts) => {
+      await provision(path, detection, opts);
+      h.fs.put(MERGE_HEAD, `${C3}\n`);
+    };
+  };
+
+  it.each(KINDS)("a leased %s slot with a merge in progress is reset at its current HEAD by a pool that never saw the install", async (kind) => {
+    const h = leasedSlot(kind);
+    h.git.heads.set(key(slotPath(kind)), C2); // the marker's commit lags: the reset goes to where the slot is
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    quitsMergeOnCheckout(h);
+    await h.pool.open();
+    const lease = await h.pool.acquireSpecial(PLAN, kind);
+    expect(lease).toEqual({ slot: kind, path: slotPath(kind), planId: PLAN, owner: kind, commit: C2 });
+    expect(await merging(h), "MERGE_HEAD survived the acquisition").toBe(false);
+    expect(h.states(kind)).toEqual(["resetting", "leased"]);
+    expect(h.git.log).toEqual([`checkout ${key(slotPath(kind))} 22`, `clean ${key(slotPath(kind))}`]);
+    expect(h.marker(kind)).toMatchObject({ state: "leased", owner: kind, commit: C2 });
+    expect(h.prov.calls, "no install: nothing here is a provisioning").toEqual([]);
+  });
+
+  /** After a hand-out: the reads and writes the next hand-out of the same pool must not make. */
+  const watch = (h: Harness, kind: "integration" | "ci") => {
+    const log = [...h.git.log], writes = h.fs.markerWrites.length;
+    const lstat = vi.spyOn(h.fs, "lstat");
+    const pointers = vi.spyOn(h.git, "verifySlotPointers");
+    const revParse = vi.spyOn(h.git, "revParse");
+    return async (): Promise<void> => {
+      expect(h.git.log, "no checkout and no clean").toEqual(log);
+      expect(h.fs.markerWrites, "no marker is written").toHaveLength(writes);
+      expect(pointers, "the git directory is not read").not.toHaveBeenCalled();
+      expect(lstat.mock.calls.map(([p]) => key(p)).filter(p => p.startsWith(`${key(GITDIR)}/`))).toEqual([]);
+      expect(revParse.mock.calls.filter(([cwd]) => key(cwd) === key(slotPath(kind))), "no rev-parse in the slot").toEqual([]);
+      expect(await merging(h), "the merge is left to its holder").toBe(true);
+    };
+  };
+
+  it.each(KINDS)("a leased %s slot is checked on the first hand-out of a pool only: a merge planted after it is not read or reset", async (kind) => {
+    const h = leasedSlot(kind);
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    quitsMergeOnCheckout(h);
+    await h.pool.open();
+    const lease = await h.pool.acquireSpecial(PLAN, kind);
+    expect(h.git.log, "precondition: the first hand-out reset the slot").toEqual([`checkout ${key(slotPath(kind))} 11`, `clean ${key(slotPath(kind))}`]);
+    expect(await merging(h)).toBe(false);
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    const untouched = watch(h, kind);
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    await untouched();
+  });
+
+  it.each(KINDS)("the %s slot staged by this pool itself is handed out again with no check: a merge planted after the stage is not read or reset", async (kind) => {
+    const h = harness();
+    h.git.files = { "README.md": "x" };
+    quitsMergeOnCheckout(h);
+    await h.pool.open();
+    const lease = await h.pool.acquireSpecial(PLAN, kind);
+    expect(h.states(kind), "precondition: this pool created the slot").toEqual(["creating", "provisioning", "leased"]);
+    h.fs.put(MERGE_HEAD, `${C3}\n`);
+    const untouched = watch(h, kind);
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    await untouched();
+  });
+
+  it.each(KINDS)("a leased %s slot with no operation in progress costs only the reads of the git directory", async (kind) => {
+    const h = leasedSlot(kind);
+    await h.pool.open();
+    const lstat = vi.spyOn(h.fs, "lstat");
+    const pointers = vi.spyOn(h.git, "verifySlotPointers");
+    const spies = (["statusPorcelain", "checkoutDetach", "cleanTracked", "cleanPreview", "lsFiles", "trackedLinks"] as const).map(op => vi.spyOn(h.git, op));
+    const revParse = vi.spyOn(h.git, "revParse");
+    const lease = await h.pool.acquireSpecial(PLAN, kind);
+    expect(lease).toEqual({ slot: kind, path: slotPath(kind), planId: PLAN, owner: kind, commit: C1 });
+    expect(pointers).toHaveBeenCalledTimes(1);
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    // The only rev-parse is the acquisition's own lookup of the integration head, in the repository: none reads the slot.
+    expect(revParse.mock.calls.filter(([cwd]) => key(cwd) !== key(TOP))).toEqual([]);
+    expect(h.git.log).toEqual([]);
+    expect(h.fs.markerWrites, "no marker is written").toEqual([]);
+    const inGitDir = lstat.mock.calls.map(([p]) => key(p)).filter(p => p.startsWith(`${key(GITDIR)}/`));
+    // The entries of the states the reset ends (GIT_OPERATION_STATES), each once; BISECT_LOG is not one of them.
+    expect(inGitDir.sort()).toEqual(["CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"].map(e => `${key(GITDIR)}/${e.toLowerCase()}`).sort());
+    expect(lstat.mock.calls.length, "a handful of reads and nothing else").toBeLessThanOrEqual(8);
+  });
+
+  it.each(KINDS)("a leased %s slot with a bisect log is handed out twice more with no reset: the reset would not end the bisect", async (kind) => {
+    const h = leasedSlot(kind);
+    const bisectLog = win32.join(GITDIR, "BISECT_LOG");
+    h.fs.put(bisectLog, "git bisect start\n");
+    await h.pool.open();
+    const lease = { slot: kind, path: slotPath(kind), planId: PLAN, owner: kind, commit: C1 };
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    expect(await h.pool.acquireSpecial(PLAN, kind)).toEqual(lease);
+    expect(h.git.log, "no checkout and no clean ran in either acquisition").toEqual([]);
+    expect(h.fs.markerWrites, "no marker is written: the slot never left `leased`").toEqual([]);
+    expect(await h.fs.lstat(bisectLog), "the bisect log is left alone").not.toBeNull();
+    expect(h.warnings).toEqual([]);
+  });
+
+  it("the save of the reset that follows an install failing: the slot is not handed out, and the next acquisition repairs it", async () => {
+    const h = harness();
+    h.git.files = { "README.md": "x", "requirements.txt": "pytest\n" };
+    plantsMergeOnInstall(h);
+    quitsMergeOnCheckout(h);
+    const write = h.fs.writeText.bind(h.fs);
+    let failing = true;
+    h.fs.writeText = async (p, data, o) => {
+      if (failing && /"state":\s*"resetting"/.test(data)) throw errno("ENOSPC", p);
+      return write(p, data, o);
+    };
+    await h.pool.open();
+    await expect(h.pool.acquireSpecial(PLAN, "integration")).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
+    expect(h.prov.calls, "precondition: the install ran and planted the merge").toHaveLength(1);
+    expect(await merging(h)).toBe(true);
+    // The record stays `leased` (a failed save leaves no stage to break), and nothing else has handed the slot out.
+    expect(await h.pool.get("integration")).toMatchObject({ state: "leased" });
+    failing = false;
+    const lease = await h.pool.acquireSpecial(PLAN, "integration");
+    expect(lease).toMatchObject({ slot: "integration", owner: "integration" });
+    expect(await merging(h), "the acquisition after the failed one repairs the slot").toBe(false);
+    expect(h.marker("integration")).toMatchObject({ state: "leased" });
+    expect(h.prov.calls, "the repair is a reset, not an install").toHaveLength(1);
+  });
+
+  it("an unreadable git directory entry is no proof: the slot is reset at the record's commit, with one warning", async () => {
+    const h = leasedSlot("integration");
+    // HEAD is not the record's commit, so the checkout below tells which of the two the reset went to.
+    h.git.heads.set(key(slotPath("integration")), C2);
+    const lstat = h.fs.lstat.bind(h.fs);
+    h.fs.lstat = async (p) => { if (key(p).endsWith("/sequencer")) throw errno("EACCES", p); return lstat(p); };
+    await h.pool.open();
+    const lease = await h.pool.acquireSpecial(PLAN, "integration");
+    expect(lease).toMatchObject({ slot: "integration", commit: C1 });
+    expect(h.states("integration")).toEqual(["resetting", "leased"]);
+    expect(h.git.log).toEqual([`checkout ${key(slotPath("integration"))} 11`, `clean ${key(slotPath("integration"))}`]);
+    expect(h.warnings).toEqual([expect.stringMatching(new RegExp(`^slot integration could not be checked for a git operation in progress \\(.*EACCES.*\\); resetting it at ${C1}$`))]);
+  });
+
+  it("a leased special slot whose pointers cannot be verified is reset, and the reset breaks it: it is never handed out", async () => {
+    const h = leasedSlot("ci");
+    h.git.badPointers.add(key(slotPath("ci")));
+    h.git.worktrees.set(key(slotPath("ci")), slotLockReason(PLAN, "ci"));
+    await h.pool.open();
+    await expect(h.pool.acquireSpecial(PLAN, "ci")).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
+    expect(h.marker("ci")).toMatchObject({ state: "broken", owner: null });
+    h.git.badPointers.clear();
+    // The next acquisition recreates it, as for any broken special slot.
+    expect(await h.pool.acquireSpecial(PLAN, "ci")).toMatchObject({ slot: "ci", owner: "ci" });
+    expect(h.git.log).toContain(`remove ${key(slotPath("ci"))}`);
+  });
+
+  describe("an install in the acquisition that leaves a merge", () => {
+    const planted = (h: Harness): void => { plantsMergeOnInstall(h); quitsMergeOnCheckout(h); };
+
+    it.each(KINDS)("a recreated %s slot ends with no operation in progress", async (kind) => {
+      const h = harness();
+      h.git.files = { "README.md": "x", "requirements.txt": "pytest\n" };
+      await h.pool.open();
+      h.prov.error = new Error("boom");
+      await expect(h.pool.acquireSpecial(PLAN, kind)).rejects.toMatchObject({ code: "E_SLOT_BROKEN" });
+      expect(h.marker(kind).state).toBe("broken");
+      h.prov.error = null;
+      planted(h);
+      const lease = await h.pool.acquireSpecial(PLAN, kind); // claimSpecial answers "recreate" for a broken special slot
+      expect(h.git.log).toContain(`remove ${key(slotPath(kind))}`);
+      expect(lease).toMatchObject({ slot: kind, owner: kind });
+      expect(await merging(h), "MERGE_HEAD survived the recreation").toBe(false);
+      expect(h.marker(kind).state).toBe("leased");
+    });
+
+    it.each(KINDS)("an interrupted provisioning stage of the %s slot, driven again, ends with no operation in progress", async (kind) => {
+      const h = seeded([record(kind, { state: "provisioning", owner: kind, commit: C1 })], [slotPath(kind)]);
+      planted(h);
+      await h.pool.open();
+      const lease = await h.pool.acquireSpecial(PLAN, kind);
+      expect(h.prov.calls, "precondition: the stage installed again").toHaveLength(1);
+      expect(lease).toMatchObject({ slot: kind, owner: kind });
+      expect(await merging(h), "MERGE_HEAD survived the repaired stage").toBe(false);
+      expect(h.states(kind)).toEqual(["leased", "resetting", "leased"]);
+    });
+
+    it.each(KINDS)("a reused %s slot reset at the requested base whose manifest drifted ends with no operation in progress", async (kind) => {
+      // HEAD is the requested base, so this goes through the reset branch of work(), not the drive of a stage.
+      const h = seeded([record(kind, { state: "ready", owner: null, commit: C1, managers: ["pip"] })], [slotPath(kind)]);
+      planted(h);
+      await h.pool.open();
+      const lease = await h.pool.acquireSpecial(PLAN, kind);
+      expect(h.prov.calls, "precondition: the seeded record has no digests, so the reset installs again").toHaveLength(1);
+      expect(lease).toMatchObject({ slot: kind, owner: kind, commit: C1 });
+      expect(lease.verifiedResetBase, "a special slot is never proven").toBeUndefined();
+      expect(await merging(h), "MERGE_HEAD survived the reset").toBe(false);
+      expect(h.marker(kind).state).toBe("leased");
+    });
+  });
+});
+
 describe("SlotPool input validation and open()", () => {
   it("rejects bad arguments and a pool that is not open", async () => {
     const h = harness();

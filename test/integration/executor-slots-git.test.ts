@@ -242,7 +242,7 @@ function recordingProvisioner(calls: PoolSetup["provisions"]): Provisioner {
   };
 }
 
-function makePool(repo: string, tag: string, provisioner?: Provisioner, userGit?: GitRunner): PoolSetup {
+function makePool(repo: string, tag: string, provisioner?: Provisioner, userGit?: GitRunner, integrationHead?: () => string): PoolSetup {
   const home = join(base, `home-${tag}`);
   const slotsDir = join(base, `slots-${tag}`, PLAN);
   const fs = nodeFs();
@@ -257,6 +257,7 @@ function makePool(repo: string, tag: string, provisioner?: Provisioner, userGit?
     planId: PLAN, repoKey: `key-${tag}`, toplevel: repo, slotsDir, markersDir: join(home, "markers"), executorHome: home,
     maxParallel: 2, git: ops, fs, clock, provisioner: provisioner ?? recordingProvisioner(provisions),
     onProvision: (slot, managers) => { onProvision.push(`${slot}:${managers.join(",")}`); },
+    ...(integrationHead === undefined ? {} : { integrationHead }),
   });
   return { repo, slotsDir, home, ops, pool, provisions, onProvision, clock };
 }
@@ -418,6 +419,60 @@ describe("a created slot whose install left a merge in progress", () => {
     expect(lease.verifiedResetBase).toBeUndefined();
     await planted.pool.reset(lease.slot, c1);
     expect(existsSync(mergeHead)).toBe(false);
+  });
+});
+
+// The same install, in a special slot: no launch step follows, and the integration queue's own reset is conditional on HEAD and
+// `git status`, so the pool hands the slot out only after the proof a task slot gets, and resets it when that fails.
+describe("a special slot whose install left a merge in progress", () => {
+  const setup = (name: string) => {
+    const repo = newRepo(name, ["py-pip"]);
+    git(repo, "config", "user.name", "Slot Tester");
+    git(repo, "config", "user.email", "slot.tester@example.test");
+    git(repo, "config", "core.autocrlf", "false");
+    git(repo, "config", "core.eol", "lf");
+    const c1 = commitAll(repo, "c1");
+    const state = { plant: true, installs: 0 };
+    const recording = recordingProvisioner([]);
+    const planting: Provisioner = {
+      detect: recording.detect,
+      async provision(slot, detection, o) {
+        await recording.provision(slot, detection, o);
+        state.installs += 1;
+        if (state.plant) writeFileSync(join(git(slot, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD"), `${c1}\n`);
+      },
+    };
+    return { repo, c1, state, planting };
+  };
+  const mergeHeadOf = (path: string): string => join(git(path, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD");
+
+  it.each(["integration", "ci"] as const)("%s: a new slot is reset when the install left the merge", async (kind) => {
+    const { repo, c1, state, planting } = setup(`repo-special-${kind}`);
+    const planted = makePool(repo, `sp-planted-${kind}`, planting, undefined, () => c1);
+    await planted.pool.open();
+    const lease = await planted.pool.acquireSpecial(PLAN, kind);
+    expect(state.installs, "precondition: the install ran and planted the merge").toBe(1);
+    expect(existsSync(mergeHeadOf(lease.path)), "MERGE_HEAD survived the acquisition").toBe(false);
+    expect(git(lease.path, "rev-parse", "HEAD")).toBe(c1);
+  });
+
+  it("a re-install after a manifest change in a reused ci slot is checked too", async () => {
+    const { repo, c1, state, planting } = setup("repo-special-drift");
+    state.plant = false;
+    const s = makePool(repo, "sp-drift", planting, undefined, () => c1);
+    await s.pool.open();
+    const first = await s.pool.acquireSpecial(PLAN, "ci");
+    expect(state.installs).toBe(1);
+    // The slot moves to a commit whose requirements.txt differs: the next acquisition re-installs, and that install plants.
+    writeFileSync(join(repo, "requirements.txt"), "changed==1\n");
+    const c2 = commitAll(repo, "c2");
+    git(first.path, "checkout", "-q", "--detach", c2);
+    await s.pool.release(first.slot);
+    state.plant = true;
+    const again = await s.pool.acquireSpecial(PLAN, "ci");
+    expect(state.installs, "precondition: the manifest change made the acquisition re-install").toBe(2);
+    expect(existsSync(mergeHeadOf(again.path)), "MERGE_HEAD survived the re-install").toBe(false);
+    expect(git(again.path, "rev-parse", "HEAD")).toBe(c2);
   });
 });
 
