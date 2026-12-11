@@ -62,7 +62,7 @@ import { PLAN_PROVIDER_NAME, PLAN_PROVIDER_ORDER } from "./turn-state";
 import { createExecutorInstructionsProvider, EXECUTOR_INSTRUCTIONS_ORDER } from "../executor/instructions";
 import { CONTEXT7_DOC_TOOLS, evaluatePermission, permissionMatches, permissionRules, publishReadOnlyPermissions } from "../router/read-only";
 import { filterSensitiveGrep, isSensitivePath } from "../router/sensitive-paths";
-import { canonicalAuthorityPath, insideWorkRoot } from "../routing/roles/work-root";
+import { canonicalAuthorityPath, insideWorkRoot, shortNameRefusal } from "../routing/roles/work-root";
 import { appliedEffort, appliedThinkingBudget, createEffortStore, registerEffortChannel } from "../tui/effort-channel";
 import {
   acquireLeaseRegistry, ADOPTION_RETRY_MS, attemptLabel, COMPLETION_SETTLE_MS, createCompletionProcessor, createHeldResults, createInFlightRegistry,
@@ -746,6 +746,23 @@ function editElsewhereReason(
     + `Finish the ${displaySafe(location?.name ?? basename(root))} part and return NEED MORE: naming the ${name} change; it needs a dispatch with repo=${name}.`;
 }
 
+/**
+ * #330: the refusal of a path the canonicalisation refused for an 8.3 spelling ({@link shortNameRefusal}): it says so, of the path
+ * or of the session directory a relative path is joined to, and names the long path when that lies in the work root `root`.
+ * Undefined for any other refusal: the caller keeps its "outside this dispatch's work root" text. Never a grant.
+ */
+function shortNameReason(action: string, shown: string, path: string, sessionDirectory: string, root: string): string | undefined {
+  const short = shortNameRefusal(path, sessionDirectory, root);
+  if (short === undefined) return undefined;
+  const what = short.where === "base"
+    ? `${shown} is relative to the session directory ${sessionDirectory}, which uses an 8.3 short name`
+    : `${shown} uses an 8.3 short name`;
+  // QA-1 F2: the long path comes from the filesystem: echoed display-safe.
+  return short.long !== undefined
+    ? `${action}: ${what}; use the long path ${displaySafe(short.long)} (8.3 spellings are refused)`
+    : `${action}: ${what}; 8.3 spellings are refused (use the absolute long path)`;
+}
+
 /** The shape of a tool-output store file: `<data>/tool-output/tool_<id>` (`MANAGED_DIRECTORY`, `tool_${Identifier.ascending()}`). */
 const TOOL_OUTPUT_FILE = /[\\/]tool-output[\\/]tool_[A-Za-z0-9_-]+$/;
 /** The host's tool-output `external_directory` rule (`path.join(Global.Path.data, "tool-output", "*")`). */
@@ -822,7 +839,9 @@ export function listedWorktreeRoot(
  *   inside the bound work root — the plugin's directory when the grant has none, except for `edit`, which a grant without a work
  *   root never allows (QA-G-B-2); `read`/`edit` with no path refuse (QA-P23-A5);
  *   a `glob`/`grep` pattern that reaches outside its search root by itself refuses (QA-P23-A9); every edit tool refuses `.git`
- *   and everything below it ({@link editsGitMetadata}, QA-G-A2-2).
+ *   and everything below it ({@link editsGitMetadata}, QA-G-A2-2);
+ * - #330: a win32 8.3 spelling (of the path, or of the session directory a relative path is joined to) stays refused, with a text
+ *   that says so and names the long path when it lies in the work root ({@link shortNameReason}); never a grant.
  */
 export function roleAuthorityDecision(input: RoleAuthorityInput): RoleAuthorityDecision {
   const { action, binding } = input;
@@ -865,6 +884,11 @@ export function roleAuthorityDecision(input: RoleAuthorityInput): RoleAuthorityD
         via = widerAllowance(via, "read-set");
         continue;
       }
+      // #330: an 8.3 spelling stays refused; the text says why (and names the long path inside the root).
+      const short = target === undefined && dir !== "" && root !== null
+        ? shortNameReason("external_directory", resource, dir, input.sessionDirectory, root)
+        : undefined;
+      if (short !== undefined) return refuse(short);
       return refuse(root === null
         ? "external_directory: this dispatch has no work root (root=)"
         : `external_directory: ${resource} is outside this dispatch's work root ${root}`);
@@ -908,6 +932,9 @@ export function roleAuthorityDecision(input: RoleAuthorityInput): RoleAuthorityD
         ? editElsewhereReason(action, path, target, root, grant.location, readSet, (named) => canonical(named, input.sessionDirectory))
         : undefined;
       if (elsewhere !== undefined) return refuse(elsewhere);
+      // #330: an 8.3 spelling stays refused; the text says why (and names the long path inside the root).
+      const short = target === undefined ? shortNameReason(action, path, path, input.sessionDirectory, root) : undefined;
+      if (short !== undefined) return refuse(short);
       return refuse(`${action}: ${path} is outside this dispatch's work root ${root} (use an absolute path inside it)`);
     }
     return allowedVia(via);

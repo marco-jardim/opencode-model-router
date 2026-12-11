@@ -9,11 +9,38 @@ import { join, posix, win32 } from "node:path";
 import { permissionMatches } from "../../router/read-only";
 import { isPathSeparator, trimEndWhile } from "../../util/linear-trim";
 
-/** A win32 8.3 short-name segment (`PROGRA~1`, `MARQUI~1.TXT`): refused, never expanded (S11, P-11: fail closed). */
+/**
+ * A win32 8.3 short-name segment (`PROGRA~1`, `MARQUI~1.TXT`): refused, never expanded (S11, P-11: fail closed); only the text of
+ * the refusal names the long path ({@link shortNameRefusal}, #330).
+ */
 export const SHORT_NAME_SEGMENT = /(?:^|[\\/])[^\\/~]{1,8}~\d+(?:\.[^\\/.]{0,3})?(?=[\\/]|$)/;
 
 /** A UNC directory `\\server\share[\…]` (either separator); never a device path (`\\?\…`, `\\.\…`). */
 const UNC_DIRECTORY = /^[\\/]{2}(?![.?][\\/])[^\\/]+[\\/][^\\/]+/;
+
+/** QA-G-A2-5: leading/trailing whitespace (never trimmed), an empty path, a NUL or a wildcard: refused before anything else. */
+function refusedText(text: string): boolean {
+  return text.trim() !== text || text === "" || text.includes("\0") || /[*?]/.test(text);
+}
+
+/**
+ * Why the win32 text checks of {@link canonicalAuthorityPath} refuse `text` (a relative one joined to `base`): its own 8.3 segment
+ * (`short-name`), its base's (`short-name-base`, a relative path only), or another reason; undefined when they pass.
+ */
+function win32TextRefusal(
+  text: string, base: string, opts: { shortNames?: "refuse" | "resolve"; uncRoot?: string },
+): "short-name" | "short-name-base" | "other" | undefined {
+  const unc = (value: string): boolean => /^[\\/]{2}/.test(value);
+  const shortName = (value: string): boolean => opts.shortNames !== "resolve" && SHORT_NAME_SEGMENT.test(value);
+  const uncRoot = opts.uncRoot !== undefined && UNC_DIRECTORY.test(opts.uncRoot) ? opts.uncRoot : undefined;
+  const full = win32.isAbsolute(text) ? text : `${trimEndWhile(base, isPathSeparator)}\\${text}`;
+  const ownShare = uncRoot !== undefined && UNC_DIRECTORY.test(full) && insideWorkRoot(win32.resolve(full), uncRoot);
+  if (shortName(text)) return "short-name";
+  if ((unc(text) && !ownShare) || /^[A-Za-z]:(?![\\/])/.test(text) || /^[\\/](?![\\/])/.test(text)) return "other";
+  if (!win32.isAbsolute(text) && shortName(base)) return "short-name-base";
+  if (!win32.isAbsolute(text) && unc(base) && !ownShare) return "other";
+  return undefined;
+}
 
 /**
  * The canonical long form of a path a role session names (T2.3.1). The RAW path (a relative one joined to `base` as text) goes to
@@ -46,17 +73,9 @@ export function canonicalAuthorityPath(
   const lstat = opts.lstat ?? ((p: string) => lstatSync(p));
   // QA-G-A2-5: leading/trailing whitespace refuses; it is never trimmed (the host would not trim the path it acts on either).
   const text = path;
-  if (text.trim() !== text || text === "" || text.includes("\0") || /[*?]/.test(text)) return undefined;
+  if (refusedText(text)) return undefined;
   const api = platform === "win32" ? win32 : posix;
-  const unc = (value: string): boolean => /^[\\/]{2}/.test(value);
-  if (platform === "win32") {
-    const shortName = (value: string): boolean => opts.shortNames !== "resolve" && SHORT_NAME_SEGMENT.test(value);
-    const uncRoot = opts.uncRoot !== undefined && UNC_DIRECTORY.test(opts.uncRoot) ? opts.uncRoot : undefined;
-    const full = api.isAbsolute(text) ? text : `${trimEndWhile(base, isPathSeparator)}\\${text}`;
-    const ownShare = uncRoot !== undefined && UNC_DIRECTORY.test(full) && insideWorkRoot(win32.resolve(full), uncRoot);
-    if (shortName(text) || (unc(text) && !ownShare) || /^[A-Za-z]:(?![\\/])/.test(text) || /^[\\/](?![\\/])/.test(text)) return undefined;
-    if (!api.isAbsolute(text) && (shortName(base) || (unc(base) && !ownShare))) return undefined;
-  }
+  if (platform === "win32" && win32TextRefusal(text, base, opts) !== undefined) return undefined;
   if (!api.isAbsolute(text) && !api.isAbsolute(base)) return undefined;
   const sep = platform === "win32" ? "\\" : "/";
   let head = text;
@@ -87,6 +106,36 @@ export function canonicalAuthorityPath(
     head = parent;
   }
   return undefined;
+}
+
+/** {@link shortNameRefusal}: which input carries the 8.3 segment, and the long path it names inside the work root, if any. */
+export interface ShortNameRefusal {
+  /** `path`: the path itself; `base`: a relative path's base (the session directory), which refuses every relative path. */
+  readonly where: "path" | "base";
+  /** The path expanded on disk (`realpath` of it or of its longest existing ancestor); only when it lies inside the work root. */
+  readonly long?: string;
+}
+
+/**
+ * #330: {@link canonicalAuthorityPath} (default `shortNames: "refuse"`) refused `path` because of an 8.3 segment — of the path, or
+ * of the base of a relative one — rather than for another reason. For the refusal TEXT only: it never grants anything, and the
+ * path stays refused (S11, P-11). `long` is the spelling expanded by the same canonicalisation with `shortNames: "resolve"` (UNC and
+ * device paths still refused before any filesystem call), named only when it lies inside `root` and has no 8.3 segment left.
+ * Undefined off win32 and for a path refused for another reason first (whitespace, a wildcard, a drive-relative path, …).
+ */
+export function shortNameRefusal(
+  path: string,
+  base: string,
+  root: string,
+  opts: { platform?: NodeJS.Platform; realpath?: (path: string) => string; lstat?: (path: string) => unknown } = {},
+): ShortNameRefusal | undefined {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32" || refusedText(path)) return undefined;
+  const reason = win32TextRefusal(path, base, {});
+  if (reason !== "short-name" && reason !== "short-name-base") return undefined;
+  const where = reason === "short-name" ? "path" : "base";
+  const expanded = canonicalAuthorityPath(path, base, { ...opts, platform, shortNames: "resolve" });
+  return expanded !== undefined && !SHORT_NAME_SEGMENT.test(expanded) && insideWorkRoot(expanded, root) ? { where, long: expanded } : { where };
 }
 
 /**

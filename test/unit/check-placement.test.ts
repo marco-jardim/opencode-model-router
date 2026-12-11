@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { execSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { resolveCheckPlacements } from "../../src/routing/roles/check-placement";
-import { canonicalAuthorityPath, captureRootOf, insideWorkRoot, verificationScope } from "../../src/routing/roles/work-root";
+import { canonicalAuthorityPath, captureRootOf, insideWorkRoot, shortNameRefusal, verificationScope } from "../../src/routing/roles/work-root";
 import type { Check, DoD } from "../../src/verify/dod";
 
 const dodOf = (checks: Check[]): DoD => ({ kind: "deterministic", checks, criteria: [], deliverable: null, source: "explicit" });
@@ -326,5 +327,75 @@ describe("captureRootOf", () => {
     const scope = verificationScope(outside, w);
     expect(scope.outside).toBe(true);
     expect(captureRootOf(scope)).toBe(w);
+  });
+});
+
+/** #330: the 8.3 spelling of an existing path as the volume has it (cmd's `%~s`, as test/unit/leases.test.ts builds it). */
+function shortNameOf(path: string): string {
+  // execSync runs `cmd.exe /d /s /c "<command>"`, which keeps the quotes around the path (execFileSync would re-escape them).
+  return execSync(`for %A in ("${path}") do @echo %~sA`, { encoding: "utf8", windowsHide: true }).trim();
+}
+
+describe("shortNameRefusal (#330): why an 8.3 spelling is refused, for the refusal text only", () => {
+  it.runIf(process.platform === "win32")("an 8.3 path inside W names its long path, one outside W names none, a plain outside path is no 8.3 refusal", (ctx) => {
+    mkdirSync(join(w, "long-directory-name"), { recursive: true });
+    mkdirSync(join(outside, "long-outside-name"), { recursive: true });
+    // Every long path in its canonical form, from realpath of the directory itself: os.tmpdir() may be an 8.3 spelling (the
+    // Windows runner's `C:\Users\RUNNER~1\…`). The short spellings are derived from these long ones.
+    const root = realpathSync.native(w);
+    const outsideLong = realpathSync.native(outside);
+    const longDir = realpathSync.native(join(w, "long-directory-name"));
+    const away = realpathSync.native(join(outside, "long-outside-name"));
+    writeFileSync(join(longDir, "a.ts"), "a");
+    const shortDir = shortNameOf(longDir);
+    const shortAway = shortNameOf(away);
+    if (shortDir.toLowerCase() === longDir.toLowerCase() || shortAway.toLowerCase() === away.toLowerCase()) {
+      ctx.skip(`8.3 names are disabled on this volume: no short spelling of ${longDir} (${shortDir}) or ${away} (${shortAway})`);
+    }
+    // Still refused: the authority canonicalisation never expands an 8.3 spelling (S11, P-11), of the path or of the base.
+    expect(canonicalAuthorityPath(join(shortDir, "a.ts"), root)).toBeUndefined();
+    expect(canonicalAuthorityPath("a.ts", shortDir)).toBeUndefined();
+    // Inside W: the long path, for an existing file and for a missing tail below its longest existing ancestor.
+    expect(shortNameRefusal(join(shortDir, "a.ts"), root, root)).toEqual({ where: "path", long: join(longDir, "a.ts") });
+    expect(shortNameRefusal(join(shortDir, "new", "b.ts"), root, root)).toEqual({ where: "path", long: join(longDir, "new", "b.ts") });
+    // A relative path whose base (the session directory) is spelled 8.3: the base carries it.
+    expect(shortNameRefusal("a.ts", shortDir, root)).toEqual({ where: "base", long: join(longDir, "a.ts") });
+    // Outside W: still an 8.3 refusal, without a long path.
+    expect(shortNameRefusal(join(shortAway, "x.ts"), root, root)).toEqual({ where: "path" });
+    expect(shortNameRefusal("x.ts", shortAway, root)).toEqual({ where: "base" });
+    // A plain path outside W is no 8.3 refusal: the caller keeps its own text.
+    expect(shortNameRefusal(join(away, "x.ts"), root, root)).toBeUndefined();
+    expect(shortNameRefusal(join(outsideLong, "x.ts"), root, root)).toBeUndefined();
+  });
+
+  it("on a simulated win32 volume: only the 8.3 refusal of the canonicalisation counts; a UNC path is never touched; off win32 never", () => {
+    const enoent = (p: string) => Object.assign(new Error(`ENOENT ${p}`), { code: "ENOENT" });
+    const volume = new Map([
+      ["C:\\w", "C:\\w"], ["C:\\w\\LONG-D~1", "C:\\w\\long-directory-name"], ["C:\\w\\LONG-D~1\\a.ts", "C:\\w\\long-directory-name\\a.ts"],
+      ["C:\\away", "C:\\away"], ["C:\\away\\LONG-O~1", "C:\\away\\long-outside-name"],
+    ]);
+    const touched: string[] = [];
+    const realpath = (p: string): string => { touched.push(p); const hit = volume.get(p); if (hit === undefined) throw enoent(p); return hit; };
+    const lstat = (p: string): unknown => { touched.push(`lstat:${p}`); throw enoent(p); };
+    const win = { platform: "win32" as const, realpath, lstat };
+    // The canonicalisation still refuses it before any filesystem call: the expansion below is for the text only.
+    expect(canonicalAuthorityPath("C:\\w\\LONG-D~1\\a.ts", "C:\\w", win)).toBeUndefined();
+    expect(touched).toEqual([]);
+    expect(shortNameRefusal("C:\\w\\LONG-D~1\\a.ts", "C:\\w", "C:\\w", win)).toEqual({ where: "path", long: "C:\\w\\long-directory-name\\a.ts" });
+    expect(shortNameRefusal("LONG-D~1\\a.ts", "C:\\w", "C:\\w", win)).toEqual({ where: "path", long: "C:\\w\\long-directory-name\\a.ts" });
+    expect(shortNameRefusal("a.ts", "C:\\w\\LONG-D~1", "C:\\w", win)).toEqual({ where: "base", long: "C:\\w\\long-directory-name\\a.ts" });
+    // An 8.3 segment naming nothing on disk stays literal: no long path to name.
+    expect(shortNameRefusal("C:\\w\\NEWDIR~1\\x.ts", "C:\\w", "C:\\w", win)).toEqual({ where: "path" });
+    // Outside the work root: no long path.
+    expect(shortNameRefusal("C:\\away\\LONG-O~1\\x.ts", "C:\\w", "C:\\w", win)).toEqual({ where: "path" });
+    // A UNC 8.3 spelling: refused for the 8.3 segment, never expanded (no filesystem call may reach a remote host).
+    touched.length = 0;
+    expect(shortNameRefusal("\\\\server\\share\\PROGRA~1\\x", "C:\\w", "C:\\w", win)).toEqual({ where: "path" });
+    expect(touched).toEqual([]);
+    // Refused for another reason first (a wildcard, a drive-relative path against an 8.3 base) or no 8.3 at all: no 8.3 refusal.
+    expect(shortNameRefusal("C:\\w\\LONG-D~1\\*.ts", "C:\\w", "C:\\w", win)).toBeUndefined();
+    expect(shortNameRefusal("C:x.ts", "C:\\w\\LONG-D~1", "C:\\w", win)).toBeUndefined();
+    expect(shortNameRefusal("C:\\away\\x.ts", "C:\\w", "C:\\w", win)).toBeUndefined();
+    expect(shortNameRefusal("C:\\w\\LONG-D~1\\a.ts", "C:\\w", "C:\\w", { ...win, platform: "linux" })).toBeUndefined();
   });
 });

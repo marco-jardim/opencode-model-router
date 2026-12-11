@@ -13,7 +13,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ROUTER_FINISH_ATTACH as SYNC1_FINISH_ATTACH, type FinishApi as Sync1FinishApi, type FinishAttach as Sync1FinishAttach } from "../../src/compat/background";
 import { routedRoleOf as sync1RoutedRoleOf } from "../../src/routing/wire/dispatch";
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath, win32 } from "node:path";
@@ -1096,6 +1096,83 @@ describe("parallel refusals (#86): each of two parallel out-of-root reads is ref
       return before(shared);
     });
     expectOwnPaths(await outcomes(pending));
+  });
+});
+
+/** #330: the 8.3 spelling of an existing path as the volume has it (cmd's `%~s`, as test/unit/leases.test.ts builds it). */
+function shortNameOf(path: string): string {
+  // execSync runs `cmd.exe /d /s /c "<command>"`, which keeps the quotes around the path (execFileSync would re-escape them).
+  return execSync(`for %A in ("${path}") do @echo %~sA`, { encoding: "utf8", windowsHide: true }).trim();
+}
+
+describe("8.3 refusals (#330): still refused; the text says so and names the long path when it lies in the work root", () => {
+  it.runIf(process.platform === "win32")("read, edit, glob and external_directory of an 8.3 spelling, a relative path from an 8.3 session directory, a real outside path", async (ctx) => {
+    const base = temp("omr-330-");
+    mkdirSync(join(base, "work-root-long", "long-directory-name"), { recursive: true });
+    mkdirSync(join(base, "outside-long-name"));
+    // Every long path in its canonical form, from realpath of the directory itself: os.tmpdir() may be an 8.3 spelling (the
+    // Windows runner's `C:\Users\RUNNER~1\…`). The short spellings are derived from these long ones.
+    const w = realpathSync.native(join(base, "work-root-long"));
+    const inside = realpathSync.native(join(base, "work-root-long", "long-directory-name"));
+    const away = realpathSync.native(join(base, "outside-long-name"));
+    writeFileSync(join(inside, "a.ts"), "a");
+    const shortInside = shortNameOf(inside);
+    const shortAway = shortNameOf(away);
+    if (shortInside.toLowerCase() === inside.toLowerCase() || shortAway.toLowerCase() === away.toLowerCase()) {
+      return ctx.skip(`8.3 names are disabled on this volume: no short spelling of ${inside} (${shortInside}) or ${away} (${shortAway})`);
+    }
+    const slash = (p: string) => p.replaceAll("\\", "/");
+    const binding = { kind: "exact" as const, grant: { actions: new Set(["read", "glob", "grep", "edit"] as const), notes: [], workRoot: w } };
+    type Input = Parameters<typeof roleAuthorityDecision>[0];
+    const decide = (action: string, paths: string[], extra: Partial<Input> = {}) => roleAuthorityDecision({
+      action, paths, binding, dynamic: false, sessionDirectory: w, fallbackRoot: w, ...extra,
+    });
+    const named = (action: string, path: string, long: string) =>
+      ({ allow: false, reason: `${action}: ${path} uses an 8.3 short name; use the long path ${long} (8.3 spellings are refused)` });
+    const shortFile = join(shortInside, "a.ts");
+    const longFile = join(inside, "a.ts");
+    // An 8.3 spelling inside W: refused, the text names the long path (an existing file, a new one, a directory).
+    expect(decide("read", [shortFile])).toEqual(named("read", shortFile, longFile));
+    expect(decide("edit", [join(shortInside, "new.ts")])).toEqual(named("edit", join(shortInside, "new.ts"), join(inside, "new.ts")));
+    expect(decide("glob", [shortInside])).toEqual(named("glob", shortInside, inside));
+    expect(decide("external_directory", [`${slash(shortInside)}/*`])).toEqual(named("external_directory", `${slash(shortInside)}/*`, inside));
+    // The long path it names is the one allowed.
+    expect(decide("read", [longFile])).toEqual({ allow: true, via: "work-root" });
+    // An 8.3 spelling outside W: said so, no path suggested.
+    const awayShortFile = join(shortAway, "x.ts");
+    expect(decide("read", [awayShortFile]))
+      .toEqual({ allow: false, reason: `read: ${awayShortFile} uses an 8.3 short name; 8.3 spellings are refused (use the absolute long path)` });
+    // A relative path from an 8.3 session directory (every relative path is refused): the text names the base.
+    expect(decide("read", ["a.ts"], { sessionDirectory: shortInside })).toEqual({ allow: false, reason: `read: a.ts is relative to the session directory `
+      + `${shortInside}, which uses an 8.3 short name; use the long path ${longFile} (8.3 spellings are refused)` });
+    expect(decide("read", ["x.ts"], { sessionDirectory: shortAway })).toEqual({ allow: false, reason: `read: x.ts is relative to the session directory `
+      + `${shortAway}, which uses an 8.3 short name; 8.3 spellings are refused (use the absolute long path)` });
+    // A real outside path keeps today's text, byte for byte.
+    const outsideFile = join(away, "x.ts");
+    expect(decide("read", [outsideFile]))
+      .toEqual({ allow: false, reason: `read: ${outsideFile} is outside this dispatch's work root ${w} (use an absolute path inside it)` });
+    expect(decide("external_directory", [`${slash(away)}/*`]))
+      .toEqual({ allow: false, reason: `external_directory: ${slash(away)}/* is outside this dispatch's work root ${w}` });
+    // As the model sees it: a role child's read through the adapter's execute.before.
+    const { dir, cfg } = home(ROLES);
+    const hooks = await plugin(dir);
+    const sessions: Sessions = {};
+    const v2 = host(dir, cfg, sessions);
+    await v2.start(hooks);
+    await dispatch(v2, sessions, "e1", "x1", "explorer", "find the parser", dir);
+    expect(await catalog(v2, "x1", "explorer")).toContain("read");
+    // The work root is the canonical long form of the session directory; the long and short paths below derive from it.
+    const project = realpathSync.native(dir);
+    mkdirSync(join(project, "long-directory-name"));
+    const homeLong = realpathSync.native(join(project, "long-directory-name"));
+    writeFileSync(join(homeLong, "a.ts"), "a");
+    const homeShort = join(shortNameOf(homeLong), "a.ts");
+    const refused = "[router] Refused for role agent explorer in this dispatch: ";
+    await expect(toolCall(v2, "x1", "explorer", "read", { path: homeShort }))
+      .rejects.toThrow(`${refused}read: ${homeShort} uses an 8.3 short name; use the long path ${join(homeLong, "a.ts")} (8.3 spellings are refused)`);
+    await toolCall(v2, "x1", "explorer", "read", { path: join(homeLong, "a.ts") });
+    await expect(toolCall(v2, "x1", "explorer", "read", { path: outsideFile }))
+      .rejects.toThrow(`${refused}read: ${outsideFile} is outside this dispatch's work root ${project} (use an absolute path inside it)`);
   });
 });
 
