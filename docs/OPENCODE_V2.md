@@ -284,6 +284,31 @@ turn's end if processing ended first). A turn that was stopped or failed posts n
 request shows the annotation. Nothing is posted if a request already showed the annotation, or
 if the pending line was never shown.
 
+### Continuing a budget stop
+
+What `routing.continuation.budget: "once"` does is described in
+[ROLES.md](ROLES.md#continuing-a-budget-stop). Three of its limits come from the host, measured on OpenCode 2.5.1
+on Windows only (nothing was measured on 2.4.x; the records are listed in
+[`qa/continuation/spike.md`](qa/continuation/spike.md#real-host-records-of-the-feature)):
+
+- **Interrupts.** The host does not stop the background children of an interrupted parent, and when the router stopped a
+  running continuation the host started a parent turn for the cancelled child's report, so the router never aborts one.
+  An interrupt of a running parent keeps the dispatches acknowledged before it from being continued; a continuation that
+  is already running is not stopped, and its verdict arrives as usual. After such an interrupt the host starts no parent
+  turn until the continued child ends (`C3a-interrupt-during-round-2.json`). An interrupt of an idle parent is not
+  visible to the plugin (the host sends no event and answers `interrupted: false`), so it prevents nothing.
+- **Restart.** A restart during the second round loses that round's result. The router recovers the dispatch when
+  it next sees its parent session, and nothing happens while that session is untouched (see
+  [Pending handles survive restarts](VERIFICATION.md#pending-handles-survive-restarts)). The dispatch is not
+  continued again: it gets the `UNVERIFIABLE` verdict of a held dispatch lost in a restart
+  (`not verified: lost in restart`), which carries neither round's text (`C5-restart-during-round-2.json`).
+- **Parent requests.** The continuation adds one parent model request of its own: the second round's report reaches
+  the parent as a second `held — verdict pending` placeholder. Up to the verdict the parent made 6 requests with the
+  key set to `once` (`C1-continuation-once.json`) and 4 with the key absent (`C2-key-absent-control.json`). One more
+  of the 6 is the neutral line for the gate's verification child, which any held dispatch whose gate runs one pays;
+  the control has none because an incomplete result is not graded. With the key off the parent still has to resume
+  the child itself, a new dispatch with its own requests.
+
 ## Child sessions, cancellation and verification
 
 The v2 public session creation method cannot set `parentID`. Creating a standalone

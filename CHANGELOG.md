@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode v2: `routing.continuation.budget` continues a held role child once after `NEED MORE: budget` (#288).**
+  With `"once"` (default `"off"`, which changes nothing), a role dispatch of a root session whose result is held for
+  verification, and whose child the budget guard stopped, is continued by the router on the same session instead of
+  reaching the parent as a partial result. The result stays held until the second round ends, and the parent gets one
+  verdict, on the second round's text, with `[router] continued once after NEED MORE: budget`. A continuation that
+  cannot start gives the ordinary verdict on the first round's text with `[router] not continued: <reason>`; one that
+  fails gives an `UNVERIFIABLE` verdict with `[router] continuation failed: <reason>`. Tier agents, plan-executor
+  tasks, dispatches that are not held and dispatches recovered after a restart are never continued, and a dispatch is
+  continued once. An interrupt of a running parent keeps the dispatches acknowledged before it from being continued
+  and does not stop a continuation that is running; an interrupt of an idle parent is not visible to the plugin. The
+  parent sees the held placeholder once more, for the second round's report. Ignored on OpenCode v1. See
+  [ROLES.md](docs/ROLES.md#continuing-a-budget-stop) and [OPENCODE_V2.md](docs/OPENCODE_V2.md#continuing-a-budget-stop).
+
 ### Documentation
 
 - `docs/GOAL.md` and ADR 0007 (O6) now document the uncounted model turn a `/router-goal` end notice starts.

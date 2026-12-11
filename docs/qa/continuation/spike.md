@@ -64,12 +64,14 @@ A continuation that reads files, started before the verdict, can only be shown b
   resume of a held child does not apply to it.
 - The continued child's result reaches the parent as a second report and starts a parent turn. While a hold is active
   the router replaces such reports with its placeholder, so the turn is spent on a placeholder; it cannot be prevented.
-- An interrupt of the parent does not stop a running child (ADR 0007, D14, unchanged on 2.5.1). To stop a
-  continuation the router has to abort the run it started itself.
+- An interrupt of the parent does not stop a running child (ADR 0007, D14, unchanged on 2.5.1). The shipped rule: a
+  visible interrupt of a running parent only keeps the dispatches acknowledged before it from being continued. A
+  continuation that is already running is not aborted, and its verdict arrives as usual. W2
+  (`W2-abort-on-parent-interrupt.json`) measured the alternative, in which the router aborted the continuation on the
+  interrupt: about 100 ms later the host itself started a parent turn for the cancelled child's report, so the abort
+  woke the parent it was meant to leave alone.
 - An interrupt of an idle parent is invisible to the plugin: no event, and the call answers `interrupted: false`. A
-  continuation runs while the parent is idle, waiting for the child, so "an interrupt of the parent stops the
-  continuation" can hold only while the parent is running a turn. Whether to go ahead with that limit, add an explicit
-  way to cancel, or not build the feature is the owner's decision.
+  continuation runs while the parent is idle, waiting for the child, so such an interrupt prevents nothing.
 
 ## Not measured
 
@@ -78,3 +80,19 @@ A continuation that reads files, started before the verdict, can only be shown b
   dispatch and a budget stop, within the limits stated in its section.
 - The ESC key of the TUI.
 - More than one continuation of the same child.
+
+## Real-host records of the feature
+
+Recorded with `test/smoke/continuation.smoke.test.ts` (`RUN_OC_SMOKE_CONTINUATION=1`, `OPENCODE_V2_BIN` set to an
+OpenCode 2 executable), one test per process (`-t "<fragment>"`, the fragment being the record's id and title, for
+example `-t "C1 continuation once"`), on OpenCode 2.5.1 on Windows. Every record below passed all its checks.
+
+| Record | What it shows |
+|---|---|
+| `C1-continuation-once.json` | Key `once`: the child is continued in a new guard round and makes its remaining reads; the parent sees the placeholder for each round's report and the verification child's neutral line, then one `PASS` verdict on round 2 with the continued-once line and no budget note; one `note:continuation:budget` row. |
+| `C2-key-absent-control.json` | Key absent: the `UNVERIFIABLE` verdict on round 1 with the budget note, no further child request, no continuation row. |
+| `C3a-interrupt-during-round-2.json` | An interrupt of the running parent during round 2: no abort, the child stays active, the host starts no parent turn before the child's reply; one `PASS` verdict on round 2. |
+| `C3b-interrupt-before-round-1-ends.json` | A visible interrupt of the running parent before round 1 ends: no continuation prompt, the verdict of C2. |
+| `C4-interrupt-idle-parent.json` | An interrupt of the idle parent answers `interrupted: false` and is invisible; the dispatch ends as in C1. |
+| `C5-restart-during-round-2.json` | A host restart while round 2 runs: once the parent is prompted, one `UNVERIFIABLE` verdict (`not verified: lost in restart`) and no second continuation prompt. |
+| `W2-abort-on-parent-interrupt.json` | The removed design (the router aborted the continuation on a parent interrupt) and why it went: see its `notes`. Its test, C3, was replaced by C3a and C3b and no longer runs. |

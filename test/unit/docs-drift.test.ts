@@ -6,8 +6,11 @@ import {
   ROUTING_DEFAULTS,
   ROUTING_ENGINES,
   ROUTING_TASK_CLASSES,
+  CONTINUATION_DEFAULTS,
+  collectRoutingNotices,
   configuredV2OnlyKeys,
   resetRoutingWarnings,
+  resolveContinuation,
   resolveRolesRouting,
   resolveRouting,
   resolveVerifyBudget,
@@ -55,7 +58,8 @@ import {
   planTaskChecksBudgetMs, planTaskGraderBudgetMs,
 } from "../../src/verify/plan-task";
 import { CREDENTIAL_ENV_RE } from "../../src/router/run-tools";
-import { APPROVAL_RELOAD_APPLIES, ROLES_RESTART_NOTICE } from "../../src/compat/v2-hooks";
+import { APPROVAL_RELOAD_APPLIES, CONTINUATION_PROMPT, ROLES_RESTART_NOTICE } from "../../src/compat/v2-hooks";
+import { CONTINUED_ONCE_NOTICE } from "../../src/compat/background";
 import { approvalReloadLine, ROUTER_APPROVAL_SUBCOMMANDS } from "../../src/commands/approvals";
 import { ROUTER_APPROVAL_HELP_LINES } from "../../src/commands/output";
 import { APPROVALS_FILE_NAME, APPROVE_MAIN_WORKTREE, MAX_APPROVALS, MAX_APPROVALS_BYTES, type inspectCandidate } from "../../src/routing/roles/approvals";
@@ -1464,6 +1468,113 @@ describe("docs drift: defaults, ranges, ids and severities (QA-3.1-18)", () => {
       "routing.background.mode",
       "routing.leases.run",
     ]);
+  });
+
+  it("routing.continuation.budget is documented with the default, the values and the v2-only scope the code applies", () => {
+    const doc = read("docs/CONFIG_REFERENCE.md");
+    const quiet = { warn: () => {} };
+    const budgetOf = (value: unknown, host: "v1" | "v2"): string => {
+      resetRoutingWarnings();
+      return resolveContinuation(validateConfig({ ...bundled, routing: { continuation: { budget: value } } }), host, quiet).budget;
+    };
+    // the Keys table row and the roles table row both state the default the code applies
+    const keys = keyRow(doc, "continuation.budget");
+    expect(keys, "row continuation.budget").toBeDefined();
+    expect(keys![2]).toBe(defaultCell(CONTINUATION_DEFAULTS.budget));
+    expect(keys![2]).toBe("`\"off\"`");
+    expect(keys![3]!.replace(/[\\`]/g, "").split("|").map((v) => v.trim())).toEqual(["off", "once"]);
+    expect(keys![4]).toContain("**OpenCode v2 only**: v1 ignores it and logs no notice for it");
+    expect(keys![4]).toContain(
+      "valid or not: the v2-only-features notice does not name it, and an invalid value is neither logged nor listed by `/router` on v1.",
+    );
+    expect(keys![4]).toContain("On v2 an invalid value logs one warning and the default applies.");
+    const routing = keyRow(doc, "routing.continuation.budget");
+    expect(routing, "row routing.continuation.budget").toBeDefined();
+    expect(routing![2]).toBe(defaultCell(CONTINUATION_DEFAULTS.budget));
+    expect(routing![3]).toContain("OpenCode v2 only; inert on v1, with no notice, valid or not");
+    expect(routing![3]).toContain("Invalid values warn on v2 and use the default");
+    expect(routing![4]).toBe("tiers.json, global, project");
+    // an invalid value: validation drops it (the default applies) and the config notices carry the one warning v2 logs; the
+    // resolver itself, on the validated config, adds none on either host
+    const invalidRouting = { continuation: { budget: "twice" } };
+    const invalidCfg = validateConfig({ ...bundled, routing: invalidRouting });
+    expect(collectRoutingNotices(invalidRouting, invalidCfg)).toContain("routing.continuation.budget must be off|once (got \"twice\"); using off");
+    for (const host of ["v1", "v2"] as const) {
+      const warned: string[] = [];
+      resetRoutingWarnings();
+      const resolved = resolveContinuation(invalidCfg, host, {
+        warn: (message: string) => {
+          warned.push(message);
+        },
+      });
+      expect(resolved.budget, host).toBe(CONTINUATION_DEFAULTS.budget);
+      expect(warned, host).toEqual([]);
+    }
+    // the code: both documented values are taken on v2, anything else is the default, and v1 ignores the block
+    expect(resolveContinuation(undefined, "v2", quiet).budget).toBe(CONTINUATION_DEFAULTS.budget);
+    expect([budgetOf("off", "v2"), budgetOf("once", "v2")]).toEqual(["off", "once"]);
+    expect([budgetOf("twice", "v2"), budgetOf(true, "v2")]).toEqual(["off", "off"]);
+    expect(budgetOf("once", "v1")).toBe("off");
+    expect(configuredV2OnlyKeys({ routing: { continuation: { budget: "once" } } })).toEqual([]);
+  });
+
+  it("the continuation of a budget stop is described where the docs say it is, with the router's own lines and the interrupt rule", () => {
+    const flat = (path: string): string => read(path).replace(/\s+/g, " ");
+    const roles = flat("docs/ROLES.md");
+    expect(roles).toContain("### Continuing a budget stop");
+    expect(roles).toContain("`routing.continuation.budget` is `\"off\"` by default and OpenCode v2 only.");
+    expect(roles).toContain("With `\"off\"` nothing changes:");
+    expect(roles).toContain(`\`${CONTINUED_ONCE_NOTICE}\``);
+    expect(roles).toContain("`[router] not continued: <reason>`");
+    expect(roles).toContain("`[router] continuation failed: <reason>`");
+    expect(roles).toContain("Tier agents and plan-executor tasks are never continued.");
+    expect(roles).toContain("A child that only writes `NEED MORE: budget` is not continued.");
+    // the continuation prompt as the code sends it: two lines, `continue and finish` and the request for one complete final report
+    const promptLines = CONTINUATION_PROMPT.split("\n");
+    expect(promptLines).toHaveLength(2);
+    expect(promptLines[1]).toContain("one complete final report of the whole task");
+    expect(roles).toContain(
+      `a prompt of two lines: \`${promptLines[0]}\`, then a request for one complete final report of the whole task, because the parent sees only that reply, not the earlier one.`,
+    );
+    expect(roles).toContain(
+      "`routing.continuation.budget` is ignored on v1 as well, valid or not, with no notice of its own: the single v2-only-features notice does not name it, an invalid value logs no warning and `/router` lists no notice for it.",
+    );
+    expect(roles).toContain("is continued by the router once, before the parent gets its verdict,");
+    expect(flat("docs/VERIFICATION.md")).toContain(`\`${CONTINUED_ONCE_NOTICE}\``);
+    expect(flat("docs/GOAL.md")).toContain(
+      "`routing.continuation.budget` ([ROLES.md](./ROLES.md#continuing-a-budget-stop)) is a different mechanism from the goal's rounds, which act on the session's own turns: it continues one delegated role child, once, before that child's verdict.",
+    );
+    const host = flat("docs/OPENCODE_V2.md");
+    expect(host).toContain("### Continuing a budget stop");
+    expect(host).toContain(
+      "An interrupt of a running parent keeps the dispatches acknowledged before it from being continued; a continuation that is already running is not stopped, and its verdict arrives as usual.",
+    );
+    expect(host).toContain(
+      "An interrupt of an idle parent is not visible to the plugin (the host sends no event and answers `interrupted: false`), so it prevents nothing.",
+    );
+    expect(host).toContain("so the router never aborts one");
+    // the measured host limits: a restart loses round 2 and gives the lost-in-restart verdict; the continuation's own extra request
+    expect(host).toContain(
+      "The dispatch is not continued again: it gets the `UNVERIFIABLE` verdict of a held dispatch lost in a restart (`not verified: lost in restart`), which carries neither round's text",
+    );
+    expect(host).toContain(
+      "The continuation adds one parent model request of its own: the second round's report reaches the parent as a second `held — verdict pending` placeholder.",
+    );
+    expect(host).toContain("With the key off the parent still has to resume the child itself");
+    // the records the section points to are listed in the spike notes, with the gate of the smoke test that writes them
+    const spike = read("docs/qa/continuation/spike.md");
+    expect(spike).toContain("## Real-host records of the feature");
+    expect(host).toContain("(qa/continuation/spike.md#real-host-records-of-the-feature)");
+    expect(spike).toContain("`test/smoke/continuation.smoke.test.ts` (`RUN_OC_SMOKE_CONTINUATION=1`");
+    expect(read("test/smoke/continuation.smoke.test.ts")).toContain('process.env.RUN_OC_SMOKE_CONTINUATION === "1"');
+    const records = [
+      "C1-continuation-once", "C2-key-absent-control", "C3a-interrupt-during-round-2", "C3b-interrupt-before-round-1-ends",
+      "C4-interrupt-idle-parent", "C5-restart-during-round-2", "W2-abort-on-parent-interrupt",
+    ];
+    for (const record of records) {
+      expect(spike, record).toContain(`| \`${record}.json\` |`);
+      expect(existsSync(join(root, "docs/qa/continuation", `${record}.json`)), record).toBe(true);
+    }
   });
 
   it("the three detection probabilities share the documented [0, 1] range and must not increase with a weaker check", () => {
