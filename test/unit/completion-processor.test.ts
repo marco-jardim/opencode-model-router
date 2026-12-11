@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createV2Observations, type ObservationRecord, type V2Observations } from "../../src/compat/v2-observations";
 import {
   ATTEMPT_SWEEP_AGE_MS,
+  COMPLETION_SETTLE_MS,
   DECIDED_LIVE_MS,
   EARLY_END_TTL_MS,
   MAX_CALL_RECORDS,
@@ -24,11 +25,13 @@ import {
   unheldVerdictText,
   verdictText,
   type Attempt,
+  type AttemptState,
   type BackgroundDecision,
   type CallRecord,
   type CloseCause,
   type CompletionContinuation,
   type CompletionProcessor,
+  type ContinuationOutcome,
   type FinishCaller,
   type FinishInput,
   type FinishResult,
@@ -43,7 +46,6 @@ import {
   type VerificationMode,
 } from "../../src/compat/background";
 import { ResumeRejectedError } from "../../src/compat/child-session";
-import { RouterDisposedError } from "../../src/compat/v2-client";
 
 describe("completion dispatch boundaries", () => {
   it("an unknown or missing caller ID supplies no boundary", () => {
@@ -101,6 +103,8 @@ interface Rig {
     finish: (input: FinishInput) => Promise<FinishResult>;
     read: (child: string) => Promise<{ text?: string } | undefined>;
     notices: RoleNotice[];
+    /** When set, answers each `roleCompletion` call instead of `notices` (it may throw). */
+    role: ((text: string, from: RoleCompletionSource) => RoleNotice[]) | undefined;
     /** The journaled dispatch of an adopted attempt (`restoredDispatch`); undefined: none. */
     restored: ((a: Attempt) => RestoredDispatch | undefined) | undefined;
     capture: ((callID: string, child: string) => Promise<unknown>) | undefined;
@@ -145,6 +149,7 @@ function rig(opts: { withCapture?: boolean; observations?: V2Observations; conti
     finish: async () => finishResult(),
     read: async () => ({ text: "child text" }),
     notices: [],
+    role: undefined,
     restored: undefined,
     capture: opts.withCapture === true ? async () => ({ files: ["a.ts"] }) : undefined,
     release: (id) => void released.push(id),
@@ -172,7 +177,7 @@ function rig(opts: { withCapture?: boolean; observations?: V2Observations; conti
     readChildResult: (child) => behavior.read(child),
     roleCompletion: async (a, text, from) => {
       roleCompletions.push({ callID: a.callID, text, from });
-      return behavior.notices;
+      return behavior.role === undefined ? behavior.notices : behavior.role(text, from);
     },
     releaseLeases: (id) => behavior.release(id),
     held,
@@ -2315,36 +2320,73 @@ describe("completion processor: continuing a held role child once after NEED MOR
   const AUTHORITY: RoleNotice = { kind: "authority", text: "[router] @implementer asked for more authority: edit." };
   const CONTINUED = "[router] continued once after NEED MORE: budget";
 
-  /** A fake continuation dependency: `eligible` answers `answer` (asynchronously); `start` stays pending until settled or aborted. */
-  function fakeContinuation(answer = true) {
+  /**
+   * A fake continuation dependency. `eligible` answers through `opts.eligible` (default: true), asynchronously. `start` stays pending
+   * until the test settles it; it rejects when its signal aborts unless `ignoresAbort` (a run that does not honour the signal).
+   */
+  function fakeContinuation(opts: { eligible?: (a: Attempt, text: string) => boolean | Promise<boolean>; ignoresAbort?: boolean } = {}) {
     const starts: Array<{ callID: string; signal: AbortSignal }> = [];
     const eligibleCalls: Array<{ callID: string; text: string }> = [];
-    const pending: Array<{ resolve: (v: { text: string }) => void; reject: (e: unknown) => void }> = [];
+    const pending: Array<{ resolve: (v: ContinuationOutcome) => void; reject: (e: unknown) => void }> = [];
     const continuation: CompletionContinuation = {
       eligible: async (a, text) => {
         eligibleCalls.push({ callID: a.callID, text });
-        return answer;
+        return opts.eligible === undefined ? true : opts.eligible(a, text);
       },
       start: (a, signal) => {
         starts.push({ callID: a.callID, signal });
-        return new Promise<{ text: string }>((resolve, reject) => {
+        return new Promise<ContinuationOutcome>((resolve, reject) => {
           pending.push({ resolve, reject });
-          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          if (opts.ignoresAbort !== true) signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
       },
     };
     return {
       continuation, starts, eligibleCalls,
-      answer: (text: string) => pending.shift()?.resolve({ text }),
+      settle: (outcome: ContinuationOutcome) => pending.shift()?.resolve(outcome),
+      answer: (text: string) => pending.shift()?.resolve({ kind: "answered", text }),
+      notStarted: (reason: string) => pending.shift()?.resolve({ kind: "not-started", reason }),
       fail: (error: unknown) => pending.shift()?.reject(error),
     };
+  }
+
+  /** Whether `p` has resolved, read after the macrotask turn `flushAll` gives every promise chain. */
+  function track(p: Promise<void>): { ended: boolean } {
+    const state = { ended: false };
+    void p.then(() => {
+      state.ended = true;
+    });
+    return state;
+  }
+
+  /** The finish of the rig's held dispatches here: a PASS that echoes the text it was given. */
+  const echoPass = async (input: FinishInput): Promise<FinishResult> =>
+    finishResult({ outputText: input.outputText, suffix: "", verification: { kind: "required", verdict: "PASS" } });
+
+  /** The verdicts of round 1 finished `status` (interrupted / failed) with every round-1 notice and `extra`. */
+  const round1Unverifiable = (status: string, extra: readonly string[] = []) =>
+    verdictText(HANDLE, CHILD, {
+      verdict: "UNVERIFIABLE",
+      text: [`${ROUND_1}\n[router] not verified: the dispatch ended ${status}`, BUDGET.text, AUTHORITY.text, ...extra].join("\n\n"),
+    });
+
+  /** Each `roleCompletion` call's text and phase (absent = the dispatch's single, final call). */
+  const phases = (r: Rig) => r.roleCompletions.map((c) => [c.text, c.from.phase ?? "final"]);
+
+  /** A held dispatch of `parent` (the rig's `launch` holds under PARENT only). */
+  async function heldOn(r: Rig, parent: string, callID: string, child: string, handle: string): Promise<Attempt> {
+    expect(r.reg.decide(callRecord(callID, { parentSessionID: parent }))).toBe(true);
+    await r.held.hold({ handle, parentSessionID: parent, childSessionID: child, callID, label: `implementer "task ${callID}"` });
+    const attempt = r.reg.acknowledge(callID, child, { userBackgrounded: false, hold: { handle } });
+    if (attempt === undefined) throw new Error("acknowledge failed");
+    return attempt;
   }
 
   /** A held dispatch whose child answered ROUND_1 with a budget and an authority notice; the finish echoes the text it got. */
   async function heldBudgetStop(r: Rig): Promise<{ a: Attempt; done: Promise<void> }> {
     const a = await launch(r, "c1", CHILD, { handle: HANDLE });
     r.behavior.notices = [BUDGET, AUTHORITY];
-    r.behavior.finish = async (input) => finishResult({ outputText: input.outputText, suffix: "", verification: { kind: "required", verdict: "PASS" } });
+    r.behavior.finish = echoPass;
     const done = r.proc.process(CHILD, completion("completed", ROUND_1));
     await flushAll();
     return { a, done };
@@ -2394,6 +2436,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
     expect(r.released).toEqual([CHILD]);
     expect(fake.starts).toHaveLength(1);
     expect(a.state).toBe("released");
+    expect(a.carried).toBeUndefined(); // F7: cleared once the dispatch is finished
   });
 
   it("round 2 claims NEED MORE: budget again: no second continuation; the verdict path gets round 2's text and its budget notice", async () => {
@@ -2439,7 +2482,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
     }
 
     it.each(cases)("$label", async (c) => {
-      const fake = fakeContinuation(c.eligible ?? true);
+      const fake = fakeContinuation({ eligible: () => c.eligible ?? true });
       const today = await scenario(c, undefined);
       expect(await scenario(c, fake.continuation)).toBe(today);
       expect(fake.starts).toEqual([]);
@@ -2484,81 +2527,407 @@ describe("completion processor: continuing a held role child once after NEED MOR
     });
   });
 
-  it("an abort of the parent's continuations aborts the run: one verdict, interrupted, with round 1's text and every round-1 notice", async () => {
+  it("an interrupt of the parent's continuations aborts the run: one verdict, interrupted, with round 1's text and every round-1 notice", async () => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
     const { a, done } = await heldBudgetStop(r);
-    r.proc.abortContinuations("ses_someone_else");
+    r.behavior.notices = []; // the finishing call on round 1's text brings nothing new
+    expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: "ses_someone_else" })).toBe(0);
     expect(fake.starts[0]?.signal.aborted).toBe(false);
-    r.proc.abortContinuations(PARENT);
+    expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT })).toBe(1);
     await done;
     expect(fake.starts[0]?.signal.aborted).toBe(true);
     expect(r.finishCalls.map((f) => [f.outputText, f.status, f.heldHandle])).toEqual([[ROUND_1, "interrupted", undefined]]);
-    expect(r.roleCompletions).toHaveLength(1);
-    expect(verdicts(r)).toEqual([
-      verdictText(HANDLE, CHILD, { verdict: "UNVERIFIABLE", text: `${ROUND_1}\n[router] not verified: the dispatch ended interrupted\n\n${BUDGET.text}\n\n${AUTHORITY.text}` }),
-    ]);
+    expect(phases(r)).toEqual([[ROUND_1, "continuing"], [ROUND_1, "continued"]]);
+    expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
     expect(processedRecords(r)).toHaveLength(1);
     expect(a.state).toBe("released");
   });
 
-  it("a resume the runner rejected before anything ran: round 1 is finished as it would have been, with every notice and a 'not continued' line", async () => {
+  it("a resume refused before anything ran (not-started): round 1 is finished as it would have been, with every notice and a 'not continued' line", async () => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
     const { done } = await heldBudgetStop(r);
+    r.behavior.notices = [];
     const rejected = new ResumeRejectedError(CHILD, `it is not a child of session ${PARENT}`);
-    fake.fail(rejected);
+    fake.notStarted(rejected.message);
     await done;
     expect(r.finishCalls.map((f) => [f.outputText, f.status, f.heldHandle])).toEqual([[ROUND_1, "succeeded", HANDLE]]);
-    expect(r.roleCompletions).toHaveLength(1);
     expect(verdicts(r)).toEqual([
       verdictText(HANDLE, CHILD, { verdict: "PASS", text: `${ROUND_1}\n\n${BUDGET.text}\n\n${AUTHORITY.text}\n\n[router] not continued: ${rejected.message}` }),
     ]);
     expect(processedRecords(r)).toHaveLength(1);
   });
 
-  it("another runner error: one verdict as failed, with round 1's text, every notice and the reason", async () => {
+  it("a run that rejects: one verdict as failed, with round 1's text, every notice and the reason", async () => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
     const { done } = await heldBudgetStop(r);
+    r.behavior.notices = [];
     fake.fail(new Error("native subagent did not return a completed child result"));
     await done;
     expect(r.finishCalls.map((f) => [f.outputText, f.status, f.heldHandle])).toEqual([[ROUND_1, "failed", undefined]]);
     expect(verdicts(r)).toEqual([
-      verdictText(HANDLE, CHILD, {
-        verdict: "UNVERIFIABLE",
-        text: `${ROUND_1}\n[router] not verified: the dispatch ended failed\n\n${BUDGET.text}\n\n${AUTHORITY.text}\n\n[router] continuation failed: native subagent did not return a completed child result`,
-      }),
+      round1Unverifiable("failed", ["[router] continuation failed: native subagent did not return a completed child result"]),
     ]);
     expect(processedRecords(r)).toHaveLength(1);
   });
 
-  it("dispose while continuing (the runner's disposed error): no verdict, no finish, no processed record", async () => {
-    const fake = fakeContinuation();
-    const r = rig({ continuation: fake.continuation });
-    const { a, done } = await heldBudgetStop(r);
-    fake.fail(new RouterDisposedError());
-    await done;
-    expect(r.posts).toHaveLength(0);
-    expect(r.finishCalls).toHaveLength(0);
-    expect(processedRecords(r)).toHaveLength(0);
-    expect(r.released).toEqual([]);
-    expect(r.held.isHeld(CHILD)).toBe(true);
-    expect(a.state).toBe("continuing");
+  describe("F1/F2: the processor owns the abort", () => {
+    it("an interrupt while the run is pending and never settles: one interrupted verdict at once, process() resolves, no continuation left", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      r.behavior.notices = [];
+      const run = track(done);
+      expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT })).toBe(1);
+      await flushAll();
+      expect(run.ended).toBe(true);
+      expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+      expect(r.proc.abortContinuations({ cause: "interrupt" })).toBe(0); // the entry is gone
+    });
+
+    it("an interrupt, then the run resolves with a text: still exactly one verdict, interrupted; the late text is dropped", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      r.behavior.notices = [];
+      const run = track(done);
+      r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT });
+      fake.answer("DONE: all five files changed");
+      await flushAll();
+      expect(run.ended).toBe(true);
+      expect(r.finishCalls.map((f) => [f.outputText, f.status])).toEqual([[ROUND_1, "interrupted"]]);
+      expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+    });
+
+    it("a dispose of every parent while runs are pending: no verdict, finish, processed record, lease or handle release; each process() resolves", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      await heldOn(r, PARENT, "c1", CHILD, HANDLE);
+      await heldOn(r, "ses_parent_two", "c2", "ses_cont_two", "vrf_cont_two");
+      r.behavior.notices = [BUDGET, AUTHORITY];
+      r.behavior.finish = echoPass;
+      const one = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
+      const two = track(r.proc.process("ses_cont_two", completion("completed", ROUND_1)));
+      await flushAll();
+      expect(fake.starts.map((s) => s.callID)).toEqual(["c1", "c2"]);
+      expect(r.proc.abortContinuations({ cause: "dispose" })).toBe(2);
+      await flushAll();
+      expect([one.ended, two.ended]).toEqual([true, true]);
+      expect(fake.starts.map((s) => s.signal.aborted)).toEqual([true, true]);
+      expect(r.posts).toEqual([]);
+      expect(r.finishCalls).toEqual([]);
+      expect(processedRecords(r)).toEqual([]);
+      expect(r.released).toEqual([]);
+      expect(r.releasedHandles).toEqual([]);
+      expect(r.held.isHeld(CHILD)).toBe(true);
+    });
   });
 
-  it("the sweep closes a continuing attempt with one verdict; the result that arrives afterwards is dropped", async () => {
+  describe("F3: closing or forgetting an attempt aborts its continuation, posting nothing by itself", () => {
+    it("the sweep closes a continuing attempt with one verdict and aborts its run; the result that arrives afterwards is dropped", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      const { a, done } = await heldBudgetStop(r);
+      const run = track(done);
+      const closed = r.reg.sweep(r.clock.t + ATTEMPT_SWEEP_AGE_MS + 1);
+      expect(closed).toEqual([a]);
+      await r.proc.closeUnknown(a, "swept");
+      expect(fake.starts[0]?.signal.aborted).toBe(true);
+      fake.answer("DONE: all five files changed");
+      await flushAll();
+      expect(run.ended).toBe(true);
+      expect(r.finishCalls).toHaveLength(0);
+      expect(verdicts(r)).toEqual([verdictText(HANDLE, CHILD, { verdict: "UNVERIFIABLE", text: "[router] not verified: swept" })]);
+      expect(a.state).toBe("closed-unknown");
+    });
+
+    it("a resume of the child supersedes a continuing attempt: its run is aborted, and closeUnknown does what it does for any superseded attempt", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      const { a, done } = await heldBudgetStop(r);
+      const run = track(done);
+      expect(r.reg.decide(callRecord("c2", { resumeOf: CHILD }))).toBe(true);
+      r.reg.acknowledge("c2", CHILD, { userBackgrounded: false });
+      expect(r.closed).toEqual([{ attempt: a, cause: "superseded" }]);
+      await r.proc.closeUnknown(a, "superseded");
+      await flushAll();
+      expect(fake.starts[0]?.signal.aborted).toBe(true);
+      expect(run.ended).toBe(true);
+      expect(verdicts(r)).toEqual([verdictText(HANDLE, CHILD, { verdict: "UNVERIFIABLE", text: "[router] not verified: superseded" })]);
+      expect(a.annotations).toEqual(["[router] the dispatch ended without a result (superseded)"]);
+      expect(r.released).toEqual([CHILD]);
+      expect(r.releasedHandles).toEqual([HANDLE]);
+      expect(r.finishCalls).toHaveLength(0);
+      expect(r.held.isHeld(CHILD)).toBe(false);
+    });
+
+    it("forgetSession of the parent aborts its continuation and posts nothing", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      const run = track(done);
+      r.proc.forgetSession(PARENT);
+      await flushAll();
+      expect(fake.starts[0]?.signal.aborted).toBe(true);
+      expect(run.ended).toBe(true);
+      expect(r.posts).toEqual([]);
+      expect(r.finishCalls).toEqual([]);
+    });
+  });
+
+  it.each(["answered", "not-started"] as const)("F4: the adopted dispatch is read once, in round 1, and reaches every call that finishes the dispatch (%s)", async (how) => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
-    const { a, done } = await heldBudgetStop(r);
-    const closed = r.reg.sweep(r.clock.t + ATTEMPT_SWEEP_AGE_MS + 1);
-    expect(closed).toEqual([a]);
-    await r.proc.closeUnknown(a, "swept");
-    fake.answer("DONE: all five files changed");
+    const dispatch: RestoredDispatch = { prompt: "change the five files", description: "task c1", cwd: "/repo" };
+    let reads = 0;
+    r.behavior.restored = () => (reads++ === 0 ? dispatch : undefined);
+    const { done } = await heldBudgetStop(r);
+    r.behavior.notices = [];
+    if (how === "answered") fake.answer("DONE: all five files changed");
+    else fake.notStarted("refused");
     await done;
-    expect(r.finishCalls).toHaveLength(0);
-    expect(verdicts(r)).toEqual([verdictText(HANDLE, CHILD, { verdict: "UNVERIFIABLE", text: "[router] not verified: swept" })]);
-    expect(a.state).toBe("closed-unknown");
+    expect(reads).toBe(1);
+    expect(r.finishCalls.map((f) => f.restored)).toEqual([dispatch]);
+    expect(r.roleCompletions.map((c) => c.from.restored)).toEqual([dispatch, dispatch]);
+  });
+
+  describe("F5: roleCompletion is told the phase of each call", () => {
+    it("a continued dispatch: 'continuing' on round 1's text, then 'continued' on round 2's", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      fake.answer("DONE: all five files changed");
+      await done;
+      expect(phases(r)).toEqual([[ROUND_1, "continuing"], ["DONE: all five files changed", "continued"]]);
+    });
+
+    it("a resume refused before anything ran: 'continuing', then 'continued' on round 1's text; its notices come first on the verdict", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      r.behavior.notices = ["[router] finishing note"];
+      fake.notStarted("refused");
+      await done;
+      expect(phases(r)).toEqual([[ROUND_1, "continuing"], [ROUND_1, "continued"]]);
+      expect(verdicts(r)).toEqual([
+        verdictText(HANDLE, CHILD, { verdict: "PASS", text: `${ROUND_1}\n\n[router] finishing note\n\n${BUDGET.text}\n\n${AUTHORITY.text}\n\n[router] not continued: refused` }),
+      ]);
+    });
+
+    it("a dispatch that is not continued: one call, with no phase (the single final call, as before)", async () => {
+      const fake = fakeContinuation({ eligible: () => false });
+      const r = rig({ continuation: fake.continuation });
+      await launch(r, "c1", CHILD, { handle: HANDLE });
+      r.behavior.finish = echoPass;
+      await r.proc.process(CHILD, completion("completed", ROUND_1));
+      expect(phases(r)).toEqual([[ROUND_1, "final"]]);
+      expect("phase" in (r.roleCompletions[0]?.from ?? {})).toBe(false);
+    });
+  });
+
+  it("F6: an interrupt at the moment round 1 leaves the attempt continuing, before the run would start: start is never called, one interrupted verdict", async () => {
+    const fake = fakeContinuation();
+    const r = rig({ continuation: fake.continuation });
+    const a = await launch(r, "c1", CHILD, { handle: HANDLE });
+    r.behavior.role = (_text, from) => (from.phase === "continued" ? [] : [BUDGET, AUTHORITY]);
+    r.behavior.finish = echoPass;
+    // The interrupt arrives exactly when the registry's attempt record becomes `continuing`.
+    let state: AttemptState = a.state;
+    Object.defineProperty(a, "state", {
+      configurable: true,
+      enumerable: true,
+      get: () => state,
+      set: (next: AttemptState) => {
+        state = next;
+        if (next === "continuing") r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT });
+      },
+    });
+    const run = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
+    await flushAll();
+    expect(fake.starts).toEqual([]);
+    expect(run.ended).toBe(true);
+    expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+  });
+
+  describe("F7: a continued dispatch always ends with one verdict", () => {
+    it("round 2 never leaves the dispatch continuing again, even with its continued flag lost: one verdict", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { a, done } = await heldBudgetStop(r);
+      r.behavior.notices = [];
+      a.continued = false; // a fault elsewhere
+      const run = track(done);
+      fake.answer("NEED MORE: budget\n1 file left");
+      await flushAll();
+      expect(run.ended).toBe(true);
+      expect(fake.eligibleCalls).toHaveLength(1);
+      expect(fake.starts).toHaveLength(1);
+      expect(verdicts(r)).toEqual([verdictText(HANDLE, CHILD, { verdict: "PASS", text: `NEED MORE: budget\n1 file left\n\n${AUTHORITY.text}\n\n${CONTINUED}` })]);
+      expect(a.state).toBe("released");
+    });
+
+    it("a run that resolves without a text is a failed continuation: one verdict with round 1's text, every notice and the reason", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      r.behavior.notices = [];
+      // A faulty dependency's untyped data (as JSON gives it): an answer whose text is not a string.
+      fake.settle(JSON.parse('{"kind":"answered","text":null}'));
+      await done;
+      expect(r.finishCalls.map((f) => [f.outputText, f.status])).toEqual([[ROUND_1, "failed"]]);
+      expect(verdicts(r)).toEqual([round1Unverifiable("failed", ["[router] continuation failed: the continuation returned no answer text"])]);
+    });
+
+    it("roleCompletion throwing while the dispatch is finished: the failure verdict keeps round 1's notices and the continued line", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      let calls = 0;
+      r.behavior.role = () => {
+        calls += 1;
+        if (calls === 2) throw new Error("role record unreadable");
+        return [BUDGET, AUTHORITY];
+      };
+      const { done } = await heldBudgetStop(r);
+      fake.answer("DONE: all five files changed");
+      await done;
+      expect(r.finishCalls).toHaveLength(0);
+      expect(verdicts(r)).toEqual([
+        verdictText(HANDLE, CHILD, { verdict: "UNVERIFIABLE", text: `DONE: all five files changed\n[router] not verified: role record unreadable\n\n${AUTHORITY.text}\n\n${CONTINUED}` }),
+      ]);
+    });
+
+    it("finish throwing while the dispatch is finished: the failure verdict carries the notices once", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      r.behavior.notices = ["[router] round two note"];
+      r.behavior.finish = async () => {
+        throw new Error("gate exploded");
+      };
+      fake.answer("DONE: all five files changed");
+      await done;
+      expect(verdicts(r)).toEqual([
+        verdictText(HANDLE, CHILD, {
+          verdict: "UNVERIFIABLE",
+          text: `DONE: all five files changed\n[router] not verified: gate exploded\n\n[router] round two note\n\n${AUTHORITY.text}\n\n${CONTINUED}`,
+        }),
+      ]);
+    });
+  });
+
+  describe("F9: the decision", () => {
+    it("a child whose live hold is another dispatch's, not this attempt's, is not continued", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const a = await launch(r, "c1", CHILD, { handle: HANDLE });
+      await r.held.verdict(HANDLE, { verdict: "UNVERIFIABLE", text: "released early", reason: "test" });
+      await r.held.hold({ handle: "vrf_other", parentSessionID: PARENT, childSessionID: CHILD, callID: "c_other", label: "other" });
+      expect(r.held.isHeld(CHILD)).toBe(true);
+      r.behavior.notices = [BUDGET, AUTHORITY];
+      r.behavior.finish = echoPass;
+      const run = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
+      await flushAll();
+      expect(fake.eligibleCalls).toEqual([]);
+      expect(fake.starts).toEqual([]);
+      expect(run.ended).toBe(true);
+      expect(r.finishCalls).toHaveLength(1);
+      expect(a.continued).toBeUndefined();
+    });
+
+    it("an eligibility check that does not answer within COMPLETION_SETTLE_MS: today's path, with one warning", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const fake = fakeContinuation({ eligible: () => new Promise<boolean>(() => undefined) });
+      const r = rig({ continuation: fake.continuation });
+      await launch(r, "c1", CHILD, { handle: HANDLE });
+      r.behavior.notices = [BUDGET, AUTHORITY];
+      r.behavior.finish = echoPass;
+      const run = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
+      await vi.advanceTimersByTimeAsync(COMPLETION_SETTLE_MS - 1);
+      expect(r.finishCalls).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushAll();
+      expect(run.ended).toBe(true);
+      expect(fake.starts).toEqual([]);
+      expect(verdicts(r)).toEqual([verdictText(HANDLE, CHILD, { verdict: "PASS", text: `${ROUND_1}\n\n${BUDGET.text}\n\n${AUTHORITY.text}` })]);
+      expect(r.warns).toEqual(["[router] continuation check timed out; the dispatch is finished as it is"]);
+    });
+
+    it("an eligibility check that throws: today's path, with one warning", async () => {
+      const fake = fakeContinuation({ eligible: () => { throw new Error("config unreadable"); } });
+      const r = rig({ continuation: fake.continuation });
+      await launch(r, "c1", CHILD, { handle: HANDLE });
+      r.behavior.notices = [BUDGET, AUTHORITY];
+      r.behavior.finish = echoPass;
+      await r.proc.process(CHILD, completion("completed", ROUND_1));
+      expect(fake.starts).toEqual([]);
+      expect(verdicts(r)).toEqual([verdictText(HANDLE, CHILD, { verdict: "PASS", text: `${ROUND_1}\n\n${BUDGET.text}\n\n${AUTHORITY.text}` })]);
+      expect(r.warns).toEqual(["[router] continuation check failed; the dispatch is finished as it is"]);
+    });
+  });
+
+  describe("F10: what nothing pinned", () => {
+    it("no change set is captured for round 1; exactly one when the continued dispatch is finished", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ withCapture: true, continuation: fake.continuation });
+      let captures = 0;
+      r.behavior.capture = async () => {
+        captures += 1;
+        return { files: ["a.ts"] };
+      };
+      const { done } = await heldBudgetStop(r);
+      expect(captures).toBe(0);
+      fake.answer("DONE: all five files changed");
+      await done;
+      expect(captures).toBe(1);
+      expect(r.finishCalls.map((f) => f.delta)).toEqual([{ files: ["a.ts"] }]);
+    });
+
+    it("a start that throws synchronously is a failed continuation", async () => {
+      const fake = fakeContinuation();
+      const continuation: CompletionContinuation = {
+        eligible: fake.continuation.eligible,
+        start: () => {
+          throw new Error("runner unavailable");
+        },
+      };
+      const r = rig({ continuation });
+      // The run fails at once, before the test could change the notices: the finishing call on round 1's text brings nothing new.
+      r.behavior.role = (_text, from) => (from.phase === "continued" ? [] : [BUDGET, AUTHORITY]);
+      const { done } = await heldBudgetStop(r);
+      await done;
+      expect(verdicts(r)).toEqual([round1Unverifiable("failed", ["[router] continuation failed: runner unavailable"])]);
+    });
+
+    it.each(["answered", "not-started", "failed", "interrupted"] as const)("the leases and the hold handle are released exactly once (%s)", async (how) => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      const run = track(done);
+      expect([r.released, r.releasedHandles]).toEqual([[], []]);
+      if (how === "answered") fake.answer("DONE: all five files changed");
+      else if (how === "not-started") fake.notStarted("refused");
+      else if (how === "failed") fake.fail(new Error("runner failed"));
+      else r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT });
+      await flushAll();
+      expect(run.ended).toBe(true);
+      expect(r.released).toEqual([CHILD]);
+      expect(r.releasedHandles).toEqual([HANDLE]);
+      expect(verdicts(r)).toHaveLength(1);
+    });
+
+    it("process() stays pending while round 2 runs and resolves when it ends", async () => {
+      const fake = fakeContinuation();
+      const r = rig({ continuation: fake.continuation });
+      const { done } = await heldBudgetStop(r);
+      const run = track(done);
+      await flushAll();
+      expect(run.ended).toBe(false);
+      fake.answer("DONE: all five files changed");
+      await flushAll();
+      expect(run.ended).toBe(true);
+    });
   });
 
   it("a duplicate end trigger while continuing is ignored without a warning", async () => {
