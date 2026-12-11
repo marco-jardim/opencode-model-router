@@ -55,6 +55,32 @@ it("newReportsIn: after a resume, the child's earlier report is not the report o
   expect(newReportsIn([requestWith(9, [held2])], "ses_c1", [verdict1])).toEqual([]);
 });
 
+/** `ReplyOverride.usage`: a rule scripts the usage one reply reports (the goal smoke's token cap); every other reply keeps the default. */
+it("a reply rule's usage is what the provider reports, on the JSON and the streamed reply; other replies keep body/4 input and 5 output", async () => {
+  const provider = new RoutingProvider();
+  provider.replyRules.push(request => (request.lastText.includes("SCRIPTED_USAGE") ? { text: "scripted", usage: { input: 790_123, output: 9_877 } } : undefined));
+  const base = await provider.start();
+  try {
+    const post = (text: string, stream: boolean) => fetch(`${base}/messages`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", stream, messages: [{ role: "user", content: [{ type: "text", text }] }] }),
+    });
+    const scripted = await post("SCRIPTED_USAGE one", false);
+    expect((await scripted.json() as { usage: unknown }).usage).toEqual({ input_tokens: 790_123, output_tokens: 9_877 });
+    const streamed = await (await post("SCRIPTED_USAGE two", true)).text();
+    expect(streamed).toContain(`"usage":{"input_tokens":790123,"output_tokens":9877}`);
+    expect(provider.requests.map(r => r.reportedUsage)).toEqual([{ input: 790_123, output: 9_877 }, { input: 790_123, output: 9_877 }]);
+    const plain = await post("an ordinary reply", false);
+    const defaults = (await plain.json() as { usage: { input_tokens: number; output_tokens: number } }).usage;
+    expect(defaults.output_tokens).toBe(5);
+    expect(defaults.input_tokens).toBe(provider.requests[2]!.inputTokens);
+    expect(provider.requests[2]!.reportedUsage).toBeUndefined();
+    expect(provider.errors).toEqual([]);
+  } finally {
+    await provider.stop();
+  }
+});
+
 it("GET /v1/models: 404 while no list is configured, the OpenAI-shaped list once one is; every request is recorded without the header's value", async () => {
   const provider = new RoutingProvider();
   const base = await provider.start();
