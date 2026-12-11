@@ -18,6 +18,7 @@
     "smoke:tui": "cross-env RUN_OC_SMOKE_TUI=1 vitest run --config vitest.smoke.config.ts test/smoke/tui-status.smoke.test.ts",
     "smoke:cpx": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/helpers/cpx-scripted-provider test/smoke/helpers/routing-host test/smoke/cpx-host-contract test/smoke/cpx-cache-prefix test/smoke/cpx-background",
     "smoke:cpx:provision": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-provision",
+    "smoke:cpx:executor-safety": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-executor-safety",
     "smoke:cpx:e2e": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-e2e --bail=1",
     "smoke:cpx:e2e:fast": "cross-env RUN_OC_SMOKE_CPX=1 vitest run --config vitest.smoke.config.ts test/smoke/cpx-e2e -t \"throughput /plan run on node-npm: stage 1 launch\" --bail=1",
     "routing:stats": "node scripts/routing-stats.ts",

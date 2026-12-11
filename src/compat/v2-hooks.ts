@@ -10,8 +10,11 @@ import { assistantStepCompleted, lastAssistantReply, messageText } from "./child
 import { DEPTH_BANNER, SESSION_DIRECTORY, TASK_VERIFICATION, type SessionDirectory } from "./child-session";
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
-import { loadConfig, resolveRolesRouting } from "../router/config";
+import { loadConfig, resolveRolesRouting, resolveCandidates } from "../router/config";
 import { getActiveTiers } from "../router/protocol";
+import { createHealthResolverSource, healthLadder, resumeModelRef, stripVariant, type HealthResolverSource } from "../router/health";
+import { clipText } from "../executor/integrate/queue";
+import { scrubText } from "../guard/scrub";
 import { DEFER_MISSING_SUBAGENT_NOTICE, HOST_SEED_AGENTS, resolveSubagentOverrides } from "../router/subagents";
 import { warnAgentOptionsEffortOnce } from "../router/agent-options";
 import { pluginAgentMarker } from "../router/plugin-agents";
@@ -1055,17 +1058,13 @@ export const GOAL_COMMAND_DESCRIPTION =
   "Router goal: work toward an objective until the hard gate and an independent grader pass (status | pause | resume | clear)";
 /** The description of the goal's notices (command answers, end notices); a continuation carries none. */
 const GOAL_DESCRIPTION = "Model router goal";
-/** The most unloading a plugin copy waits for its goal's pending end notice to be posted. */
-const GOAL_UNLOAD_FLUSH_MS = 2_000;
 /** Every `/router-goal` answer when the host refused the `experimental.idle` hook (or has no plugin storage). */
 export const GOAL_UNSUPPORTED = "router goal needs OpenCode ≥ 2.2.1 (experimental.idle)";
 const GOAL_VERIFY_DISABLED =
   "Router goal refused: it needs router verification (router_verify), which this configuration disables " +
   "(enforcement.verify.require is never, or delegation is off without the delegate tool).";
 /** The host events the goal loop, its token budget and its foreign-goal flag follow. */
-const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set([
-  "session.execution.interrupted", "session.execution.succeeded", "session.execution.failed", "session.deleted", "session.synthetic", "session.step.ended",
-]);
+const GOAL_EVENT_TYPES: ReadonlySet<string> = new Set(["session.execution.interrupted", "session.deleted", "session.synthetic", "session.step.ended"]);
 /** The tokens a step counts against a goal's budget: input + output + reasoning (cache reads and writes excluded). */
 function stepTokens(tokens: unknown): number {
   if (tokens === null || typeof tokens !== "object") return 0;
@@ -1228,6 +1227,38 @@ export interface V2Executor {
 /** Builds the executor over the host adapters, or null when the executor is not enabled (M3: then nothing changes). */
 export type V2ExecutorFactory = (host: V2ExecutorHost) => V2Executor | null;
 
+/** #319: the health preflight's "the caller pinned <model>" notice is logged once per process, the model clipped to this many characters. */
+let pinnedModelNoticeLogged = false;
+const PINNED_MODEL_NOTICE_MAX = 120;
+
+/** Test seam: forget that the caller-pinned-model notice was logged. */
+export function resetPinnedModelNotice(): void {
+  pinnedModelNoticeLogged = false;
+}
+
+/**
+ * #319 item 2: the endpoint health resolver source of one v2 activation, listing endpoints through the v2 context's providers.
+ * src/v2.ts creates it once and hands it to both preflights (the dispatch one here, the grader one in the verification wiring).
+ * While `healthCheck` is off it lists, probes and builds nothing.
+ */
+export function createV2HealthResolverSource(ctx: Context): HealthResolverSource {
+  const logger = createPluginLogger();
+  return createHealthResolverSource({
+    listProviders: async () => {
+      const listed = await ctx.provider.list({ location: { directory: ctx.location.directory } });
+      return listed.data.map((p) => {
+        const settings = (p.settings ?? {}) as { baseURL?: unknown; apiKey?: unknown };
+        return {
+          providerId: p.id,
+          baseURL: typeof settings.baseURL === "string" ? settings.baseURL : undefined,
+          apiKey: typeof settings.apiKey === "string" ? settings.apiKey : undefined,
+        };
+      });
+    },
+    log: (message) => logger.warn(message),
+  });
+}
+
 export async function registerV2Hooks(
   ctx: Context,
   hooks: Hooks,
@@ -1285,6 +1316,11 @@ export async function registerV2Hooks(
     goalVerify?: GoalHardGate;
     /** P2 router goal: a new goal's base ref in a session directory. Default: HEAD's commit through the hardened git seam. */
     goalBaseRef?: (directory: string) => Promise<string | null>;
+    /**
+     * #319 item 2: the activation's endpoint health resolver source ({@link createV2HealthResolverSource}, src/v2.ts), shared with
+     * the grader preflight of the verification wiring. Absent: the dispatch preflight is off.
+     */
+    healthResolver?: HealthResolverSource;
   } = {},
 ): Promise<() => Promise<void>> {
   // The old plugin surface uses separate mutable input/output bags. Keep those
@@ -2133,6 +2169,9 @@ export async function registerV2Hooks(
   const startRouting = resolveRouting(loadConfig(ctx.location.directory), "v2", ingestLogger);
   const outcomesDir = resolveOutcomesDir(startRouting.outcomes.path, { tmpdir: tmpdir(), homedir: homedir() });
   const nowMs = (): number => Date.now();
+  // Opt-in endpoint health preflight (src/router/health.ts): the activation's shared resolver source (src/v2.ts), the one the
+  // grader preflight uses too. Absent: the dispatch preflight is off. Inert unless healthCheck.enabled.
+  const getHealthResolver: HealthResolverSource = options.healthResolver ?? (() => undefined);
   /** Memo §4.1 step 3: the pending journal reload is awaited at most this long before the context hook registers (fail closed after, §12). */
   const PENDING_RELOAD_BOUND_MS = 5_000;
   /** Disposers run by `cleanup` (timers, shared registries, installed filters), in reverse order. */
@@ -3275,18 +3314,7 @@ export async function registerV2Hooks(
     });
     // Unloading this copy aborts the round in flight and turns the loop off; the goal's state stays, and the copy that replaces
     // this one (same process, same boot id) continues an active goal on its next idle.
-    registrations.push({
-      dispose: async () => {
-        // An end notice that waits for its run's end lives in memory only: post it now (bounded), so unloading never loses it.
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([goalLoop.flushNotices(), new Promise<void>((resolve) => { timer = setTimeout(resolve, GOAL_UNLOAD_FLUSH_MS); })]);
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
-          goalLoop.dispose();
-        }
-      },
-    });
+    registrations.push({ dispose: async () => { goalLoop.dispose(); } });
     /** The host accepted the idle hook (OpenCode ≥ 2.2.1) and has plugin storage: only then does a goal run. */
     let goalSupported = false;
     if (ctx.storage !== undefined) {
@@ -3312,8 +3340,6 @@ export async function registerV2Hooks(
         }));
         return;
       }
-      // The end of a run releases the goal's end notice (loop.ts: a notice posted inside the idle hook becomes a model turn). A child has no goal.
-      if ((type === "session.execution.succeeded" || type === "session.execution.failed") && sessionKinds.get(sessionID) === "child") return;
       if (type === "session.synthetic") {
         const metadata: unknown = data.metadata;
         if (metadata !== null && typeof metadata === "object" && Reflect.get(metadata, "source") === "goal") noteForeignGoal(sessionID);
@@ -4032,6 +4058,57 @@ export async function registerV2Hooks(
             };
           }
         }
+        // Opt-in endpoint health preflight: if the requested tier's provider is
+        // unreachable (GPU pod down), escalate the dispatch's model to the next tier
+        // up before routing runs. Roles and `probe:false` tiers are left untouched.
+        // A resume is covered too: the resumed child keeps the model it was pinned
+        // to when it was created, so a tier whose box went away would otherwise
+        // abort the resumed turn. A fresh dispatch and a resume alike keep the agent
+        // they name (its permissions and prompt) and carry only the escalated tier's
+        // model for this turn (#319 item 1).
+        const health = getHealthResolver(cfg);
+        // Whether this call resumes an existing session: the re-assert after `route()` branches on it.
+        const resumed = typeof args.sessionID === "string" && args.sessionID !== "";
+        // The model this block chose: the escalated tier's first candidate (`provider/model[#variant]`).
+        let healthModel: string | undefined;
+        // The tier the preflight escalated to, and the one it escalated from (the re-assert after `route()` and the decision
+        // row's reason name them).
+        let healthTier: string | undefined;
+        let healthFrom: string | undefined;
+        if (health !== undefined && !roles.has(args.agent)) {
+          // A fresh dispatch whose caller pinned a model skips the whole preflight — no probe, no escalation; the
+          // pin wins. A resume keeps probing: its model came from the router, not the caller.
+          if (!resumed && typeof args.model === "string" && args.model !== "") {
+            // The model is the caller's string: logged once per process, secret-scrubbed, then its control characters
+            // escaped, then its length clipped.
+            if (!pinnedModelNoticeLogged) {
+              pinnedModelNoticeLogged = true;
+              ingestLogger.warn(`[router] health: the caller pinned ${clipText(displaySafe(scrubText(args.model)), PINNED_MODEL_NOTICE_MAX)}; the pin wins — the health preflight is skipped (logged once per process)`);
+            }
+          } else {
+            const ladder = healthLadder(cfg);
+            if (ladder.includes(args.agent)) {
+              const resolved = await health.resolveTier(
+                args.agent,
+                ladder,
+                (tier) => resolveCandidates(tier, cfg).map((rung) => rung.model),
+              );
+              if (resolved.changed) {
+                const escalated = resumeModelRef(resolveCandidates(resolved.tier, cfg));
+                if (escalated !== undefined) {
+                  args.model = escalated;
+                  healthModel = escalated;
+                  healthTier = resolved.tier;
+                  healthFrom = args.agent;
+                } else if (resumed) {
+                  ingestLogger.warn(`[router] health: @${resolved.tier} has no candidate model to resume on; the turn keeps the child's own`);
+                } else {
+                  ingestLogger.warn(`[router] health: @${resolved.tier} has no candidate model to dispatch on; the dispatch keeps @${args.agent}'s own`);
+                }
+              }
+            }
+          }
+        }
         const routed = await dispatchRouter.route({
           callID: event.id, sessionID: event.sessionID, agent: event.agent, args, tierModel, cfg,
           ...(widened === undefined ? {} : { widened }),
@@ -4056,6 +4133,30 @@ export async function registerV2Hooks(
         if (routed.agent !== undefined) { args.agent = routed.agent; args.subagent_type = routed.agent; }
         if (routed.model !== undefined) args.model = routed.model;
         if (args.model === undefined && tierModel !== undefined) args.model = tierModel;
+        // #319 item 3: when the preflight escalated and `route()` moved the dispatch (agent or model), the escalated model is
+        // re-asserted iff the model the dispatch now carries is down (its tier probed, its `#variant` stripped, TTL-cached):
+        // the turn must not land on a dead box. The walk stopped at the first live tier, so a tier above it was never probed
+        // and its rank says nothing about its health. An agent that is no tier has no `probe: false` entry: its model is
+        // probed like any other. Otherwise the engine's agent, model and variant are kept ("unknown" keeps, as "up" does).
+        // The preflight never writes the agent: it is whatever `route()` left (a floor lift stays lifted), for a fresh
+        // dispatch and a resume alike.
+        if (health !== undefined && healthModel !== undefined && healthTier !== undefined && healthFrom !== undefined) {
+          const routedAgent = args.agent;
+          const routedModel = typeof args.model === "string" ? args.model : healthModel;
+          const moved = routed.agent !== undefined || routed.model !== undefined;
+          // A dispatch that already carries the escalated model (its variant aside) has nothing to re-assert: not probed.
+          const carriesEscalated = stripVariant(routedModel) === stripVariant(healthModel);
+          const down = moved && !carriesEscalated && await health.modelDown(routedAgent, routedModel);
+          if (down) args.model = healthModel;
+          const escalation = `health: @${healthFrom}'s endpoint is down (escalated to @${healthTier})`;
+          dispatchRouter.noteReason(event.id, !moved
+            ? `${escalation}; the dispatch carries @${healthTier}'s model ${healthModel}`
+            : carriesEscalated
+              ? `${escalation}; @${routedAgent} already carries @${healthTier}'s model (${routedModel}), so the engine's dispatch is kept`
+              : down
+                ? `${escalation}; @${routedAgent}'s endpoint is down for ${routedModel}, so @${healthTier}'s model ${healthModel} is re-asserted`
+                : `${escalation}; @${routedAgent}'s endpoint is not down for ${routedModel}, so the engine's dispatch is kept`);
+        }
       }
       // After routing: the prompt the legacy hook starts from is the one the engine left (a stripped route line is not "added" text).
       try {

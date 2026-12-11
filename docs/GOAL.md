@@ -51,10 +51,14 @@ session is live, and in child sessions. In order:
 
 The session stays busy, and interruptible, while a round runs. An interrupt pauses the goal.
 
-The end state (complete, blocked, paused) is stored inside the round, but its notice is posted only after the run that ran the
-round has ended (the session's `session.execution.succeeded` or `.failed` event, or after 15 s if the host sends none), when the
-session is idle: OpenCode 2.4.6 turns a `resume: false` entry posted inside the idle hook into one more model turn, which
-answered the notice (and, after a token-cap stop, spent tokens past the cap). A goal restarted, resumed or cleared meanwhile gets no notice.
+### The end notice starts one more model turn
+
+When a round ends the goal (complete, blocked, paused), it stores the end state and then posts the end notice with
+`resume: false`, from inside the `experimental.idle` hook. The host (OpenCode 2.4.6) steers that notice into the run, and it starts
+**one more model turn** in which the model answers the notice. The goal does not count this turn: it is no round, it runs no hard
+gate or grader, and its tokens are not added to the goal's usage, because the goal is no longer active. After a token-cap stop,
+this turn spends tokens past the cap (see [Token budget](#token-budget)). Release 2.15.2 behaves the same way. A continuation
+(`resume: true`) resumes the session by design and is not affected.
 
 ### The hard gate
 
@@ -134,10 +138,12 @@ The cap is checked at the start of each round, with the other caps: a goal at 2 
 `token cap reached (<used>/2000000 tokens)` and does not run the hard gate. The session is never interrupted in the middle of a
 turn, so the last turn before the check can go past the cap. A step's usage can also reach the router a few milliseconds after the
 idle hook that starts the round, so on a real host (OpenCode 2.4.6) the goal can run one more turn than the totals at the check
-justify, and the stop notice's `used` can lag the status total by that turn (observed: notice 2406006 tokens, status 3210k). The same event reaches the plugin once per live OpenCode location;
-the router counts an event id once. The cost is the host's figure: a model with no catalog price reports `0`, and a subscription
-provider's catalog prices are not what is billed, so treat it as an estimate. A goal stored by an older router loads with zero
-usage.
+justify, and the stop notice's `used` can lag the status total by that turn (observed: notice 2406006 tokens, status 3210k). The
+stop notice then starts one more model turn (see [The end notice starts one more model turn](#the-end-notice-starts-one-more-model-turn)),
+which the goal does not count: the session spends that turn's tokens past the cap, and neither the notice nor the status includes
+them. The same event reaches the plugin once per live OpenCode location; the router counts an event id once. The cost is the
+host's figure: a model with no catalog price reports `0`, and a subscription provider's catalog prices are not what is billed, so
+treat it as an estimate. A goal stored by an older router loads with zero usage.
 
 ## Restart, pause and clear
 

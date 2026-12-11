@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { RoutingProvider, answeredWithoutAfter, newReportsIn, reportBlocksIn, reportsIn, scriptLine, type WireRequest } from "../smoke/helpers/routing-host";
+import { RoutingProvider, SMOKE_API_KEY, answeredWithoutAfter, newReportsIn, reportBlocksIn, reportsIn, scriptLine, type WireRequest } from "../smoke/helpers/routing-host";
 
 const requestWith = (seq: number, texts: string[]): WireRequest => ({
   seq, protocol: "anthropic", stream: true, system: "", toolNames: [], toolDefs: [], payload: {}, inputTokens: 1, lastText: "", toolResult: false, reply: "text",
@@ -76,6 +76,43 @@ it("a reply rule's usage is what the provider reports, on the JSON and the strea
     expect(defaults.input_tokens).toBe(provider.requests[2]!.inputTokens);
     expect(provider.requests[2]!.reportedUsage).toBeUndefined();
     expect(provider.errors).toEqual([]);
+  } finally {
+    await provider.stop();
+  }
+});
+
+it("GET /v1/models: 404 while no list is configured, the OpenAI-shaped list once one is; every request is recorded without the header's value", async () => {
+  const provider = new RoutingProvider();
+  const base = await provider.start();
+  try {
+    expect(base.endsWith("/v1")).toBe(true);
+    // Default: the route answers as it always did (404) and the GET is recorded, header values never.
+    const unlisted = await fetch(`${base}/models`, { headers: { authorization: `Bearer ${SMOKE_API_KEY}` } });
+    expect(unlisted.status).toBe(404);
+    expect(provider.modelListings).toEqual([
+      { seq: 0, path: "/v1/models", answered: false, authorization: "bearer", configuredKey: true, hasXApiKey: false, hasAnthropicVersion: false },
+    ]);
+
+    provider.listedModelIds = ["claude-sonnet-5-5", "claude-opus-5-5"];
+    const listed = await fetch(`${base}/models`, { headers: { authorization: `Bearer ${SMOKE_API_KEY}` } });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ object: "list", data: [{ id: "claude-sonnet-5-5", object: "model" }, { id: "claude-opus-5-5", object: "model" }] });
+    await fetch(`${base}/models`);
+    await fetch(`${base}/models`, { headers: { authorization: "Bearer another-key", "x-api-key": "k", "anthropic-version": "2023-06-01" } });
+    await fetch(`${base}/models`, { headers: { authorization: "Basic abc" } });
+    expect(provider.modelListings.slice(1)).toEqual([
+      { seq: 1, path: "/v1/models", answered: true, authorization: "bearer", configuredKey: true, hasXApiKey: false, hasAnthropicVersion: false },
+      { seq: 2, path: "/v1/models", answered: true, authorization: "absent", configuredKey: false, hasXApiKey: false, hasAnthropicVersion: false },
+      { seq: 3, path: "/v1/models", answered: true, authorization: "bearer", configuredKey: false, hasXApiKey: true, hasAnthropicVersion: true },
+      { seq: 4, path: "/v1/models", answered: true, authorization: "other", configuredKey: false, hasXApiKey: false, hasAnthropicVersion: false },
+    ]);
+    // No header value is kept anywhere in the record.
+    expect(JSON.stringify(provider.modelListings)).not.toContain(SMOKE_API_KEY);
+    expect(JSON.stringify(provider.modelListings)).not.toContain("another-key");
+    // Not a model request: nothing else is recorded, and any other GET stays a 404.
+    expect(provider.requests).toEqual([]);
+    expect((await fetch(`${base}/other`)).status).toBe(404);
+    expect(provider.modelListings).toHaveLength(5);
   } finally {
     await provider.stop();
   }

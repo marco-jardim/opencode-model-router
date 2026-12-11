@@ -25,11 +25,12 @@ vi.mock("../../src/compat/v2-client", () => ({
 }));
 vi.mock("../../src/compat/v2-hooks", () => ({
   registerV2Hooks: vi.fn(async () => async () => undefined),
+  createV2HealthResolverSource: vi.fn(() => vi.fn(() => undefined)),
 }));
 
 import v2Plugin from "../../src/v2";
 import ModelRouterPlugin from "../../src/index";
-import { registerV2Hooks } from "../../src/compat/v2-hooks";
+import { createV2HealthResolverSource, registerV2Hooks } from "../../src/compat/v2-hooks";
 
 const bundled = JSON.parse(readFileSync(new URL("../../tiers.json", import.meta.url), "utf8")) as Record<string, unknown>;
 function configuration(delegation = "tiers", leases = "enforce", require = "always", workRoots: string[] = []) {
@@ -173,6 +174,16 @@ describe("src/v2.ts: the host objects the plugin receives", () => {
     const withoutExperimental = { text: vi.fn() };
     await v2Plugin.setup(context({ generate: withoutExperimental }) as unknown as Plugin.Context);
     expect(captured.input?.routerGenerate).toBe(withoutExperimental);
+  });
+
+  it("#319 item 2: one health resolver source per activation, built over this context, reaches both the plugin input and the adapter", async () => {
+    const ctx = context();
+    await v2Plugin.setup(ctx as unknown as Plugin.Context);
+    expect(createV2HealthResolverSource).toHaveBeenCalledExactlyOnceWith(ctx);
+    const source = vi.mocked(createV2HealthResolverSource).mock.results[0]?.value;
+    expect(source).toEqual(expect.any(Function));
+    expect(captured.input?.routerHealthResolver).toBe(source);
+    expect(vi.mocked(registerV2Hooks).mock.calls.at(-1)?.[3]?.healthResolver).toBe(source);
   });
 
   it("P2 router goal: the plugin's hard gate (routerOnGoalVerify) reaches the adapter as goalVerify", async () => {

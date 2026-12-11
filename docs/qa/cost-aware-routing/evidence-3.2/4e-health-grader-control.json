@@ -1,0 +1,90 @@
+{
+  "scenario": "4e-health-grader-control",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "142dd2bc-1a73-40d4-aa37-b1d957bec6e7",
+  "recordedAt": "2026-12-10T23:34:30.558Z",
+  "harness": {
+    "headSha": "04269150ae5721cf1ceb8e7382c4d6411752fe94",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "6a2f3b940734ae51bea652db53e5aa4acd69f48e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "healthCheck on, GET /models lists every model: exactly one probe (the grader tier's model) reaches the provider and the medium grader runs on its own tier's model (sonnet-5-5, request model sonnet-5-5#default); the delegation's verdict is the checker's verified one, with no timeout in it. Precondition of the escalated half: the grader's tier is probed and, up, is not moved.",
+  "observed": {
+    "rootID": "ses_d9db1121cffePEgo6Fg0imOPpD",
+    "elapsedMs": 937,
+    "delegateResult": "[{\"type\":\"text\",\"text\":\"CHILD_DONE\\n\\n[router ✓ verified: checker]\"}]",
+    "graderRequests": [
+      {
+        "seq": 4,
+        "session": "ses_d9db10f41ffeEKGtAJU4Sy5S8j",
+        "catalogModel": "anthropic/claude-sonnet-5-5#default",
+        "agent": "model-router-grader"
+      }
+    ],
+    "producerModels": [
+      "anthropic/claude-sonnet-5-5#low"
+    ],
+    "modelsRequests": [
+      {
+        "seq": 3,
+        "path": "/v1/models",
+        "answered": true,
+        "authorization": "bearer",
+        "configuredKey": true,
+        "hasXApiKey": false,
+        "hasAnthropicVersion": false
+      }
+    ],
+    "listedModelIds": [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-haiku-4-5"
+    ],
+    "providerErrors": [],
+    "routerLogLines": [],
+    "hostApiProviderView": {
+      "note": "the host's HTTP /api/provider route (types only), not the object the router reads",
+      "shape": [
+        {
+          "id": "anthropic",
+          "keys": [
+            "id",
+            "integrationID",
+            "name",
+            "activation",
+            "package",
+            "settings"
+          ],
+          "settingsKeys": [
+            "apiKey",
+            "baseURL"
+          ],
+          "baseURLIsString": true,
+          "apiKeyIsString": true
+        },
+        {
+          "id": "opencode",
+          "keys": [
+            "id",
+            "integrationID",
+            "name",
+            "activation",
+            "package",
+            "settings"
+          ],
+          "settingsKeys": [
+            "apiKey",
+            "baseURL"
+          ],
+          "baseURLIsString": true,
+          "apiKeyIsString": true
+        }
+      ]
+    }
+  },
+  "assertionResult": "PASS: graders anthropic/claude-sonnet-5-5#default; 1 probe(s); producer models anthropic/claude-sonnet-5-5#low",
+  "notes": []
+}

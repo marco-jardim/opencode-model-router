@@ -7,17 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode v2: opt-in endpoint health preflight (`healthCheck`).** When enabled, before a `subagent` dispatch that
+  names a tier, fresh or resumed, the router probes the provider `/models` endpoint (OpenAI-compatible, TTL-cached) of
+  the tier's model. When the tier is down, the dispatch keeps the agent it named, with its permissions and its prompt,
+  and carries the model, and variant, of the next tier up that is not down; it changes neither tier nor agent. The
+  walk follows the preset's tier order (by `costRatio` when every tier has one, otherwise as listed). A tier is down
+  when its endpoint is unreachable or does not respond within `timeoutMs`, answers a status other than 2xx, 3xx, 401,
+  403 and 429, or does not list the model (an empty `data` included). Unknown, and never escalated: 401, 403 and
+  429, a redirect (never followed), a 2xx without a usable model list, a provider without a `baseURL`, a provider
+  listing that fails (for `ttlMs`). A tier set to `probe: false` is never probed and stops the walk. A model the
+  caller pins on a fresh dispatch skips the preflight. A config reload is honoured by the next dispatch, and by the
+  grader once the plugin re-reads it. Inert on OpenCode v1, and on v2 unless `healthCheck.enabled` is `true`. Config:
+  `healthCheck: { enabled, ttlMs (default 45000), timeoutMs (default 1500), probe: { <tier>: boolean } }`.
+- **OpenCode v2: under `routing.engine: "enforce"` the health preflight keeps the engine's choice unless it is down.**
+  The agent the engine routes an escalated dispatch to is always kept; the escalated model replaces the engine's only
+  when the model the dispatch ended on is down. The decision row's reason ends with a `health: …` note.
+- **OpenCode v2: the acceptance grader's tier is checked before the grader is dispatched.** The grader runs through the
+  host's native runner, which fires no plugin tool hook, so a tier whose box had gone away made every verification
+  `unverifiable` (`no route for model '<id>'`). With `healthCheck.enabled`, the grader's tier is checked with the same
+  resolver and the same cached probes as dispatches, and the grader runs on the next tier that is not down; its
+  timeout follows that tier and the verdict records the model used.
+
 ### Fixed
 
-- OpenCode v2 `/router-goal`: on OpenCode 2.4.6 every goal end (complete, blocked, paused) cost an extra model turn.
-  The router posted the end notice inside the `experimental.idle` hook, and the host turned it into a turn in which
-  the model answered the notice. The goal did not count that turn, and after a token-cap stop it spent tokens past the
-  cap (805k in a smoke run). The end state is still stored inside the round, but the notice is now posted when the
-  session's run ends (`session.execution.succeeded` or `.failed`; after 15 s if the host sends neither), when the
-  session is idle. A goal restarted, resumed, cleared or deleted before then gets no notice.
-  Continuations are unchanged.
-- `docs/GOAL.md`: the token cap is checked when a round starts, and usage can reach the router after the idle hook.
-  The goal can then run one turn past the cap, and the stop notice's `used` can lag the status total by that turn.
+- **A plan whose repository's install step leaves a git operation in progress no longer pauses at its first
+  integration.** The install runs in every slot, the integration and `ci` slots included. When it left a merge or a
+  cherry-pick in progress (a `MERGE_HEAD` or `CHERRY_PICK_HEAD` in the worktree's git directory) with a clean tree, only
+  task slots were checked: the queue reset the integration slot when its HEAD differed or `git status` was not empty,
+  and neither shows an operation in progress. The first fast-forward then failed (`git merge failed (exit 128)`), the
+  plan paused with a critical item, and unpausing failed the same way. This is not a 2.15.2 regression: the integration
+  slot never had the check. Now every acquisition of an integration or `ci` slot in which an install ran (a new or
+  recreated slot, a re-install after a manifest change, a repaired stage) gives the slot the same proof a new task slot
+  gets, and resets it when the proof fails. A slot that is already leased is checked the first time it is handed out
+  after the plugin starts, in a new process or after a reload of the plugin in a running one: a read of its git
+  directory (the slot-pointer verification, then one `lstat` per entry, no git process) must show no merge,
+  cherry-pick, revert or rebase in progress, and the slot is reset otherwise; a bisect is left alone (the reset does
+  not end it, and it does not stop a fast-forward). Once is enough: an install is followed by the proof at the
+  acquisition where it ran or by a second reset, and a git operation the plugin starts in the slot is finished or
+  aborted by whoever holds it, or reset by the next step that uses the slot, so a later hand-out reads and resets
+  nothing. After a reload of the plugin in a running process, that first check can meet a revert the previous instance
+  is still building (one that outlived its shutdown wait): the slot is reset under it, the revert's commit fails or is
+  left on no branch, and the integration branch does not move. So a plan that was already paused this way, or whose
+  process stopped before the proof ran, is repaired the first time a new process acquires its integration slot (the
+  integration resume after a restart, which taking up this fix needs anyway), not by an unpause in the process that
+  paused it.
+
+### Documentation
+
+- `docs/GOAL.md` and ADR 0007 (O6) now document the uncounted model turn a `/router-goal` end notice starts.
 
 ## [2.15.2] - 2026-12-10
 

@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
-import { FOREIGN_GOAL_REASON, GOAL_NOTICE_FALLBACK_MS, createGoalLoop, type GoalLoopPorts, type GoalVerifyResult } from "../../src/goal/loop";
+import { describe, it, expect } from "vitest";
+import { FOREIGN_GOAL_REASON, createGoalLoop, type GoalLoopPorts, type GoalVerifyResult } from "../../src/goal/loop";
 import { createGoalStore, type GoalStorage } from "../../src/goal/store";
 import { pickGrader, type GraderCandidate } from "../../src/goal/grader";
 import { MAX_ACTIVE_MS, MAX_GOAL_TOKENS, MAX_ROUNDS, MAX_STALLS, start, type GoalState } from "../../src/goal/state";
@@ -62,29 +62,19 @@ function harness(opts: { bootId?: string } = {}) {
     },
   };
   const warnings: string[] = [];
-  const infos: string[] = [];
-  const logger = { warn: (m: string) => void warnings.push(m), info: (m: string) => void infos.push(m) };
+  const logger = { warn: (m: string) => void warnings.push(m) };
   const store = createGoalStore({ storage, bootId: opts.bootId ?? "boot-1", logger });
   const clock = { now: T0 };
   const posts: Post[] = [];
-  /**
-   * The fake host's behaviour that OpenCode 2.4.6 showed on a real run (docs/GOAL.md, ADR 0007 O6): an entry posted with
-   * `resume: false` WHILE the `experimental.idle` hook runs is steered into the run and becomes a model turn once the hook
-   * returns; the same entry posted when the session is idle starts nothing. `turns` lists the texts that became turns.
-   */
-  const turns: string[] = [];
-  let inHook = 0;
   const verifyCalls: { sessionID: string; baseRef: string; signal: AbortSignal }[] = [];
   const generateCalls: { model: string; prompt: string; signal: AbortSignal }[] = [];
   const h = {
     data,
     writes,
     warnings,
-    infos,
     store,
     clock,
     posts,
-    turns,
     verifyCalls,
     generateCalls,
     verify: async (_input: { sessionID: string; baseRef: string; signal: AbortSignal }): Promise<GoalVerifyResult> => FAIL,
@@ -99,7 +89,6 @@ function harness(opts: { bootId?: string } = {}) {
     synthetic: async (sessionID, text, o) => {
       const raw = data.get(`omr.goal.${sessionID}`);
       posts.push({ sessionID, text, resume: o.resume, metadata: o.metadata, stored: typeof raw === "string" ? (JSON.parse(raw) as GoalState) : null });
-      if (!o.resume && inHook > 0) turns.push(text);
     },
     verify: (input) => {
       verifyCalls.push(input);
@@ -120,24 +109,9 @@ function harness(opts: { bootId?: string } = {}) {
     logger,
   };
   const loop = createGoalLoop(ports);
-  /** The idle hook alone: the host is inside the hook until it returns. */
-  const idleHook = async (background: Background = { own: false }): Promise<void> => {
-    inHook += 1;
-    try {
-      await loop.onIdle({ sessionID: SID, background });
-    } finally {
-      inHook -= 1;
-    }
-  };
-  /** The run ends after the hook returned: the host's terminal `session.execution.*` event of the session. */
-  const runEnds = (type = "session.execution.succeeded") => loop.onEvent({ type, sessionID: SID });
-  /** The hook, then the end of the run (what the host does when the hook queued no continuation). */
-  const idle = async (background: Background = { own: false }): Promise<void> => {
-    await idleHook(background);
-    await runEnds();
-  };
+  const idle = (background: Background = { own: false }) => loop.onIdle({ sessionID: SID, background });
   const state = () => store.load(SID);
-  return { h, loop, idle, idleHook, runEnds, state };
+  return { h, loop, idle, state };
 }
 
 async function started(opts: { bootId?: string } = {}) {
@@ -705,237 +679,5 @@ describe("goal loop: token budget (session.step.ended usage)", () => {
     loop.dispose();
     await loop.onUsage({ sessionID: SID, eventID: eventID(), tokens: 10, cost: 1 });
     expect(h.writes).toEqual([]);
-  });
-});
-
-// OpenCode 2.4.6 (real host): an end notice posted with resume:false while the experimental.idle hook runs became one more model
-// turn (the worker answered "Router goal complete after 2 rounds: …"). The loop therefore persists the end state inside the hook
-// and posts the notice once the run ended (the host's terminal session.execution.* event of the session), when the session is idle.
-describe("goal loop: the end notice is posted after the idle hook returned, once the run ended", () => {
-  type Run = Awaited<ReturnType<typeof started>>;
-  const reasons: ReadonlyArray<{ name: string; status: string; notice: RegExp; arrange: (run: Run) => Promise<void> }> = [
-    {
-      name: "complete", status: "complete", notice: /Router goal complete after 1 round: /,
-      arrange: async ({ h }) => { h.verify = async () => PASS; h.generate = async () => '{"pass":true,"reasons":[]}'; },
-    },
-    {
-      name: "stalled", status: "blocked", notice: /Router goal blocked: stalled/,
-      arrange: async ({ idle }) => { for (let round = 0; round < MAX_STALLS; round++) await idle(); },
-    },
-    {
-      name: "round cap (reached by this round)", status: "blocked", notice: /Router goal blocked: round cap reached/,
-      arrange: async ({ h, state }) => { await h.store.save(SID, { ...(await state() as GoalState), rounds: MAX_ROUNDS - 1 }); },
-    },
-    {
-      name: "round cap (already reached)", status: "blocked", notice: /Router goal blocked: round cap reached/,
-      arrange: async ({ h, state }) => { await h.store.save(SID, { ...(await state() as GoalState), rounds: MAX_ROUNDS }); },
-    },
-    {
-      name: "time cap", status: "blocked", notice: /Router goal blocked: time cap reached/,
-      arrange: async ({ h }) => { h.clock.now = T0 + MAX_ACTIVE_MS; },
-    },
-    {
-      name: "token cap", status: "blocked", notice: /Router goal blocked: token cap reached \(2000000\/2000000 tokens\)/,
-      arrange: async ({ loop }) => { await loop.onUsage({ sessionID: SID, eventID: "evt-notice-cap", tokens: MAX_GOAL_TOKENS, cost: 1 }); },
-    },
-    {
-      name: "built-in /goal active", status: "blocked", notice: /Router goal blocked: built-in \/goal is active/,
-      arrange: async ({ h }) => { h.foreign = true; },
-    },
-    {
-      name: "hard gate unavailable", status: "paused", notice: /Router goal paused: hard gate unavailable: not a git repository/,
-      arrange: async ({ h }) => { h.verify = async () => ({ outcome: "unavailable", reasons: ["not a git repository"], changedPaths: [], changedDigest: "" }); },
-    },
-    {
-      name: "grader failed", status: "paused", notice: /Router goal paused: grader .* failed: provider 529 overloaded/,
-      arrange: async ({ h }) => { h.verify = async () => PASS; h.generate = async () => { throw new Error("provider 529 overloaded"); }; },
-    },
-    {
-      name: "no grader model", status: "paused", notice: /Router goal paused: no independent grader model is available/,
-      arrange: async ({ h }) => { h.verify = async () => PASS; h.candidates = []; },
-    },
-  ];
-
-  for (const reason of reasons) {
-    it(`${reason.name}: nothing is posted inside the hook (no turn), one resume:false notice after the run ended, none after that`, async () => {
-      const run = await started();
-      const { h, idleHook, runEnds, state } = run;
-      await reason.arrange(run);
-      const before = h.posts.length;
-      h.turns.length = 0;
-      await idleHook();
-      // The end state is stored inside the hook; the notice is not posted yet, so the fake host starts no turn.
-      expect((await state())?.status).toBe(reason.status);
-      expect(h.turns).toEqual([]);
-      expect(h.posts.slice(before)).toEqual([]);
-      await runEnds();
-      const posted = h.posts.slice(before);
-      expect(posted).toHaveLength(1);
-      expect(posted[0]?.resume).toBe(false);
-      expect(posted[0]?.text).toMatch(reason.notice);
-      expect(posted[0]?.metadata).toMatchObject({ omrGoal: { status: reason.status } });
-      expect(posted[0]?.stored?.status).toBe(reason.status);
-      expect(h.turns).toEqual([]);
-      // Exactly once: another terminal event of the session, and the idle that follows, post nothing more.
-      await runEnds();
-      await runEnds("session.execution.failed");
-      await runEnds("session.execution.interrupted");
-      await idleHook();
-      expect(h.posts.slice(before)).toHaveLength(1);
-    });
-  }
-
-  it("a continuation (resume:true) is still posted inside the hook, at once", async () => {
-    const { h, idleHook } = await started();
-    await idleHook();
-    expect(h.posts.map((p) => p.resume)).toEqual([true]);
-    expect(h.turns).toEqual([]);
-  });
-
-  it("the terminal event of another session releases nothing", async () => {
-    const { h, idleHook, loop } = await started();
-    h.verify = async () => PASS;
-    h.generate = async () => '{"pass":true,"reasons":[]}';
-    await idleHook();
-    await loop.onEvent({ type: "session.execution.succeeded", sessionID: "ses_other" });
-    expect(h.posts).toEqual([]);
-  });
-
-  it("a goal restarted, resumed, cleared or deleted before the run ended gets no stale end notice", async () => {
-    for (const interrupt of ["start", "resume", "clear", "deleted"] as const) {
-      const { h, idleHook, runEnds, loop, state } = await started();
-      h.verify = async () => PASS;
-      h.generate = async () => '{"pass":true,"reasons":[]}';
-      await idleHook();
-      expect((await state())?.status).toBe("complete");
-      h.posts.length = 0;
-      if (interrupt === "start") await loop.command(SID, "a new objective");
-      else if (interrupt === "resume") await loop.command(SID, "resume");
-      else if (interrupt === "clear") await loop.command(SID, "clear");
-      else await loop.onEvent({ type: "session.deleted", sessionID: SID });
-      await runEnds();
-      expect(h.posts, interrupt).toEqual([]);
-    }
-  });
-
-  it("dispose drops the notice that waits for the run's end, and stops its fallback", async () => {
-    vi.useFakeTimers();
-    try {
-      const { h, idleHook, runEnds, loop } = await started();
-      h.verify = async () => PASS;
-      h.generate = async () => '{"pass":true,"reasons":[]}';
-      await idleHook();
-      loop.dispose();
-      await runEnds();
-      await vi.advanceTimersByTimeAsync(GOAL_NOTICE_FALLBACK_MS * 2);
-      expect(h.posts).toEqual([]);
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("a host that sends no terminal event: the notice is posted once after the named, bounded fallback", async () => {
-    vi.useFakeTimers();
-    try {
-      const { h, idleHook, runEnds } = await started();
-      h.verify = async () => PASS;
-      h.generate = async () => '{"pass":true,"reasons":[]}';
-      await idleHook();
-      await vi.advanceTimersByTimeAsync(GOAL_NOTICE_FALLBACK_MS - 1);
-      expect(h.posts).toEqual([]);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(h.posts.map((p) => p.resume)).toEqual([false]);
-      expect(h.posts[0]?.text).toMatch(/Router goal complete/);
-      await runEnds();
-      await vi.advanceTimersByTimeAsync(GOAL_NOTICE_FALLBACK_MS * 2);
-      expect(h.posts).toHaveLength(1);
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("a terminal event that arrives BEFORE the hook returned releases nothing: the fallback posts the notice, once", async () => {
-    vi.useFakeTimers();
-    try {
-      const { h, idleHook, runEnds } = await started();
-      h.verify = async () => PASS;
-      h.generate = async () => {
-        await runEnds(); // the host ended the run while the round was still grading
-        return '{"pass":true,"reasons":[]}';
-      };
-      await idleHook();
-      expect(h.posts).toEqual([]);
-      await vi.advanceTimersByTimeAsync(GOAL_NOTICE_FALLBACK_MS);
-      expect(h.posts.map((p) => p.resume)).toEqual([false]);
-      expect(h.turns).toEqual([]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("a plugin copy unloaded with a notice pending posts it (bounded by the caller) before dispose; nothing is posted twice", async () => {
-    const { h, idleHook, runEnds, loop } = await started();
-    h.verify = async () => PASS;
-    h.generate = async () => '{"pass":true,"reasons":[]}';
-    await idleHook();
-    expect(h.posts).toEqual([]);
-    await loop.flushNotices();
-    expect(h.posts.map((p) => p.resume)).toEqual([false]);
-    expect(h.posts[0]?.text).toMatch(/Router goal complete/);
-    await loop.flushNotices();
-    await runEnds();
-    loop.dispose();
-    await loop.flushNotices();
-    expect(h.posts).toHaveLength(1);
-  });
-
-  it("the notice leaves a trace: defer, the terminal event, the release and its outcome; a stale one says why", async () => {
-    const { h, idleHook, runEnds } = await started();
-    h.verify = async () => PASS;
-    h.generate = async () => '{"pass":true,"reasons":[]}';
-    await idleHook();
-    expect(h.infos.filter((line) => line.includes("router goal notice"))).toEqual([expect.stringMatching(/deferred for session ses_root \(complete, round 1\)/)]);
-    await runEnds();
-    expect(h.infos.join("\n")).toMatch(/session\.execution\.succeeded for session ses_root; notice pending: true/);
-    expect(h.infos.join("\n")).toMatch(/posting for session ses_root \(session\.execution\.succeeded\)/);
-    expect(h.infos.join("\n")).toMatch(/posted for session ses_root \(session\.execution\.succeeded\)/);
-  });
-
-  it("a goal replaced before the release: the drop names its reason in the trace", async () => {
-    const { h, idleHook, loop } = await started();
-    h.verify = async () => PASS;
-    h.generate = async () => '{"pass":true,"reasons":[]}';
-    await idleHook();
-    await loop.command(SID, "another objective");
-    expect(h.infos.join("\n")).toMatch(/dropped for session ses_root \(complete\): a new goal started/);
-  });
-
-  it("a notice whose goal changed behind the loop's back is dropped as stale, with the stored state in the trace", async () => {
-    const { h, idleHook, runEnds, state } = await started();
-    h.verify = async () => PASS;
-    h.generate = async () => '{"pass":true,"reasons":[]}';
-    await idleHook();
-    await h.store.save(SID, { ...(await state() as GoalState), status: "active", rounds: 0 });
-    await runEnds();
-    expect(h.posts).toEqual([]);
-    expect(h.infos.join("\n")).toMatch(/stale for session ses_root \(session\.execution\.succeeded\): stored active, round 0/);
-  });
-
-  it("the run's end releases the notice before the fallback would, and cancels it", async () => {
-    vi.useFakeTimers();
-    try {
-      const { h, idleHook, runEnds } = await started();
-      h.verify = async () => PASS;
-      h.generate = async () => '{"pass":true,"reasons":[]}';
-      await idleHook();
-      expect(vi.getTimerCount()).toBeGreaterThan(0);
-      await runEnds();
-      expect(h.posts).toHaveLength(1);
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

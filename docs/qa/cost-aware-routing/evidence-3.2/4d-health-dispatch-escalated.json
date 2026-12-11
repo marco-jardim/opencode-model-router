@@ -1,0 +1,118 @@
+{
+  "scenario": "4d-health-dispatch-escalated",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "142dd2bc-1a73-40d4-aa37-b1d957bec6e7",
+  "recordedAt": "2026-12-10T23:34:10.069Z",
+  "harness": {
+    "headSha": "04269150ae5721cf1ceb8e7382c4d6411752fe94",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "6a2f3b940734ae51bea652db53e5aa4acd69f48e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "healthCheck on, GET /models lists every model except sonnet-5-5 (the model of the fast and medium tiers): exactly two probes (sonnet, then opus) reach the provider; the fast dispatch keeps agent fast and carries the next tier up that is not down, heavy (opus-5-5#xhigh). The host's child session has agent fast and model opus-5-5 variant xhigh, every provider request of the child is tagged agent fast and carries opus-5-5#xhigh and none carries sonnet, and the parent gets the child's report.",
+  "observed": {
+    "rootID": "ses_d9db162c4ffexI5x7emO287Mn2",
+    "childID": "ses_d9db160f6ffejbijSgvYM5Ka2U",
+    "hookBeforeInput": {
+      "agent": "fast",
+      "description": "Find usages",
+      "prompt": "[router] You are @fast. Execute this dispatch yourself; do not route it to another tier, and do not ask to be re-dispatched.\n\nWorking directory: <home>\\AppData\\Local\\Temp\\omr-smoke-tmp-46984-1796945210196\\omr-p32-health-dispatch-down-ym45Xz\\project. You are already there — do not ask per...[clipped, 1234 chars]",
+      "model": "anthropic/claude-opus-5-5#xhigh",
+      "background": false
+    },
+    "hookAfterStatus": "completed",
+    "hostChild": {
+      "agent": "fast",
+      "model": {
+        "id": "claude-opus-5-5",
+        "providerID": "anthropic",
+        "variant": "xhigh"
+      },
+      "parentID": "ses_d9db162c4ffexI5x7emO287Mn2"
+    },
+    "childWire": [
+      {
+        "catalogModel": "anthropic/claude-opus-5-5#xhigh",
+        "wireModel": "claude-opus-5-5",
+        "agent": "fast",
+        "kind": "primary"
+      }
+    ],
+    "modelsRequests": [
+      {
+        "seq": 2,
+        "path": "/v1/models",
+        "answered": true,
+        "authorization": "bearer",
+        "configuredKey": true,
+        "hasXApiKey": false,
+        "hasAnthropicVersion": false
+      },
+      {
+        "seq": 3,
+        "path": "/v1/models",
+        "answered": true,
+        "authorization": "bearer",
+        "configuredKey": true,
+        "hasXApiKey": false,
+        "hasAnthropicVersion": false
+      }
+    ],
+    "listedModelIds": [
+      "claude-opus-5-5",
+      "claude-haiku-4-5"
+    ],
+    "callResult": "{\"output\":{\"sessionID\":\"ses_d9db160f6ffejbijSgvYM5Ka2U\",\"status\":\"running\",\"output\":\"The subagent is working in the background (sessionID: ses_d9db160f6ffejbijSgvYM5Ka2U). You will receive a <background-result kind=\\\"subagent\\\"> message when it goes idle, and again after each later round of work.\\nD...[clipped, 1479 chars]",
+    "reportsToTheParent": [
+      "<router-verdict handle=\"vrf_39fceea40b050795118541f5\" sessionID=\"ses_d9db160f6ffejbijSgvYM5Ka2U\" verdict=\"UNVERIFIABLE\">\nCHILD_DONE\n\n[router] UNVERIFIABLE — not verified: read-only delegation: no files changed and no explicit acceptance to verify\n</router-verdict>"
+    ],
+    "backgroundNotes": [
+      "ses_d9db160f6ffejbijSgvYM5Ka2U: run finished after 13 ms; report to the root seen after 274 ms"
+    ],
+    "providerErrors": [],
+    "routerLogLines": [],
+    "hostApiProviderView": {
+      "note": "the host's HTTP /api/provider route (types only), not the object the router reads",
+      "shape": [
+        {
+          "id": "anthropic",
+          "keys": [
+            "id",
+            "integrationID",
+            "name",
+            "activation",
+            "package",
+            "settings"
+          ],
+          "settingsKeys": [
+            "apiKey",
+            "baseURL"
+          ],
+          "baseURLIsString": true,
+          "apiKeyIsString": true
+        },
+        {
+          "id": "opencode",
+          "keys": [
+            "id",
+            "integrationID",
+            "name",
+            "activation",
+            "package",
+            "settings"
+          ],
+          "settingsKeys": [
+            "apiKey",
+            "baseURL"
+          ],
+          "baseURLIsString": true,
+          "apiKeyIsString": true
+        }
+      ]
+    }
+  },
+  "assertionResult": "PASS: 2 probe(s); child agent=fast model=anthropic/claude-opus-5-5#xhigh; wire anthropic/claude-opus-5-5#xhigh; call input model anthropic/claude-opus-5-5#xhigh; 1 report(s) to the parent",
+  "notes": []
+}

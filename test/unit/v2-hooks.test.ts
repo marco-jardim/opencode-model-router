@@ -1487,9 +1487,6 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
     });
     cleanups.push(cleanup);
     const posted = (): Posted[] => (f.ctx.session.synthetic.mock.calls as unknown as Array<[Posted]>).map(([input]) => input);
-    // What OpenCode 2.4.6 showed on a real run: an entry posted with resume:false WHILE the experimental.idle hook runs is steered
-    // into the run and becomes a model turn once the hook returns; the same entry posted on an idle session starts nothing.
-    const turns: string[] = [];
     /** Runs `/router-goal <text>` and returns its answer (the last synthetic notice). */
     const run = async (text: string, sessionID = "root"): Promise<string> => {
       f.ctx.session.synthetic.mockClear();
@@ -1497,27 +1494,12 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
       await f.commands["router-goal"].execute({ sessionID, prompt: { text }, delivery: "steer" });
       return posted().at(-1)?.text ?? "";
     };
-    /** The idle hook alone: the host is inside the hook until it returns. */
-    const idleHook = async (sessionID = "root", background: unknown[] = []): Promise<void> => {
+    const idle = async (sessionID = "root", background: unknown[] = []): Promise<void> => {
       const hook = f.sessionHooks["experimental.idle"];
       if (hook === undefined) throw new Error("no experimental.idle hook");
-      const from = posted().length;
       await hook({ sessionID, background });
-      for (const entry of posted().slice(from)) if (entry.resume !== true) turns.push(entry.text);
     };
-    let ended = 0;
-    /** The run ends after the hook returned: the host's terminal `session.execution.*` event of the session. */
-    const runEnds = async (sessionID = "root", type = "session.execution.succeeded"): Promise<void> => {
-      ended += 1;
-      f.emit({ id: `evt_end_${ended}`, type, data: { sessionID } });
-      await settle();
-    };
-    /** The hook, then the end of the run (what the host does when the hook queued no continuation). */
-    const idle = async (sessionID = "root", background: unknown[] = []): Promise<void> => {
-      await idleHook(sessionID, background);
-      await runEnds(sessionID);
-    };
-    return { f, home, stored, generate, verify, added, run, idle, idleHook, runEnds, turns, posted, cleanup };
+    return { f, home, stored, generate, verify, added, run, idle, posted, cleanup };
   }
 
   const heavyModel = (): string => String(getActiveTiers(loadConfig("/project")).heavy?.model);
@@ -1662,72 +1644,6 @@ describe("P2 router goal: /router-goal and the experimental.idle hook (OpenCode 
     expect(status).toContain("$12.5000");
     // `/router-goal resume` starts a new budget.
     expect(await g.run("resume")).toContain("Usage: 0/2000k tokens · $0.0000");
-  });
-
-  describe("the end notice of a goal does not start a model turn (OpenCode 2.4.6 turned one posted inside the idle hook into a turn)", () => {
-    it("complete: the notice is posted once the run ended, never inside the hook; the continuation of an earlier round is posted at once", async () => {
-      const g = await goalHost({ verify: async () => ({ outcome: "pass", reasons: [], changedPaths: ["a.ts"], changedDigest: "d1" }) });
-      await g.run("ship the feature");
-      g.f.ctx.session.synthetic.mockClear();
-      await g.idleHook(); // the grader says "not done" (the host's default answer here)
-      expect(g.posted()).toEqual([expect.objectContaining({ resume: true, text: expect.stringContaining("Missing: the docs are missing") })]);
-      expect(g.turns).toEqual([]);
-      g.generate.mockImplementation(async () => ({ text: '{"pass": true, "reasons": []}' }));
-      g.f.ctx.session.synthetic.mockClear();
-      await g.idleHook();
-      expect(g.posted(), "nothing is posted while the idle hook runs").toEqual([]);
-      expect(g.turns).toEqual([]);
-      await g.runEnds();
-      expect(g.posted()).toEqual([expect.objectContaining({ sessionID: "root", resume: false, description: "Model router goal", text: expect.stringContaining("Router goal complete after 2 rounds: ship the feature") })]);
-      expect(g.turns).toEqual([]);
-      await g.runEnds();
-      await g.runEnds("root", "session.execution.failed");
-      expect(g.posted(), "exactly once").toHaveLength(1);
-    });
-
-    it("blocked at the token cap: the notice names used and limit, is posted after the run ended, once", async () => {
-      const g = await goalHost();
-      await g.run("ship the feature");
-      g.f.emit(stepEnded("cap2", "root", { input: 1_500_000, output: 400_000, reasoning: 100_000 }, 12.5));
-      await settle();
-      g.f.ctx.session.synthetic.mockClear();
-      await g.idleHook();
-      expect(g.verify).not.toHaveBeenCalled();
-      expect(g.posted()).toEqual([]);
-      expect(g.turns).toEqual([]);
-      await g.runEnds();
-      expect(g.posted()).toEqual([expect.objectContaining({ resume: false, text: expect.stringContaining("token cap reached (2000000/2000000 tokens)") })]);
-      await g.runEnds();
-      expect(g.posted()).toHaveLength(1);
-      expect(g.turns).toEqual([]);
-    });
-
-    it("a plugin copy unloaded while the notice waits for the run's end posts it first (it lives in memory only)", async () => {
-      const g = await goalHost();
-      await g.run("ship the feature");
-      g.f.emit(stepEnded("cap4", "root", { input: 2_000_000, output: 0, reasoning: 0 }, 1));
-      await settle();
-      g.f.ctx.session.synthetic.mockClear();
-      await g.idleHook();
-      expect(g.posted()).toEqual([]);
-      await g.cleanup();
-      expect(g.posted()).toEqual([expect.objectContaining({ sessionID: "root", resume: false, text: expect.stringContaining("token cap reached") })]);
-    });
-
-    it("a goal resumed before the run ended gets no stale notice; a terminal event of another session releases nothing", async () => {
-      const g = await goalHost();
-      await g.run("ship the feature");
-      g.f.emit(stepEnded("cap3", "root", { input: 2_000_000, output: 0, reasoning: 0 }, 1));
-      await settle();
-      await g.idleHook();
-      await g.runEnds("other_session");
-      g.f.ctx.session.synthetic.mockClear();
-      expect(await g.run("resume")).toContain("Router goal resumed.");
-      const answers = g.posted().length;
-      await g.runEnds();
-      expect(g.posted(), "no end notice for a goal that was resumed").toHaveLength(answers);
-      expect(g.posted().some((entry) => entry.text.includes("token cap reached"))).toBe(false);
-    });
   });
 
   it("the built-in /goal's rpc decides: an active one blocks the round without any message of it; none (after /goal clear) does not", async () => {

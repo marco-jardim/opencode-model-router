@@ -1,0 +1,98 @@
+{
+  "scenario": "4e-health-grader-escalated",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "142dd2bc-1a73-40d4-aa37-b1d957bec6e7",
+  "recordedAt": "2026-12-10T23:34:53.741Z",
+  "harness": {
+    "headSha": "04269150ae5721cf1ceb8e7382c4d6411752fe94",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "6a2f3b940734ae51bea652db53e5aa4acd69f48e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "healthCheck on, GET /models lists every model except sonnet-5-5: exactly two probes (sonnet, then opus) reach the provider; the medium grader's tier is down, so exactly the next tier up that is not down, heavy, grades — every grader request carries opus-5-5#default and none carries sonnet-5-5#default — and the delegation's verdict is the checker's verified one, with no timeout in it. The producer (a delegate child, outside the dispatch preflight) never runs on opus, so the grader's model is the grader preflight's, not the dispatch preflight's.",
+  "observed": {
+    "rootID": "ses_d9db0b86effeHfaq5hwriC59gw",
+    "elapsedMs": 1157,
+    "delegateResult": "[{\"type\":\"text\",\"text\":\"CHILD_DONE\\n\\n[router ✓ verified: checker]\"}]",
+    "graderRequests": [
+      {
+        "seq": 5,
+        "session": "ses_d9db0b586ffen4FM02ElZ2glZr",
+        "catalogModel": "anthropic/claude-opus-5-5#default",
+        "agent": "model-router-grader"
+      }
+    ],
+    "producerModels": [
+      "anthropic/claude-sonnet-5-5#low"
+    ],
+    "modelsRequests": [
+      {
+        "seq": 3,
+        "path": "/v1/models",
+        "answered": true,
+        "authorization": "bearer",
+        "configuredKey": true,
+        "hasXApiKey": false,
+        "hasAnthropicVersion": false
+      },
+      {
+        "seq": 4,
+        "path": "/v1/models",
+        "answered": true,
+        "authorization": "bearer",
+        "configuredKey": true,
+        "hasXApiKey": false,
+        "hasAnthropicVersion": false
+      }
+    ],
+    "listedModelIds": [
+      "claude-opus-5-5",
+      "claude-haiku-4-5"
+    ],
+    "providerErrors": [],
+    "routerLogLines": [],
+    "hostApiProviderView": {
+      "note": "the host's HTTP /api/provider route (types only), not the object the router reads",
+      "shape": [
+        {
+          "id": "anthropic",
+          "keys": [
+            "id",
+            "integrationID",
+            "name",
+            "activation",
+            "package",
+            "settings"
+          ],
+          "settingsKeys": [
+            "apiKey",
+            "baseURL"
+          ],
+          "baseURLIsString": true,
+          "apiKeyIsString": true
+        },
+        {
+          "id": "opencode",
+          "keys": [
+            "id",
+            "integrationID",
+            "name",
+            "activation",
+            "package",
+            "settings"
+          ],
+          "settingsKeys": [
+            "apiKey",
+            "baseURL"
+          ],
+          "baseURLIsString": true,
+          "apiKeyIsString": true
+        }
+      ]
+    }
+  },
+  "assertionResult": "PASS: graders anthropic/claude-opus-5-5#default; 2 probe(s); producer models anthropic/claude-sonnet-5-5#low",
+  "notes": []
+}

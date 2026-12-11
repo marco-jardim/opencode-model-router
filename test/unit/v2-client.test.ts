@@ -9,6 +9,7 @@ import {
 import { createVerificationWiring, type PreparedVerification } from "../../src/verify/wiring";
 import { createDeadline } from "../../src/verify/deterministic";
 import type { RouterConfig } from "../../src/router/config";
+import type { HealthResolver } from "../../src/router/health";
 import * as routerConfig from "../../src/router/config";
 import ModelRouterPlugin from "../../src/index";
 import { ResumeRejectedError, type ChildSessionRequest, type RouterPluginInput } from "../../src/compat/child-session";
@@ -863,6 +864,87 @@ describe("native v2 child runner", () => {
         });
       });
     });
+  });
+
+  it("health preflight: a grader tier whose provider is down is graded on the next tier up (opt-in)", async () => {
+    const { runtime, toolContext, execute } = fixture();
+    const cfg = {
+      activePreset: "p",
+      presets: { p: { fast: { model: "p/fast-m" }, medium: { model: "p/medium-m" }, heavy: { model: "p/heavy-m" } } },
+      healthCheck: { enabled: true },
+    } as unknown as RouterConfig;
+    // A health signal, not a thrown grader error, is what moves the grader up a tier.
+    const resolver: HealthResolver = {
+      tierHealth: async () => "down",
+      resolveTier: async (requested: string) => ({ tier: "heavy", changed: requested !== "heavy" }),
+      modelDown: async () => true,
+    };
+    const wiring = createVerificationWiring({
+      client: runtime.client, childRunner: runtime.childRunner, directory: "/project",
+      getConfig: () => cfg, healthResolver: () => resolver,
+    });
+    const dispatched: unknown[] = [];
+    execute.mockImplementation(async (input: unknown, ctx: ToolContext) => {
+      dispatched.push((input as { model?: unknown }).model);
+      await ctx.progress({ sessionID: "child", status: "running" });
+      return { output: { sessionID: "child", status: "completed", output: "verified result" } };
+    });
+    try {
+      await expect(runtime.withToolContext(toolContext, () => wiring.dispatchGrader({
+        tier: "medium", system: "Judge the changes", prompt: "inspect",
+      }, "parent"))).resolves.toEqual({ sessionID: "child", text: "verified result", model: "p/heavy-m" });
+      // One attempt, on the resolved tier: an ordinary error never triggers a second grader turn.
+      expect(dispatched).toEqual(["p/heavy-m"]);
+    } finally { await wiring.disposeVerification(); }
+  });
+
+  it("health preflight: a grader error alone does not escalate or retry (opt-in)", async () => {
+    const { runtime, toolContext, execute } = fixture();
+    const cfg = {
+      activePreset: "p",
+      presets: { p: { fast: { model: "p/fast-m" }, medium: { model: "p/medium-m" }, heavy: { model: "p/heavy-m" } } },
+      healthCheck: { enabled: true },
+    } as unknown as RouterConfig;
+    const resolver: HealthResolver = {
+      tierHealth: async () => "up",
+      resolveTier: async (requested: string) => ({ tier: requested, changed: false }),
+      modelDown: async () => false,
+    };
+    const wiring = createVerificationWiring({
+      client: runtime.client, childRunner: runtime.childRunner, directory: "/project",
+      getConfig: () => cfg, healthResolver: () => resolver,
+    });
+    const dispatched: unknown[] = [];
+    execute.mockImplementation(async (input: unknown) => {
+      dispatched.push((input as { model?: unknown }).model);
+      throw new Error("grader timed out");
+    });
+    try {
+      await expect(runtime.withToolContext(toolContext, () => wiring.dispatchGrader({
+        tier: "medium", system: "s", prompt: "p",
+      }, "parent"))).rejects.toThrow("grader timed out");
+      expect(dispatched).toEqual(["p/medium-m"]);
+    } finally { await wiring.disposeVerification(); }
+  });
+
+  it("health preflight: without healthCheck the grader fails on its tier, as before", async () => {
+    const { runtime, toolContext, execute } = fixture();
+    const cfg = {
+      activePreset: "p",
+      presets: { p: { fast: { model: "p/fast-m" }, medium: { model: "p/medium-m" }, heavy: { model: "p/heavy-m" } } },
+    } as unknown as RouterConfig;
+    const wiring = createVerificationWiring({ client: runtime.client, childRunner: runtime.childRunner, directory: "/project", getConfig: () => cfg });
+    const dispatched: unknown[] = [];
+    execute.mockImplementation(async (input: unknown) => {
+      dispatched.push((input as { model?: unknown }).model);
+      throw new Error("no route for model 'groot-19b'");
+    });
+    try {
+      await expect(runtime.withToolContext(toolContext, () => wiring.dispatchGrader({
+        tier: "medium", system: "s", prompt: "p",
+      }, "parent"))).rejects.toThrow("no route for model");
+      expect(dispatched).toEqual(["p/medium-m"]);
+    } finally { await wiring.disposeVerification(); }
   });
 
   it("registers grader identity before model requests and always disposes the real session", async () => {
