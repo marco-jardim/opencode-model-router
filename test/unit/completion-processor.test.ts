@@ -2603,6 +2603,19 @@ describe("completion processor: continuing a held role child once after NEED MOR
     ]);
   });
 
+  it("W3: notices that differ only in their surrounding whitespace are carried once (the hold store trims what it keeps), in order", async () => {
+    const fake = fakeContinuation();
+    const r = rig({ continuation: fake.continuation });
+    const { done } = await heldBudgetStop(r);
+    // The finishing call on round 1's text gives round 1's budget notice again, padded with whitespace.
+    r.behavior.notices = [{ kind: "budget", text: `\n${BUDGET.text}  ` }];
+    fake.notStarted("refused");
+    await done;
+    expect(verdicts(r)).toEqual([
+      verdictText(HANDLE, CHILD, { verdict: "PASS", text: `${ROUND_1}\n\n${BUDGET.text}\n\n${AUTHORITY.text}\n\n[router] not continued: refused` }),
+    ]);
+  });
+
   it("a resume refused before anything ran (not-started): round 1 is finished as it would have been, with every notice and a 'not continued' line", async () => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
@@ -2681,6 +2694,35 @@ describe("completion processor: continuing a held role child once after NEED MOR
       expect(r.released).toEqual([]);
       expect(r.releasedHandles).toEqual([]);
       expect(r.held.isHeld(CHILD)).toBe(true);
+    });
+
+    it("W1: an abort scoped to one call ends that attempt as interrupted and leaves another continuation of the same parent running", async () => {
+      const fake = fakeContinuation({ ignoresAbort: true });
+      const r = rig({ continuation: fake.continuation });
+      await heldOn(r, PARENT, "c1", CHILD, HANDLE);
+      const second = await heldOn(r, PARENT, "c2", "ses_cont_two", "vrf_cont_two");
+      r.behavior.notices = [BUDGET, AUTHORITY];
+      r.behavior.finish = echoPass;
+      const one = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
+      const twoDone = r.proc.process("ses_cont_two", completion("completed", ROUND_1));
+      const two = track(twoDone);
+      await flushAll();
+      expect(fake.starts.map((s) => s.callID)).toEqual(["c1", "c2"]);
+      r.behavior.notices = [];
+      expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT, callID: "c1" })).toBe(1);
+      await flushAll();
+      expect([one.ended, two.ended]).toEqual([true, false]);
+      expect(fake.starts.map((s) => s.signal.aborted)).toEqual([true, false]);
+      expect(verdicts(r)).toEqual([interruptedVerdict()]);
+      expect(second.state).toBe("continuing");
+      fake.answer("DONE: c1's late answer"); // c1's run, already ended by its abort: dropped
+      fake.answer("DONE: all five files changed");
+      await twoDone;
+      expect(verdicts(r)).toEqual([
+        interruptedVerdict(),
+        verdictText("vrf_cont_two", "ses_cont_two", { verdict: "PASS", text: `DONE: all five files changed\n\n${AUTHORITY.text}\n\n${CONTINUED}` }),
+      ]);
+      expect(r.posts.map((p) => p.resume)).toEqual([false, true]);
     });
   });
 

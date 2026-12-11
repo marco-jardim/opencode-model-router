@@ -4535,9 +4535,12 @@ export async function registerV2Hooks(
         start: async (attempt, signal) => {
           const child = attempt.childSessionID;
           // An interrupt of the parent after the eligibility check (round 1's role completion ran in between): the run does not
-          // start, and the dispatch ends as an interrupt does during round 2 (the processor's own abort, cause `interrupt`).
+          // start, and the dispatch ends as an interrupt does during round 2 (the processor's own abort, cause `interrupt`). Only
+          // this attempt's: the interrupt handler already aborted every continuation the parent had then, and another dispatch of
+          // the parent acknowledged after the interrupt is not stopped by it.
           if (interruptedSinceAck(attempt)) {
-            executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: attempt.parentSessionID });
+            executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: attempt.parentSessionID, callID: attempt.callID });
+            // Never read: the abort above has already ended the dispatch, and the processor drops what `start` settles to after it.
             return { kind: "not-started", reason: "the parent was interrupted" };
           }
           const model = continuationModel(child);
@@ -5345,8 +5348,9 @@ export async function registerV2Hooks(
               if (outcome === "interrupted") {
                 // `routing.continuation.budget`: an interrupt of a parent stops its running continuations (one `interrupted` verdict
                 // each) and keeps its dispatches acknowledged before it from being continued. An idle parent's interrupt sends no event.
-                // Only a root's interrupt is recorded (a continued dispatch's parent is one).
-                if (sessionKinds.get(sid) === "root" || timings?.isRootSession(sid) === true) {
+                // A continued dispatch's parent is a root: the interrupt is recorded unless the session is known to be a child (the
+                // kind caches are bounded, so an evicted root is not missed), and always for a parent with dispatches in flight.
+                if (sessionKinds.get(sid) !== "child" || inflight.listForParent(sid).some((attempt) => LIVE_STATES.has(attempt.state))) {
                   sessionInterrupts.delete(sid);
                   sessionInterrupts.set(sid, nowMs());
                   while (sessionInterrupts.size > MAX_SESSION_INTERRUPTS) sessionInterrupts.delete(sessionInterrupts.keys().next().value!);

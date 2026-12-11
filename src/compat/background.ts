@@ -1732,9 +1732,10 @@ export interface CompletionProcessor {
   closeUnknown(a: Attempt, reason: string): Promise<void>;
   /**
    * Aborts the continuations of `parentSessionID`'s attempts, or of every parent when it is absent (a dispose at cleanup), and returns
-   * how many it found. The processor ends each such dispatch at once, without waiting for the run (see `ContinuationAbortCause`).
+   * how many it found; `callID` narrows it to that call's attempt. The processor ends each such dispatch at once, without waiting for
+   * the run (see `ContinuationAbortCause`).
    */
-  abortContinuations(scope: { readonly cause: ContinuationAbortCause; readonly parentSessionID?: string }): number;
+  abortContinuations(scope: { readonly cause: ContinuationAbortCause; readonly parentSessionID?: string; readonly callID?: string }): number;
 }
 
 export const PENDING_GUARANTEES_TEXT = "router guarantees pending";
@@ -2020,10 +2021,11 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       a.state = "continuing";
       return;
     }
-    // A continued attempt's end: each notice once (the `continued` role completion on round 1's text gives round 1's notices again).
+    // A continued attempt's end: each notice once (the `continued` role completion on round 1's text gives round 1's notices again),
+    // compared as `held.annotate` keeps it (trimmed); the first occurrence stays, in order.
     const own = finishing?.interrupted === true ? roleNotices.filter((n) => typeof n === "string" || n.kind !== "budget") : roleNotices;
     const listed = [...own.map(noticeText), ...(finishing?.carried ?? []), ...(finishing?.extra ?? [])];
-    const notices = finishing === undefined ? listed : [...new Set(listed)];
+    const notices = finishing === undefined ? listed : listed.filter((n, i) => listed.findIndex((m) => m.trim() === n.trim()) === i);
     // A held child reaches the parent only through its verdict, and the parent's call already ended with the running acknowledgement:
     // the router's notices (authority request, budget stop, catalog failure) ride on that verdict. They are computed (and consumed) once,
     // before the gate can post, so no path drops them. An unheld attempt shows them through the `completed` turn-state provider.
@@ -2317,10 +2319,11 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       }
     },
 
-    abortContinuations({ cause, parentSessionID }) {
+    abortContinuations({ cause, parentSessionID, callID }) {
       let found = 0;
       for (const [key, entry] of continuations) {
         if (parentSessionID !== undefined && entry.attempt.parentSessionID !== parentSessionID) continue;
+        if (callID !== undefined && entry.attempt.callID !== callID) continue;
         abortContinuation(key, cause);
         found += 1;
       }
