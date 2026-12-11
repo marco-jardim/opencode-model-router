@@ -14,6 +14,7 @@ import * as routerConfig from "../../src/router/config";
 import ModelRouterPlugin from "../../src/index";
 import { ResumeRejectedError, type ChildSessionRequest, type RouterPluginInput } from "../../src/compat/child-session";
 import { createV2Observations } from "../../src/compat/v2-observations";
+import { runnerDescription } from "../../src/router/sessions";
 import { servicePairs } from "../helpers/service-observations";
 
 function fixture() {
@@ -737,6 +738,61 @@ describe("native v2 child runner", () => {
         expect(order).toEqual(["get", "context", "execute", "wait", "context"]);
         expect(context.session.context).toHaveBeenNthCalledWith(1, { sessionID: "child" }, { signal: expect.any(AbortSignal) });
         expect(context.session.interrupt).not.toHaveBeenCalled();
+      });
+
+      describe("`internal: false` (a resume of a child whose reports are not the runner's): no runner mark, the run unchanged", () => {
+        const fresh = '{"pass":false,"reasons":["still broken"]}';
+        const run = (runtime: ReturnType<typeof createV2Runtime>, toolContext: ToolContext, internal: boolean | undefined, onCreated = async (_id: string) => {}) =>
+          runtime.withToolContext(toolContext, () => runtime.childRunner.run({
+            prompt: "continue", resumeSessionID: "child", onCreated, ...(internal === undefined ? {} : { internal }),
+          }));
+
+        it.each([
+          { label: "omitted (the default)", internal: undefined, marked: true },
+          { label: "true", internal: true, marked: true },
+          { label: "false", internal: false, marked: false },
+        ])("internal $label: the same check, native call, wait and read after the marker, the same result; a runner child: $marked", async ({ internal, marked }) => {
+          const { runtime, toolContext, execute, context } = fixture();
+          const order: string[] = [];
+          let markedDuringRun: boolean | undefined;
+          context.session.get.mockImplementationOnce(async () => { order.push("get"); return { id: "child", parentID: "parent", agent: "fast" }; });
+          context.session.context
+            .mockImplementationOnce(async () => { order.push("context"); return before; })
+            .mockImplementationOnce(async () => {
+              order.push("context");
+              return [...before, { id: "m4", ...user("continue") }, { id: "m5", ...answer(fresh) }, { id: "m6", type: "idle", outcome: "succeeded" }];
+            });
+          execute.mockImplementationOnce(async (input, native) => { order.push("execute"); return backgrounded()(input, native); });
+          context.session.wait.mockImplementationOnce(async () => { order.push("wait"); });
+          await expect(run(runtime, toolContext, internal, async (id) => { markedDuringRun = runtime.isRunnerChild(id); }))
+            .resolves.toEqual({ sessionID: "child", text: fresh });
+          expect(order).toEqual(["get", "context", "execute", "wait", "context"]);
+          expect(execute).toHaveBeenCalledOnce();
+          expect(execute.mock.calls[0]![0]).toEqual({
+            agent: V2_GRADER_AGENT, description: runnerDescription(undefined), prompt: "continue", sessionID: "child", background: false,
+          });
+          expect(context.session.interrupt).not.toHaveBeenCalled();
+          expect(markedDuringRun).toBe(marked);
+          expect(runtime.isRunnerChild("child")).toBe(marked);
+        });
+
+        it("internal false: a resume that gives no answer still interrupts the child, and leaves no runner mark", async () => {
+          const { runtime, toolContext, execute, context } = fixture();
+          execute.mockImplementationOnce(backgrounded());
+          context.session.context.mockResolvedValueOnce(before).mockResolvedValueOnce(before);
+          await expect(run(runtime, toolContext, false)).rejects.toThrow("cannot use a pending result");
+          expect(context.session.wait).toHaveBeenCalledOnce();
+          expect(context.session.interrupt).toHaveBeenCalledWith({ sessionID: "child" });
+          expect(runtime.isRunnerChild("child")).toBe(false);
+        });
+
+        it("internal false: a session that is not the caller's child is refused before anything is sent, as without it", async () => {
+          const { runtime, toolContext, execute, context } = fixture();
+          context.session.get.mockResolvedValueOnce({ id: "child", parentID: "someone-else", agent: "fast" });
+          await expect(run(runtime, toolContext, false)).rejects.toBeInstanceOf(ResumeRejectedError);
+          expect(execute).not.toHaveBeenCalled();
+          expect(runtime.isRunnerChild("child")).toBe(false);
+        });
       });
 
       it("an unreadable history before the run and a pending result: throws at once and interrupts the child", async () => {
@@ -1472,6 +1528,16 @@ describe("#174: the runner's own children stay known after their run (the host r
     execute.mockImplementationOnce(async () => ({ output: { sessionID: "silent-child", status: "completed", output: "ok" } }));
     await expect(runtime.withToolContext(toolContext, () => runtime.childRunner.run({ prompt: "grade", onCreated: async () => {} }))).rejects.toThrow();
     expect(runtime.isRunnerChild("silent-child")).toBe(true);
+  });
+
+  it("internal false on a fresh run: neither the child a progress event announced nor one the result names becomes known", async () => {
+    const { runtime, toolContext, execute } = timedRuntime();
+    await expect(runtime.withToolContext(toolContext, () => runtime.childRunner.run({ prompt: "go", internal: false, onCreated: async () => {} })))
+      .resolves.toEqual({ sessionID: "child", text: "verified result" });
+    expect(runtime.isRunnerChild("child")).toBe(false);
+    execute.mockImplementationOnce(async () => ({ output: { sessionID: "silent-child", status: "completed", output: "ok" } }));
+    await expect(runtime.withToolContext(toolContext, () => runtime.childRunner.run({ prompt: "go", internal: false, onCreated: async () => {} }))).rejects.toThrow();
+    expect(runtime.isRunnerChild("silent-child")).toBe(false);
   });
 
   it(`keeps at most MAX_RUNNER_CHILDREN (${MAX_RUNNER_CHILDREN}), oldest first out; disposing the runtime forgets them all`, async () => {

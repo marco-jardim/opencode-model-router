@@ -409,6 +409,11 @@ export interface DispatchRouter {
    */
   noteBinding(childSessionID: string, binding: Pick<Binding, "kind" | "decisionID">): void;
   /**
+   * The router continues the role child once after `NEED MORE: budget` (`routing.continuation.budget`): one annotation row
+   * `note:continuation:budget` for its dispatch (`resume: true`), once per decision. Nothing for a child no role row of this router knows.
+   */
+  noteContinuation(childSessionID: string): void;
+  /**
    * Phase 2.1: what `route()` decided for a call, for the background and timing policy. Valid from `route()` until the call's result
    * (`onCallResult`) or end (`onCallFinished`). `role` is the role agent (absent for a tier dispatch); `class` and `scope` are
    * `"unknown"` when the engine knows none (`engine: static`). Undefined for a call `route()` did not act on. Never throws.
@@ -1026,6 +1031,21 @@ export function pendingResumeRaise(childSessionID: string, parentSessionID: stri
   return raise.parentSessionID === parentSessionID ? raise.tier : null;
 }
 
+/** QA-G-B-1: the lines a resume carries from the dispatch it resumes: its `VERIFY:` lines (when the resume names none), then its block. */
+function carriedVerificationText(ownDirectives: readonly string[], carried: CarriedVerification): string {
+  return [...(ownDirectives.length === 0 ? carried.directives : []), carried.block].join("\n");
+}
+
+/**
+ * `prompt` with the carried verification of the dispatch it resumes as its last lines, exactly as a routed resume appends them
+ * (QA-G-B-1); unchanged when nothing is carried or the prompt names an `[acceptance]` block of its own.
+ */
+export function withCarriedVerification(prompt: string, carried: CarriedVerification | null | undefined): string {
+  if (carried === null || carried === undefined) return prompt;
+  const own = verificationParts(prompt);
+  return own.block !== null ? prompt : withLastLine(prompt, carriedVerificationText(own.directives, carried));
+}
+
 /** `prompt` with `line` as its LAST line (every byte of `prompt` kept). */
 function withLastLine(prompt: string, line: string): string {
   if (prompt === "") return line;
@@ -1490,6 +1510,8 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
   const misclaimed = new Map<string, string>();
   /** QA-P21-1-11: role children whose observed binding has been recorded (once per child; bounded). */
   const notedBindings = new Set<string>();
+  /** Decision ids whose continuation row was written (`noteContinuation`), bounded. */
+  const notedContinuations = new Set<string>();
   /**
    * The written role row of a committed dispatch by decision id, kept AFTER `onCallResult` dropped the pending entry. A host that
    * runs every subagent in the background (OpenCode 2.3+) answers the parent's call with a `running` acknowledgement at once, so the
@@ -2131,7 +2153,7 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
     // the floor and the router's gate see the same acceptance as that dispatch — the block is appended to the resume's prompt.
     const own = verificationParts(prompt);
     const carried = resumed && own.block === null ? original?.verification ?? null : null;
-    const carriedText = carried === null ? null : [...(own.directives.length === 0 ? carried.directives : []), carried.block].join("\n");
+    const carriedText = carried === null ? null : carriedVerificationText(own.directives, carried);
     const verifyPrompt = carriedText === null ? prompt : withLastLine(prompt, carriedText);
     // QA-G-B N-a: the `d=` claim travels with the block it was made for (a resume's own route line names its own).
     const claim = result.detection ?? (carried === null ? null : carried.claim ?? null);
@@ -2767,6 +2789,41 @@ export function createDispatchRouter(deps: DispatchRouterDeps): DispatchRouter {
         });
       } catch (error) {
         deps.logger.warn("[router] routing: the binding of a role child could not be recorded", { error: describeError(error) });
+      }
+    },
+
+    noteContinuation(childSessionID): void {
+      try {
+        const decisionID = lookupDispatch(childSessionID)?.decisionID ?? null;
+        const kept = decisionID === null ? undefined : roleRowsByDecision.get(decisionID);
+        if (decisionID === null || kept === undefined || notedContinuations.has(decisionID)) return;
+        notedContinuations.add(decisionID);
+        while (notedContinuations.size > MAX_HANDLED_CALLS) notedContinuations.delete(notedContinuations.values().next().value as string);
+        const { row, enqueue } = kept;
+        enqueue({
+          v: LOG_ROW_VERSION,
+          kind: "decision",
+          ts: new Date(safeNow(now)).toISOString(),
+          sessionID: row.sessionID,
+          decisionID: row.decisionID,
+          mode: row.mode,
+          childSessionID,
+          facts: row.facts,
+          chosen: row.chosen,
+          best: null,
+          switched: false,
+          pinned: false,
+          unit: row.unit,
+          costs: {},
+          confidence: row.confidence,
+          reason: `${ANNOTATION_REASON}continuation:budget`,
+          step: row.step,
+          resume: true,
+          ...(row.role === undefined ? {} : { role: row.role }),
+          ...(row.tier === undefined ? {} : { tier: row.tier }),
+        });
+      } catch (error) {
+        deps.logger.warn("[router] routing: the continuation of a role child could not be recorded", { error: describeError(error) });
       }
     },
 

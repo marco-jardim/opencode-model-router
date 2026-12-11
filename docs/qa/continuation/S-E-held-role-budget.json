@@ -1,0 +1,753 @@
+{
+  "scenario": "S-E-held-role-budget",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "1ea6ecce-b01f-43ec-9648-ea4fce169d14",
+  "recordedAt": "2026-12-11T02:47:18.250Z",
+  "harness": {
+    "headSha": "5adf9e5d5eef2fe5485f2bef5714d1f488628cb7",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "8caefca8d6341000248197e66a073c4c860a070e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "RECORD (no hypothesis asserted): under roles mode with enforcement enforced, an explorer role child dispatched with VERIFY: required and a 3-call budget attempts 5 reads and answers NEED MORE: budget; the router holds its result and the root gets the placeholder, then the router's verdict and the budget notice (BASELINE, as today). Then the plugin continues the same child with the product's runner (childRunner.run({ resumeSessionID, agent, model, internal: false })), the child answering DONE with no tool call: accepted or refused; the agent and model of the child's new provider request; the runner's result text; what the root receives about the child afterwards (a raw second report, the placeholder, the router's neutral runner line, a second verdict, an annotation) and which of it starts a root turn; router log lines, warnings and decision rows; tool hooks during the plugin's call.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 5155,
+      "dispatchToVerdictAndIdle": 6417,
+      "commandIssuedToPluginAnswer": 108,
+      "callToEndOfObservation": 35390
+    },
+    "hostVersion": "opencode v2.5.1",
+    "dispatch": {
+      "callID": "toolu_smoke_1",
+      "parentToolStatus": "completed",
+      "parentToolOutput": {
+        "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9d01b4f1ffeJwFiU6QmJIsrWc). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 620 chars]"
+      },
+      "hookInputAfterTheRouter": {
+        "agent": "explorer",
+        "description": "S-E held role budget [nonce fa9d2db3-1bef-4eb8-93a1-74c7270ff85f]",
+        "prompt": "VERIFY: required\nTASK: read the five e files\nCHILD_SCRIPT64(decoded)={\\\"steps\\\":[{\\\"tool\\\":\\\"read\\\",\\\"input\\\":{\\\"path\\\":\\\"<home>\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\omr-smoke-tmp-48440-1796957152823\\\\\\\\omr-p32-s-e-held-role-budget-d1lV57\\\\\\\\project\\\\\\\\e0.txt\\\"}},{\\\"tool\\\":\\\"read\\\",\\\"input\\\":{\\\"path\\\":\\\"<...[clipped, 1184 chars]",
+        "model": "anthropic/claude-sonnet-5-5#low",
+        "background": false
+      },
+      "child": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc"
+    },
+    "baseline": {
+      "childSession": {
+        "agent": "explorer",
+        "model": "anthropic/claude-sonnet-5-5#low",
+        "outcome": "succeeded",
+        "parentID": "ses_d9d01c46fffeguG68utwc8ZSKA"
+      },
+      "rootSawAboutTheChildInOrder": [
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "afterAToolResult": true,
+          "kinds": [
+            "background-result",
+            "running-acknowledgement"
+          ],
+          "text": [
+            "The subagent is working in the background (sessionID: ses_d9d01b4f1ffeJwFiU6QmJIsrWc). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
+            "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+            "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+          ]
+        },
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "afterAToolResult": true,
+          "kinds": [],
+          "text": [
+            "[router] Running in the background (ses_d9d01b4f1ffeJwFiU6QmJIsrWc). Its result is held until verification finishes."
+          ]
+        },
+        {
+          "seq": 9,
+          "rootReply": "text",
+          "afterAToolResult": false,
+          "kinds": [
+            "held-placeholder"
+          ],
+          "text": [
+            "<subagent sessionID=\"ses_d9d01b4f1ffeJwFiU6QmJIsrWc\" state=\"held\">held — verdict pending (vrf_a2c6f6e78c19fa8c29f0cd08)</subagent>"
+          ]
+        },
+        {
+          "seq": 10,
+          "rootReply": "text",
+          "afterAToolResult": false,
+          "kinds": [
+            "router-verdict",
+            "budget-notice",
+            "carries-the-childs-first-answer"
+          ],
+          "verdict": "UNVERIFIABLE",
+          "text": [
+            "<router-verdict handle=\"vrf_a2c6f6e78c19fa8c29f0cd08\" sessionID=\"ses_d9d01b4f1ffeJwFiU6QmJIsrWc\" verdict=\"UNVERIFIABLE\">",
+            "",
+            "NEED MORE: budget",
+            "S-E-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+            "",
+            "",
+            "[router ⚠ INCOMPLETE] The delegate stopped before a final result:",
+            "- incomplete: the delegate stopped at its tool-call budget (NEED MORE: budget), not with a result; resume the same delegation to let it finish",
+            "NEXT: resume the same delegation so it can finish; do not treat the prior result as complete.",
+            "",
+            "[router budget] @explorer stopped on its tool-call budget before finishing: this is not a failed result. NEXT: resume the same sessionID (\"ses_d9d01b4f1ffeJwFiU6QmJIsrWc\") with @explorer and the prompt \"continue and finish\"; do not start a new task and do not set `model` (the router keeps the child's tier).",
+            "</router-verdict>"
+          ]
+        }
+      ],
+      "rootTurns": [
+        {
+          "seq": 1,
+          "reply": "tool",
+          "afterAToolResult": false,
+          "messages": 1
+        },
+        {
+          "seq": 4,
+          "reply": "text",
+          "afterAToolResult": true,
+          "messages": 4
+        },
+        {
+          "seq": 9,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 6
+        },
+        {
+          "seq": 10,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 7
+        }
+      ],
+      "childToolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ],
+      "childPermissionEvaluations": [
+        {
+          "action": "read",
+          "resources": [
+            "e0.txt"
+          ],
+          "effectIn": "allow",
+          "effectOut": "allow"
+        },
+        {
+          "action": "read",
+          "resources": [
+            "e1.txt"
+          ],
+          "effectIn": "allow",
+          "effectOut": "allow"
+        },
+        {
+          "action": "read",
+          "resources": [
+            "e2.txt"
+          ],
+          "effectIn": "allow",
+          "effectOut": "allow"
+        }
+      ],
+      "childFirstAnswer": {
+        "text": "NEED MORE: budget\nS-E-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+        "failed": false
+      },
+      "childRequests": [
+        {
+          "seq": 2,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 3,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 5,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 6,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 7,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 8,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "decisionRows": [
+        {
+          "decisionID": "ses_d9d01c46fffeguG68utwc8ZSKA:1796957161674:4bc7bcc7b1afd975:1",
+          "reason": "kept:pinned: pinned dispatch (best search|role:explorer|anthropic/claude-sonnet-5-5#low at 2.045 ratio); role @explorer on fast in fast..medium [pinned:fast]",
+          "role": "explorer",
+          "tier": "fast",
+          "resume": false,
+          "childSessionID": null,
+          "detection": {
+            "effective": "none"
+          }
+        },
+        {
+          "decisionID": "ses_d9d01c46fffeguG68utwc8ZSKA:1796957161674:4bc7bcc7b1afd975:1",
+          "reason": "note:binding:exact",
+          "role": "explorer",
+          "tier": "fast",
+          "binding": "exact",
+          "resume": false,
+          "childSessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc"
+        },
+        {
+          "decisionID": "ses_d9d01c46fffeguG68utwc8ZSKA:1796957161674:4bc7bcc7b1afd975:1",
+          "reason": "note:signal:budget:none",
+          "role": "explorer",
+          "tier": "fast",
+          "resume": false,
+          "childSessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+          "signal": "budget"
+        }
+      ],
+      "gradersThatReachedTheProvider": 0,
+      "routerWarningLines": [],
+      "hostErrors": [],
+      "providerErrors": [],
+      "childHistory": [
+        {
+          "id": "msg_262fe4b17001uVu5GrJ6d3G3Dn",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\nVERIFY: required\nTASK: read the five e files\nCHILD_SC...[clipped, 1231 chars]"
+        },
+        {
+          "id": "msg_262fe4b52001xdDYMNCpQlzqDE",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4be1001tLYdVkUErMpPMv",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4c9a001AByfDbn8f46Kr9",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4ce9001M6EJl7sC5dJayE",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4d24001Es2T8g7UfRNBcF",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4d62001ZHx4Q2rPyUrgev",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "NEED MORE: budget\nS-E-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        },
+        {
+          "id": "msg_262fe4d99001u0Su2HwVvhzOIG",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "activeNow": []
+    },
+    "call": {
+      "op": "runner-resume",
+      "internal": false,
+      "how": "createV2Runtime(ctx).childRunner.run({ resumeSessionID: child, agent, model, prompt, internal: false }) inside withToolContext(rebuilt root context, { retain: false }) [src/compat/v2-client.ts:224-449, src/compat/v2-hooks.ts:2051]",
+      "command": {
+        "op": "runner-resume",
+        "root": "ses_d9d01c46fffeguG68utwc8ZSKA",
+        "child": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+        "agent": "explorer",
+        "prompt": "continue and finish",
+        "model": {
+          "providerID": "anthropic",
+          "modelID": "claude-sonnet-5-5",
+          "variant": "low"
+        },
+        "internal": false,
+        "runnerModuleUrl": "<this checkout>/src/compat/v2-client.ts"
+      }
+    },
+    "pluginAnswer": {
+      "cmd": "cmd-1.json",
+      "op": "runner-resume",
+      "value": {
+        "accepted": true,
+        "result": {
+          "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+          "text": "DONE: S-E-CONTINUED nothing left to read"
+        },
+        "callbacks": [
+          {
+            "at": 1796957192351,
+            "what": "onCreated",
+            "id": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc"
+          },
+          {
+            "at": 1796957192355,
+            "what": "onConfirmed",
+            "id": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc"
+          }
+        ],
+        "elapsedMs": 83
+      }
+    },
+    "afterContinuation": {
+      "waited": {
+        "childMadeANewProviderRequest": true,
+        "childLeftTheActiveSet": true,
+        "rootMadeANewProviderRequest": true,
+        "rootSettled": {
+          "ok": true
+        }
+      },
+      "childRequestsAfterContinuation": [
+        {
+          "seq": 11,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text",
+          "messages": 13,
+          "lastText": "continue and finish"
+        }
+      ],
+      "childHistoryAfter": [
+        {
+          "id": "msg_262fe4b17001uVu5GrJ6d3G3Dn",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\nVERIFY: required\nTASK: read the five e files\nCHILD_SC...[clipped, 1231 chars]"
+        },
+        {
+          "id": "msg_262fe4b52001xdDYMNCpQlzqDE",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4be1001tLYdVkUErMpPMv",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4c9a001AByfDbn8f46Kr9",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4ce9001M6EJl7sC5dJayE",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4d24001Es2T8g7UfRNBcF",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_262fe4d62001ZHx4Q2rPyUrgev",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "NEED MORE: budget\nS-E-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        },
+        {
+          "id": "msg_262fe4d99001u0Su2HwVvhzOIG",
+          "type": "idle",
+          "outcome": "succeeded"
+        },
+        {
+          "id": "msg_262fec0a4001Yzl0phkv1bNMIM",
+          "type": "user",
+          "text": "continue and finish"
+        },
+        {
+          "id": "msg_262fec0bd0018JAWN6HBdoS8sG",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "DONE: S-E-CONTINUED nothing left to read"
+        },
+        {
+          "id": "msg_262fec0e4001XcRO0ZBqZVZOKw",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "childAnswerAfterMarker": {
+        "markerStillInHistory": true,
+        "answerToThisRunsPrompt": {
+          "text": "DONE: S-E-CONTINUED nothing left to read",
+          "failed": false
+        },
+        "newestTurnAnswer": {
+          "text": "DONE: S-E-CONTINUED nothing left to read",
+          "failed": false
+        }
+      },
+      "root": {
+        "requestsAfterContinuation": [
+          {
+            "seq": 12,
+            "kind": "primary",
+            "reply": "text",
+            "toolResult": false,
+            "messages": 9,
+            "lastText": "<subagent sessionID=\"ses_d9d01b4f1ffeJwFiU6QmJIsrWc\" state=\"held\">held — verdict pending (vrf_a2c6f6e78c19fa8c29f0cd08)</subagent>",
+            "carriesSecondReply": false,
+            "carriesAReportOfTheChild": true
+          }
+        ],
+        "newReportsAboutTheChild": [],
+        "activeNow": false
+      },
+      "childActiveNow": false,
+      "toolHooks": {
+        "hostProbeSinceCall": [],
+        "continuationProbeSinceCall": [],
+        "firedWhileThePluginCallWasInFlight": []
+      },
+      "events": [
+        {
+          "t": 29,
+          "session": "child",
+          "type": "session.inbox.enqueued",
+          "data": {
+            "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+            "inboxID": "msg_262fec0a4001Yzl0phkv1bNMIM",
+            "item": {
+              "type": "user",
+              "payload": {
+                "text": "continue and finish"
+              },
+              "delivery": "steer"
+            }
+          }
+        },
+        {
+          "t": 52,
+          "session": "child",
+          "type": "session.execution.started",
+          "data": {
+            "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc"
+          }
+        },
+        {
+          "t": 57,
+          "session": "child",
+          "type": "session.inbox.delivered",
+          "data": {
+            "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+            "inboxID": "msg_262fec0a4001Yzl0phkv1bNMIM"
+          }
+        },
+        {
+          "t": 78,
+          "session": "child",
+          "type": "session.step.started"
+        },
+        {
+          "t": 79,
+          "session": "child",
+          "type": "session.step.first-token"
+        },
+        {
+          "t": 79,
+          "session": "child",
+          "type": "session.text.started"
+        },
+        {
+          "t": 79,
+          "session": "child",
+          "type": "session.text.ended"
+        },
+        {
+          "t": 92,
+          "session": "child",
+          "type": "session.step.ended",
+          "data": {
+            "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+            "assistantMessageID": "msg_262fec0bd0018JAWN6HBdoS8sG",
+            "finish": "stop",
+            "rawFinish": "end_turn",
+            "cost": 0.006686,
+            "tokens": {
+              "input": 3318,
+              "output": 5,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "t": 95,
+          "session": "child",
+          "type": "session.usage.updated"
+        },
+        {
+          "t": 96,
+          "session": "child",
+          "type": "session.execution.succeeded",
+          "data": {
+            "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc"
+          }
+        },
+        {
+          "t": 96,
+          "session": "root",
+          "type": "session.inbox.enqueued",
+          "data": {
+            "sessionID": "ses_d9d01c46fffeguG68utwc8ZSKA",
+            "inboxID": "msg_262fec0aa001kIvU2OhTXj72JK",
+            "item": {
+              "type": "synthetic",
+              "payload": {
+                "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9d01b4f1ffeJwFiU6QmJIsrWc\" state=\"completed\" description=\"Router explorer delegation\">\nDONE: S-E-CONTINUED nothing left to read\n</background-result>",
+                "description": "Router explorer delegation",
+                "metadata": {
+                  "source": "subagent",
+                  "childID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+                  "agent": "explorer",
+                  "state": "completed"
+                }
+              },
+              "delivery": "steer"
+            }
+          }
+        },
+        {
+          "t": 117,
+          "session": "root",
+          "type": "session.execution.started",
+          "data": {
+            "sessionID": "ses_d9d01c46fffeguG68utwc8ZSKA"
+          }
+        },
+        {
+          "t": 118,
+          "session": "root",
+          "type": "session.inbox.delivered",
+          "data": {
+            "sessionID": "ses_d9d01c46fffeguG68utwc8ZSKA",
+            "inboxID": "msg_262fec0aa001kIvU2OhTXj72JK"
+          }
+        },
+        {
+          "t": 133,
+          "session": "root",
+          "type": "session.step.started"
+        },
+        {
+          "t": 134,
+          "session": "root",
+          "type": "session.step.first-token"
+        },
+        {
+          "t": 134,
+          "session": "root",
+          "type": "session.text.started"
+        },
+        {
+          "t": 135,
+          "session": "root",
+          "type": "session.text.ended"
+        },
+        {
+          "t": 142,
+          "session": "root",
+          "type": "session.step.ended",
+          "data": {
+            "sessionID": "ses_d9d01c46fffeguG68utwc8ZSKA",
+            "assistantMessageID": "msg_262fec0fb001JgkK9W2asY8X26",
+            "finish": "stop",
+            "rawFinish": "end_turn",
+            "cost": 0.055855,
+            "tokens": {
+              "input": 11146,
+              "output": 5,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "t": 145,
+          "session": "root",
+          "type": "session.usage.updated"
+        },
+        {
+          "t": 146,
+          "session": "root",
+          "type": "session.execution.succeeded",
+          "data": {
+            "sessionID": "ses_d9d01c46fffeguG68utwc8ZSKA"
+          }
+        }
+      ],
+      "sessions": {
+        "childNow": {
+          "agent": "explorer",
+          "outcome": "succeeded"
+        },
+        "rootNow": {
+          "outcome": "succeeded"
+        }
+      },
+      "hostErrors": [],
+      "providerErrors": [],
+      "pluginAnswerWasAccepted": true,
+      "runnerResult": {
+        "sessionID": "ses_d9d01b4f1ffeJwFiU6QmJIsrWc",
+        "text": "DONE: S-E-CONTINUED nothing left to read"
+      },
+      "childNewProviderRequests": [
+        {
+          "seq": 11,
+          "kind": "primary",
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "childStillTheRoleAgent": true,
+      "childOnTheSameModel": true,
+      "modelOfTheChildBefore": [
+        "anthropic/claude-sonnet-5-5#low"
+      ],
+      "newThingsTheRootReceivedAboutTheChild": [],
+      "rootTurnsAfterTheCall": [
+        {
+          "seq": 12,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 9
+        }
+      ],
+      "finalState": {
+        "child": {
+          "agent": "explorer",
+          "model": "anthropic/claude-sonnet-5-5#low",
+          "outcome": "succeeded",
+          "active": false,
+          "toolStates": [
+            {
+              "tool": "read",
+              "status": "completed"
+            },
+            {
+              "tool": "read",
+              "status": "completed"
+            },
+            {
+              "tool": "read",
+              "status": "completed"
+            },
+            {
+              "tool": "read",
+              "status": "error",
+              "errorType": "unknown",
+              "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+            },
+            {
+              "tool": "read",
+              "status": "error",
+              "errorType": "unknown",
+              "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+            }
+          ]
+        },
+        "root": {
+          "outcome": "succeeded",
+          "active": false
+        }
+      },
+      "hostLogLinesSinceTheCall": [
+        "timestamp=2026-12-11T02:46:32.395Z level=WARN run=e37b2528 message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-48440-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T02:46:32.415Z level=WARN run=e37b2528 message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-48440-179...[clipped, 768 chars]",
+        "[model-router] [router] background: an end event met an attempt that is not awaiting one",
+        "timestamp=2026-12-11T02:46:32.461Z level=WARN run=e37b2528 message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-48440-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T02:46:32.472Z level=WARN run=e37b2528 message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-48440-179...[clipped, 768 chars]"
+      ]
+    },
+    "routerFootprint": {
+      "decisionRowsBefore": 4,
+      "decisionRowsGrewWithin35s": false,
+      "newRows": [],
+      "routerWarningLines": []
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: a held explorer child stopped on its budget and the root got the placeholder and then the router's verdict (UNVERIFIABLE); the plugin made the runner call and it was accepted; the record holds the baseline and what followed",
+  "notes": []
+}

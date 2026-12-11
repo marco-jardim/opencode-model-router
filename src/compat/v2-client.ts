@@ -224,6 +224,9 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
     async run(request: V2RunRequest) {
       lifetime.signal.throwIfAborted();
       const detached = request.detached === true;
+      // #174: every child of this run is recorded as the runner's own, unless the caller says its reports are not the runner's.
+      const internal = request.internal !== false;
+      const noteChild = (sessionID: string): void => { if (internal) noteRunnerChild(sessionID); };
       let detachedScope: ToolScope | undefined;
       if (detached) {
         // The executor's pinned capture, checked before any host call (memo M30.3): it is the retained entry or nothing.
@@ -300,7 +303,7 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
       /** Set when the host answered a resume with another child; thrown from `run` whatever the host made of the progress error. */
       let strayResume: ResumeRejectedError | undefined;
       if (resumeID !== undefined) {
-        noteRunnerChild(resumeID);
+        noteChild(resumeID);
         activeChildren.set(resumeID, controller);
         if (request.system) childSystems.set(resumeID, request.system);
       }
@@ -343,7 +346,7 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
           async progress(metadata) {
             const sessionID = metadata.sessionID;
             if (typeof sessionID === "string" && sessionID !== childID) {
-              noteRunnerChild(sessionID);
+              noteChild(sessionID);
               if (childID) {
                 // The host started another child than the one this call is about (a resume that did not resume, or a
                 // second child): no caller knows its id, so it is stopped and removed here before the error, or it
@@ -383,7 +386,7 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
         });
         const output = result.output as { sessionID?: unknown; status?: unknown; output?: unknown } | undefined;
         // #174: whatever the result says, a child it names was started by this call (also one no progress event announced).
-        if (typeof output?.sessionID === "string" && output.sessionID !== "") noteRunnerChild(output.sessionID);
+        if (typeof output?.sessionID === "string" && output.sessionID !== "") noteChild(output.sessionID);
         const named = childID !== undefined && output?.sessionID === childID;
         let text = named && output?.status === "completed" && typeof output.output === "string" ? output.output : undefined;
         // #167: our child, still at work. Since OpenCode 2.3.0 the native subagent always answers at once with `status: "running"`
@@ -440,7 +443,7 @@ export function createV2Runtime(ctx: Plugin.Context, options: V2RuntimeOptions =
         throw strayResume ?? error;
       } finally {
         withdrawMark?.(); // a hook that never fired must not leave a mark behind
-        if (childID) noteRunnerChild(childID); // #174: known for RUNNER_CHILD_TTL_MS after the run, whatever its end
+        if (childID) noteChild(childID); // #174: known for RUNNER_CHILD_TTL_MS after the run, whatever its end
         if (childID && activeChildren.get(childID) === controller) {
           childSystems.delete(childID);
           activeChildren.delete(childID);

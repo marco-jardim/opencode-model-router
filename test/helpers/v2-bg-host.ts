@@ -17,7 +17,20 @@ import type { Context } from "@opencode/plugin/promise/plugin";
 import type { Hooks } from "@opencode-ai/plugin";
 import { ROUTER_FINISH_ATTACH, type HeldResults } from "../../src/compat/background";
 import { createV2Runtime, type V2Runtime } from "../../src/compat/v2-client";
-import { registerV2Hooks, V2_BACKGROUND_SETTLED } from "../../src/compat/v2-hooks";
+import { createHostBudgetObserver, registerV2Hooks, V2_BACKGROUND_SETTLED } from "../../src/compat/v2-hooks";
+
+/** The adapter's own host-budget observer, with `hook` awaited before each `settled` (`BootOptions.onHostBudgetSettle`). */
+function settleHooked(observer: ReturnType<typeof createHostBudgetObserver>, hook: (child: string) => Promise<void>): ReturnType<typeof createHostBudgetObserver> {
+  return new Proxy(observer, {
+    get(target, key, receiver) {
+      if (key !== "settled") return Reflect.get(target, key, receiver);
+      return async (child: string, timeoutMs: number) => {
+        await hook(child);
+        return target.settled(child, timeoutMs);
+      };
+    },
+  });
+}
 import ModelRouterPlugin from "../../src/index";
 import { invalidateConfigCache, overridePath } from "../../src/router/config";
 import { createPendingFileJournal, resolvePendingJournalDir, type PendingRecord } from "../../src/verify/pending";
@@ -82,6 +95,8 @@ export interface BgHost {
   hooks: Hooks;
   /** #174: the real v2 runtime the plugin and the adapter were given (only with `nativeSubagent`). */
   runtime: V2Runtime | undefined;
+  /** `hostRunner`: every `session.interrupt` the host received, by session id, in order. */
+  interrupts: string[];
   /** Queue a host event for the adapter's event loop. */
   emit(event: unknown): void;
   /** Resolves when the event loop consumed everything queued and settled its async work (bounded microtask turns). */
@@ -117,6 +132,19 @@ export interface BootOptions {
    * user of `bootBgHost` sees the host exactly as before.
    */
   nativeSubagent?: NativeSubagentStub;
+  /**
+   * Hands the adapter the plugin ports `src/v2.ts` wires (the outcome ingest, the budget snapshot, the executor child-guard port),
+   * as a production host does. Off by default: every other user of `bootBgHost` sees the adapter exactly as before.
+   */
+  productionPorts?: boolean;
+  /**
+   * The runner path of an OpenCode 2.3+ host (the real 2.5.1 host, docs/qa/continuation/spike.md): a resume through the native
+   * `subagent` stub is answered `running`, the child's new turn (the prompt, then `respond`'s completed text) is added to its history
+   * with entry ids, and `session.wait` / `session.interrupt` exist (interrupts are recorded in `interrupts`). Off by default.
+   */
+  hostRunner?: boolean;
+  /** Awaited before the adapter's host-budget settle of a child (`roleAfterCall`), with the child's id. Off by default. */
+  onHostBudgetSettle?: (child: string) => Promise<void>;
 }
 
 /** One call of the stub native `subagent` tool: its args and the agent of the tool context it ran in. */
@@ -129,6 +157,8 @@ export interface NativeSubagentCall {
   callID: unknown;
   /** #174: the tool context's `progress` (the host reports the child it created through it); absent when the context has none. */
   progress?: (metadata: Record<string, unknown>) => Promise<void>;
+  /** The tool context's abort signal (the runner's combined signal); absent when the context has none. */
+  signal?: AbortSignal;
 }
 
 export interface NativeSubagentStub {
@@ -195,6 +225,7 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   const noop = async () => register();
 
   const failingSessionLookups = new Set<string>();
+  let hostRunnerTurns = 0;
   const sessionGet = async ({ sessionID }: { sessionID: string }) => {
     if (failingSessionLookups.has(sessionID)) throw new Error(`session ${sessionID} lookup failed (fake host)`);
     const spec = sessions.get(sessionID);
@@ -206,10 +237,24 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
     };
   };
 
+  const interrupts: string[] = [];
+  // `hostRunner`: every history entry carries an id, as on a v2 host (the runner's resume marker is the newest one).
+  const withIds = (entries: unknown[]): unknown[] => entries.map((entry, index) =>
+    entry !== null && typeof entry === "object" && !("id" in entry) ? { id: `h-${index}`, ...entry } : entry);
   const session: Record<string, unknown> = {
     get: sessionGet,
     update: async () => undefined,
-    context: async ({ sessionID }: { sessionID: string }) => childContext.get(sessionID) ?? [],
+    context: async ({ sessionID }: { sessionID: string }) => {
+      const entries = childContext.get(sessionID) ?? [];
+      return options.hostRunner === true ? withIds(entries) : entries;
+    },
+    ...(options.hostRunner !== true ? {} : {
+      wait: async () => undefined,
+      interrupt: async ({ sessionID }: { sessionID: string }) => {
+        interrupts.push(sessionID);
+        return { interrupted: true };
+      },
+    }),
     prompt: async () => undefined,
     hook: async (name: string, cb: (event: never) => Promise<void>) => {
       if (name === "compaction" && options.omitCompaction === true) throw new Error("compaction hook unsupported");
@@ -233,17 +278,29 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   const nativeTools = stub === undefined ? {} : {
     list: async () => [{
       id: "subagent",
-      execute: async (args: Record<string, unknown>, toolContext: { agent?: unknown; sessionID?: unknown; messageID?: unknown; id?: unknown; progress?: unknown }) => {
+      execute: async (args: Record<string, unknown>, toolContext: { agent?: unknown; sessionID?: unknown; messageID?: unknown; id?: unknown; progress?: unknown; signal?: unknown }) => {
         const progress = toolContext.progress;
         const call: NativeSubagentCall = {
           args, agent: toolContext.agent, sessionID: toolContext.sessionID, messageID: toolContext.messageID, callID: toolContext.id,
           ...(typeof progress === "function"
             ? { progress: async (metadata: Record<string, unknown>) => { await Reflect.apply(progress, toolContext, [metadata]); } }
             : {}),
+          ...(toolContext.signal instanceof AbortSignal ? { signal: toolContext.signal } : {}),
         };
         stub.calls.push(call);
-        if (stub.respond !== undefined) return stub.respond(call);
-        throw new Error(`Tool.Error: Subagent denied: ${String(args.agent)}`);
+        if (stub.respond === undefined) throw new Error(`Tool.Error: Subagent denied: ${String(args.agent)}`);
+        const resumed = args.sessionID;
+        if (options.hostRunner !== true || typeof resumed !== "string") return stub.respond(call);
+        // 2.3+: the host answers a resume `running`; the child's turn lands in its history, which the runner reads after `wait`.
+        const answer = await stub.respond(call) as { output?: { status?: unknown; output?: unknown } } | undefined;
+        const text = answer?.output?.status === "completed" && typeof answer.output.output === "string" ? answer.output.output : undefined;
+        const turn = ++hostRunnerTurns;
+        childContext.set(resumed, [
+          ...withIds(childContext.get(resumed) ?? []),
+          { id: `h-run-${turn}-user`, role: "user", content: [{ type: "text", text: String(args.prompt) }] },
+          ...(text === undefined ? [] : [{ id: `h-run-${turn}-answer`, role: "assistant", content: [{ type: "text", text }], finish: "stop", time: { created: 1, completed: 2 } }]),
+        ]);
+        return { output: { sessionID: resumed, status: "running", output: "Working in the background" } };
       },
     }],
   };
@@ -293,7 +350,20 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   // DF-1.1-1: with the native `subagent` stub, the real v2 runtime (as src/v2.ts builds it) runs the graders through it.
   const runtime = stub === undefined ? undefined : createV2Runtime(ctx as unknown as Parameters<typeof createV2Runtime>[0]);
 
+  // `productionPorts`: the plugin ports src/v2.ts hands the adapter (each captured from the plugin's own callback, as there).
+  type AdapterOptions = NonNullable<Parameters<typeof registerV2Hooks>[3]>;
+  const ports: { ingest?: AdapterOptions["ingest"]; budgetSnapshot?: AdapterOptions["budgetSnapshot"]; executorChildGuard?: AdapterOptions["executorChildGuard"] } = {};
+  // As src/v2.ts (its `routerHostBudget` and `onHostBudget`): the plugin's outcome folding reads the adapter's host-budget observer.
+  let observeHostBudget: Parameters<NonNullable<AdapterOptions["onHostBudget"]>>[0] | undefined;
+  const portCallbacks = options.productionPorts !== true ? {} : {
+    routerHostBudget: (childSessionID: string, stepLimit: number | null) => observeHostBudget?.(childSessionID, stepLimit),
+    routerOnIngest: (created: NonNullable<AdapterOptions["ingest"]>) => { ports.ingest = created; },
+    routerOnBudgetSnapshot: (read: NonNullable<AdapterOptions["budgetSnapshot"]>) => { ports.budgetSnapshot = read; },
+    routerOnExecutorChildGuard: (port: NonNullable<AdapterOptions["executorChildGuard"]>) => { ports.executorChildGuard = port; },
+  };
+
   const hooks = await ModelRouterPlugin({
+    ...portCallbacks,
     directory: project,
     worktree: project,
     project: {},
@@ -325,6 +395,11 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
 
   const cleanup = await registerV2Hooks(ctx as unknown as Context, seen, runtime, {
     observations: options.routerHost === "v1" ? undefined : options.observations,
+    ...(ports.ingest === undefined ? {} : { ingest: ports.ingest }),
+    ...(ports.budgetSnapshot === undefined ? {} : { budgetSnapshot: ports.budgetSnapshot }),
+    ...(ports.executorChildGuard === undefined ? {} : { executorChildGuard: ports.executorChildGuard }),
+    ...(options.productionPorts !== true ? {} : { onHostBudget: (observe: Parameters<NonNullable<AdapterOptions["onHostBudget"]>>[0]) => { observeHostBudget = observe; } }),
+    ...(options.onHostBudgetSettle === undefined ? {} : { hostBudget: settleHooked(createHostBudgetObserver(), options.onHostBudgetSettle) }),
   });
 
   const turns = async (n = 40): Promise<void> => {
@@ -384,6 +459,7 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
     toolHooks,
     hooks,
     runtime,
+    interrupts,
     emit(event) {
       queue.push(event);
       wake();

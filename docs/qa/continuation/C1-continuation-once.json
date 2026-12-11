@@ -1,0 +1,652 @@
+{
+  "scenario": "C1-continuation-once",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "92c1af83-bff9-4e34-a67d-59a3badfbedf",
+  "recordedAt": "2026-12-11T06:54:07.151Z",
+  "harness": {
+    "headSha": "29a3dcbdc204c877a1e1a3c5bce841f3a3a8ab92",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "8caefca8d6341000248197e66a073c4c860a070e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "With routing.continuation.budget = once, roles mode and enforcement enforced, an explorer dispatch with VERIFY: required whose child stops on its 3-call budget (NEED MORE: budget) is continued once by the router: the child makes its two remaining reads in a new guard round and answers DONE; the root sees only the hold's placeholder until ONE verdict on round 2's text with the continued-once line and without the budget notice; one note:continuation:budget row.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 6277,
+      "dispatchAnswered": 5195,
+      "verdictSeen": 6883,
+      "verdictAndRootIdle": 7927,
+      "testTotal": 41416
+    },
+    "checks": [
+      {
+        "name": "exactly one <router-verdict> exists for the dispatch (one handle, at most one post)",
+        "ok": true,
+        "detail": {
+          "handles": [
+            "vrf_2b33829e211d73bdc0f0398c"
+          ],
+          "syntheticPosts": 0
+        }
+      },
+      {
+        "name": "the verdict is on round 2's text (carries the DONE: marker line)",
+        "ok": true,
+        "detail": [
+          "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1",
+          "",
+          "[router ✓ verified: checker]",
+          "",
+          "[router] continued once after NEED MORE: budget"
+        ]
+      },
+      {
+        "name": "the verdict carries \"[router] continued once after NEED MORE: budget\"",
+        "ok": true
+      },
+      {
+        "name": "the verdict does NOT carry the [router budget] notice",
+        "ok": true
+      },
+      {
+        "name": "the verdict is not on round 1's text (no partial line)",
+        "ok": true
+      },
+      {
+        "name": "a grader request reached the provider",
+        "ok": true,
+        "detail": {
+          "graderRequests": 1
+        }
+      },
+      {
+        "name": "the verdict word is PASS (the scripted grader passes; round 2 is a complete DONE: answer)",
+        "ok": true,
+        "detail": "PASS"
+      },
+      {
+        "name": "round 2 reached the child: provider requests of positions 0, 1 and 2",
+        "ok": true,
+        "detail": [
+          0,
+          1,
+          2
+        ]
+      },
+      {
+        "name": "every round-2 request is the explorer agent",
+        "ok": true,
+        "detail": [
+          "explorer",
+          "explorer",
+          "explorer"
+        ]
+      },
+      {
+        "name": "round 2 ran on the model and variant of round 1",
+        "ok": true,
+        "detail": {
+          "round1": [
+            "anthropic/claude-sonnet-5-5#low"
+          ],
+          "round2": [
+            "anthropic/claude-sonnet-5-5#low"
+          ]
+        }
+      },
+      {
+        "name": "the child's tool states: round 1's three reads completed and two were refused, round 2's two reads COMPLETED",
+        "ok": true,
+        "detail": [
+          "completed",
+          "completed",
+          "completed",
+          "error",
+          "error",
+          "completed",
+          "completed"
+        ]
+      },
+      {
+        "name": "round 1 was a budget stop (precondition of the continuation)",
+        "ok": true,
+        "detail": []
+      },
+      {
+        "name": "the root saw the HELD child only as the hold's placeholder before the verdict (a request carried the placeholder; none a raw text of either round or the neutral runner line of that child)",
+        "ok": true,
+        "detail": {
+          "firstVerdictRequest": 16,
+          "requestsBefore": 5,
+          "withPlaceholder": [
+            9,
+            13,
+            15
+          ],
+          "withRawText": []
+        }
+      },
+      {
+        "name": "the root made no subagent call other than the dispatch (it did not resume the child)",
+        "ok": true,
+        "detail": {
+          "subagentHooks": 1
+        }
+      },
+      {
+        "name": "one decision row note:continuation:budget (resume true) for the dispatch",
+        "ok": true,
+        "detail": {
+          "flushed": true,
+          "budgetSignalRows": 0,
+          "rows": [
+            {
+              "decisionID": "ses_d9c1f51fbffe7qkJfwuv5H9vm5:1796972002807:7a94fd74f32b9c7b:1",
+              "reason": "note:continuation:budget",
+              "childSessionID": "ses_d9c1f3f4fffeD1FHlzZRobgoN4",
+              "resume": true,
+              "role": "explorer",
+              "tier": "fast"
+            }
+          ]
+        }
+      },
+      {
+        "name": "the router logged one continuation start and no 'an end event met an attempt that is not awaiting one' after it (the continued child's own end is expected)",
+        "ok": true,
+        "detail": {
+          "beforeTheContinuationStarted": 1,
+          "afterTheContinuationStarted": 0,
+          "continuationStartLines": 1
+        }
+      },
+      {
+        "name": "the scripted provider reported no error",
+        "ok": true,
+        "detail": []
+      }
+    ],
+    "hostVersion": "opencode v2.5.1",
+    "keyUnderTest": "routing.continuation.budget = once",
+    "dispatch": {
+      "callID": "toolu_smoke_1",
+      "parentToolStatus": "completed",
+      "parentToolOutput": {
+        "sessionID": "ses_d9c1f3f4fffeD1FHlzZRobgoN4",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9c1f3f4fffeD1FHlzZRobgoN4). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 620 chars]"
+      },
+      "child": "ses_d9c1f3f4fffeD1FHlzZRobgoN4"
+    },
+    "afterTheContinuation": {
+      "changedForThisTest": "the key is once: the continuation is the router's",
+      "verdicts": [
+        {
+          "handle": "vrf_2b33829e211d73bdc0f0398c",
+          "verdict": "PASS",
+          "where": [
+            "provider-request",
+            "event session.inbox.enqueued",
+            "session.context"
+          ],
+          "body": [
+            "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1",
+            "",
+            "[router ✓ verified: checker]",
+            "",
+            "[router] continued once after NEED MORE: budget"
+          ]
+        }
+      ],
+      "syntheticPostsOfTheVerdict": 0,
+      "rootRequestsCarryingTheVerdict": [
+        16
+      ],
+      "rootSawAboutTheChildInOrder": [
+        {
+          "seq": 5,
+          "rootReply": "text",
+          "kinds": [
+            "background-result"
+          ],
+          "text": [
+            "The subagent is working in the background (sessionID: ses_d9c1f3f4fffeD1FHlzZRobgoN4). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
+            "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+            "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+          ]
+        },
+        {
+          "seq": 5,
+          "rootReply": "text",
+          "kinds": [],
+          "text": [
+            "[router] Running in the background (ses_d9c1f3f4fffeD1FHlzZRobgoN4). Its result is held until verification finishes."
+          ]
+        },
+        {
+          "seq": 9,
+          "rootReply": "text",
+          "kinds": [
+            "held-placeholder"
+          ],
+          "text": [
+            "<subagent sessionID=\"ses_d9c1f3f4fffeD1FHlzZRobgoN4\" state=\"held\">held — verdict pending (vrf_2b33829e211d73bdc0f0398c)</subagent>"
+          ]
+        },
+        {
+          "seq": 15,
+          "rootReply": "text",
+          "kinds": [
+            "background-result",
+            "neutral-runner-line"
+          ],
+          "text": [
+            "<background-result kind=\"subagent\" sessionID=\"ses_d9c1f3805ffe2DL2lSzTJmrz4W\" state=\"completed\" description=\"Router result verification\">",
+            "[router] internal child finished; its result is handled by the router.",
+            "</background-result>"
+          ]
+        },
+        {
+          "seq": 16,
+          "rootReply": "text",
+          "kinds": [
+            "router-verdict",
+            "carries-round-2-text"
+          ],
+          "text": [
+            "<router-verdict handle=\"vrf_2b33829e211d73bdc0f0398c\" sessionID=\"ses_d9c1f3f4fffeD1FHlzZRobgoN4\" verdict=\"PASS\">",
+            "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1",
+            "",
+            "[router ✓ verified: checker]",
+            "",
+            "[router] continued once after NEED MORE: budget",
+            "</router-verdict>"
+          ]
+        }
+      ],
+      "rootTurns": [
+        {
+          "seq": 1,
+          "tMs": 3891,
+          "reply": "tool",
+          "afterAToolResult": false,
+          "messages": 1,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "SPIKE_CALL={\"agent\":\"explorer\",\"description\":\"continuation held role budget\",\"background\":false,\"prompt\":\"[route class=search risk=low scope=single ti...[clipped, 1555 chars]"
+          }
+        },
+        {
+          "seq": 5,
+          "tMs": 5155,
+          "reply": "text",
+          "afterAToolResult": true,
+          "messages": 4,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "tool_result"
+            ],
+            "text": "The subagent is working in the background (sessionID: ses_d9c1f3f4fffeD1FHlzZRobgoN4). You will receive a <background-result kind=\"subagent\"> message ...[clipped, 621 chars]"
+          }
+        },
+        {
+          "seq": 9,
+          "tMs": 5576,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 6,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c1f3f4fffeD1FHlzZRobgoN4\" state=\"held\">held — verdict pending (vrf_2b33829e211d73bdc0f0398c)</subagent>"
+          }
+        },
+        {
+          "seq": 13,
+          "tMs": 5945,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 8,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c1f3f4fffeD1FHlzZRobgoN4\" state=\"held\">held — verdict pending (vrf_2b33829e211d73bdc0f0398c)</subagent>"
+          }
+        },
+        {
+          "seq": 15,
+          "tMs": 6831,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 10,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9c1f3805ffe2DL2lSzTJmrz4W\" state=\"completed\" description=\"Router result verification\">\n[router] internal child finished; its result is handled by the router.\n</background-result>"
+          }
+        },
+        {
+          "seq": 16,
+          "tMs": 6877,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 11,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<router-verdict handle=\"vrf_2b33829e211d73bdc0f0398c\" sessionID=\"ses_d9c1f3f4fffeD1FHlzZRobgoN4\" verdict=\"PASS\">\nDONE: CONT-R2-DONE e3.txt:1 e4.txt:1\n\n[router ✓ verified: checker]\n\n[router] continued once after NEED MORE: budget\n</router-verdict>"
+          }
+        }
+      ],
+      "child": {
+        "agent": "explorer",
+        "model": "anthropic/claude-sonnet-5-5#low",
+        "outcome": "succeeded"
+      },
+      "childRound1Requests": [
+        {
+          "seq": 2,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 3,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 4,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 6,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 7,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 8,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "childRound2Requests": [
+        {
+          "seq": 10,
+          "position": 0,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        },
+        {
+          "seq": 11,
+          "position": 1,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        },
+        {
+          "seq": 12,
+          "position": 2,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "childToolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        }
+      ],
+      "childAnswers": [
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          "NEED MORE: budget",
+          "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1"
+        ]
+      ],
+      "childHistory": [
+        {
+          "id": "msg_263e0c0bb001c7tMLA4LbKqXvU",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\nVERIFY: required\nTASK: read the five e files\nCHILD_SC...[clipped, 1235 chars]"
+        },
+        {
+          "id": "msg_263e0c0f5001nLnuLwElu2uPfO",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c163001wYGXs256gUzO7f",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c1c40015DCesjqMXbzPm0",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c27f001iV028C1dYtyapX",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c2ce001VxBJNfxVShqjp0",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c31d001x0hgJoiOV0FPPU",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "NEED MORE: budget\nCONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        },
+        {
+          "id": "msg_263e0c3630011mdpTX1S7fNnuN",
+          "type": "idle",
+          "outcome": "succeeded"
+        },
+        {
+          "id": "msg_263e0c3b50015TjkoRNCS8WEp6",
+          "type": "user",
+          "text": "continue and finish\nReply with one complete final report of the whole task: your parent sees only th...[clipped, 224 chars]"
+        },
+        {
+          "id": "msg_263e0c3da001yDOBFcWby1pYE3",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c472001Kc1VvhTJwFal6V",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e0c4d1001NfCldUq2u39TsK",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1"
+        },
+        {
+          "id": "msg_263e0c4f9001Ykw0Fv6SF34liS",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "graderRequestsAtTheProvider": 1,
+      "gradersCounted": 1,
+      "rootSubagentCalls": [
+        {
+          "callID": "toolu_smoke_1",
+          "agent": "explorer",
+          "hasSessionID": false
+        }
+      ],
+      "rootToolReplies": 1,
+      "continuationRows": {
+        "flushed": true,
+        "budgetSignalRows": 0,
+        "rows": [
+          {
+            "decisionID": "ses_d9c1f51fbffe7qkJfwuv5H9vm5:1796972002807:7a94fd74f32b9c7b:1",
+            "reason": "note:continuation:budget",
+            "childSessionID": "ses_d9c1f3f4fffeD1FHlzZRobgoN4",
+            "resume": true,
+            "role": "explorer",
+            "tier": "fast"
+          }
+        ]
+      },
+      "routerWarningLines": [],
+      "hostLogLines": [
+        "timestamp=2026-12-11T06:53:16.105Z level=INFO run=a943945a message=\"location services booted\" directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-57684-1796971991276\\\\omr-p32-c1-continuation-once-kXGxUW\\\\project\" workspaceID=undefined durationMs=322 http.span=386 role=server",
+        "timestamp=2026-12-11T06:53:17.400Z level=INFO run=a943945a msg=\"loading plugin\" id=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-57684-1796971991276\\\\omr-p32-c1-continuation-once-kXGxUW\\\\probe-plugin\" entrypoint=file:///<home>/AppData/Local/Temp/omr-smoke-tmp-57684-1796971991276/omr-p32-c1-continuation-once-kXGxUW/probe-plugin/server.mjs http.span=1681 role=server",
+        "timestamp=2026-12-11T06:53:18.650Z level=INFO run=a943945a message=event event.id=evt_263e0adba0015t8wewbQ6XCyaW event.created=1796971998650 event.type=provider.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-57684-1796971991276\\\\omr-p32-c1-continuation-once-kXGxUW\\\\project\" event.location.workspaceID=undefined event.data={} http.span=2931 role=server",
+        "timestamp=2026-12-11T06:53:18.669Z level=INFO run=a943945a message=event event.id=evt_263e0adcd001qeEl4xCJx4RF7t event.created=1796971998669 event.type=model.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-57684-1796971991276\\\\omr-p32-c1-continuation-once-kXGxUW\\\\project\" event.location.workspaceID=undefined event.data={} http.span=2950 role=server",
+        "timestamp=2026-12-11T06:53:22.134Z level=INFO run=a943945a message=event event.id=evt_263e0bb56001NNDX7a4jMvazhU event.created=1796972002134 event.type=agent.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-57684-1796971991276\\\\omr-p32-c1-continuation-once-kXGxUW\\\\project\" event.location.workspaceID=undefined event.data={} http.span=6415 role=server",
+        "timestamp=2026-12-11T06:53:22.135Z level=INFO run=a943945a message=event event.id=evt_263e0bb57001ILGjGvrJX0N4q7 event.created=1796972002135 event.type=command.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-57684-1796971991276\\\\omr-p32-c1-continuation-once-kXGxUW\\\\project\" event.location.workspaceID=undefined event.data={} http.span=6416 role=server",
+        "timestamp=2026-12-11T06:53:22.744Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.599Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.661Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.718Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.761Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.801Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.811Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.857Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.909Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.942Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:23.984Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.020Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.066Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.096Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.173Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.186Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "[model-router] [router] background: an end event met an attempt that is not awaiting one",
+        "[model-router] [router] continuation: continuing a held role child once after NEED MORE: budget",
+        "timestamp=2026-12-11T06:53:24.287Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.379Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.382Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.443Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.482Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.533Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.576Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.591Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "[model-router] [router] continuation: ended",
+        "timestamp=2026-12-11T06:53:24.657Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:24.687Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:25.444Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:25.454Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:25.532Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:25.560Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]",
+        "timestamp=2026-12-11T06:53:25.625Z level=WARN run=a943945a message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-57684-179...[clipped, 768 chars]"
+      ],
+      "notAwaitingOneWarnings": {
+        "beforeTheContinuationStarted": 1,
+        "afterTheContinuationStarted": 0,
+        "continuationStartLines": 1
+      },
+      "reportsOfOtherRunnerChildrenBeforeTheVerdict": [
+        {
+          "seq": 15,
+          "tAfterDispatchMs": 6831,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9c1f3805ffe2DL2lSzTJmrz4W\" state=\"completed\" description=\"Router result verification\">\n[router] internal child finished; its result is handled by the router.\n</background-result>"
+          }
+        }
+      ],
+      "hostErrors": [],
+      "providerErrors": []
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: all 17 checks hold",
+  "notes": []
+}

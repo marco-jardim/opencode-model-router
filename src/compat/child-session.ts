@@ -42,6 +42,12 @@ export interface ChildSessionRequest {
    * one callback registers every child the request runs on; `cwd` is not applied again.
    */
   resumeSessionID?: string;
+  /**
+   * Whether the child is the runner's own (default `true`): the runner records every child it starts or resumes, and the
+   * adapter then treats the host's report of that child as a runner report (#174, `isRunnerChild`). `false` records nothing,
+   * for a run on a child whose reports are not the runner's (a resumed role child); the run is otherwise the same.
+   */
+  internal?: boolean;
   /** Runs before the child can start its first model request. */
   onCreated(sessionID: string): Promise<void>;
   /** Runs once when progress or the completed result confirms which child the host actually ran. */

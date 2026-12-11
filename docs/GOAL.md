@@ -51,6 +51,8 @@ session is live, and in child sessions. In order:
 
 The session stays busy, and interruptible, while a round runs. An interrupt pauses the goal.
 
+`routing.continuation.budget` ([ROLES.md](./ROLES.md#continuing-a-budget-stop)) is a different mechanism from the goal's rounds, which act on the session's own turns: it continues one delegated role child, once, before that child's verdict.
+
 ### The end notice starts one more model turn
 
 When a round ends the goal (complete, blocked, paused), it stores the end state and then posts the end notice with

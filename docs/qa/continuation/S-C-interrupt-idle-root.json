@@ -1,0 +1,95 @@
+{
+  "scenario": "S-C-interrupt-idle-root",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "59a2b2db-f2cf-49c9-ba55-74b65e3528c4",
+  "recordedAt": "2026-12-11T01:28:18.982Z",
+  "harness": {
+    "headSha": "21dd94d6f6dcb5c4afc03efe5fd52ac53a83465d",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "4c7b81bd67cc3aedf3043a305c261ba5a2ef3b44"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "RECORD (no hypothesis asserted): with the root idle and the child's report delivered, session.interrupt({ sessionID: root }) is answered how, and which session / execution events follow for the root and for the child.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 6134,
+      "firstDispatchToReportedAndIdle": 1688,
+      "interruptAnswered": 4,
+      "scenarioTotal": 10870
+    },
+    "hostVersion": "opencode v2.5.1",
+    "firstDispatch": {
+      "callID": "toolu_smoke_1",
+      "status": "completed",
+      "output": {
+        "sessionID": "ses_d9d4917ffffeg2btXZRjngdmCO",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9d4917ffffeg2btXZRjngdmCO). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 615 chars]"
+      },
+      "child": "ses_d9d4917ffffeg2btXZRjngdmCO"
+    },
+    "beforeContinuation": {
+      "root": "ses_d9d49192cffeXryIMRAX7bFHxi",
+      "child": "ses_d9d4917ffffeg2btXZRjngdmCO",
+      "childAgent": "fast",
+      "childModel": "anthropic/claude-sonnet-5-5#low",
+      "active": [],
+      "reportsInRoot": [
+        "<background-result kind=\"subagent\" sessionID=\"ses_d9d4917ffffeg2btXZRjngdmCO\" state=\"completed\" description=\"Continuation spike child\">\nR1\n</background-result>"
+      ],
+      "childHistory": [
+        {
+          "id": "msg_262b6e8220019qJS9sNH4qNW0u",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\n[router] You are @fast. Execute this dispatch yoursel...[clipped, 1310 chars]"
+        },
+        {
+          "id": "msg_262b6e876001feGbQLnC7K0mZt",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "R1"
+        },
+        {
+          "id": "msg_262b6e8c0001fa0IK45Geo7BFL",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "markerBefore": "msg_262b6e8c0001fa0IK45Geo7BFL",
+      "childRequests": 1,
+      "rootRequests": 2,
+      "rootHistoryTypes": [
+        "user",
+        "assistant",
+        "synthetic",
+        "assistant",
+        "idle"
+      ]
+    },
+    "interrupt": {
+      "api": "host.client.session.interrupt({ sessionID: root }) (the product's ctx.session.interrupt reaches the same host call: cpx-host-contract O6b)",
+      "activeBefore": [],
+      "answer": {
+        "interrupted": false
+      },
+      "activeAfter": [],
+      "events": [],
+      "rootNow": "succeeded",
+      "childNow": "succeeded",
+      "rootRequestsSince": 0,
+      "childRequestsSince": 0,
+      "hostErrors": [],
+      "providerErrors": []
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: the child had reported to an idle root (active before: []); the interrupt was made and answered; the record holds the events",
+  "notes": []
+}

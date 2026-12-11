@@ -1,0 +1,527 @@
+{
+  "scenario": "S-A-native-resume",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "aa9a3610-677d-4f98-a8a8-8564d521e169",
+  "recordedAt": "2026-12-11T01:26:41.045Z",
+  "harness": {
+    "headSha": "21dd94d6f6dcb5c4afc03efe5fd52ac53a83465d",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "4c7b81bd67cc3aedf3043a305c261ba5a2ef3b44"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "RECORD (no hypothesis asserted): after a background child reported R1 to its idle root, a call of the host's native `subagent` tool made by the PLUGIN from a timer, with sessionID=child, the child's agent and model and a tool context rebuilt for the root, is accepted or refused; whether the child makes a new provider request (R2) and ends; whether R2 is readable after the history marker; whether a second report reaches the root and starts a root turn; whether any plugin tool hook fires for the plugin's own call.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 4938,
+      "firstDispatchToReportedAndIdle": 1429,
+      "commandIssuedToPluginAnswer": 213,
+      "callToEndOfObservation": 35573,
+      "scenarioTotal": 41970
+    },
+    "hostVersion": "opencode v2.5.1",
+    "firstDispatch": {
+      "callID": "toolu_smoke_1",
+      "status": "completed",
+      "output": {
+        "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9d4b172fffe7jr3wgshRbT4bv). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 615 chars]"
+      },
+      "child": "ses_d9d4b172fffe7jr3wgshRbT4bv"
+    },
+    "beforeContinuation": {
+      "root": "ses_d9d4b1807ffeGE3CuGR3KwGw6d",
+      "child": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+      "childAgent": "fast",
+      "childModel": "anthropic/claude-sonnet-5-5#low",
+      "active": [],
+      "reportsInRoot": [
+        "<background-result kind=\"subagent\" sessionID=\"ses_d9d4b172fffe7jr3wgshRbT4bv\" state=\"completed\" description=\"Continuation spike child\">\nR1\n</background-result>"
+      ],
+      "childHistory": [
+        {
+          "id": "msg_262b4e8da002qkZhNE2rAOigLT",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\n[router] You are @fast. Execute this dispatch yoursel...[clipped, 1304 chars]"
+        },
+        {
+          "id": "msg_262b4e90b001mJrSp4Z1JA9sWM",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "R1"
+        },
+        {
+          "id": "msg_262b4e9320012GcUJp268BPtZL",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "markerBefore": "msg_262b4e9320012GcUJp268BPtZL",
+      "childRequests": 1,
+      "rootRequests": 2,
+      "rootHistoryTypes": [
+        "user",
+        "assistant",
+        "synthetic",
+        "assistant",
+        "idle"
+      ]
+    },
+    "call": {
+      "op": "native-resume",
+      "how": "ctx.tool.list() -> subagent.execute({ agent, description, prompt, model, sessionID: child, background: false }, rebuilt root context) [src/compat/v2-client.ts:251-340]",
+      "command": {
+        "op": "native-resume",
+        "root": "ses_d9d4b1807ffeGE3CuGR3KwGw6d",
+        "child": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+        "agent": "fast",
+        "prompt": "continue and finish",
+        "description": "Router fast delegation",
+        "model": "anthropic/claude-sonnet-5-5#low"
+      }
+    },
+    "pluginAnswer": {
+      "cmd": "cmd-1.json",
+      "op": "native-resume",
+      "value": {
+        "parentCheck": {
+          "parentID": "ses_d9d4b1807ffeGE3CuGR3KwGw6d",
+          "isChildOfRoot": true
+        },
+        "input": {
+          "agent": "fast",
+          "description": "Router fast delegation",
+          "prompt": "continue and finish",
+          "model": "anthropic/claude-sonnet-5-5#low",
+          "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+          "background": false
+        },
+        "accepted": true,
+        "result": {
+          "output": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+            "status": "running",
+            "output": "The subagent is working in the background (sessionID: ses_d9d4b172fffe7jr3wgshRbT4bv). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+          },
+          "content": "The subagent is working in the background (sessionID: ses_d9d4b172fffe7jr3wgshRbT4bv). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+          "metadata": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+            "status": "running"
+          }
+        },
+        "executeReturnedAfterMs": 18,
+        "wait": {
+          "ok": true,
+          "afterMs": 77
+        },
+        "historyAfterWait": [
+          {
+            "id": "msg_262b4e8da002qkZhNE2rAOigLT",
+            "time": {
+              "created": 1796952353028
+            },
+            "text": "You are a subagent spawned by another session.\n[router] You are @fast. Execute this dispatch yourself; do not route it to another tier, and do not ask to be re-dispatched.\n\nWorking directory: <home>\\AppData\\Local\\Temp\\omr-smoke-tmp-32792-1796952347202\\omr-p32-s-a-native-resume-qpUWwx\\pro...[clipped, 1304 chars]",
+            "type": "user"
+          },
+          {
+            "id": "msg_262b4e90b001mJrSp4Z1JA9sWM",
+            "time": {
+              "created": 1796952353048,
+              "firstToken": 1796952353057,
+              "streamed": 1796952353066,
+              "completed": 1796952353068
+            },
+            "type": "assistant",
+            "agent": "fast",
+            "model": {
+              "id": "claude-sonnet-5-5",
+              "providerID": "anthropic",
+              "variant": "low"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "R1"
+              }
+            ],
+            "finish": "stop",
+            "rawFinish": "end_turn",
+            "cost": 0.00861,
+            "tokens": {
+              "input": 4280,
+              "output": 5,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          },
+          {
+            "id": "msg_262b4e9320012GcUJp268BPtZL",
+            "time": {
+              "created": 1796952353074
+            },
+            "type": "idle",
+            "outcome": "succeeded"
+          },
+          {
+            "id": "msg_262b4edea001wJaSdHiay4hFlg",
+            "time": {
+              "created": 1796952354310
+            },
+            "text": "continue and finish",
+            "type": "user"
+          },
+          {
+            "id": "msg_262b4ee0d00134n57Bu78oJr78",
+            "time": {
+              "created": 1796952354333,
+              "firstToken": 1796952354343,
+              "streamed": 1796952354354,
+              "completed": 1796952354356
+            },
+            "type": "assistant",
+            "agent": "fast",
+            "model": {
+              "id": "claude-sonnet-5-5",
+              "providerID": "anthropic",
+              "variant": "low"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "R2"
+              }
+            ],
+            "finish": "stop",
+            "rawFinish": "end_turn",
+            "cost": 0.008676,
+            "tokens": {
+              "input": 4313,
+              "output": 5,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          },
+          {
+            "id": "msg_262b4ee390015tMI4hgZqrr7TR",
+            "time": {
+              "created": 1796952354361
+            },
+            "type": "idle",
+            "outcome": "succeeded"
+          }
+        ]
+      }
+    },
+    "afterContinuation": {
+      "waited": {
+        "childMadeANewProviderRequest": true,
+        "childLeftTheActiveSet": true,
+        "rootMadeANewProviderRequest": true,
+        "rootSettled": {
+          "ok": true
+        }
+      },
+      "childRequestsAfterContinuation": [
+        {
+          "seq": 4,
+          "kind": "primary",
+          "agent": "fast",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text",
+          "messages": 3,
+          "lastText": "continue and finish"
+        }
+      ],
+      "childHistoryAfter": [
+        {
+          "id": "msg_262b4e8da002qkZhNE2rAOigLT",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\n[router] You are @fast. Execute this dispatch yoursel...[clipped, 1304 chars]"
+        },
+        {
+          "id": "msg_262b4e90b001mJrSp4Z1JA9sWM",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "R1"
+        },
+        {
+          "id": "msg_262b4e9320012GcUJp268BPtZL",
+          "type": "idle",
+          "outcome": "succeeded"
+        },
+        {
+          "id": "msg_262b4edea001wJaSdHiay4hFlg",
+          "type": "user",
+          "text": "continue and finish"
+        },
+        {
+          "id": "msg_262b4ee0d00134n57Bu78oJr78",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "R2"
+        },
+        {
+          "id": "msg_262b4ee390015tMI4hgZqrr7TR",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "childAnswerAfterMarker": {
+        "markerStillInHistory": true,
+        "answerToThisRunsPrompt": {
+          "text": "R2",
+          "failed": false
+        },
+        "newestTurnAnswer": {
+          "text": "R2",
+          "failed": false
+        }
+      },
+      "root": {
+        "requestsAfterContinuation": [
+          {
+            "seq": 5,
+            "kind": "primary",
+            "reply": "text",
+            "toolResult": false,
+            "messages": 6,
+            "lastText": "<background-result kind=\"subagent\" sessionID=\"ses_d9d4b172fffe7jr3wgshRbT4bv\" state=\"completed\" description=\"Router fast delegation\">\nR2\n</background-result>",
+            "carriesSecondReply": true,
+            "carriesAReportOfTheChild": true
+          }
+        ],
+        "newReportsAboutTheChild": [
+          "<background-result kind=\"subagent\" sessionID=\"ses_d9d4b172fffe7jr3wgshRbT4bv\" state=\"completed\" description=\"Router fast delegation\">\nR2\n</background-result>"
+        ],
+        "activeNow": false
+      },
+      "childActiveNow": false,
+      "toolHooks": {
+        "hostProbeSinceCall": [],
+        "continuationProbeSinceCall": [],
+        "firedWhileThePluginCallWasInFlight": []
+      },
+      "events": [
+        {
+          "t": 80,
+          "session": "child",
+          "type": "session.inbox.enqueued",
+          "data": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+            "inboxID": "msg_262b4edea001wJaSdHiay4hFlg",
+            "item": {
+              "type": "user",
+              "payload": {
+                "text": "continue and finish"
+              },
+              "delivery": "steer"
+            }
+          }
+        },
+        {
+          "t": 111,
+          "session": "child",
+          "type": "session.execution.started",
+          "data": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv"
+          }
+        },
+        {
+          "t": 119,
+          "session": "child",
+          "type": "session.inbox.delivered",
+          "data": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+            "inboxID": "msg_262b4edea001wJaSdHiay4hFlg"
+          }
+        },
+        {
+          "t": 138,
+          "session": "child",
+          "type": "session.step.started"
+        },
+        {
+          "t": 139,
+          "session": "child",
+          "type": "session.step.first-token"
+        },
+        {
+          "t": 139,
+          "session": "child",
+          "type": "session.text.started"
+        },
+        {
+          "t": 140,
+          "session": "child",
+          "type": "session.text.ended"
+        },
+        {
+          "t": 160,
+          "session": "child",
+          "type": "session.step.ended",
+          "data": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+            "assistantMessageID": "msg_262b4ee0d00134n57Bu78oJr78",
+            "finish": "stop",
+            "rawFinish": "end_turn",
+            "cost": 0.008676,
+            "tokens": {
+              "input": 4313,
+              "output": 5,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "t": 161,
+          "session": "child",
+          "type": "session.usage.updated"
+        },
+        {
+          "t": 162,
+          "session": "child",
+          "type": "session.execution.succeeded",
+          "data": {
+            "sessionID": "ses_d9d4b172fffe7jr3wgshRbT4bv"
+          }
+        },
+        {
+          "t": 162,
+          "session": "root",
+          "type": "session.inbox.enqueued",
+          "data": {
+            "sessionID": "ses_d9d4b1807ffeGE3CuGR3KwGw6d",
+            "inboxID": "msg_262b4edf4001ILuH38ZW3DTw5D",
+            "item": {
+              "type": "synthetic",
+              "payload": {
+                "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9d4b172fffe7jr3wgshRbT4bv\" state=\"completed\" description=\"Router fast delegation\">\nR2\n</background-result>",
+                "description": "Router fast delegation",
+                "metadata": {
+                  "source": "subagent",
+                  "childID": "ses_d9d4b172fffe7jr3wgshRbT4bv",
+                  "agent": "fast",
+                  "state": "completed"
+                }
+              },
+              "delivery": "steer"
+            }
+          }
+        },
+        {
+          "t": 192,
+          "session": "root",
+          "type": "session.execution.started",
+          "data": {
+            "sessionID": "ses_d9d4b1807ffeGE3CuGR3KwGw6d"
+          }
+        },
+        {
+          "t": 193,
+          "session": "root",
+          "type": "session.inbox.delivered",
+          "data": {
+            "sessionID": "ses_d9d4b1807ffeGE3CuGR3KwGw6d",
+            "inboxID": "msg_262b4edf4001ILuH38ZW3DTw5D"
+          }
+        },
+        {
+          "t": 211,
+          "session": "root",
+          "type": "session.step.started"
+        },
+        {
+          "t": 211,
+          "session": "root",
+          "type": "session.step.first-token"
+        },
+        {
+          "t": 212,
+          "session": "root",
+          "type": "session.text.started"
+        },
+        {
+          "t": 212,
+          "session": "root",
+          "type": "session.text.ended"
+        },
+        {
+          "t": 224,
+          "session": "root",
+          "type": "session.step.ended",
+          "data": {
+            "sessionID": "ses_d9d4b1807ffeGE3CuGR3KwGw6d",
+            "assistantMessageID": "msg_262b4ee58001IBtHMnmrpN3fwY",
+            "finish": "stop",
+            "rawFinish": "end_turn",
+            "cost": 0.038645,
+            "tokens": {
+              "input": 7704,
+              "output": 5,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "t": 224,
+          "session": "root",
+          "type": "session.usage.updated"
+        },
+        {
+          "t": 225,
+          "session": "root",
+          "type": "session.execution.succeeded",
+          "data": {
+            "sessionID": "ses_d9d4b1807ffeGE3CuGR3KwGw6d"
+          }
+        }
+      ],
+      "sessions": {
+        "childNow": {
+          "agent": "fast",
+          "outcome": "succeeded"
+        },
+        "rootNow": {
+          "outcome": "succeeded"
+        }
+      },
+      "hostErrors": [],
+      "providerErrors": [],
+      "readRightAfterTheRunnersWait": {
+        "text": "R2",
+        "failed": false
+      },
+      "pluginAnswerWasAccepted": true
+    },
+    "routerFootprint": {
+      "decisionRowsBefore": 1,
+      "decisionRowsGrewWithin35s": false,
+      "newRows": [],
+      "routerWarningLines": []
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: the child had reported R1 to an idle root; the plugin made the native-resume call and the host answered (accepted=true); the record holds what followed",
+  "notes": []
+}

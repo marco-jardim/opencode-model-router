@@ -1,0 +1,375 @@
+{
+  "scenario": "C5-restart-during-round-2",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "e40e750d-e7ff-4283-8d11-cedc4cde8324",
+  "recordedAt": "2026-12-11T06:58:07.015Z",
+  "harness": {
+    "headSha": "29a3dcbdc204c877a1e1a3c5bce841f3a3a8ab92",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "8caefca8d6341000248197e66a073c4c860a070e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "With routing.continuation.budget = once and round 2's first reply held, the host process is killed and relaunched (RoutingHost.restart: same root dir, config, outcomes store, provider). After the restart the router's recovery gives the dispatch exactly ONE verdict and no new continuation prompt reaches the child.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 6699,
+      "dispatchAnswered": 5118,
+      "firstRoundTwoRequest": 5730,
+      "restartReturned": 18076,
+      "verdictAfterRestart": 22238,
+      "testTotal": 49738
+    },
+    "checks": [
+      {
+        "name": "exactly one <router-verdict> exists for the dispatch after the restart (one handle, at most one post)",
+        "ok": true,
+        "detail": {
+          "handles": [
+            "vrf_e92bb4fe03e502b830c802de"
+          ],
+          "syntheticPosts": 0
+        }
+      },
+      {
+        "name": "the dispatch was not continued again: no new continuation prompt reached the child",
+        "ok": true,
+        "detail": {
+          "before": 1,
+          "after": 1
+        }
+      },
+      {
+        "name": "the router did not log a second continuation start",
+        "ok": true,
+        "detail": {
+          "before": 1,
+          "after": 1
+        }
+      },
+      {
+        "name": "the verdict is not a round-2 verdict (no DONE: marker, no continued-once line)",
+        "ok": true,
+        "detail": [
+          "[router] not verified: lost in restart"
+        ]
+      }
+    ],
+    "hostVersion": "opencode v2.5.1",
+    "keyUnderTest": "routing.continuation.budget = once",
+    "dispatch": {
+      "callID": "toolu_smoke_1",
+      "parentToolStatus": "completed",
+      "parentToolOutput": {
+        "sessionID": "ses_d9c1bb603ffee97YyjVGsKOCwA",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9c1bb603ffee97YyjVGsKOCwA). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 620 chars]"
+      },
+      "child": "ses_d9c1bb603ffee97YyjVGsKOCwA"
+    },
+    "roundOneBeforeRoundTwoAnswers": {
+      "toolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ],
+      "problems": []
+    },
+    "activeWhileRoundTwoHeld": [
+      "ses_d9c1bb603ffee97YyjVGsKOCwA"
+    ],
+    "beforeTheRestart": {
+      "continuationPromptsAtTheChild": 1,
+      "continuationLogLines": 1,
+      "active": [
+        "ses_d9c1bb603ffee97YyjVGsKOCwA"
+      ],
+      "childToolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ]
+    },
+    "restart": {
+      "phases": [
+        {
+          "phase": "host-stopping",
+          "tMs": 1
+        },
+        {
+          "phase": "host-stopped",
+          "tMs": 12758
+        },
+        {
+          "phase": "host-booting",
+          "tMs": 12758
+        },
+        {
+          "phase": "host-booting",
+          "tMs": 14849
+        },
+        {
+          "phase": "host-booting",
+          "tMs": 16087
+        },
+        {
+          "phase": "host-booting",
+          "tMs": 18073
+        },
+        {
+          "phase": "host-booting",
+          "tMs": 18076
+        },
+        {
+          "phase": "host-ready",
+          "tMs": 18076
+        }
+      ],
+      "hostVersion": "opencode v2.5.1"
+    },
+    "rootTurnAfterTheRestart": {
+      "text": "C5: the host was restarted; what is the state of the delegated work?",
+      "sentMsAfterTheRestartReturned": 0,
+      "why": "the router adopts (and so recovers) a session's dispatches at the first sighting of the root; an untouched root is never adopted"
+    },
+    "afterTheRestart": {
+      "verdictAppearedWithin150s": true,
+      "verdicts": [
+        {
+          "handle": "vrf_e92bb4fe03e502b830c802de",
+          "verdict": "UNVERIFIABLE",
+          "where": [
+            "provider-request",
+            "event session.inbox.enqueued",
+            "session.context"
+          ],
+          "body": [
+            "[router] not verified: lost in restart"
+          ]
+        }
+      ],
+      "syntheticPostsOfTheVerdict": 0,
+      "continuationPromptsAtTheChild": 1,
+      "continuationLogLines": 1,
+      "childRequestsAfterTheRestart": [
+        {
+          "seq": 10,
+          "position": 0,
+          "reply": "text"
+        }
+      ],
+      "childActive": false,
+      "rootTurns": [
+        {
+          "seq": 1,
+          "tMs": 3626,
+          "reply": "tool",
+          "afterAToolResult": false,
+          "messages": 1,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "SPIKE_CALL={\"agent\":\"explorer\",\"description\":\"continuation held role budget\",\"background\":false,\"prompt\":\"[route class=search risk=low scope=single ti...[clipped, 1591 chars]"
+          }
+        },
+        {
+          "seq": 4,
+          "tMs": 5072,
+          "reply": "text",
+          "afterAToolResult": true,
+          "messages": 4,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "tool_result"
+            ],
+            "text": "The subagent is working in the background (sessionID: ses_d9c1bb603ffee97YyjVGsKOCwA). You will receive a <background-result kind=\"subagent\"> message ...[clipped, 621 chars]"
+          }
+        },
+        {
+          "seq": 9,
+          "tMs": 5589,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 6,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c1bb603ffee97YyjVGsKOCwA\" state=\"held\">held — verdict pending (vrf_e92bb4fe03e502b830c802de)</subagent>"
+          }
+        },
+        {
+          "seq": 11,
+          "tMs": 27513,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 7,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "C5: the host was restarted; what is the state of the delegated work?"
+          }
+        },
+        {
+          "seq": 12,
+          "tMs": 27704,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 9,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<router-verdict handle=\"vrf_e92bb4fe03e502b830c802de\" sessionID=\"ses_d9c1bb603ffee97YyjVGsKOCwA\" verdict=\"UNVERIFIABLE\">\n[router] not verified: lost in restart\n</router-verdict>"
+          }
+        }
+      ],
+      "rootSawAboutTheChildInOrder": [
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "kinds": [
+            "background-result"
+          ],
+          "text": [
+            "The subagent is working in the background (sessionID: ses_d9c1bb603ffee97YyjVGsKOCwA). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
+            "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+            "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+          ]
+        },
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "kinds": [],
+          "text": [
+            "[router] Running in the background (ses_d9c1bb603ffee97YyjVGsKOCwA). Its result is held until verification finishes."
+          ]
+        },
+        {
+          "seq": 9,
+          "rootReply": "text",
+          "kinds": [
+            "held-placeholder"
+          ],
+          "text": [
+            "<subagent sessionID=\"ses_d9c1bb603ffee97YyjVGsKOCwA\" state=\"held\">held — verdict pending (vrf_e92bb4fe03e502b830c802de)</subagent>"
+          ]
+        },
+        {
+          "seq": 12,
+          "rootReply": "text",
+          "kinds": [
+            "router-verdict"
+          ],
+          "text": [
+            "<router-verdict handle=\"vrf_e92bb4fe03e502b830c802de\" sessionID=\"ses_d9c1bb603ffee97YyjVGsKOCwA\" verdict=\"UNVERIFIABLE\">",
+            "[router] not verified: lost in restart",
+            "</router-verdict>"
+          ]
+        }
+      ],
+      "continuationRows": [],
+      "routerWarningLines": [],
+      "hostErrors": [],
+      "providerErrors": [],
+      "hostLogLines": [
+        "timestamp=2026-12-11T06:57:07.860Z level=INFO run=af69a9fe message=\"location services booted\" directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0fwmb\\\\project\" workspaceID=undefined durationMs=298 http.span=370 role=server",
+        "timestamp=2026-12-11T06:57:09.184Z level=INFO run=af69a9fe msg=\"loading plugin\" id=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0f...[clipped, 401 chars]",
+        "timestamp=2026-12-11T06:57:10.437Z level=INFO run=af69a9fe message=event event.id=evt_263e437240010TDbspPHeEp74K event.created=1796972230436 event.type=provider.updated event.location.directory=\"C:\\\\U...[clipped, 402 chars]",
+        "timestamp=2026-12-11T06:57:10.449Z level=INFO run=af69a9fe message=event event.id=evt_263e43731001FQXNGHDca1c5JO event.created=1796972230449 event.type=model.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0fwmb\\\\project\" event.location.workspaceID=undefined event.data={} http.span=2959 role=server",
+        "timestamp=2026-12-11T06:57:13.696Z level=INFO run=af69a9fe message=event event.id=evt_263e443e00011t343JMS67vqGo event.created=1796972233696 event.type=agent.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0fwmb\\\\project\" event.location.workspaceID=undefined event.data={} http.span=6206 role=server",
+        "timestamp=2026-12-11T06:57:13.697Z level=INFO run=af69a9fe message=event event.id=evt_263e443e1001SnS9YkqTyRIBIq event.created=1796972233697 event.type=command.updated event.location.directory=\"C:\\\\Us...[clipped, 401 chars]",
+        "timestamp=2026-12-11T06:57:14.376Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.361Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.423Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.493Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.520Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.583Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.606Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.636Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.683Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.731Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.765Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.796Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.864Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.903Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.961Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:15.975Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "[model-router] [router] background: an end event met an attempt that is not awaiting one",
+        "[model-router] [router] continuation: continuing a held role child once after NEED MORE: budget",
+        "timestamp=2026-12-11T06:57:16.082Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:16.152Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:16.155Z level=WARN run=af69a9fe message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:32.352Z level=INFO run=16d0d9fa message=\"location services booted\" directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0fwmb\\\\project\" workspaceID=undefined durationMs=307 http.span=418 role=server",
+        "timestamp=2026-12-11T06:57:33.032Z level=INFO run=16d0d9fa msg=\"loading plugin\" id=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0f...[clipped, 401 chars]",
+        "timestamp=2026-12-11T06:57:34.288Z level=INFO run=16d0d9fa message=event event.id=evt_263e49450001A3u72E1UA8FT5A event.created=1796972254288 event.type=provider.updated event.location.directory=\"C:\\\\U...[clipped, 402 chars]",
+        "timestamp=2026-12-11T06:57:34.311Z level=INFO run=16d0d9fa message=event event.id=evt_263e49466001WoY5gJO8k6a5wR event.created=1796972254310 event.type=model.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0fwmb\\\\project\" event.location.workspaceID=undefined event.data={} http.span=2377 role=server",
+        "timestamp=2026-12-11T06:57:37.622Z level=INFO run=16d0d9fa message=event event.id=evt_263e4a155001Kfm8o7uu8rHtTW event.created=1796972257621 event.type=agent.updated event.location.directory=\"<home>\\\\AppData\\\\Local\\\\Temp\\\\omr-smoke-tmp-52424-1796972222634\\\\omr-p32-c5-restart-during-round-2-l0fwmb\\\\project\" event.location.workspaceID=undefined event.data={} http.span=5688 role=server",
+        "timestamp=2026-12-11T06:57:37.623Z level=INFO run=16d0d9fa message=event event.id=evt_263e4a157001SgTH0JMn4BzNtN event.created=1796972257623 event.type=command.updated event.location.directory=\"C:\\\\Us...[clipped, 401 chars]",
+        "timestamp=2026-12-11T06:57:38.142Z level=WARN run=16d0d9fa message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:38.156Z level=WARN run=16d0d9fa message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:38.203Z level=WARN run=16d0d9fa message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]",
+        "timestamp=2026-12-11T06:57:38.225Z level=WARN run=16d0d9fa message=\"failed to capture snapshot\" cause=\"Snapshot.Error: fatal: cannot stat '<home>/AppData/Local/Temp/omr-smoke-tmp-52424-179...[clipped, 778 chars]"
+      ]
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: all 4 checks hold",
+  "notes": []
+}

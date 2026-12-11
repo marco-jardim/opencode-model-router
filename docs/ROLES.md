@@ -844,6 +844,46 @@ or a context overflow stopped the child). Resume the **same** `sessionID` with "
 the child's tier and a resumed round takes its own budget. Budget exhaustion is recorded as a `budget` signal with no
 tier penalty.
 
+### Continuing a budget stop
+
+`routing.continuation.budget` is `"off"` by default and OpenCode v2 only. With `"once"`, a role child that stops on its
+budget is continued by the router once, before the parent gets its verdict, instead of leaving the parent to resume the
+same `sessionID` itself. With `"off"` nothing changes: the verdict carries the `[router budget]` note and the parent resumes
+the child, as above.
+
+A dispatch is continued when all of these hold:
+
+- It is a role dispatch of a root session whose result is **held** for verification: the verification is required and
+  the router reserved a hold when the host acknowledged the dispatch as running (see
+  [Required verification in the background](./VERIFICATION.md#required-verification-in-the-background)). A dispatch that
+  is not held, such as one whose verification is deferred (the default for a DoD with `testsPass`), is not continued:
+  its result reaches the parent as it is, and the parent sees the child's `NEED MORE: budget` text and the note itself.
+- Its agent is a role agent that is still enabled. Tier agents and plan-executor tasks are never continued.
+- The child's final text claims `NEED MORE: budget` and the budget guard backs the claim: it tracked the child and the
+  child's budget, refusals or read-only cap were used up in that round, the check that gives the verdict its
+  `[router budget]` note. A child that only writes `NEED MORE: budget` is not continued.
+- The dispatch was not continued before and is not one recovered after a restart.
+- The parent has not been interrupted since the router acknowledged the dispatch, and the router recorded the model
+  the child ran on.
+
+The router then resumes the same child through its own runner, with its role agent and model, a new guard round
+(its call count restarts; the cumulative ceiling does not) and a prompt of two lines: `continue and finish`, then a
+request for one complete final report of the whole task, because the parent sees only that reply, not the earlier one.
+When the dispatch had an `[acceptance]` block, its `VERIFY:` and `VERIFY_WAIT:` lines and then that block follow as
+the prompt's last lines. The result stays held until that second round ends: the parent sees
+the held placeholder for the report of each round and gets one verdict, in one of these ends:
+
+| The second round | The parent gets |
+|---|---|
+| answers | The verdict on its text, through the same gate, with `[router] continued once after NEED MORE: budget`. Round 1's `[router budget]` note is dropped. |
+| answers `NEED MORE: budget` again | The same verdict, with its own `[router budget]` note. There is no third round. |
+| could not start: the host refused the resume, no model was recorded, or the parent was interrupted after the eligibility check | The ordinary verdict on round 1's text, with the `[router budget]` note once and `[router] not continued: <reason>`. |
+| started and failed, or returned no text | An `UNVERIFIABLE` verdict on round 1's text followed by `[router] not verified: the dispatch ended failed`, with the `[router budget]` note once and `[router] continuation failed: <reason>`. |
+
+A continuation that starts adds a `note:continuation:budget` annotation row to the dispatch's decision row (see
+[Observability](#observability)); a refused resume adds none. How interrupts, a restart and the host's reports affect it
+depends on the host: see [OpenCode v2](./OPENCODE_V2.md#continuing-a-budget-stop).
+
 ## Outcome signals
 
 Positive evidence comes only from external verification (invariant I6); budget and authority events never count as
@@ -1098,6 +1138,8 @@ keeps the tier model. `routing.background` and `routing.leases` are likewise Ope
 policy, held results or leases, and its protocol has no `Background dispatches` block.
 `routing.orphans.resume` is also inert on v1: the existing single v2-only-features notice names the configured key
 and **orphan cleanup**; no separate notice or resume check is added.
+`routing.continuation.budget` is ignored on v1 as well, valid or not, with no notice of its own: the single
+v2-only-features notice does not name it, an invalid value logs no warning and `/router` lists no notice for it.
 OpenCode v1 itself is deprecated ([ADR 0009](./adr/0009-opencode-v1-sunset.md)): on v1 the plugin also logs, once per
 process, `OpenCode v1 support ends in opencode-model-router 3.0.0; upgrade OpenCode with "opencode upgrade --major"
 (https://anoma.ly/notes/opencode-2-0)`; 3.0.0 removes v1 support, and the 2.x line gets security fixes only, until
@@ -1137,7 +1179,8 @@ process, `OpenCode v1 support ends in opencode-model-router 3.0.0; upgrade OpenC
   `detection`, `boundsReasons`, `explore` and `propensity`; a resume also records the child's current `binding`.
 - **Annotation rows** come later and share the dispatch's `decisionID`; they are never counted as dispatches: a
   `note:binding:<kind>` row with `binding` when the child binds (its binding kind), and a
-  `note:signal:<kind>:<pass|fail|none>` row with `signal` for each outcome signal.
+  `note:signal:<kind>:<pass|fail|none>` row with `signal` for each outcome signal, and a `note:continuation:budget` row
+  when the router continues a held child ([Continuing a budget stop](#continuing-a-budget-stop)).
 - `/router stats` and `npm run routing:stats` break dispatches down by role and tier, with signals by kind, budget
   stops, authority requests, unknown bindings and exploration.
 - **A child cannot pose as the router.** In a role dispatch's result, every line of the child's own text that starts

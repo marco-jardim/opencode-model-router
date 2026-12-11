@@ -27,8 +27,10 @@ import {
   resetRoutingWarnings,
   resolveCandidates,
   resolveClassifierForPreset,
+  resolveContinuation,
   resolveRouting,
   resolveVariantSteps,
+  setConfigNoticeHost,
   statePath,
   validateConfig,
   BACKGROUND_ENV,
@@ -463,6 +465,99 @@ describe("routing.orphans (OpenCode v2 only)", () => {
     expect(findUnknownRoutingKeys({ orphans: { resumes: "allow" } })).toEqual(["routing.orphans.resumes"]);
     expect(configuredV2OnlyKeys({ orphans: { resume: "maybe" } })).toEqual(["routing.orphans.resume"]);
     expect(configuredV2OnlyKeys({ orphans: false })).toEqual(["routing.orphans"]);
+  });
+});
+
+describe("routing.continuation (OpenCode v2 only)", () => {
+  beforeEach(() => resetRoutingWarnings());
+
+  it.each(["off", "once"] as const)("accepts budget %s on v2; v1 resolves the default", (budget) => {
+    const cfg = cfgOf({ routing: { continuation: { budget } } });
+    expect(cfg.routing?.continuation).toEqual({ budget });
+    expect(resolveContinuation(cfg, "v2")).toEqual({ budget });
+    expect(resolveContinuation(cfg, "v1")).toEqual({ budget: "off" });
+  });
+
+  it("defaults to off when absent, on both hosts, as a frozen value", () => {
+    for (const host of ["v1", "v2"] as const) {
+      expect(resolveContinuation(cfgOf(), host)).toEqual({ budget: "off" });
+      expect(resolveContinuation(undefined, host)).toEqual({ budget: "off" });
+      expect(resolveContinuation(cfgOf({ routing: { continuation: {} } }), host)).toEqual({ budget: "off" });
+      expect(Object.isFrozen(resolveContinuation(cfgOf(), host))).toBe(true);
+    }
+  });
+
+  it.each([null, "once", { budget: "twice" }, { budget: true }, { budget: "ONCE " }])("tolerantly defaults invalid %j to off, with a notice", (continuation) => {
+    const routing = { continuation };
+    const cfg = cfgOf({ routing });
+    expect(resolveContinuation(cfg, "v2", { warn: () => {} })).toEqual({ budget: "off" });
+    expect(collectRoutingNotices(routing, cfg).join("\n")).toContain("routing.continuation");
+  });
+
+  it("an invalid budget warns once per text on v2 and off applies; v1 neither reads nor warns", () => {
+    const log = { warn: vi.fn() };
+    const cfg: RouterConfig = { ...cfgOf(), routing: { continuation: { budget: "twice" as "once" } } };
+    expect(resolveContinuation(cfg, "v1", log)).toEqual({ budget: "off" });
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(resolveContinuation(cfg, "v2", log)).toEqual({ budget: "off" });
+    expect(resolveContinuation(cfg, "v2", log)).toEqual({ budget: "off" });
+    expect(log.warn).toHaveBeenCalledExactlyOnceWith('routing.continuation.budget must be off|once (got "twice"); using off');
+  });
+
+  it("knows the key and notices typos inside the block; resolveRouting does not carry it", () => {
+    expect(findUnknownRoutingKeys({ continuation: { budget: "once" } })).toEqual([]);
+    expect(findUnknownRoutingKeys({ continuation: { budgte: "once" } })).toEqual(["routing.continuation.budgte"]);
+    expect(Object.keys(resolveRouting(cfgOf({ routing: { continuation: { budget: "once" } } }), "v2"))).not.toContain("continuation");
+  });
+
+  it("adds nothing to the v1 notice's keys (it adds no v1 notice of its own)", () => {
+    expect(configuredV2OnlyKeys({ continuation: { budget: "once" } })).toEqual([]);
+    expect(configuredV2OnlyKeys({ continuation: false })).toEqual([]);
+  });
+
+  describe("config layers", () => {
+    let project = "";
+    beforeEach(() => {
+      project = mkdtempSync(join(tmpdir(), "oc-mr-continuation-"));
+      mkdirSync(join(project, ".git"), { recursive: true });
+      mkdirSync(join(project, ".opencode"), { recursive: true });
+    });
+    afterEach(() => {
+      setConfigNoticeHost(undefined);
+      rmSync(project, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    });
+    const writeGlobal = (content: unknown): void => {
+      const p = overridePath();
+      assertInsideTmpHome(p);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, JSON.stringify(content), "utf-8");
+    };
+    const writeProject = (content: unknown): void => {
+      writeFileSync(join(project, ".opencode", "opencode-model-router.overrides.jsonc"), JSON.stringify(content), "utf-8");
+    };
+
+    it("the global and the project layer may set it, like the sibling v2-only blocks", () => {
+      writeGlobal({ routing: { continuation: { budget: "once" } } });
+      invalidateConfigCache();
+      expect(resolveContinuation(loadConfig(project), "v2")).toEqual({ budget: "once" });
+      writeGlobal({});
+      writeProject({ routing: { continuation: { budget: "once" } } });
+      invalidateConfigCache();
+      expect(resolveContinuation(loadConfig(project), "v2")).toEqual({ budget: "once" });
+      expect(getConfigNotices(project).map((n) => n.message).join("\n")).not.toContain("continuation");
+    });
+
+    it("its validation issue and unknown keys are v2-only notices: a v1 host does not log them", () => {
+      writeProject({ routing: { continuation: { budget: "twice", budgte: 1 } } });
+      invalidateConfigCache();
+      loadConfig(project);
+      setConfigNoticeHost("v2");
+      const v2 = getConfigNotices(project).map((n) => n.message).join("\n");
+      expect(v2).toContain('routing.continuation.budget must be off|once (got "twice"); using off');
+      expect(v2).toContain("routing.continuation.budgte");
+      setConfigNoticeHost("v1");
+      expect(getConfigNotices(project).map((n) => n.message).join("\n")).not.toContain("continuation");
+    });
   });
 });
 

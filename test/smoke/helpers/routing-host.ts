@@ -1566,14 +1566,18 @@ export function evidenceHostVersion(): string {
   }
 }
 export interface Scenario { observed: Obj; notes: string[]; verdict(pass: boolean, detail: string): void }
-/** Runs one scenario body: the evidence is written BEFORE the assertion so a disproven expectation still leaves its observations. */
-export async function runScenario(id: string, expectation: string, body: (s: Scenario) => Promise<void>): Promise<{ pass: boolean; detail: string }> {
+/**
+ * Runs one scenario body: the evidence is written BEFORE the assertion so a disproven expectation still leaves its observations.
+ * `evidenceTo` (optional, absolute): the directory this scenario's record goes to; unset, it is {@link evidenceDir} (read after the body, as always).
+ */
+export async function runScenario(id: string, expectation: string, body: (s: Scenario) => Promise<void>, evidenceTo?: string): Promise<{ pass: boolean; detail: string }> {
   let verdict: { pass: boolean; detail: string } | undefined;
   let failure: unknown;
   const state: Scenario = { observed: {}, notes: [], verdict: (pass, detail) => { verdict = { pass, detail }; } };
   try { await body(state); } catch (error) { failure = error; }
   const result = failure !== undefined ? `ERROR: ${failure instanceof Error ? failure.message : String(failure)}` : verdict ? `${verdict.pass ? "PASS" : "FAIL"}: ${verdict.detail}` : "NO VERDICT";
-  const dir = evidenceDir();
+  if (evidenceTo !== undefined && !path.isAbsolute(evidenceTo)) throw new Error(`runScenario: the evidence directory must be an absolute path: ${evidenceTo}`);
+  const dir = evidenceTo ?? evidenceDir();
   await mkdir(dir, { recursive: true });
   const record = { scenario: id, host: `${evidenceHostVersion()} (native v2 plugin API), this checkout loaded as the router plugin`, runId: RUN_ID, recordedAt: new Date().toISOString(), harness: harnessGitIds(), expectation, observed: clip(state.observed), assertionResult: result, notes: state.notes };
   await writeFile(path.join(dir, `${id}.json`), `${JSON.stringify(redact(record), null, 2)}\n`);
