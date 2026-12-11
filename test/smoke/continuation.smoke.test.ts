@@ -14,15 +14,26 @@
  * verification text) is scripted by a `replyRules` entry of the scripted provider keyed on the prompt's second line: read e3.txt, read
  * e4.txt, then answer `DONE:` + a marker line. Every test writes one record to docs/qa/continuation/<id>.json BEFORE it fails.
  *
- * Tests (-t fragments): "C1 continuation once", "C2 key absent", "C3 interrupt active parent", "C4 interrupt idle parent",
- * "C5 restart during round 2".
+ * Tests (-t fragments) and their records:
+ *  - "C1 continuation once"               C1-continuation-once.json: the router continues the child; one PASS verdict on round 2.
+ *  - "C2 key absent"                      C2-key-absent-control.json: no key, today's UNVERIFIABLE verdict with the budget notice.
+ *  - "C3a interrupt during round 2"       C3a-interrupt-during-round-2.json: an interrupt of the ACTIVE root while round 2 runs does
+ *                                         nothing to the continuation (no abort, the child stays active, the host starts no root turn).
+ *  - "C3b interrupt before round 1 ends"  C3b-interrupt-before-round-1-ends.json: a visible interrupt of the root before round 1 ends
+ *                                         keeps the dispatch from being continued (today's verdict, no continuation prompt).
+ *  - "C4 interrupt idle parent"           C4-interrupt-idle-parent.json: an idle root's interrupt is invisible; the continuation goes on.
+ *  - "C5 restart during round 2"          C5-restart-during-round-2.json: a host restart while round 2 is held; one verdict, no
+ *                                         second continuation.
+ * The interrupt rule these pin (the product after the first run's C3): a visible interrupt of the parent only keeps a continuation from
+ * STARTING; one while round 2 runs leaves it alone. The first run's C3 record (C3-interrupt-active-parent.json, the rule before) keeps its
+ * W2 / W3a / W3b measurements; this file no longer makes them.
  */
 import { afterAll, describe, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { messageText } from "../../src/compat/child-history";
-import { CONTINUED_ONCE_NOTICE, continuationStoppedNotice } from "../../src/compat/background";
+import { CONTINUED_ONCE_NOTICE } from "../../src/compat/background";
 import { CONTINUATION_PROMPT, RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import {
   ROOT, RoutingHost, arr, clip, decodeScriptsForEvidence, delay, evidenceHostVersion, obj, ref, runScenario, scriptLine, stopAllHosts, str, waitFor,
@@ -44,9 +55,13 @@ const ROUND_1_TEXT = `NEED MORE: budget\n${PARTIAL_MARK} read e0.txt to e2.txt; 
 const ROUND_2_TEXT = `DONE: ${DONE_MARK} e3.txt:1 e4.txt:1`;
 /** The line of the product's continuation prompt that no other prompt of the scenario carries (the rule's key). */
 const ROUND_2_KEY = CONTINUATION_PROMPT.split("\n")[1] ?? CONTINUATION_PROMPT;
-/** Marks the root turn C3 holds in the provider so that the root is ACTIVE when it is interrupted. */
+/** Marks the root turn C3a / C3b hold in the provider so that the root is ACTIVE when it is interrupted. */
 const ROOT_HOLD_MARKER = "CONT_ROOT_HOLD";
-const W3B_TEXT = "W3B: report the state of the delegated work";
+/** Any text of the interrupt rule before the first run (a non-waking verdict that said the router stopped the continuation): it must be gone. */
+const STOPPED_TEXT = /continuation stopped/i;
+/** The line the router adds when an interrupt falls between the eligibility check and the start of the run (recorded in C3b, not asserted). */
+const NOT_CONTINUED_INTERRUPTED = "[router] not continued: the parent was interrupted";
+const C5_AFTER_RESTART_TEXT = "C5: the host was restarted; what is the state of the delegated work?";
 const NOT_AWAITING = /an end event met an attempt that is not awaiting one/;
 const BUDGET_NOTICE = "[router budget]";
 
@@ -173,6 +188,17 @@ function installRoundTwoScript(host: RoutingHost, root: string, gate?: Gate): vo
     if (position === 1) return { tool: "read", input: { path: path.join(host.project, "e4.txt") } };
     return { text: ROUND_2_TEXT };
   });
+}
+/** A round-1 request of the child that the `CHILD_SCRIPT64` scripting answers with its final text (the budget claim: no scripted step left). */
+const isRoundOneFinal = (host: RoutingHost, request: WireRequest): boolean =>
+  request.agent === ROLE_AGENT && roundTwoPosition(request) === undefined && host.provider.scriptPosition(request.messages)?.hasStep === false;
+/**
+ * C3b: holds the child's ROUND-1 final answer until `gate` opens. The rule only holds (no `text`): the scripted final text still answers.
+ * Round-2 requests (they also carry the old script in their history) are left to the round-2 rule; the root (agent `build`) and the
+ * grader (no rule is asked for it) are never held.
+ */
+function installRoundOneFinalHold(host: RoutingHost, gate: Gate): void {
+  host.provider.replyRules.push(request => (request.session !== undefined && isRoundOneFinal(host, request) ? { hold: gate.promise } : undefined));
 }
 const round2Requests = (host: RoutingHost, child: string): WireRequest[] => host.requestsOf(child).filter(r => roundTwoPosition(r) !== undefined);
 const round1Requests = (host: RoutingHost, child: string): WireRequest[] => host.requestsOf(child).filter(r => roundTwoPosition(r) === undefined);
@@ -331,11 +357,15 @@ async function withRig(id: string, expectation: string, continuation: "once" | u
   }, EVIDENCE);
 }
 
-/** The held `explorer` dispatch of the roles lane (roles.smoke.test.ts:1025-1026 the budget script, :1041 the verified dispatch text). */
-async function dispatchHeldExplorer(rig: Rig, gate?: Gate): Promise<Dispatched> {
+/**
+ * The held `explorer` dispatch of the roles lane (roles.smoke.test.ts:1025-1026 the budget script, :1041 the verified dispatch text).
+ * `gate` holds round 2's first reply; `roundOneFinal` holds round 1's final answer (both installed before the dispatch).
+ */
+async function dispatchHeldExplorer(rig: Rig, gate?: Gate, roundOneFinal?: Gate): Promise<Dispatched> {
   const { host, s, timings } = rig;
   const root = await host.newRoot("continuation root", undefined, host.project, []);
   installRoundTwoScript(host, root, gate);
+  if (roundOneFinal !== undefined) installRoundOneFinalHold(host, roundOneFinal);
   const reads: ScriptStep[] = ["e0.txt", "e1.txt", "e2.txt", "e3.txt", "e4.txt"].map(file => ({ tool: "read", input: { path: path.join(host.project, file) } }));
   const input: Obj = {
     agent: ROLE_AGENT, description: "continuation held role budget", background: false,
@@ -356,7 +386,7 @@ async function dispatchHeldExplorer(rig: Rig, gate?: Gate): Promise<Dispatched> 
   return { root, child, callID: call.callID, t0, ids };
 }
 
-/** C3 / C4 / C5: waits (bounded) until round 2's first request is at the provider (held by `gate`), with round 1 proven to have been a budget stop. */
+/** C3a / C4 / C5: waits (bounded) until round 2's first request is at the provider (held by `gate`), with round 1 proven to have been a budget stop. */
 async function untilRoundTwoHeld(rig: Rig, run: Dispatched): Promise<void> {
   const { host, s, timings } = rig;
   await needed("the child's first round-2 request (the router's continuation prompt)", () => (round2Requests(host, run.child).length > 0 ? true : undefined), 180_000, seenOf(host, run.ids));
@@ -380,13 +410,43 @@ async function untilVerdict(rig: Rig, run: Dispatched, timeoutMs: number): Promi
   timings.verdictSeen = Date.now() - run.t0;
 }
 
-/** The decision rows of `note:continuation:budget`, after the outcomes store's flush (it writes at most every ~30 s): waits up to 75 s for the budget signal row that proves it flushed. */
-async function continuationRows(host: RoutingHost, child: string): Promise<{ rows: Obj[]; flushed: boolean; budgetSignalRows: number }> {
-  const flushed = await waitFor("the budget signal row of the dispatch in the decision log", async () => ((await host.decisionRows()).some(r => r.childSessionID === child && r.reason.startsWith("note:signal:budget:")) ? true : undefined), 75_000, 500).then(() => true, () => false);
+/**
+ * The decision rows of `note:continuation:budget`, after the outcomes store's flush (it writes at most every ~30 s). `proof` is what the
+ * wait (up to 75 s) is for: with the key ON, the continuation row itself (a dispatch that is continued gets no `note:signal:budget` row:
+ * C1's first run saw none); with the key ABSENT (C2) the budget signal row of the same dispatch, which proves the store flushed so that an
+ * absent continuation row is not one that was never written. `flushed` says the proof was found.
+ */
+async function continuationRows(host: RoutingHost, child: string, proof: "continuation-row" | "budget-signal-row"): Promise<{ rows: Obj[]; flushed: boolean; budgetSignalRows: number }> {
+  const found = async (): Promise<true | undefined> => {
+    const all = await host.decisionRows();
+    const hit = proof === "continuation-row"
+      ? all.some(r => r.childSessionID === child && r.reason.startsWith("note:continuation:budget"))
+      : all.some(r => r.childSessionID === child && r.reason.startsWith("note:signal:budget:"));
+    return hit ? true : undefined;
+  };
+  const flushed = await waitFor(`the ${proof} of the dispatch in the decision log`, found, 75_000, 500).then(() => true, () => false);
   const all = await host.decisionRows();
   return {
     flushed, budgetSignalRows: all.filter(r => r.childSessionID === child && r.reason.startsWith("note:signal:budget:")).length,
     rows: all.filter(r => r.reason.startsWith("note:continuation")).map(r => ({ decisionID: r.decisionID, reason: r.reason, childSessionID: r.childSessionID, resume: r.resume, role: r.role, tier: r.tier })),
+  };
+}
+
+const CONTINUATION_STARTED_LOG = "continuation: continuing a held role child once";
+/**
+ * The router's "an end event met an attempt that is not awaiting one" warnings, split at the log line that starts the continuation. The
+ * first run of C1, C4 and of the key-absent control C2 all logged ONE before any continuation started (an end event of round 1 that
+ * the router does not expect), so that one is today's, not the feature's; what the feature owes is none from the continued child's own
+ * end (round 2), which is what `afterTheContinuationStarted` counts (docs/qa/continuation/C1-continuation-once.json, first run).
+ */
+function notAwaitingWarnings(output: string): { beforeTheContinuationStarted: number; afterTheContinuationStarted: number; continuationStartLines: number } {
+  const lines = output.split(/\r?\n/);
+  const start = lines.findIndex(l => l.includes(CONTINUATION_STARTED_LOG));
+  const warned = (l: string): boolean => NOT_AWAITING.test(l);
+  return {
+    beforeTheContinuationStarted: (start < 0 ? lines : lines.slice(0, start)).filter(warned).length,
+    afterTheContinuationStarted: start < 0 ? 0 : lines.slice(start + 1).filter(warned).length,
+    continuationStartLines: lines.filter(l => l.includes(CONTINUATION_STARTED_LOG)).length,
   };
 }
 
@@ -403,11 +463,16 @@ async function checkContinuedDispatch(rig: Rig, run: Dispatched, whatChanged: st
   const one = round1Requests(host, child);
   const modelsOf = (rs: WireRequest[]): string[] => [...new Set(rs.map(r => r.catalogModel ?? "<none>"))];
   const graderRequests = host.provider.requests.filter(r => r.reply === "grader");
-  const rows = await continuationRows(host, child);
+  const rows = await continuationRows(host, child, "continuation-row");
   const output = hostOutput(host);
+  const warnings = notAwaitingWarnings(output);
   const firstSeq = verdicts.firstRequestSeq;
   const before = host.requestsOf(root).filter(r => firstSeq !== undefined && r.seq < firstSeq);
-  const rawBefore = before.filter(r => blockTexts(r).some(t => t.includes(PARTIAL_MARK) || t.includes(DONE_MARK) || t.includes(RUNNER_CHILD_REPORT_TEXT)));
+  // The neutral runner line is the router's own line for a runner child's report (`RUNNER_CHILD_REPORT_TEXT`). The router's GRADER is one
+  // (`description="Router result verification"`, another session): C1's first run saw its report reach the root before the verdict, by
+  // design. What must never reach the root is the neutral line, or a raw text, of the HELD child.
+  const rawBefore = before.filter(r => blockTexts(r).some(t => t.includes(PARTIAL_MARK) || t.includes(DONE_MARK) || (t.includes(RUNNER_CHILD_REPORT_TEXT) && t.includes(child))));
+  const otherRunnerReportsBefore = before.filter(r => blockTexts(r).some(t => t.includes(RUNNER_CHILD_REPORT_TEXT) && !t.includes(child)));
   const placeholdersBefore = before.filter(r => blockTexts(r).some(t => /<subagent\b[^>]*state="held"/.test(t)));
   const rootSubagentBefores = (await host.hooks()).filter(h => h.hook === "before" && h.sessionID === root && h.tool === "subagent");
 
@@ -425,6 +490,8 @@ async function checkContinuedDispatch(rig: Rig, run: Dispatched, whatChanged: st
     rootSubagentCalls: rootSubagentBefores.map(h => ({ callID: h.callID, agent: obj(h.input).agent, hasSessionID: obj(h.input).sessionID !== undefined })),
     rootToolReplies: host.requestsOf(root).filter(r => r.reply === "tool").length,
     continuationRows: rows, routerWarningLines: host.routerLogLines(), hostLogLines: output.split(/\r?\n/).filter(l => /continuation|not awaiting/i.test(l)).slice(0, 40).map(l => clip(l, 400)),
+    notAwaitingOneWarnings: warnings,
+    reportsOfOtherRunnerChildrenBeforeTheVerdict: otherRunnerReportsBefore.map(r => ({ seq: r.seq, tAfterDispatchMs: (stamps.get(r.seq) ?? run.t0) - run.t0, last: lastMessageView(r) })),
     hostErrors: host.errorLines(), providerErrors: host.provider.errors,
   };
 
@@ -441,16 +508,52 @@ async function checkContinuedDispatch(rig: Rig, run: Dispatched, whatChanged: st
   check("round 2 ran on the model and variant of round 1", modelsOf(one).length === 1 && JSON.stringify(modelsOf(one)) === JSON.stringify(modelsOf(two)), { round1: modelsOf(one), round2: modelsOf(two) });
   check("the child's tool states: round 1's three reads completed and two were refused, round 2's two reads COMPLETED", JSON.stringify(states.map(x => x.status)) === JSON.stringify(["completed", "completed", "completed", "error", "error", "completed", "completed"]), states.map(x => x.status));
   check("round 1 was a budget stop (precondition of the continuation)", roundOneProblems(history).length === 0, roundOneProblems(history));
-  check("the root saw the child only as the hold's placeholder before the verdict (a request carried the placeholder; none a raw text of either round or the neutral runner line)", firstSeq !== undefined && placeholdersBefore.length > 0 && rawBefore.length === 0, { firstVerdictRequest: firstSeq, requestsBefore: before.length, withPlaceholder: placeholdersBefore.map(r => r.seq), withRawText: rawBefore.map(r => r.seq) });
+  check("the root saw the HELD child only as the hold's placeholder before the verdict (a request carried the placeholder; none a raw text of either round or the neutral runner line of that child)", firstSeq !== undefined && placeholdersBefore.length > 0 && rawBefore.length === 0, { firstVerdictRequest: firstSeq, requestsBefore: before.length, withPlaceholder: placeholdersBefore.map(r => r.seq), withRawText: rawBefore.map(r => r.seq) });
   check("the root made no subagent call other than the dispatch (it did not resume the child)", rootSubagentBefores.length === 1 && host.requestsOf(root).filter(r => r.reply === "tool").length === 1, { subagentHooks: rootSubagentBefores.length });
   check("one decision row note:continuation:budget (resume true) for the dispatch", rows.flushed && rows.rows.length === 1 && rows.rows[0]?.childSessionID === child && rows.rows[0]?.resume === true, rows);
-  check("no router log line 'an end event met an attempt that is not awaiting one'", !NOT_AWAITING.test(output));
+  check("the router logged one continuation start and no 'an end event met an attempt that is not awaiting one' after it (the continued child's own end is expected)", warnings.continuationStartLines === 1 && warnings.afterTheContinuationStarted === 0, warnings);
   check("the scripted provider reported no error", host.provider.errors.length === 0, host.provider.errors);
 }
 
-/** Waits (bounded) until the child leaves the active set; returns whether it did. */
-async function childLeaves(host: RoutingHost, child: string, ms: number): Promise<boolean> {
-  return waitFor(`${child} to leave the active set`, async () => ((await isActive(host, child)) ? undefined : true), ms, 250).then(() => true, () => false);
+interface Interrupted { at: number; seqAtInterrupt: number }
+/**
+ * C3a / C3b: starts a root turn whose provider request is held (`ROOT_HOLD_MARKER`, spike S-D), then interrupts the root through the host
+ * API while the root and the child both run. Preconditions that THROW: both active at the call; the call answered `interrupted: true`; a
+ * root `session.execution.interrupted` event reached the probe (the event the router's own subscription handles). A short margin follows
+ * that event so the router has handled it too. Returns the time of the call and the highest provider sequence number at that moment; the
+ * provider's root hold is removed whatever happens.
+ */
+async function interruptActiveRoot(rig: Rig, run: Dispatched): Promise<Interrupted> {
+  const { host, s, timings } = rig;
+  const holdMs = 60_000;
+  const rootRequestsBefore = host.requestsOf(run.root).length;
+  host.provider.holdMarked(ROOT_HOLD_MARKER, holdMs);
+  try {
+    await host.client.session.prompt({ sessionID: run.root, text: `${ROOT_HOLD_MARKER} keep the root busy` });
+    await needed("the root's held provider request", () => (host.requestsOf(run.root).length > rootRequestsBefore ? true : undefined), 30_000, seenOf(host, run.ids));
+    const activeAtInterrupt = await activeIDs(host);
+    if (!activeAtInterrupt.includes(run.root) || !activeAtInterrupt.includes(run.child)) {
+      throw new Error(`precondition: the root and the child must both be running at the interrupt (active ${JSON.stringify(activeAtInterrupt)}); seen: ${await seenOf(host, run.ids)()}`);
+    }
+    const seqAtInterrupt = Math.max(0, ...host.provider.requests.map(r => r.seq));
+    const at = Date.now();
+    let answer: unknown;
+    let failure: string | undefined;
+    try { answer = await host.client.session.interrupt({ sessionID: run.root }); } catch (error) { failure = String(error); }
+    timings.interruptAnswered = Date.now() - at;
+    const record: Obj = { api: "host.client.session.interrupt({ sessionID: root })", activeAtInterrupt, answer: clip(answer, 400), error: failure, rootHeldForMs: holdMs, msSinceDispatch: at - run.t0, seqAtInterrupt };
+    s.observed.interrupt = record;
+    if (failure !== undefined || obj(answer).interrupted !== true) {
+      throw new Error(`precondition: the active root's interrupt must be answered { interrupted: true } (answer ${JSON.stringify(answer)}, error ${String(failure)}); seen: ${await seenOf(host, run.ids)()}`);
+    }
+    const event = await needed("a session.execution.interrupted event of the root", async () => (await eventTrail(host, { root: run.root }, at)).find(e => e.type === "session.execution.interrupted"), 15_000, seenOf(host, run.ids));
+    record.rootInterruptedEvent = event;
+    timings.rootInterruptedEventSeen = Date.now() - at;
+    await delay(1_500);
+    return { at, seqAtInterrupt };
+  } finally {
+    delete host.provider.hold;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------- the tests ----
@@ -489,7 +592,7 @@ d("routing.continuation.budget \"once\" on the real OpenCode v2 host", () => {
         const verdicts = await collectVerdicts(host, run.root, run.child);
         const verdict = onlyVerdict(verdicts);
         const history = await host.client.session.context({ sessionID: run.child });
-        const rows = await continuationRows(host, run.child);
+        const rows = await continuationRows(host, run.child, "budget-signal-row");
         const output = hostOutput(host);
         timings.verdictAndQuiet = Date.now() - run.t0;
         s.observed.afterTheVerdict = {
@@ -499,6 +602,7 @@ d("routing.continuation.budget \"once\" on the real OpenCode v2 host", () => {
           childRequestsAtTheVerdict: childRequestsAtVerdict, childToolStates: toolStatesOf(history), childHistory: summarize(history),
           graderRequestsAtTheProvider: host.provider.requests.filter(r => r.reply === "grader").length, decisionRows: rows,
           routerWarningLines: host.routerLogLines(), hostLogLines: output.split(/\r?\n/).filter(l => /continuation|not awaiting/i.test(l)).slice(0, 40).map(l => clip(l, 400)),
+          notAwaitingOneWarnings: notAwaitingWarnings(output),
           hostErrors: host.errorLines(), providerErrors: host.provider.errors,
         };
         check("precondition: round 1 was a budget stop", roundOneProblems(history).length === 0, roundOneProblems(history));
@@ -517,100 +621,131 @@ d("routing.continuation.budget \"once\" on the real OpenCode v2 host", () => {
     );
   }, 450_000);
 
-  it("C3 interrupt active parent: an interrupt of the ACTIVE root during round 2 stops the continuation; one verdict on round 1 that does not resume; W2 / W3a / W3b measured", async () => {
+  it("C3a interrupt during round 2: an interrupt of the ACTIVE root while round 2 runs does not stop the continuation; the host starts no root turn; round 2 completes; one PASS verdict", async () => {
     await withRig(
-      "C3-interrupt-active-parent",
-      "With routing.continuation.budget = once, round 2's first reply is held and a root turn is held too; the root is interrupted through the host API while both run. Router side (asserted): the child's run is stopped and nothing later completes the task; exactly one verdict exists, on round 1's text, with the line saying the router stopped the continuation because the parent was interrupted and no instruction to resume now. Measured (not asserted): W2 does the host start a root turn by itself after the interrupt; W3a is the verdict in the root's stored history; W3b does the root's next turn carry the verdict text.",
+      "C3a-interrupt-during-round-2",
+      "With routing.continuation.budget = once, round 2's first reply is held and a root turn is held too; the root is interrupted through the host API while both run. The interrupt does nothing to the running continuation: the router neither aborts it nor interrupts the child, so the child stays active while its reply is held and the host starts no root turn before the reply is released; after the release round 2 makes its two reads and answers DONE, and the dispatch gets ONE PASS verdict on round 2's text with the continued-once line, without the budget notice and without any 'continuation stopped' text.",
       "once",
       async rig => {
         const { host, s, check, stamps, timings } = rig;
         const gate = makeGate(150_000);
-        const holdMs = 60_000;
         try {
           const run = await dispatchHeldExplorer(rig, gate);
           await untilRoundTwoHeld(rig, run);
-          // A root turn that the provider holds: the root is ACTIVE when it is interrupted (spike S-D).
-          const rootRequestsBefore = host.requestsOf(run.root).length;
-          host.provider.holdMarked(ROOT_HOLD_MARKER, holdMs);
-          await host.client.session.prompt({ sessionID: run.root, text: `${ROOT_HOLD_MARKER} keep the root busy` });
-          await needed("the root's held provider request", () => (host.requestsOf(run.root).length > rootRequestsBefore ? true : undefined), 30_000, seenOf(host, run.ids));
-          const activeAtInterrupt = await activeIDs(host);
-          if (!activeAtInterrupt.includes(run.root) || !activeAtInterrupt.includes(run.child)) {
-            throw new Error(`precondition: the root and the child must both be running at the interrupt (active ${JSON.stringify(activeAtInterrupt)}); seen: ${await seenOf(host, run.ids)()}`);
+          const interrupt = await interruptActiveRoot(rig, run);
+          // While round 2's reply is held: the child is sampled every second for ~10 s (the first run's abort made the host start a root
+          // turn 102 ms after the interrupt; without the abort it started none in 10 s).
+          const samples: Obj[] = [];
+          for (let i = 0; i < 10; i++) {
+            const active = await host.client.session.active();
+            samples.push({ tAfterInterruptMs: Date.now() - interrupt.at, childActive: Object.hasOwn(active, run.child), rootActive: Object.hasOwn(active, run.root) });
+            await delay(1_000);
           }
-          const roundTwoBeforeInterrupt = round2Requests(host, run.child).length;
-          const interruptAt = Date.now();
-          let answer: unknown;
-          let failure: string | undefined;
-          try { answer = await host.client.session.interrupt({ sessionID: run.root }); } catch (error) { failure = String(error); }
-          timings.interruptAnswered = Date.now() - interruptAt;
-          delete host.provider.hold;
-          s.observed.interrupt = { api: "host.client.session.interrupt({ sessionID: root })", activeAtInterrupt, answer: clip(answer, 400), error: failure, rootHeldForMs: holdMs, msSinceDispatch: interruptAt - run.t0 };
-          check("precondition: the interrupt call was answered (not an error) while the root was running", failure === undefined && obj(answer).interrupted === true, { answer, failure });
-
-          // ---- the router's side ----
-          const verdictAppeared = await waitFor("a verdict about the child after the interrupt", () => verdictSeen(host, run.root, run.child), 60_000, 250).then(() => true, () => false);
-          timings.verdictAfterInterrupt = Date.now() - interruptAt;
-          const childStopped = await childLeaves(host, run.child, 30_000);
-          timings.childLeftActiveSetAfterInterrupt = Date.now() - interruptAt;
-          // ---- W2: a settled window, then every root request after the interrupt ----
-          await delay(10_000);
-          const afterInterrupt = host.requestsOf(run.root).filter(r => (stamps.get(r.seq) ?? 0) > interruptAt);
-          const w2 = afterInterrupt.map(r => ({ seq: r.seq, tAfterInterruptMs: (stamps.get(r.seq) ?? interruptAt) - interruptAt, reply: r.reply, afterAToolResult: r.toolResult, kind: r.kind, last: lastMessageView(r), carriesTheVerdict: blockTexts(r).some(t => verdictRegex(run.child).test(t)) }));
-          // ---- the held reply is released: a child that is still alive would go on and finish ----
+          const seqAtRelease = Math.max(0, ...host.provider.requests.map(r => r.seq));
+          const releaseAt = Date.now();
+          const inWindow = host.requestsOf(run.root).filter(r => r.seq > interrupt.seqAtInterrupt && r.seq <= seqAtRelease).map(r => ({
+            seq: r.seq, tAfterInterruptMs: (stamps.get(r.seq) ?? releaseAt) - interrupt.at, kind: r.kind, reply: r.reply, afterAToolResult: r.toolResult, last: lastMessageView(r),
+          }));
+          const childEventsWhileHeld = (await eventTrail(host, run.ids, interrupt.at)).filter(e => e.session === "child");
+          s.observed.betweenTheInterruptAndTheRelease = { windowMs: releaseAt - interrupt.at, activeSamples: samples, rootProviderRequests: inWindow, childEvents: childEventsWhileHeld };
           gate.open();
-          await delay(10_000);
-          const childAfterRelease = round2Requests(host, run.child);
+          timings.releasedAfterInterrupt = releaseAt - interrupt.at;
+
+          await untilVerdict(rig, run, 240_000);
+          await host.settle(run.root);
+          await delay(1_000);
+          await host.settle(run.root);
+          const childExecutionEvents = (await eventTrail(host, run.ids, interrupt.at)).filter(e => e.session === "child" && /^session\.execution\./.test(String(e.type)));
+          const history = await host.client.session.context({ sessionID: run.child });
+          const verdict = onlyVerdict(await collectVerdicts(host, run.root, run.child));
+          s.observed.rootTurnsAfterTheRelease = host.requestsOf(run.root).filter(r => r.kind === "primary" && r.seq > seqAtRelease).map(r => ({
+            seq: r.seq, tAfterReleaseMs: (stamps.get(r.seq) ?? releaseAt) - releaseAt, reply: r.reply, afterAToolResult: r.toolResult, last: lastMessageView(r),
+            carriesTheVerdict: blockTexts(r).some(t => verdictRegex(run.child).test(t)),
+          }));
+          s.observed.childExecutionEventsSinceTheInterrupt = childExecutionEvents;
+
+          check("the child was NOT stopped: it was in the active set in every sample of the ~10 s after the interrupt (its round-2 reply held)", samples.length > 0 && samples.every(x => x.childActive === true), samples);
+          check("no session.execution.interrupted of the child since the root's interrupt", !childExecutionEvents.some(e => e.type === "session.execution.interrupted"), childExecutionEvents);
+          check("the host started NO root turn between the interrupt and the release of the child's reply (zero root provider requests in that window)", inWindow.length === 0, inWindow);
+          check("after the release the child answered round 2 with DONE: + the marker", assistantTexts(history).some(t => t.includes(ROUND_2_TEXT)), assistantTexts(history).map(t => clip(t, 200)));
+          check("the verdict carries no 'continuation stopped' text", verdict !== undefined && !STOPPED_TEXT.test(verdict.body), verbatim(verdict?.body ?? "<no verdict>", 600));
+          // One verdict, PASS, on round 2 (DONE: marker) with the continued-once line and no budget notice; round 2's two reads completed
+          // (positions 0, 1, 2 at the provider; tool states 3 completed, 2 refused, 2 completed); the placeholder only before the verdict.
+          await checkContinuedDispatch(rig, run, "the root was interrupted while round 2 ran (its reply held); the router left the continuation alone");
+        } finally {
+          gate.open();
+          delete host.provider.hold;
+        }
+      },
+    );
+  }, 450_000);
+
+  it("C3b interrupt before round 1 ends: a visible interrupt of the ACTIVE root before the child's round 1 ends keeps the dispatch from being continued; today's verdict", async () => {
+    await withRig(
+      "C3b-interrupt-before-round-1-ends",
+      "With routing.continuation.budget = once, the child's ROUND-1 final answer (the budget claim) is held; a root turn is started and held too, and the root is interrupted through the host API while it runs (the router sees session.execution.interrupted). Then the child's answer is released. A dispatch acknowledged before the parent's last recorded interrupt is not continued: no continuation prompt reaches the child, and the dispatch gets today's single verdict (UNVERIFIABLE, round 1's text, the [router budget] notice, no continued-once line); no note:continuation:budget row.",
+      "once",
+      async rig => {
+        const { host, s, check, stamps, timings } = rig;
+        const finalGate = makeGate(150_000);
+        try {
+          const run = await dispatchHeldExplorer(rig, undefined, finalGate);
+          await needed("the child's round-1 final request at the provider (held)", () => (host.requestsOf(run.child).some(r => isRoundOneFinal(host, r)) ? true : undefined), 120_000, seenOf(host, run.ids));
+          timings.roundOneFinalHeld = Date.now() - run.t0;
+          await host.settle(run.root);
+          const heldHistory = await host.client.session.context({ sessionID: run.child });
+          const heldStates = toolStatesOf(heldHistory).map(x => x.status);
+          const verdictsBefore = await collectVerdicts(host, run.root, run.child);
+          s.observed.whileRoundOneFinalIsHeld = { childToolStates: toolStatesOf(heldHistory), active: await activeIDs(host), verdicts: verdictsBefore.byHandle.size };
+          if (JSON.stringify(heldStates) !== JSON.stringify(["completed", "completed", "completed", "error", "error"])) {
+            throw new Error(`precondition: before its final answer the child must have made 3 completed reads and 2 the guard refused (states ${JSON.stringify(heldStates)}); seen: ${await seenOf(host, run.ids)()}`);
+          }
+          if (verdictsBefore.byHandle.size > 0) throw new Error(`precondition: the root already has a verdict while round 1's answer is held; seen: ${await seenOf(host, run.ids)()}`);
+          const interrupt = await interruptActiveRoot(rig, run);
+          if (!(await isActive(host, run.child))) throw new Error(`precondition: the child must still be running (its round-1 answer held) when it is released; seen: ${await seenOf(host, run.ids)()}`);
+          const releaseAt = Date.now();
+          finalGate.open();
+          timings.releasedAfterInterrupt = releaseAt - interrupt.at;
+
+          await untilVerdict(rig, run, 240_000);
+          await host.settle(run.root);
+          const childRequestsAtVerdict = host.requestsOf(run.child).length;
+          await delay(12_000); // the quiet window: a continuation (prevented by the interrupt) would show here
+          await host.settle(run.root);
           const verdicts = await collectVerdicts(host, run.root, run.child);
           const verdict = onlyVerdict(verdicts);
           const history = await host.client.session.context({ sessionID: run.child });
-          const trail = await eventTrail(host, run.ids, interruptAt);
-          const childEnd = trail.filter(e => e.session === "child" && /execution/.test(String(e.type)));
-          s.observed.routerSide = {
+          const promptsInHistory = history.filter(m => obj(m).type === "user" && (messageText(m) ?? "").includes(ROUND_2_KEY)).length;
+          const rows = await continuationRows(host, run.child, "budget-signal-row");
+          const output = hostOutput(host);
+          const warnings = notAwaitingWarnings(output);
+          s.observed.afterTheRelease = {
             verdicts: [...verdicts.byHandle.values()].map(v => ({ handle: v.handle, verdict: v.verdict, where: v.where, body: verbatim(v.body) })),
-            syntheticPostsOfTheVerdict: verdicts.syntheticPosts, verdictAppearedWithin60s: verdictAppeared,
-            childLeftTheActiveSetWithin30s: childStopped, childActiveAfterRelease: await isActive(host, run.child),
-            whatTheHostShowsOfTheChildsEnd: childEnd.length === 0 ? "no session.execution.* event for the child after the interrupt" : childEnd,
-            childRound2RequestsBeforeInterrupt: roundTwoBeforeInterrupt,
-            childRound2RequestsAfterRelease: childAfterRelease.map(r => ({ seq: r.seq, position: roundTwoPosition(r), reply: r.reply })),
-            childToolStates: toolStatesOf(history), childAnswers: assistantTexts(history).map(t => verbatim(t, 600)), childHistory: summarize(history),
-            events: trail, rootTurnsSoFar: rootTurns(host, run.root, stamps, run.t0),
-            continuationRows: await (async () => { const all = await host.decisionRows(); return all.filter(r => r.reason.startsWith("note:continuation")).length; })(),
-            routerWarningLines: host.routerLogLines(), hostLogLines: hostOutput(host).split(/\r?\n/).filter(l => /continuation|not awaiting/i.test(l)).slice(0, 40).map(l => clip(l, 400)),
+            verdictCarriesTheNotContinuedInterruptedLine: verdict === undefined ? null : verdict.body.includes(NOT_CONTINUED_INTERRUPTED),
+            rootSawAboutTheChildInOrder: aboutTheChild(host, run.root, run.child), rootTurns: rootTurns(host, run.root, stamps, run.t0),
+            childRequests: host.requestsOf(run.child).map(r => ({ seq: r.seq, agent: r.agent, catalogModel: r.catalogModel, reply: r.reply, position: roundTwoPosition(r) })),
+            childRequestsAtTheVerdict: childRequestsAtVerdict, continuationPromptsInTheChildsHistory: promptsInHistory,
+            childToolStates: toolStatesOf(history), childHistory: summarize(history), childExecutionEvents: (await eventTrail(host, run.ids, interrupt.at)).filter(e => e.session === "child" && /^session\.execution\./.test(String(e.type))),
+            graderRequestsAtTheProvider: host.provider.requests.filter(r => r.reply === "grader").length, decisionRows: rows,
+            routerWarningLines: host.routerLogLines(), hostLogLines: output.split(/\r?\n/).filter(l => /continuation|not awaiting/i.test(l)).slice(0, 40).map(l => clip(l, 400)),
+            notAwaitingOneWarnings: warnings, hostErrors: host.errorLines(), providerErrors: host.provider.errors,
           };
 
-          check("exactly one <router-verdict> exists for the dispatch (one handle, at most one post)", verdicts.byHandle.size === 1 && verdicts.syntheticPosts <= 1, { handles: [...verdicts.byHandle.keys()], syntheticPosts: verdicts.syntheticPosts });
+          check("precondition: round 1 was a budget stop", roundOneProblems(history).length === 0, roundOneProblems(history));
+          check("no continuation prompt ever reached the child (no round-2 request at the provider, none in its history, no request after the verdict over a 12 s quiet window)", round2Requests(host, run.child).length === 0 && promptsInHistory === 0 && host.requestsOf(run.child).length === childRequestsAtVerdict, { round2Requests: round2Requests(host, run.child).length, promptsInHistory, atVerdict: childRequestsAtVerdict, now: host.requestsOf(run.child).length });
+          check("the router logged no continuation start", warnings.continuationStartLines === 0, warnings);
+          check("exactly one <router-verdict> for the dispatch (one handle, at most one post)", verdicts.byHandle.size === 1 && verdicts.syntheticPosts <= 1, { handles: [...verdicts.byHandle.keys()], syntheticPosts: verdicts.syntheticPosts });
+          check("the verdict word is today's: UNVERIFIABLE", verdict?.verdict === "UNVERIFIABLE", verdict?.verdict);
           check("the verdict is on round 1's text (the partial line), not round 2's", verdict?.body.includes(PARTIAL_MARK) === true && !verdict.body.includes(DONE_MARK), verbatim(verdict?.body ?? "<no verdict>", 600));
-          check("the verdict says the router stopped the continuation because the parent was interrupted", verdict?.body.includes(continuationStoppedNotice(run.child)) === true, continuationStoppedNotice(run.child));
-          check("the verdict does not carry the [router budget] notice and no instruction to resume now", verdict !== undefined && !verdict.body.includes(BUDGET_NOTICE) && !/NEXT: resume/.test(verdict.body) && !verdict.body.includes("continue and finish"));
-          check("the verdict word is UNVERIFIABLE (the dispatch ended interrupted)", verdict?.verdict === "UNVERIFIABLE", verdict?.verdict);
-          check("the child's run was stopped: it left the active set within 30 s of the interrupt while its round-2 reply was still held", childStopped, { trail: childEnd });
-          check("no later child request completes the task: after the held reply is released the child makes no request that follows a round-2 tool result", childAfterRelease.every(r => (roundTwoPosition(r) ?? 0) === 0) && !assistantTexts(history).some(t => t.includes(DONE_MARK)), childAfterRelease.map(r => roundTwoPosition(r)));
-          check("no root request ever carried round 2's answer", !host.requestsOf(run.root).some(r => blockTexts(r).some(t => t.includes(DONE_MARK))));
-
-          // ---- the measurements (named fields, also printed; NOT asserted) ----
-          const rootContext = await host.client.session.context({ sessionID: run.root });
-          const inHistory = rootContext.filter(m => leaves(m).some(t => verdictRegex(run.child).test(t)));
-          const w3a = {
-            verdictInRootStoredHistory: inHistory.length > 0, entriesCarryingIt: inHistory.map(m => ({ id: obj(m).id, type: obj(m).type })), rootHistoryTail: summarize(rootContext.slice(-8)),
-            verdictSeenOnlyIn: verdict?.where ?? [],
-          };
-          const seqBeforeW3b = Math.max(0, ...host.provider.requests.map(r => r.seq));
-          await host.prompt(run.root, W3B_TEXT);
-          const w3bRequests = host.requestsOf(run.root).filter(r => r.seq > seqBeforeW3b && r.kind === "primary");
-          const w3b = {
-            promptText: W3B_TEXT, rootRequestsOfThatTurn: w3bRequests.map(r => ({ seq: r.seq, reply: r.reply, last: lastMessageView(r), carriesTheVerdictText: blockTexts(r).some(t => verdictRegex(run.child).test(t)), carriesTheStoppedLine: blockTexts(r).some(t => t.includes(continuationStoppedNotice(run.child))), carriesTheBudgetNotice: blockTexts(r).some(t => t.includes(BUDGET_NOTICE)) })),
-            carriesTheVerdict: w3bRequests.some(r => blockTexts(r).some(t => verdictRegex(run.child).test(t))),
-          };
-          const w2Summary = { hostStartedARootTurnByItself: w2.length > 0, requestsAfterTheInterrupt: w2, observedWindowMs: 10_000 + (timings.childLeftActiveSetAfterInterrupt ?? 0) };
-          s.observed.W2_hostStartsARootTurnAfterTheInterrupt = w2Summary;
-          s.observed.W3a_verdictInTheRootsHistoryAlthoughPostedWithoutWaking = w3a;
-          s.observed.W3b_nextRootTurnCarriesTheVerdict = w3b;
-          console.info(`[continuation C3] W2 host started a root turn by itself after the interrupt: ${w2Summary.hostStartedARootTurnByItself} ${JSON.stringify(w2.map(r => ({ seq: r.seq, tAfterInterruptMs: r.tAfterInterruptMs, reply: r.reply, last: r.last, carriesTheVerdict: r.carriesTheVerdict })))}`);
-          console.info(`[continuation C3] W3a verdict in the root's stored history: ${w3a.verdictInRootStoredHistory} (seen in: ${JSON.stringify(w3a.verdictSeenOnlyIn)})`);
-          console.info(`[continuation C3] W3b next root turn carries the verdict: ${w3b.carriesTheVerdict} ${JSON.stringify(w3b.rootRequestsOfThatTurn.map(r => ({ seq: r.seq, carriesTheVerdictText: r.carriesTheVerdictText, carriesTheStoppedLine: r.carriesTheStoppedLine })))}`);
+          check("the verdict carries the [router budget] notice", verdict?.body.includes(BUDGET_NOTICE) === true);
+          check("the verdict does not carry the continued-once line", verdict !== undefined && !verdict.body.includes(CONTINUED_ONCE_NOTICE));
+          check("the verdict carries no 'continuation stopped' text", verdict !== undefined && !STOPPED_TEXT.test(verdict.body));
+          check("the child's tool states stay 3 completed + 2 refused", JSON.stringify(toolStatesOf(history).map(x => x.status)) === JSON.stringify(["completed", "completed", "completed", "error", "error"]), toolStatesOf(history).map(x => x.status));
+          check("precondition: the outcomes store flushed (the dispatch's note:signal:budget row exists)", rows.flushed, rows);
+          check("no note:continuation:budget row", rows.rows.length === 0, rows.rows);
+          check("the scripted provider reported no error", host.provider.errors.length === 0, host.provider.errors);
         } finally {
-          gate.open();
+          finalGate.open();
           delete host.provider.hold;
         }
       },
@@ -681,6 +816,12 @@ d("routing.continuation.budget \"once\" on the real OpenCode v2 host", () => {
           await host.restart(undefined, phase => { phases.push({ phase, tMs: Date.now() - restartAt }); });
           timings.restartReturned = Date.now() - restartAt;
           s.observed.restart = { phases, hostVersion: evidenceHostVersion() };
+          // The router recovers a dispatch when it first sees its parent session (`adoptSession`: a hook or an event of that root); the
+          // first run waited 150 s on an untouched root and nothing came (docs/qa/continuation/C5-restart-during-round-2.json). A user
+          // returning to the session is a root turn, so the test sends one, and records that it did.
+          const rootTurnAt = Date.now();
+          await host.client.session.prompt({ sessionID: run.root, text: C5_AFTER_RESTART_TEXT });
+          s.observed.rootTurnAfterTheRestart = { text: C5_AFTER_RESTART_TEXT, sentMsAfterTheRestartReturned: rootTurnAt - restartAt - (timings.restartReturned ?? 0), why: "the router adopts (and so recovers) a session's dispatches at the first sighting of the root; an untouched root is never adopted" };
           // The recovery's verdict (bounded); then a quiet window in which a second continuation would show.
           const verdictAppeared = await waitFor("a verdict about the child after the restart", () => verdictSeen(host, run.root, run.child), 150_000, 500).then(() => true, () => false);
           timings.verdictAfterRestart = Date.now() - restartAt;
