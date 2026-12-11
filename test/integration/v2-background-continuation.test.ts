@@ -17,6 +17,7 @@ import { invalidateConfigCache, overridePath } from "../../src/router/config";
 import { captureBudget } from "../../src/guard/enforce";
 import { bindingRegistrySize, resetBindingRegistryForTests } from "../../src/routing/roles/binding";
 import { lookupDispatch, runnerDescription } from "../../src/router/sessions";
+import { MAX_ROOT_SESSIONS } from "../../src/routing/outcomes/timings";
 import { bootBgHost, restoreEnv, type BgHost, type NativeSubagentCall, type NativeSubagentStub, type SyntheticCall } from "../helpers/v2-bg-host";
 
 const ORCH = "orch-cont";
@@ -28,7 +29,7 @@ const ACCEPTANCE = "[acceptance]\ncheck: fileExists path=found.txt\n[/acceptance
 const ROUND_1 = "NEED MORE: budget\nread e0.txt to e2.txt; e3.txt and e4.txt remain";
 const ROUND_2 = "DONE: read e0.txt to e4.txt; the parser entry is parse()";
 const CONTINUED = "[router] continued once after NEED MORE: budget";
-const running = () => ({ output: { sessionID: CHILD, status: "running", output: "Working in the background" }, content: "Working in the background", metadata: { sessionID: CHILD } });
+const running = (child = CHILD) => ({ output: { sessionID: child, status: "running", output: "Working in the background" }, content: "Working in the background", metadata: { sessionID: child } });
 
 let host: BgHost | undefined;
 
@@ -127,10 +128,10 @@ async function launch(opts: Launch = {}): Promise<Scenario> {
  * The child's tool calls, each as a host runs it (`execute.before`, then, when it was allowed, `execute.after`, where the guard
  * charges it to the budget): true for each one the router allowed, false for each it refused.
  */
-async function reads(h: BgHost, round: string, n: number, agent = "explorer"): Promise<boolean[]> {
+async function reads(h: BgHost, round: string, n: number, agent = "explorer", child = CHILD): Promise<boolean[]> {
   const allowed: boolean[] = [];
   for (let i = 0; i < n; i += 1) {
-    const event = { sessionID: CHILD, agent, messageID: `m-${round}-${i}`, id: `call-${round}-${seq}-${i}`, tool: "read", input: { path: join(h.project, `${round}-e${i}.txt`) } };
+    const event = { sessionID: child, agent, messageID: `m-${round}-${i}`, id: `call-${round}-${seq}-${i}`, tool: "read", input: { path: join(h.project, `${round}-e${i}.txt`) } };
     try {
       await h.before(event);
     } catch {
@@ -149,9 +150,9 @@ const said = (prompt: string, ...answers: string[]): unknown[] => [
 ];
 
 /** The child's first request (the context hook), as a host makes it before the child's first tool call. */
-async function firstRequest(h: BgHost, prompt: string, agent: string): Promise<void> {
+async function firstRequest(h: BgHost, prompt: string, agent: string, child = CHILD): Promise<void> {
   await h.context({
-    sessionID: CHILD, agent, model: { providerID: "anthropic", id: "claude-sonnet-5-5" }, options: {},
+    sessionID: child, agent, model: { providerID: "anthropic", id: "claude-sonnet-5-5" }, options: {},
     system: [{ type: "text", text: "Host instructions" }], messages: said(prompt), tools: { read: {} },
   });
 }
@@ -191,20 +192,20 @@ function answers(text: string, during: () => Promise<void> = async () => undefin
 }
 
 /** A continuation that runs until the test releases it, or until its signal aborts (as the host's native call does). */
-function pending(): { respond: NativeSubagentStub["respond"]; started: () => boolean; release: (text: string) => void } {
+function pending(child = CHILD): { respond: NativeSubagentStub["respond"]; started: () => boolean; release: (text: string) => void } {
   let started = false;
   let release: (text: string) => void = () => undefined;
   return {
     started: () => started,
     release: (text) => release(text),
     respond: async (call) => {
-      await call.progress?.({ sessionID: CHILD, status: "running" });
+      await call.progress?.({ sessionID: child, status: "running" });
       started = true;
       const text = await new Promise<string>((resolve, reject) => {
         release = resolve;
         call.signal?.addEventListener("abort", () => reject(new Error("aborted by the host")), { once: true });
       });
-      return { output: { sessionID: CHILD, status: "completed", output: text } };
+      return { output: { sessionID: child, status: "completed", output: text } };
     },
   };
 }
@@ -414,6 +415,102 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(post?.resume).toBe(false);
     expect(post?.text).toContain(continuationStoppedNotice(CHILD));
     expect(post?.text).not.toContain("[router budget]");
+  }, 30_000);
+
+  it("W1: the interrupt re-check at a continuation's start ends only its own dispatch: a held dispatch of the same parent acknowledged after the interrupt is continued and gets its own verdict", async () => {
+    const CHILD_B = `${CHILD}-b`;
+    let armed = false;
+    let interrupted = false;
+    let releaseA: () => void = () => undefined;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    // Dispatch A's round-1 role completion (after its eligibility check): the parent is interrupted there, and A stays inside it
+    // until the test lets it go on (the interrupt handler finds no continuation to abort yet).
+    const s = await launch({
+      continuation: "once",
+      onHostBudgetSettle: async (child) => {
+        if (!armed || interrupted || child !== CHILD) return;
+        interrupted = true;
+        host?.emit({ type: "session.execution.interrupted", id: `ev-int-w1-${seq}`, created: 2, data: { sessionID: ORCH } });
+        await gateA;
+      },
+    });
+    try {
+      armed = true;
+      await roundOne(s, ROUND_1, 4, true);
+      await vi.waitFor(() => expect(interrupted).toBe(true), { timeout: 20_000 });
+      await s.h.drain();
+      // Dispatch B is acknowledged after the interrupt, on the adapter's clock.
+      const interruptSeen = Date.now();
+      while (Date.now() <= interruptSeen) await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      s.h.sessions.set(CHILD_B, { parentID: ORCH, agent: "explorer" });
+      const runB = pending(CHILD_B);
+      s.stub.respond = runB.respond;
+      seq += 1;
+      const callB = await s.h.before({
+        sessionID: ORCH, agent: "build", messageID: `m-cont-${seq}`, id: `call-cont-${seq}`, tool: "subagent",
+        input: {
+          agent: "explorer", description: "find the lexer", background: true,
+          prompt: ["[route class=search risk=low scope=single]", "VERIFY:required", "find the lexer entry point", ACCEPTANCE].join("\n"),
+        },
+      });
+      const sentB = callB.input as Record<string, unknown>;
+      s.h.emit({ type: "session.created", id: `ev-created-${seq}`, created: 3, data: { sessionID: CHILD_B, parentID: ORCH, agent: "explorer", title: sentB.description } });
+      await s.h.drain();
+      await s.h.after({ ...callB, status: "completed", result: running(CHILD_B) });
+      await s.h.drain();
+      // B's round 1 stops on its budget; its continuation starts and keeps running.
+      const promptB = String(sentB.prompt);
+      s.h.childContext.set(CHILD_B, said(promptB));
+      await firstRequest(s.h, promptB, "explorer", CHILD_B);
+      expect(await reads(s.h, "r1b", 4, "explorer", CHILD_B)).toEqual([true, true, true, false]);
+      s.h.childContext.set(CHILD_B, said(promptB, ROUND_1));
+      s.h.emit({ type: "session.execution.succeeded", id: `ev-end-r1b-${seq}`, created: 4, data: { sessionID: CHILD_B } });
+      await s.h.drain();
+      await vi.waitFor(() => expect(runB.started()).toBe(true), { timeout: 20_000 });
+      // A leaves its round-1 completion: its start sees the interrupt and ends A, and only A.
+      releaseA();
+      await vi.waitFor(() => expect(verdicts(s.h).some((v) => v.includes(continuationStoppedNotice(CHILD)))).toBe(true), { timeout: 20_000 });
+      const callsB = s.stub.calls.filter((c) => c.args.sessionID === CHILD_B);
+      expect(callsB).toHaveLength(1);
+      expect(callsB[0]?.signal?.aborted).toBe(false);
+      expect(verdicts(s.h)).toHaveLength(1);
+      expect(verdictPosts(s.h)[0]?.resume).toBe(false);
+      expect(continuations(s)).toEqual([]); // A's run never started
+      runB.release(ROUND_2);
+      await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(2), { timeout: 20_000 });
+      const own = verdictPosts(s.h)[1];
+      expect(own?.text).toContain(`sessionID="${CHILD_B}"`);
+      expect(own?.text).toContain(ROUND_2);
+      expect(own?.text).toContain(CONTINUED);
+      expect(own?.text).not.toContain(continuationStoppedNotice(CHILD_B));
+      expect(own?.resume).toBe(true);
+      await s.h.settled();
+      expect(verdicts(s.h)).toHaveLength(2);
+    } finally {
+      releaseA();
+    }
+  }, 30_000);
+
+  it("W2: an interrupt of a root the session-kind caches no longer hold, after the acknowledgement, is still recorded: the dispatch is not continued", async () => {
+    const s = await launch({ continuation: "once" });
+    s.stub.respond = answers(ROUND_2);
+    // Other roots, each seen once (`session.created`), push the parent out of both bounded caches the root check read: the adapter's
+    // session kinds (1000 sessions) and the timing recorder's root sessions (MAX_ROOT_SESSIONS).
+    const fillers = Math.max(1_000, MAX_ROOT_SESSIONS);
+    for (let i = 0; i < fillers; i += 1) {
+      s.h.emit({ type: "session.created", id: `ev-created-filler-${seq}-${i}`, created: 1, data: { sessionID: `ses-filler-${seq}-${i}` } });
+      if (i % 50 === 49) await s.h.settled();
+    }
+    await s.h.settled();
+    s.h.emit({ type: "session.execution.interrupted", id: `ev-int-evicted-${seq}`, created: 2, data: { sessionID: ORCH } });
+    await s.h.settled();
+    await roundOne(s, ROUND_1);
+    await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+    const verdict = verdicts(s.h)[0] ?? "";
+    expect(verdict).toContain(ROUND_1);
+    expect(count(verdict, "[router budget]")).toBe(1);
+    expect(verdict).not.toContain(CONTINUED);
+    expect(continuations(s)).toEqual([]);
   }, 30_000);
 
   it("T6: a resume the runner refuses gives one verdict on round 1 with its budget notice once and a 'not continued' line", async () => {
