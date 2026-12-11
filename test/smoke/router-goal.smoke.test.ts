@@ -333,6 +333,36 @@ async function awaitNoticeTurn(host: RoutingHost, sessionID: string, notice: Reg
   return waitFor(what, () => host.requestsOf(sessionID).find(r => r.kind === "primary" && notice.test(r.lastText)), 60_000, 500)
     .catch(async (error: unknown) => explain(host, sessionID, error, `${what}: no worker request of the session carried ${notice} in its last user text within 60 s${await turnTrace(host, sessionID)}`));
 }
+/**
+ * Where the goal's end notice sits in the notes the host holds. `notes` returns the session's `session.synthetic` events (event-log
+ * order, de-duplicated by id) followed by its `session.context` entries (the order the host returns them): two lists with no common
+ * order, so each source is searched and read on its own, and what follows the end notice is taken only from a source that holds it.
+ */
+interface EndNoticeScan {
+  /** Index of the first note matching the end notice, per source; -1 when that source does not hold it. */
+  readonly endAt: { readonly event: number; readonly context: number };
+  /** How many notes each source held. */
+  readonly counts: { readonly event: number; readonly context: number };
+  readonly bySource: { readonly event: readonly Note[]; readonly context: readonly Note[] };
+  /** Per source: the count and the first 100 characters (whitespace collapsed) of every note, for a failure message. */
+  readonly listing: string;
+}
+function scanEndNotice(all: readonly Note[], end: RegExp): EndNoticeScan {
+  const event = all.filter(n => n.source === "event");
+  const context = all.filter(n => n.source === "context");
+  const list = (source: string, sourceNotes: readonly Note[]): string => `${source}: ${sourceNotes.length} note(s) ${JSON.stringify(sourceNotes.map(n => oneLine(n.text, 100)))}`;
+  return {
+    endAt: { event: event.findIndex(n => end.test(n.text)), context: context.findIndex(n => end.test(n.text)) },
+    counts: { event: event.length, context: context.length },
+    bySource: { event, context },
+    listing: `${list("session.synthetic events", event)}; ${list("session.context entries", context)}`,
+  };
+}
+/** The notes after the end notice, in each source that holds it (empty for a source that does not). */
+const notesAfterEnd = (scan: EndNoticeScan): Note[] => [
+  ...(scan.endAt.event < 0 ? [] : scan.bySource.event.slice(scan.endAt.event + 1)),
+  ...(scan.endAt.context < 0 ? [] : scan.bySource.context.slice(scan.endAt.context + 1)),
+];
 const hostSteps = async (host: RoutingHost, sessionID: string) => (await host.events()).filter(e => e.type === "session.step.ended" && obj(e.data).sessionID === sessionID);
 /** input + output + reasoning of a `session.step.ended` event: what the goal counts (cache excluded). */
 const hostStepTokens = (e: { data?: Obj }): number => ["input", "output", "reasoning"].reduce((sum, key) => {
@@ -577,9 +607,10 @@ d("/router-goal on the real OpenCode v2 host", () => {
       const gradeRequests = host.provider.requests.filter(isGoalGraderRequest);
       const rounds = await continuationRounds(host, root);
       const continuations = (await notes(host, root)).filter(n => CONTINUATION_TEXT.test(n.text));
-      const eventNotes = (await notes(host, root)).filter(n => n.source === "event");
-      const endAt = eventNotes.findIndex(n => /Router goal complete after/.test(n.text));
-      const afterEnd = endAt < 0 ? [] : eventNotes.slice(endAt + 1).filter(n => CONTINUATION_TEXT.test(n.text) || /Router goal (?:blocked|paused|complete)\b/.test(n.text));
+      // "Nothing posted after the completion notice" needs the notice among the notes it reads: in at least one source, checked per source.
+      const endScan = scanEndNotice(await notes(host, root), /Router goal complete after/);
+      await must(host, root, endScan.endAt.event >= 0 || endScan.endAt.context >= 0, `the completion notice is in none of the session's notes, so nothing can be checked after it; ${endScan.listing}`);
+      const afterEnd = notesAfterEnd(endScan).filter(n => CONTINUATION_TEXT.test(n.text) || /Router goal (?:blocked|paused|complete)\b/.test(n.text));
       const finalText = await routerGoal(host, root, "status", STATUS_ANSWER, 90_000).catch((error: unknown) => explain(host, root, error, "status after the goal completed"));
       const final = parseStatus(finalText);
       await awaitQuiet(host, root, "the session to stay quiet after the status answer");
@@ -593,6 +624,7 @@ d("/router-goal on the real OpenCode v2 host", () => {
         workerRequests: primaries.map(r => ({ seq: r.seq, model: r.model, agent: r.agent, lastText: oneLine(r.lastText, 120) })),
         graderRequests: gradeRequests.map(r => ({ seq: r.seq, model: r.model, catalogModel: r.catalogModel, session: r.session, agent: r.agent, kind: r.kind })),
         graderAnswers: graded.map(r => r.seq), continuations: continuations.map(n => oneLine(n.text, 300)), graderModel, afterEnd: afterEnd.map(n => oneLine(n.text, 200)),
+        endNoticeAt: endScan.endAt, noteCounts: endScan.counts,
       });
 
       // Agreement: complete after exactly two rounds, the first continued, the second not.
@@ -679,9 +711,10 @@ d("/router-goal on the real OpenCode v2 host", () => {
       const limit = Number(noticed?.[2]);
       const counted = totals.map((_, i) => i + 1).find(k => prefix(k) === used) ?? 0;
       const rounds = await continuationRounds(host, root);
-      const eventNotes = (await notes(host, root)).filter(n => n.source === "event");
-      const endAt = eventNotes.findIndex(n => /Router goal blocked: token cap reached/.test(n.text));
-      const afterEnd = endAt < 0 ? [] : eventNotes.slice(endAt + 1).filter(n => CONTINUATION_TEXT.test(n.text));
+      // "No continuation after the cap notice" needs the notice among the notes it reads: in at least one source, checked per source.
+      const endScan = scanEndNotice(await notes(host, root), /Router goal blocked: token cap reached/);
+      await must(host, root, endScan.endAt.event >= 0 || endScan.endAt.context >= 0, `the cap notice is in none of the session's notes, so nothing can be checked after it; ${endScan.listing}`);
+      const afterEnd = notesAfterEnd(endScan).filter(n => CONTINUATION_TEXT.test(n.text));
       const gradedBefore = host.provider.requests.filter(isGoalGraderRequest).length;
       const finalText = await routerGoal(host, root, "status", STATUS_ANSWER, 90_000).catch((error: unknown) => explain(host, root, error, "status after the goal stopped"));
       const final = parseStatus(finalText);
@@ -692,6 +725,7 @@ d("/router-goal on the real OpenCode v2 host", () => {
         started: oneLine(started), endNotice: oneLine(endNotice.text), used, limit, counted, final, finalText: oneLine(finalText, 700), rounds, roundsAfter, wakes, shownAt,
         noticeTurn: { seq: noticeTurn.seq, lastText: oneLine(noticeTurn.lastText, 200), reportedUsage: noticeTurn.reportedUsage },
         catalogLimit: catalog?.limit, reported, totals, stepTotals, graderRequests: gradedBefore, afterEnd: afterEnd.map(n => oneLine(n.text, 200)),
+        endNoticeAt: endScan.endAt, noteCounts: endScan.counts,
         workerRequests: primaries.map(r => ({ seq: r.seq, model: r.model, kind: r.kind, lastText: oneLine(r.lastText, 120) })),
       });
 
