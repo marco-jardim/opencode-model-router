@@ -7,10 +7,12 @@ import type { SystemPart } from "@opencode/ai";
 import type { V2Runtime } from "./v2-client";
 import { V2_GRADER_AGENT } from "./v2-client";
 import { assistantStepCompleted, lastAssistantReply, messageText } from "./child-history";
-import { DEPTH_BANNER, SESSION_DIRECTORY, TASK_VERIFICATION, type SessionDirectory } from "./child-session";
+import { DEPTH_BANNER, ResumeRejectedError, SESSION_DIRECTORY, TASK_VERIFICATION, type SessionDirectory } from "./child-session";
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, resolve, win32 } from "node:path";
-import { loadConfig, resolveRolesRouting, resolveCandidates } from "../router/config";
+import { loadConfig, resolveContinuation, resolveRolesRouting, resolveCandidates } from "../router/config";
+import { withCarriedVerification } from "../routing/wire/dispatch";
+import type { CompletionContinuation } from "./background";
 import { getActiveTiers } from "../router/protocol";
 import { createHealthResolverSource, healthLadder, resumeModelRef, stripVariant, type HealthResolverSource } from "../router/health";
 import { clipText } from "../executor/integrate/queue";
@@ -25,7 +27,7 @@ import { readApprovals, type RepoApproval } from "../routing/roles/approvals";
 import { approvalReloadLine, approvalsChangedOf } from "../commands/approvals";
 import { stripDelegateInstructions } from "../router/instructions";
 import { createPluginLogger } from "../router/logger";
-import { budgetClaimObserved, GRADER_SYSTEM } from "../verify/checker";
+import { budgetClaimHonoured, budgetClaimObserved, GRADER_SYSTEM } from "../verify/checker";
 import { EXECUTION_END_TYPES, FLUSH_EVENT_TYPES, NOOP_INGEST } from "../routing/outcomes/ingest";
 import type { Ingest } from "../routing/outcomes/ingest";
 import { createEngineRuntime } from "../routing/wire/runtime";
@@ -114,7 +116,14 @@ import { tierModel } from "../verify/dispatch";
 
 /** §7 grammar (`formatLaunchPrompt`): every launcher prompt starts with this line. */
 const PLAN_CONTEXT_PREFIX = "PLAN CONTEXT\n";
-const LIVE_STATES: ReadonlySet<Attempt["state"]> = new Set<Attempt["state"]>(["acknowledged", "child-ended", "processing"]);
+const LIVE_STATES: ReadonlySet<Attempt["state"]> = new Set<Attempt["state"]>(["acknowledged", "child-ended", "processing", "continuing"]);
+/** Role dispatches whose end-of-call work waits for their continuation (`deferredRoleEnds`). */
+const MAX_DEFERRED_ROLE_ENDS = 200;
+/**
+ * `routing.continuation.budget: "once"`: the prompt the router continues a held role child with after its `NEED MORE: budget`; the
+ * dispatch's `VERIFY:` lines and `[acceptance]` block follow it as a routed resume carries them (`withCarriedVerification`).
+ */
+export const CONTINUATION_PROMPT = "continue and finish\nReply with one complete final report of the whole task: your parent sees only this reply, not your earlier one.";
 /** Bound host lookups for one Code Mode resume check. */
 const MAX_ORPHAN_RESUME_TARGETS = 4;
 
@@ -2342,6 +2351,19 @@ export async function registerV2Hooks(
   };
   /** W5: the completion processor once the hooks created it (it lives in the hook block below); undefined before and without one. */
   let executorProcessor: CompletionProcessor | undefined;
+  /**
+   * `routing.continuation.budget`: the end-of-call work of a role dispatch the processor is continuing (its binding eviction, the
+   * authority release), deferred from round 1's `continuing` role completion to the `continued` one. A dispatch that never gets one
+   * (a close, a dispose) runs it there; bounded, the oldest run when it overflows, so none outlives the process's bound.
+   */
+  const deferredRoleEnds = new Map<string, () => void>();
+  const runDeferredRoleEnd = (callID: string): void => {
+    const end = deferredRoleEnds.get(callID);
+    deferredRoleEnds.delete(callID);
+    end?.();
+  };
+  /** The last interrupt seen of each session (the adapter's clock): a dispatch acknowledged before it is never continued. Bounded. */
+  const sessionInterrupts = new Map<string, number>();
   let closeAttempt: ((attempt: Attempt, cause: string) => Promise<void>) | undefined;
   /**
    * ONE journal (memo §11): the plugin's `pending.jsonl` file journal, reached through the finish API once it is attached. The
@@ -2570,7 +2592,7 @@ export async function registerV2Hooks(
   const adapterRecords = (): PersistedRecord[] => {
     const out: PersistedRecord[] = [];
     for (const attempt of inflight.list()) {
-      if (attempt.state !== "acknowledged" && attempt.state !== "child-ended" && attempt.state !== "processing") continue;
+      if (attempt.state !== "acknowledged" && attempt.state !== "child-ended" && attempt.state !== "processing" && attempt.state !== "continuing") continue;
       if (journal.hasProcessed(attempt.key)) continue;
       // QA-3.1-10: an executor-owned attempt is the plan ledger's to recover; journaled here (without its owner) a restart's
       // `recoverInflight` would take it for an ordinary dispatch.
@@ -2928,13 +2950,17 @@ export async function registerV2Hooks(
     // A background child still running ends with this process: nothing below waits for it (the drains cover the work
     // after a child's end). Say so, with the fix: a one-shot run (`opencode run`, CI) exits as soon as the orchestrator
     // ends its turn, which the background protocol tells it to do after a background dispatch.
-    const lost = inflight.list().filter((attempt) => attempt.state === "acknowledged");
+    const lost = inflight.list().filter((attempt) => attempt.state === "acknowledged" || attempt.state === "continuing");
     if (lost.length > 0) {
       ingestLogger.warn(
         `[router] background: ${lost.length} dispatch${lost.length === 1 ? "" : "es"} still running ended with the process and ${lost.length === 1 ? "was" : "were"} lost. A one-shot run (opencode run, CI, scripts) exits when the orchestrator ends its turn: set ${BACKGROUND_ENV}=off or routing.background.mode "off" to keep dispatches in the foreground.`,
         { dispatches: lost.map((attempt) => ({ agent: attempt.agent, description: attempt.description, child: attempt.childSessionID })) },
       );
     }
+    // `routing.continuation.budget`: a continuation in flight ends now, posting nothing (a restart recovers its in-flight record),
+    // so the drain below does not wait for a child's whole round; the end-of-call work it deferred runs here.
+    executorProcessor?.abortContinuations({ cause: "dispose" });
+    for (const callID of [...deferredRoleEnds.keys()]) runDeferredRoleEnd(callID);
     abort.abort();
     // QA-2.1-8: verdict posts, recoveries and reloads in flight finish (bounded) before anything they write to is torn down.
     if (inFlightWork.size > 0) {
@@ -4280,7 +4306,13 @@ export async function registerV2Hooks(
      */
     const roleAfterCall = async (end: {
       readonly id: string; readonly sessionID: string; readonly status: string; readonly result: unknown; readonly input: unknown;
-    }): Promise<{ readonly notice: string | undefined; readonly finish: () => void; readonly child: string | null } | undefined> => {
+    }): Promise<{
+      readonly notice: string | undefined;
+      /** The same notices, each with the kind it was annotated with, in order (`notice` is their texts joined). */
+      readonly notices: readonly { readonly kind: "budget" | "authority"; readonly text: string }[];
+      readonly finish: () => void;
+      readonly child: string | null;
+    } | undefined> => {
       const record = (value: unknown): Record<string, unknown> | undefined =>
         value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
       const routedRole = routedRoleOf(end.id);
@@ -4296,6 +4328,7 @@ export async function registerV2Hooks(
       const contract = child === null || running ? null : parseReturnPrefix(text);
       const escalated = contract?.prefix === "escalate" && contract.claim === "authority";
       const notices: string[] = [];
+      const tagged: Array<{ readonly kind: "budget" | "authority"; readonly text: string }> = [];
       if (child !== null && !running) {
         const request = requestedAuthority(child);
         if (escalated && request !== undefined && request.actions.length > 0 && (!request.annotated || request.callID === end.id)) {
@@ -4312,10 +4345,14 @@ export async function registerV2Hooks(
         const stopped = snapshot === undefined ? budgetExhausted(child) : snapshot.stopped || capStop || budgetClaimObserved(text, snapshot);
         if (stopped) annotateSubagentResult("budget", child, roleBudgetNotice(agent, child));
         else if (hostBudget.observe(child, hostStepLimitOf(roles, agent)) === true) annotateSubagentResult("budget", child, roleBudgetNotice(agent, child, "host"));
-        for (const annotation of takeSubagentAnnotations(child)) notices.push(annotation.text);
+        for (const annotation of takeSubagentAnnotations(child)) {
+          notices.push(annotation.text);
+          tagged.push({ kind: annotation.kind, text: annotation.text });
+        }
       }
       return {
         notice: notices.length > 0 ? notices.join("\n\n") : undefined,
+        notices: tagged,
         child,
         finish: () => {
           try {
@@ -4452,8 +4489,69 @@ export async function registerV2Hooks(
           await unverifiable(`verification after a restart failed: ${String(error)}`);
         }
       };
+      // `routing.continuation.budget` (OpenCode v2): the model the dispatch's child ran on, from its dispatch registration, so a
+      // role agent without a model of its own is never continued on the host default; undefined when it is not known.
+      const continuationModel = (child: string): { providerID: string; modelID: string; variant?: string } | undefined => {
+        const record = lookupDispatch(child);
+        const ref = record?.model ?? null;
+        const slash = ref === null ? -1 : ref.indexOf("/");
+        if (ref === null || slash <= 0 || slash === ref.length - 1) return undefined;
+        return { providerID: ref.slice(0, slash), modelID: ref.slice(slash + 1), ...(record?.variant ? { variant: record.variant } : {}) };
+      };
+      const continuationRunner = runtime?.childRunner;
+      const continuation: CompletionContinuation | undefined = continuationRunner === undefined ? undefined : {
+        // The key (read now), a live role dispatch, a budget claim the gate would honour, no interrupt of the parent since the
+        // acknowledgement, and a known model. The processor asks only for a held, succeeded, live attempt.
+        eligible: (attempt, text) => {
+          const cfg = loadConfig(ctx.location.directory);
+          if (resolveContinuation(cfg, "v2").budget !== "once") return false;
+          if (attempt.role === undefined || !rolesOf(cfg).has(attempt.agent) || isExecutorOwned(attempt)) return false;
+          const snapshot = options.budgetSnapshot?.(attempt.childSessionID);
+          if (snapshot === undefined || !budgetClaimHonoured(text, snapshot)) return false;
+          const interrupted = sessionInterrupts.get(attempt.parentSessionID);
+          if (interrupted !== undefined && interrupted >= (attempt.ackAt ?? attempt.at)) return false;
+          return continuationModel(attempt.childSessionID) !== undefined;
+        },
+        start: async (attempt, signal) => {
+          const child = attempt.childSessionID;
+          const prompt = withCarriedVerification(CONTINUATION_PROMPT, lookupDispatch(child)?.verification);
+          const model = continuationModel(child);
+          dispatchRouter.noteContinuation(child);
+          ingestLogger.info?.("[router] continuation: continuing a held role child once after NEED MORE: budget", { child, callID: attempt.callID, agent: attempt.agent });
+          // Nothing ran until the runner registers the child (`onCreated`, after its ownership check): a refusal before that is
+          // `not-started`; one after it (the host started another child instead) is a failed run.
+          let created = false;
+          try {
+            const result = await withinCaller({
+              parentSessionID: attempt.parentSessionID, callID: attempt.callID,
+              ...(attempt.callerAgent === undefined ? {} : { callerAgent: attempt.callerAgent }),
+              ...(attempt.callerMessageID === undefined ? {} : { callerMessageID: attempt.callerMessageID }),
+            }, () => continuationRunner.run({
+              parentSessionID: attempt.parentSessionID, resumeSessionID: child, agent: attempt.agent, ...(model === undefined ? {} : { model }),
+              prompt, signal, internal: false,
+              // A new guard round before the host runs the child (the plan executor's resume round): its per-dispatch count and its
+              // read-cap round restart, the cap and a routed `budget=` stay, the cumulative ceiling does not reset.
+              onCreated: async () => {
+                created = true;
+                hostBudget.begin(child);
+                options.executorChildGuard?.beginResumeRound(child, attempt.agent, prompt);
+              },
+            }));
+            ingestLogger.info?.("[router] continuation: ended", { child, callID: attempt.callID, outcome: "answered" });
+            return { kind: "answered", text: result.text };
+          } catch (error) {
+            if (error instanceof ResumeRejectedError && !created) {
+              ingestLogger.info?.("[router] continuation: ended", { child, callID: attempt.callID, outcome: "not-started" });
+              return { kind: "not-started", reason: error.message };
+            }
+            ingestLogger.info?.("[router] continuation: ended", { child, callID: attempt.callID, outcome: signal.aborted ? "aborted" : "failed" });
+            throw error;
+          }
+        },
+      };
       processor = executorProcessor = createCompletionProcessor(inflight, { // 3.1.7 W5: also the executor's runner-trigger sink
         observations: options.observations,
+        ...(continuation === undefined ? {} : { continuation }),
         // QA-PDF12-9: the caller is the one the processor's attempt carries (journaled at decide), not a capped call-id lookup.
         // QA-PDF12-14: only a succeeded completion can launch a grader as the caller, so only it waits for the caller lookups.
         finish: (input, caller) => withinCaller({ parentSessionID: input.parentSessionID, callID: input.callID, ...caller }, () => api.finish(input), input.status === "succeeded"),
@@ -4465,6 +4563,28 @@ export async function registerV2Hooks(
             result: { output: { status: "completed", output: text, sessionID: attempt.childSessionID }, content: [{ type: "text", text }] },
             input: { agent: attempt.agent },
           });
+          // `routing.continuation.budget` (the processor's phase): round 1 of a dispatch it continues (`continuing`) observes nothing
+          // and defers the end-of-call work (round 2 needs the binding and the authority state); the call that finishes it
+          // (`continued`) makes the single return observation of the dispatch, on the text that ends it, and runs that work once.
+          if (from.phase !== undefined) {
+            if (from.phase === "continued" && !from.recovery && !isExecutorOwned(attempt)) {
+              api.observeReturn?.({
+                callID: attempt.callID, childSessionID: attempt.childSessionID, text, ...(from.restored === undefined ? {} : { restored: from.restored }),
+              });
+            }
+            deferredRoleEnds.delete(attempt.callID);
+            if (completed === undefined) return [];
+            const end = (): void => {
+              completed.finish();
+              evictCall(attempt.parentSessionID, attempt.callID);
+            };
+            if (from.phase === "continued") end();
+            else {
+              deferredRoleEnds.set(attempt.callID, end);
+              while (deferredRoleEnds.size > MAX_DEFERRED_ROLE_ENDS) runDeferredRoleEnd(deferredRoleEnds.keys().next().value!);
+            }
+            return completed.notices;
+          }
           // The parent's call returned the running acknowledgement, so the legacy after-hook never saw this answer: its role
           // observations (return / run signals, the attempt's end for re-dispatch checks) are made now, after the host-budget
           // settle above and before `finish()` attaches or drops the authority request — the foreground order. Only a child that
@@ -4514,7 +4634,11 @@ export async function registerV2Hooks(
         }),
       });
       const closing = processor;
-      closeAttempt = (attempt, cause) => closing.closeUnknown(attempt, cause);
+      // A continued dispatch the registry closes gets no `continued` role completion: its deferred end-of-call work runs here.
+      closeAttempt = (attempt, cause) => {
+        runDeferredRoleEnd(attempt.callID);
+        return closing.closeUnknown(attempt, cause);
+      };
       // Memo §11.3: an adopted `inflight` record without `processed` is recovered through the child's own history: finished ->
       // process; otherwise lost. The attempt is re-registered first so the processor has its key; a failure leaves it to the sweep.
       recoverInflight = (sessionID) => {
@@ -4544,6 +4668,8 @@ export async function registerV2Hooks(
             ? inflight.acknowledge(callID, child, { userBackgrounded: true, ...(holdHandle === undefined ? {} : { hold: { handle: holdHandle } }) })
             : undefined;
           if (attempt === undefined) continue;
+          // `routing.continuation.budget`: a dispatch registered again (a restart, a handover) is never continued.
+          attempt.noContinuation = true;
           recovering.add(callID);
           restoredDispatches.delete(callID);
           restoredDispatches.set(callID, restoredDispatchOf(rec.dispatch));
@@ -5181,6 +5307,14 @@ export async function registerV2Hooks(
               if (capacity !== null) timings?.onCapacitySignal(sid, capacity, nowMs());
             } else if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
               const outcome = event.type === "session.execution.succeeded" ? "succeeded" : event.type === "session.execution.failed" ? "failed" : "interrupted";
+              if (outcome === "interrupted") {
+                // `routing.continuation.budget`: an interrupt of a parent stops its running continuations (one `interrupted` verdict
+                // each) and keeps its dispatches acknowledged before it from being continued. An idle parent's interrupt sends no event.
+                sessionInterrupts.delete(sid);
+                sessionInterrupts.set(sid, nowMs());
+                while (sessionInterrupts.size > MAX_DEFERRED_ROLE_ENDS) sessionInterrupts.delete(sessionInterrupts.keys().next().value!);
+                executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: sid });
+              }
               const created: unknown = (event as { created?: unknown }).created;
               const at = created instanceof Date ? created.getTime() : typeof created === "number" ? created : nowMs();
               // QA-2.1-21: the end handling is background work from its first await on (the timing store writes to disk
@@ -5224,7 +5358,8 @@ export async function registerV2Hooks(
                   // DF-1-4: a `child-ended` attempt met an end before its turn had an answer to read: this end delivers it.
                   if (attempt.state === "acknowledged" || attempt.state === "child-ended") trackBackground(processor.process(sid, { kind: "end-event", outcome, eventID: event.id, at }));
                   // A foreground attempt was finished in-line at its completed result: its end event is expected, not a stray one.
-                  else if (attempt.state !== "foreground") ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
+                  // `continuing`: the continued child's own end (its round 2); the router's continuation settles that attempt.
+                  else if (attempt.state !== "foreground" && attempt.state !== "continuing") ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
                 } else if (sessionKinds.get(sid) !== "root") {
                   // A session whose kind is not yet known may be a child whose acknowledgement is still to come (bounded, TTL).
                   inflight.noteEarlyEnd(sid, { outcome, eventID: event.id, at });

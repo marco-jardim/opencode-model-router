@@ -2327,7 +2327,8 @@ export function renderHeld(items: readonly HeldEntryView[]): string | undefined 
 /** `in-flight` (order 50): background dispatches that have not ended. `now` is epoch ms. */
 export function renderInFlight(attempts: readonly Attempt[], now: number): string | undefined {
   // 3.1.7 W5: plan children are the executor's (the `plan` provider shows them), not background dispatches of the orchestrator.
-  const live = attempts.filter((a) => a.state === "acknowledged" && !isExecutorOwned(a));
+  // A held dispatch the router is continuing (`continuing`) has not ended either.
+  const live = attempts.filter((a) => (a.state === "acknowledged" || a.state === "continuing") && !isExecutorOwned(a));
   if (live.length === 0) return undefined;
   return [
     `[router] In flight (background): ${live.length}`,

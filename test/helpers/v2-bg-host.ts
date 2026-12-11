@@ -117,6 +117,11 @@ export interface BootOptions {
    * user of `bootBgHost` sees the host exactly as before.
    */
   nativeSubagent?: NativeSubagentStub;
+  /**
+   * Hands the adapter the plugin ports `src/v2.ts` wires (the outcome ingest, the budget snapshot, the executor child-guard port),
+   * as a production host does. Off by default: every other user of `bootBgHost` sees the adapter exactly as before.
+   */
+  productionPorts?: boolean;
 }
 
 /** One call of the stub native `subagent` tool: its args and the agent of the tool context it ran in. */
@@ -129,6 +134,8 @@ export interface NativeSubagentCall {
   callID: unknown;
   /** #174: the tool context's `progress` (the host reports the child it created through it); absent when the context has none. */
   progress?: (metadata: Record<string, unknown>) => Promise<void>;
+  /** The tool context's abort signal (the runner's combined signal); absent when the context has none. */
+  signal?: AbortSignal;
 }
 
 export interface NativeSubagentStub {
@@ -233,13 +240,14 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   const nativeTools = stub === undefined ? {} : {
     list: async () => [{
       id: "subagent",
-      execute: async (args: Record<string, unknown>, toolContext: { agent?: unknown; sessionID?: unknown; messageID?: unknown; id?: unknown; progress?: unknown }) => {
+      execute: async (args: Record<string, unknown>, toolContext: { agent?: unknown; sessionID?: unknown; messageID?: unknown; id?: unknown; progress?: unknown; signal?: unknown }) => {
         const progress = toolContext.progress;
         const call: NativeSubagentCall = {
           args, agent: toolContext.agent, sessionID: toolContext.sessionID, messageID: toolContext.messageID, callID: toolContext.id,
           ...(typeof progress === "function"
             ? { progress: async (metadata: Record<string, unknown>) => { await Reflect.apply(progress, toolContext, [metadata]); } }
             : {}),
+          ...(toolContext.signal instanceof AbortSignal ? { signal: toolContext.signal } : {}),
         };
         stub.calls.push(call);
         if (stub.respond !== undefined) return stub.respond(call);
@@ -293,7 +301,17 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
   // DF-1.1-1: with the native `subagent` stub, the real v2 runtime (as src/v2.ts builds it) runs the graders through it.
   const runtime = stub === undefined ? undefined : createV2Runtime(ctx as unknown as Parameters<typeof createV2Runtime>[0]);
 
+  // `productionPorts`: the plugin ports src/v2.ts hands the adapter (each captured from the plugin's own callback, as there).
+  type AdapterOptions = NonNullable<Parameters<typeof registerV2Hooks>[3]>;
+  const ports: { ingest?: AdapterOptions["ingest"]; budgetSnapshot?: AdapterOptions["budgetSnapshot"]; executorChildGuard?: AdapterOptions["executorChildGuard"] } = {};
+  const portCallbacks = options.productionPorts !== true ? {} : {
+    routerOnIngest: (created: NonNullable<AdapterOptions["ingest"]>) => { ports.ingest = created; },
+    routerOnBudgetSnapshot: (read: NonNullable<AdapterOptions["budgetSnapshot"]>) => { ports.budgetSnapshot = read; },
+    routerOnExecutorChildGuard: (port: NonNullable<AdapterOptions["executorChildGuard"]>) => { ports.executorChildGuard = port; },
+  };
+
   const hooks = await ModelRouterPlugin({
+    ...portCallbacks,
     directory: project,
     worktree: project,
     project: {},
@@ -325,6 +343,9 @@ export async function bootBgHost(options: BootOptions = {}): Promise<BgHost> {
 
   const cleanup = await registerV2Hooks(ctx as unknown as Context, seen, runtime, {
     observations: options.routerHost === "v1" ? undefined : options.observations,
+    ...(ports.ingest === undefined ? {} : { ingest: ports.ingest }),
+    ...(ports.budgetSnapshot === undefined ? {} : { budgetSnapshot: ports.budgetSnapshot }),
+    ...(ports.executorChildGuard === undefined ? {} : { executorChildGuard: ports.executorChildGuard }),
   });
 
   const turns = async (n = 40): Promise<void> => {
