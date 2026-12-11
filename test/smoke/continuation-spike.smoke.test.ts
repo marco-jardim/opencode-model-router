@@ -15,7 +15,10 @@
  * - Scenarios (-t fragments): "S-A native" (plugin calls the native `subagent` tool, the product runner's call shape), "S-A2 runner"
  *   (the product's own `childRunner.run({ resumeSessionID })`, imported into the probe plugin), "S-B synthetic" (`session.synthetic`
  *   with `resume: true` posted to the child), "S-C idle-root" (interrupt of an idle root), "S-D active-root" (interrupt of an active
- *   root while a plugin-started continuation runs).
+ *   root while a plugin-started continuation runs), "S-E held-role-budget" (the case the feature is for: an `explorer` role child under
+ *   roles mode, enforcement enforced and `VERIFY: required`, whose result the router HOLDS, stops on its 3-call budget and answers
+ *   `NEED MORE: budget`; the router's verdict reaches the root (the baseline), then the product's runner continues it with
+ *   `internal: false`). S-E loads the roles lane's host options (test/smoke/roles.smoke.test.ts:134-155, 1018-1020) next to the probe.
  *
  * How the plugin makes a call OUTSIDE a hook callback: the probe plugin polls its own directory every 100 ms from a `setInterval`
  * created in `setup`; the test drops `cmd-<n>.json` there and the timer runs the call and appends `{ kind: "result" }` to `cont.jsonl`.
@@ -26,6 +29,7 @@
  * so the continuation's prompt text does not matter). The root's second request after a report is answered CHILD_OK.
  */
 import { afterAll, describe, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -33,8 +37,9 @@ import { pathToFileURL } from "node:url";
 import { historyHasEntry, lastAssistantReply, messageText, newestEntryId } from "../../src/compat/child-history";
 import { runnerDescription } from "../../src/router/sessions";
 import {
-  ROOT, RoutingHost, arr, clip, delay, evidenceHostVersion, jsonl, newReportsIn, obj, ref, reportBlocksIn, reportsIn, runScenario, stopAllHosts, str, waitFor,
-  type HostOptions, type Obj, type Scenario, type WireRequest,
+  ROOT, RoutingHost, arr, clip, decodeScriptsForEvidence, delay, evidenceHostVersion, jsonl, newReportsIn, obj, ref, reportBlocksIn, reportsIn, runScenario, scriptLine,
+  stopAllHosts, str, waitFor,
+  type HostOptions, type Obj, type Scenario, type ScriptStep, type WireRequest,
 } from "./helpers/routing-host";
 
 const RUN = process.env.RUN_OC_SMOKE_CONTINUATION_SPIKE === "1";
@@ -128,6 +133,7 @@ export default {id:'continuation-probe',async setup(ctx){
    try{
     const done=await runtime.withToolContext(context,()=>runtime.childRunner.run({
      parentSessionID:c.root,agent:c.agent,model:c.model,prompt:c.prompt,resumeSessionID:c.child,
+     ...(c.internal===undefined?{}:{internal:c.internal}),
      onCreated:async(id)=>{callbacks.push({at:Date.now(),what:'onCreated',id});},
      onConfirmed:async(id)=>{callbacks.push({at:Date.now(),what:'onConfirmed',id});},
     }),{retain:false});
@@ -220,7 +226,7 @@ async function withRig(id: string, expectation: string, body: (rig: Rig, s: Scen
       await waitFor("the continuation probe plugin to log ready", async () => (await channel.lines()).find(l => l.kind === "ready"), 15_000, 100);
       await body({ host, channel, timings, script: { holdSecondMs: 0 } }, s);
     } catch (error) {
-      if (host !== undefined) s.observed.failureSnapshot = await host.failureSnapshot().catch((snapshotError: unknown) => ({ snapshotFailed: String(snapshotError) }));
+      if (host !== undefined) s.observed.failureSnapshot = decodeScriptsForEvidence(await host.failureSnapshot().catch((snapshotError: unknown) => ({ snapshotFailed: String(snapshotError) })));
       throw error;
     } finally {
       timings.scenarioTotal = Date.now() - startedAt;
@@ -257,7 +263,8 @@ function textsOf(request: WireRequest): string[] {
 const carriesReply = (request: WireRequest, reply: string): boolean => textsOf(request).some(t => new RegExp(`(^|[\\s>])${reply}([\\s<]|$)`).test(t));
 const summarize = (history: readonly unknown[]): Obj[] => history.map(m => {
   const entry = obj(m);
-  return { id: entry.id, type: entry.type, finish: entry.finish, outcome: entry.outcome, text: clip(messageText(m), 200) };
+  // A role child's first prompt carries a base64 script (with absolute paths): decoded (and redacted) before it is clipped.
+  return { id: entry.id, type: entry.type, finish: entry.finish, outcome: entry.outcome, text: clip(decodeScriptsForEvidence(messageText(m)), 200) };
 });
 
 /** Events of the named sessions since `since` (epoch ms the probe received them), oldest first, times relative to `since`. */
@@ -352,7 +359,7 @@ async function collect(rig: Rig, p: Prepared, before: Before, commandName: strin
   const strict = p.marker === undefined ? undefined : lastAssistantReply(history, { final: true, after: { id: p.marker, prompt } });
   const newest = lastAssistantReply(history, { final: true });
   const childRequests = host.requestsOf(p.child).slice(p.childRequests).map(r => ({
-    seq: r.seq, kind: r.kind, agent: r.agent, catalogModel: r.catalogModel, reply: r.reply, messages: r.messages.length, lastText: clip(r.lastText, 200),
+    seq: r.seq, kind: r.kind, agent: r.agent, catalogModel: r.catalogModel, reply: r.reply, messages: r.messages.length, lastText: clip(decodeScriptsForEvidence(r.lastText), 200),
   }));
   const rootRequests = host.requestsOf(p.root).slice(p.rootRequests).map(r => ({
     seq: r.seq, kind: r.kind, reply: r.reply, toolResult: r.toolResult, messages: r.messages.length, lastText: clip(r.lastText, 300),
@@ -439,6 +446,82 @@ async function continuationScenario(id: string, expectation: string, op: Op): Pr
     s.verdict(true, `the child had reported ${FIRST_REPLY} to an idle root; the plugin made the ${op} call and the host answered (accepted=${String(value.accepted)}); the record holds what followed`);
   });
 }
+
+// ------------------------------------------------------------------------ S-E: a held role child ----
+const ROLE_AGENT = "explorer";
+/** In the child's first answer only; the root must not see it before the router's verdict (the child's result is held). */
+const PARTIAL_MARK = "S-E-PARTIAL";
+/** In the child's answer to the continuation only. */
+const DONE_MARK = "S-E-CONTINUED";
+const BUDGET_FINAL = `NEED MORE: budget\n${PARTIAL_MARK} read e0.txt to e2.txt; e3.txt and e4.txt remain`;
+const CONTINUED_FINAL = `DONE: ${DONE_MARK} nothing left to read`;
+
+/**
+ * The repository the roles lane gives its project (test/smoke/roles.smoke.test.ts:75-121, `makeWorld`), without the worktrees: a git
+ * repository with e0.txt..e7.txt, built BEFORE the host starts (the router lists worktrees when it registers the role agents).
+ */
+async function makeRoleWorld(root: string, project: string): Promise<void> {
+  const emptyConfig = path.join(root, "empty.gitconfig");
+  await writeFile(emptyConfig, "");
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: emptyConfig, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (...args: string[]) => execFileSync("git", [
+    "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false", "-c", "core.hooksPath=", "-c", "commit.gpgsign=false", ...args,
+  ], { cwd: project, encoding: "utf8", windowsHide: true, env });
+  git("init", "-q", "-b", "main");
+  await writeFile(path.join(project, "m.txt"), "main\n");
+  await writeFile(path.join(project, "parser.ts"), "export function parse(text: string): string[] {\n  return text.split(' ');\n}\n");
+  for (let i = 0; i < 8; i++) await writeFile(path.join(project, `e${i}.txt`), "main\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "init");
+}
+
+/** One thing the root's provider requests carried about the child (or from the router), the first time it appeared. */
+interface ChildBlock { seq: number; reply: string; toolResult: boolean; kinds: string[]; verdict: string | undefined; full: string }
+/** Every text of a provider request, tool-result contents included. */
+function blockTexts(request: WireRequest): string[] {
+  const texts: string[] = [];
+  const add = (value: unknown): void => {
+    if (typeof value === "string") { texts.push(value); return; }
+    for (const part of arr(value).map(obj)) {
+      if (typeof part.text === "string") texts.push(part.text);
+      else if (part.content !== undefined) add(part.content);
+    }
+  };
+  for (const message of request.messages) add(message.content);
+  return texts;
+}
+function kindsOf(text: string): string[] {
+  const kinds: string[] = [];
+  if (/<subagent\b[^>]*state="held"/.test(text)) kinds.push("held-placeholder");
+  if (/<router-verdict\b/.test(text)) kinds.push("router-verdict");
+  if (/<background-result\b/.test(text) && !/<router-verdict\b/.test(text)) kinds.push("background-result");
+  if (/\[router budget\]/.test(text)) kinds.push("budget-notice");
+  if (/working in the background/.test(text)) kinds.push("running-acknowledgement");
+  if (text.includes(PARTIAL_MARK)) kinds.push("carries-the-childs-first-answer");
+  if (text.includes(DONE_MARK)) kinds.push("carries-the-continuation-answer");
+  return kinds;
+}
+/** The root's requests in order; each text about the child (or a router line) once, at the first request that carried it. The router's per-turn `<router-state>` tail is left out. */
+function blocksAbout(host: RoutingHost, root: string, child: string): ChildBlock[] {
+  const seen = new Set<string>();
+  const found: ChildBlock[] = [];
+  for (const request of host.requestsOf(root)) {
+    for (const text of blockTexts(request)) {
+      if (text === "" || seen.has(text) || text.trimStart().startsWith("<router-state>")) continue;
+      if (!text.includes(child) && !/\[router|<router-verdict|<background-result/.test(text)) continue;
+      seen.add(text);
+      found.push({ seq: request.seq, reply: request.reply, toolResult: request.toolResult, kinds: kindsOf(text), verdict: /<router-verdict\b[^>]*\bverdict="([^"]*)"/.exec(text)?.[1], full: text });
+    }
+  }
+  return found;
+}
+/** A text as lines of at most 500 characters: the record's global 600-character clip then loses nothing. */
+const verbatim = (text: string, max = 4_000): string[] => text.slice(0, max).split(/\r?\n/).flatMap(line => line.match(/.{1,500}/gs) ?? [""]);
+const blockView = (b: ChildBlock): Obj => ({ seq: b.seq, rootReply: b.reply, afterAToolResult: b.toolResult, kinds: b.kinds, verdict: b.verdict, text: verbatim(b.full) });
+const toolStatesOf = (history: readonly unknown[]): Obj[] => history.flatMap(m => arr(obj(m).content).map(obj)).filter(part => part.type === "tool").map(part => {
+  const state = obj(part.state);
+  return { tool: str(part.tool) ?? str(part.name), status: state.status, errorType: obj(state.error).type, errorMessage: clip(obj(state.error).message, 300) };
+});
 
 // ------------------------------------------------------------------------------- the scenarios ----
 d("continuation spike: can the plugin continue a background child that already reported? (OpenCode 2.x real host)", () => {
@@ -538,5 +621,146 @@ d("continuation spike: can the plugin continue a background child that already r
       if (!rootWasActive || !childWasActive) throw new Error(`the scenario did not happen as designed: at the interrupt the root was ${rootWasActive ? "" : "NOT "}active and the child was ${childWasActive ? "" : "NOT "}active (active: ${JSON.stringify(activeAtInterrupt)}); seen: ${await seenOf(host, ids)()}`);
       s.verdict(true, `root and child were both running when the root was interrupted (the interrupt ${failure === undefined ? "was answered" : "failed"}); the record holds the samples and events`);
     });
+  }, 450_000);
+
+  it("S-E held-role-budget: a held explorer child stops on its budget (NEED MORE: budget), the router's verdict reaches the root, then the product's runner continues it with internal false (record only)", async () => {
+    await withRig(
+      "S-E-held-role-budget",
+      "RECORD (no hypothesis asserted): under roles mode with enforcement enforced, an explorer role child dispatched with VERIFY: required and a 3-call budget attempts 5 reads and answers NEED MORE: budget; the router holds its result and the root gets the placeholder, then the router's verdict and the budget notice (BASELINE, as today). Then the plugin continues the same child with the product's runner (childRunner.run({ resumeSessionID, agent, model, internal: false })), the child answering DONE with no tool call: accepted or refused; the agent and model of the child's new provider request; the runner's result text; what the root receives about the child afterwards (a raw second report, the placeholder, the router's neutral runner line, a second verdict, an annotation) and which of it starts a root turn; router log lines, warnings and decision rows; tool hooks during the plugin's call.",
+      async (rig, s) => {
+        const { host } = rig;
+        try {
+          host.awaitBackgroundChildren = true;
+          const root = await host.newRoot("S-E root", undefined, host.project, []);
+          // The scripted answer to the continuation: a request of the role agent in a child session whose last user text is the continuation prompt.
+          host.provider.replyRules.push(request => (
+            request.session !== undefined && request.session !== root && request.agent === ROLE_AGENT && !request.toolResult && request.lastText.includes(CONTINUE_PROMPT)
+              ? { text: CONTINUED_FINAL } : undefined));
+          const reads: ScriptStep[] = ["e0.txt", "e1.txt", "e2.txt", "e3.txt", "e4.txt"].map(file => ({ tool: "read", input: { path: path.join(host.project, file) } }));
+          // The dispatch text of the roles lane for a verified role dispatch (roles.smoke.test.ts:1041: route line, VERIFY: required, TASK, [acceptance] criteria),
+          // with the budget script of the lane's budget case (1025-1026).
+          const input: Obj = {
+            agent: ROLE_AGENT, description: "S-E held role budget", background: false,
+            prompt: [
+              "[route class=search risk=low scope=single tier=fast]", "VERIFY: required", "TASK: read the five e files",
+              scriptLine(reads, BUDGET_FINAL),
+              "[acceptance]", "criteria: the reply says which e files were read", "[/acceptance]",
+            ].join("\n"),
+          };
+          const startedAt = Date.now();
+          const call = await host.dispatch(root, input);
+          const child = call.childID;
+          const ids = { root, child };
+          const output = obj(obj(call.after.result).output);
+          s.observed.dispatch = { callID: call.callID, parentToolStatus: call.after.status, parentToolError: clip(call.after.error, 600), parentToolOutput: clip(output, 600), hookInputAfterTheRouter: call.before.input, child };
+          if (output.status !== "running") throw new Error(`the role dispatch was not answered with a running acknowledgement (status ${JSON.stringify(output.status)}; error ${JSON.stringify(clip(call.after.error, 400))}); seen: ${await seenOf(host, ids)()}`);
+          await needed("a root provider request carrying the router's verdict about the child", () => (blocksAbout(host, root, child).some(b => b.kinds.includes("router-verdict")) ? true : undefined), 120_000, seenOf(host, ids));
+          await host.settle(root);
+          await delay(1_000);
+          await host.settle(root);
+          rig.timings.dispatchToVerdictAndIdle = Date.now() - startedAt;
+          await waitFor("the budget signal row", async () => ((await host.decisionRows()).some(r => r.childSessionID === child && r.reason.startsWith("note:signal:budget:")) ? true : undefined), 40_000, 500).then(() => undefined, (error: unknown) => { s.notes.push(`no budget signal row within 40 s before the plugin call: ${String(error)}`); });
+
+          // ---- BASELINE: what the router does today with that result (nothing of the plugin has happened yet) ----
+          const info = await host.client.session.get({ sessionID: child });
+          const history = await host.client.session.context({ sessionID: child });
+          const baseline = blocksAbout(host, root, child);
+          const firstAnswer = lastAssistantReply(history, { final: true });
+          const rowsBaseline = (await host.decisionRows()).map(r => ({ decisionID: r.decisionID, reason: r.reason, role: r.role, tier: r.tier, binding: r.binding, resume: r.resume, childSessionID: r.childSessionID, signal: r.signal, detection: r.detection }));
+          const evaluates = (await host.events()).filter(e => e.type === "probe.lifecycle" && e.point === "evaluate" && e.sessionID === child)
+            .map(e => ({ action: e.action, resources: e.resources, effectIn: e.effectIn, effectOut: e.effectOut, messageIn: clip(e.messageIn, 300) }));
+          s.observed.baseline = {
+            childSession: { agent: info.agent, model: info.model === undefined ? undefined : ref(info.model), outcome: info.outcome, parentID: info.parentID },
+            rootSawAboutTheChildInOrder: baseline.map(blockView),
+            rootTurns: host.requestsOf(root).filter(r => r.kind === "primary").map(r => ({ seq: r.seq, reply: r.reply, afterAToolResult: r.toolResult, messages: r.messages.length })),
+            childToolStates: toolStatesOf(history),
+            childPermissionEvaluations: evaluates,
+            childFirstAnswer: firstAnswer ?? null,
+            childRequests: host.requestsOf(child).map(r => ({ seq: r.seq, kind: r.kind, agent: r.agent, catalogModel: r.catalogModel, reply: r.reply })),
+            decisionRows: rowsBaseline,
+            gradersThatReachedTheProvider: host.provider.graders,
+            routerWarningLines: host.routerLogLines(), hostErrors: host.errorLines(), providerErrors: host.provider.errors,
+            childHistory: summarize(history),
+            activeNow: await activeIDs(host),
+          };
+          // The baseline must be the designed scenario, or the continuation measures nothing.
+          const verdictBlock = baseline.find(b => b.kinds.includes("router-verdict"));
+          const placeholder = baseline.find(b => b.kinds.includes("held-placeholder"));
+          const rawBeforeVerdict = baseline.filter(b => verdictBlock !== undefined && b.seq < verdictBlock.seq && b.kinds.includes("carries-the-childs-first-answer"));
+          const problems: string[] = [];
+          if (info.agent !== ROLE_AGENT) problems.push(`the child's agent is ${JSON.stringify(info.agent)}, not the role agent ${ROLE_AGENT}`);
+          if (placeholder === undefined) problems.push("the root never received the router's held placeholder for the child");
+          if (verdictBlock === undefined) problems.push("the root never received the router's verdict");
+          if (placeholder !== undefined && verdictBlock !== undefined && placeholder.seq > verdictBlock.seq) problems.push(`the placeholder (request #${placeholder.seq}) came after the verdict (#${verdictBlock.seq})`);
+          if (rawBeforeVerdict.length > 0) problems.push(`the root received the child's own text before the verdict (request #${rawBeforeVerdict[0]!.seq})`);
+          if (!(firstAnswer?.text ?? "").includes("NEED MORE: budget")) problems.push(`the child's first answer was not the budget claim (${JSON.stringify(clip(firstAnswer?.text, 200))})`);
+          if (problems.length > 0) throw new Error(`the baseline is not the designed scenario: ${problems.join("; ")}; seen: ${await seenOf(host, ids)()}`);
+
+          // ---- CONTINUATION through the product's runner, internal: false (S-A2 passed no `internal`: the runner then recorded the child as its own) ----
+          const p: Prepared = {
+            root, child, agent: str(info.agent) ?? ROLE_AGENT,
+            model: info.model === undefined ? undefined : ref(info.model),
+            modelObject: info.model === undefined ? undefined : { providerID: info.model.providerID, modelID: info.model.id, ...(info.model.variant === undefined ? {} : { variant: info.model.variant }) },
+            marker: newestEntryId(history), rootRequests: host.requestsOf(root).length, childRequests: host.requestsOf(child).length,
+            knownReports: reportBlocksIn(host.requestsOf(root), child),
+          };
+          const outputBefore = host.tail(100_000_000).length;
+          const before = await beforeCall(host);
+          const command: Obj = {
+            op: "runner-resume", root, child, agent: p.agent, prompt: CONTINUE_PROMPT, model: p.modelObject, internal: false,
+            runnerModuleUrl: pathToFileURL(path.join(ROOT, "src", "compat", "v2-client.ts")).href,
+          };
+          s.observed.call = {
+            op: "runner-resume", internal: false,
+            how: "createV2Runtime(ctx).childRunner.run({ resumeSessionID: child, agent, model, prompt, internal: false }) inside withToolContext(rebuilt root context, { retain: false }) [src/compat/v2-client.ts:224-449, src/compat/v2-hooks.ts:2051]",
+            command: { ...command, runnerModuleUrl: "<this checkout>/src/compat/v2-client.ts" },
+          };
+          const name = await rig.channel.send(command);
+          const answer = await rig.channel.result(name, 150_000);
+          rig.timings.commandIssuedToPluginAnswer = Date.now() - before.issuedAt;
+          s.observed.pluginAnswer = { cmd: answer.cmd, op: answer.op, handlerError: answer.error, value: answer.value };
+          if (answer.error !== undefined) throw new Error(`the probe plugin could not make the call at all (not a host answer): ${JSON.stringify(clip(answer.error, 600))}`);
+          const value = obj(answer.value);
+
+          // ---- what followed ----
+          const observed = await observeContinuation(rig, p, before, name, CONTINUE_PROMPT, 30_000);
+          const after = blocksAbout(host, root, child);
+          const known = new Set(baseline.map(b => b.full));
+          const fresh = after.filter(b => !known.has(b.full));
+          const newChildRequests = host.requestsOf(child).slice(p.childRequests);
+          const childNow = await host.client.session.get({ sessionID: child });
+          const rootNow = await host.client.session.get({ sessionID: root });
+          s.observed.afterContinuation = {
+            ...observed,
+            pluginAnswerWasAccepted: value.accepted,
+            runnerResult: value.result ?? null,
+            childNewProviderRequests: newChildRequests.map(r => ({ seq: r.seq, kind: r.kind, agent: r.agent, catalogModel: r.catalogModel, reply: r.reply })),
+            childStillTheRoleAgent: newChildRequests.length === 0 ? undefined : newChildRequests.every(r => r.agent === p.agent),
+            childOnTheSameModel: newChildRequests.length === 0 ? undefined : newChildRequests.every(r => r.catalogModel === p.model),
+            modelOfTheChildBefore: [...new Set(host.requestsOf(child).slice(0, p.childRequests).map(r => r.catalogModel))],
+            newThingsTheRootReceivedAboutTheChild: fresh.map(blockView),
+            rootTurnsAfterTheCall: host.requestsOf(root).slice(p.rootRequests).filter(r => r.kind === "primary").map(r => ({ seq: r.seq, reply: r.reply, afterAToolResult: r.toolResult, messages: r.messages.length })),
+            finalState: {
+              child: { agent: childNow.agent, model: childNow.model === undefined ? undefined : ref(childNow.model), outcome: childNow.outcome, active: await isActive(host, child), toolStates: toolStatesOf(await host.client.session.context({ sessionID: child })) },
+              root: { outcome: rootNow.outcome, active: await isActive(host, root) },
+            },
+            hostLogLinesSinceTheCall: host.tail(100_000_000).slice(outputBefore).split(/\r?\n/).filter(line => /router|budget|verdict|held|complet|resume/i.test(line)).slice(0, 80).map(line => clip(line, 400)),
+          };
+          s.observed.routerFootprint = await routerFootprint(host, before);
+          rig.timings.callToEndOfObservation = Date.now() - before.issuedAt;
+          s.verdict(true, `a held explorer child stopped on its budget and the root got the placeholder and then the router's verdict (${verdictBlock!.verdict ?? "no verdict word"}); the plugin made the runner call and it ${value.accepted === true ? "was accepted" : "was refused or failed"}; the record holds the baseline and what followed`);
+        } finally {
+          // The child's prompt carries a base64 script with absolute paths: decode (and redact) it before the record's clip can cut it.
+          for (const key of Object.keys(s.observed)) s.observed[key] = decodeScriptsForEvidence(s.observed[key]);
+        }
+      },
+      {
+        longPaths: true,
+        prepare: async ({ root, project }) => { await makeRoleWorld(root, project); },
+        routing: { engine: "enforce", delegation: "roles" },
+        overrides: { roleAgents: { explorer: { budget: { fast: 3 } } }, enforcement: { mode: "enforced", verify: { minGraderTier: "heavy" } } },
+        probe: { lifecycle: true },
+      },
+    );
   }, 450_000);
 });
