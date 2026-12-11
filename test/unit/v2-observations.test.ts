@@ -16,7 +16,7 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 vi.mock("../../src/index", () => ({ default: vi.fn() }));
 vi.mock("../../src/compat/v2-client", () => ({ createV2Runtime: vi.fn(() => ({ client: {} })) }));
-vi.mock("../../src/compat/v2-hooks", () => ({ registerV2Hooks: vi.fn() }));
+vi.mock("../../src/compat/v2-hooks", () => ({ registerV2Hooks: vi.fn(), createV2HealthResolverSource: vi.fn(() => () => undefined) }));
 
 const effect = () => ({ family: "completion-effect" as const, effect: "finish-dispatch" as const, source: "test",
   parentSessionID: "parent", callID: "call", childSessionID: "child" });

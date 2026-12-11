@@ -9,6 +9,7 @@ import {
 import { createVerificationWiring, type PreparedVerification } from "../../src/verify/wiring";
 import { createDeadline } from "../../src/verify/deterministic";
 import type { RouterConfig } from "../../src/router/config";
+import type { HealthResolver } from "../../src/router/health";
 import * as routerConfig from "../../src/router/config";
 import ModelRouterPlugin from "../../src/index";
 import { ResumeRejectedError, type ChildSessionRequest, type RouterPluginInput } from "../../src/compat/child-session";
@@ -873,13 +874,14 @@ describe("native v2 child runner", () => {
       healthCheck: { enabled: true },
     } as unknown as RouterConfig;
     // A health signal, not a thrown grader error, is what moves the grader up a tier.
-    const resolver = {
+    const resolver: HealthResolver = {
       tierHealth: async () => "down",
       resolveTier: async (requested: string) => ({ tier: "heavy", changed: requested !== "heavy" }),
+      modelDown: async () => true,
     };
     const wiring = createVerificationWiring({
       client: runtime.client, childRunner: runtime.childRunner, directory: "/project",
-      getConfig: () => cfg, healthResolver: () => resolver as any,
+      getConfig: () => cfg, healthResolver: () => resolver,
     });
     const dispatched: unknown[] = [];
     execute.mockImplementation(async (input: unknown, ctx: ToolContext) => {
@@ -903,13 +905,14 @@ describe("native v2 child runner", () => {
       presets: { p: { fast: { model: "p/fast-m" }, medium: { model: "p/medium-m" }, heavy: { model: "p/heavy-m" } } },
       healthCheck: { enabled: true },
     } as unknown as RouterConfig;
-    const resolver = {
+    const resolver: HealthResolver = {
       tierHealth: async () => "up",
       resolveTier: async (requested: string) => ({ tier: requested, changed: false }),
+      modelDown: async () => false,
     };
     const wiring = createVerificationWiring({
       client: runtime.client, childRunner: runtime.childRunner, directory: "/project",
-      getConfig: () => cfg, healthResolver: () => resolver as any,
+      getConfig: () => cfg, healthResolver: () => resolver,
     });
     const dispatched: unknown[] = [];
     execute.mockImplementation(async (input: unknown) => {

@@ -189,6 +189,29 @@ export interface WireRequest {
   toolResult: boolean;
   reply: "tool" | "text" | "grader";
 }
+/** The fake key the smoke hosts' providers are configured with (`settings.apiKey`); a bearer carrying it is what the router's health probe should send. */
+export const SMOKE_API_KEY = "keyless-smoke-fake";
+/**
+ * One `GET <baseURL>/models` the provider received (the router's opt-in `healthCheck` probe, or anything else that lists models). The
+ * `Authorization` header's VALUE is never kept, only its kind (and whether it is the smoke key), so evidence can name a probe without
+ * carrying a credential. Header presence is recorded for the two headers the host's own Anthropic SDK requests carry and the router's
+ * plain `fetch` does not, so a host-originated GET can be told from the router's.
+ */
+export interface ModelsRequest {
+  /** Order against the model requests: the sequence number of {@link WireRequest.seq} when the provider answered with a list, else the last number issued (an unanswered GET takes none). */
+  seq: number;
+  path: string;
+  /** Whether the provider answered with a model list (`listedModelIds` was configured) or with a 404. */
+  answered: boolean;
+  /** `absent`: no Authorization header; `bearer`: `Bearer <something>`; `other`: any other scheme. */
+  authorization: "absent" | "bearer" | "other";
+  /** The bearer is exactly {@link SMOKE_API_KEY} (the key the host's provider config holds). */
+  configuredKey: boolean;
+  /** Presence only: an `x-api-key` header (the Anthropic SDK's auth header, which the host's own requests send). */
+  hasXApiKey: boolean;
+  /** Presence only: an `anthropic-version` header (the Anthropic SDK sends it on every request). */
+  hasAnthropicVersion: boolean;
+}
 const GRADER_MARK = "independent, skeptical verification grader";
 /** One scripted step of a child (`CHILD_SCRIPT64`, see RoutingProvider.childScript). */
 export interface ScriptStep { readonly tool: string; readonly input: Obj }
@@ -212,6 +235,13 @@ export interface ReplyOverride { readonly text?: string; readonly tool?: string;
  * Reported input tokens are body-length/4 so the context growth of a resumed child is visible in the host's own totals. */
 export class RoutingProvider {
   readonly requests: WireRequest[] = [];
+  /** Every `GET …/models` received, answered or not (see {@link listedModelIds}); empty unless something lists models (the router's `healthCheck` probe). */
+  readonly modelListings: ModelsRequest[] = [];
+  /**
+   * Opt-in: the model ids `GET …/models` lists, as the provider's own ids (no `provider/` prefix: `claude-sonnet-5-5`). Undefined (the
+   * default): the route answers 404, as it always did, so no lane changes behaviour. A `healthCheck` test sets it (before its first dispatch).
+   */
+  listedModelIds: string[] | undefined = undefined;
   readonly errors: string[] = [];
   readonly graderVerdicts: boolean[] = [];
   graders = 0;
@@ -245,6 +275,24 @@ export class RoutingProvider {
       const raw = Buffer.concat(chunks).toString();
       const header = (key: string) => { const value = req.headers[key]; return Array.isArray(value) ? value[0] : value; };
       const url = req.url ?? "";
+      // The router's opt-in `healthCheck` probe: GET <baseURL>/models (baseURL ends in /v1, see `start`). Every such GET is recorded; it is
+      // answered with the list only when `listedModelIds` is set, else 404 like any other non-POST (and takes no sequence number).
+      const pathname = url.split("?")[0] ?? "";
+      if (req.method === "GET" && /\/models\/?$/.test(pathname)) {
+        const authorization = header("authorization");
+        const listed = this.listedModelIds;
+        this.modelListings.push({
+          seq: listed === undefined ? this.sequence : ++this.sequence, path: pathname, answered: listed !== undefined,
+          authorization: authorization === undefined ? "absent" : /^Bearer\s+\S+/i.test(authorization) ? "bearer" : "other",
+          configuredKey: authorization === `Bearer ${SMOKE_API_KEY}`,
+          hasXApiKey: header("x-api-key") !== undefined,
+          hasAnthropicVersion: header("anthropic-version") !== undefined,
+        });
+        if (listed === undefined) { res.writeHead(404).end(); return; }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: listed.map(id => ({ id, object: "model" })) }));
+        return;
+      }
       if (req.method !== "POST") { res.writeHead(404).end(); return; }
       const body = obj(JSON.parse(raw));
       const responses = /\/responses(\?|$)/.test(url);
@@ -689,7 +737,7 @@ export const SMOKE_PRESET = {
 };
 
 /** A second scripted provider: the same server answers `/v1/responses` (OpenAI Responses). Pass as `providers` of `HostOptions`. */
-export const OPENAI_PROVIDER: Obj = { openai: { settings: { baseURL: "$BASE_URL", apiKey: "keyless-smoke-fake" } } };
+export const OPENAI_PROVIDER: Obj = { openai: { settings: { baseURL: "$BASE_URL", apiKey: SMOKE_API_KEY } } };
 /** A host agent entry (`hostConfig.agents[name]`) with NO `model` key: the caller's fields are copied, a `model` / `variant` is refused. */
 export function agentWithoutModel(fields: Obj = {}): Obj {
   if ("model" in fields || "variant" in fields) throw new Error("agentWithoutModel: the entry must not carry a model or variant");
@@ -906,7 +954,7 @@ export class RoutingHost {
       model: ref(root),
       plugins: [...(preProbe ? [preProbe] : []), ...(this.options.prePlugins ?? []), ...(this.options.withoutRouter ? [] : [ROOT]), ...(this.options.extraPlugins ?? []), probe],
       // #189 keyed lane: no apiKey, so the host authenticates from its own credential store (keyedDataHome).
-      providers: { anthropic: { settings: this.options.keyedDataHome !== undefined ? { baseURL } : { baseURL, apiKey: "keyless-smoke-fake" } }, ...this.resolveProviders(baseURL) },
+      providers: { anthropic: { settings: this.options.keyedDataHome !== undefined ? { baseURL } : { baseURL, apiKey: SMOKE_API_KEY } }, ...this.resolveProviders(baseURL) },
       ...obj(typeof this.options.hostConfig === "function" ? this.options.hostConfig(this.root) : this.options.hostConfig),
     }));
     this.plan = { executable, env, probeConfig, preProbe, preProbeConfig };

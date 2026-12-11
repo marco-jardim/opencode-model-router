@@ -3,6 +3,7 @@ import type { RunnerCatalogModel } from "../escalate/resume";
 import type { CatalogModel, Ingest } from "../routing/outcomes/ingest";
 import type { HostGenerate } from "../routing/classify/types";
 import type { V2Observations } from "./v2-observations";
+import type { HealthResolverSource } from "../router/health";
 
 /** Marks the legacy tool.execute.before output bag when verification starts for
  * that task call. V1 hosts read only output.args, so this symbol is invisible. */
@@ -65,6 +66,11 @@ export interface ChildSessionRunner {
 
 export type RouterPluginInput = PluginInput & {
   routerChildRunner?: ChildSessionRunner;
+  /**
+   * Set only by src/v2.ts: the activation's endpoint health resolver source (`healthCheck`), shared with the v2 adapter's dispatch
+   * preflight so the grader preflight uses the same cache. Absent (OpenCode v1): the grader preflight is inert.
+   */
+  routerHealthResolver?: HealthResolverSource;
   /** Set only by src/v2.ts; absent = v1 host (A3). */
   routerHost?: "v2";
   /** Diagnostic-only; supplied by v2 setup, never activated on v1. */
