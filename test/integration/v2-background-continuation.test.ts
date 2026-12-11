@@ -11,7 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ATTEMPT_SWEEP_AGE_MS, continuationStoppedNotice, ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
+import { ATTEMPT_SWEEP_AGE_MS, ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 import { RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import { invalidateConfigCache, overridePath } from "../../src/router/config";
 import { captureBudget } from "../../src/guard/enforce";
@@ -29,6 +29,7 @@ const ACCEPTANCE = "[acceptance]\ncheck: fileExists path=found.txt\n[/acceptance
 const ROUND_1 = "NEED MORE: budget\nread e0.txt to e2.txt; e3.txt and e4.txt remain";
 const ROUND_2 = "DONE: read e0.txt to e4.txt; the parser entry is parse()";
 const CONTINUED = "[router] continued once after NEED MORE: budget";
+const NOT_CONTINUED_INTERRUPTED = "[router] not continued: the parent was interrupted";
 const running = (child = CHILD) => ({ output: { sessionID: child, status: "running", output: "Working in the background" }, content: "Working in the background", metadata: { sessionID: child } });
 
 let host: BgHost | undefined;
@@ -180,6 +181,15 @@ const count = (text: string, part: string): number => text.split(part).length - 
 /** The journal's `posting` lines (each verdict text as journaled before its post; a restart re-posts from them). */
 const postings = (h: BgHost): Array<Record<string, unknown>> => readFileSync(h.journalPath, "utf8").split("\n").filter((l) => l.trim() !== "")
   .map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => r.kind === "posting");
+/** The keys of each `posting` line, sorted; an ordinary verdict's line has POSTING_KEYS (T11). */
+const postingKeys = (h: BgHost): string[][] => postings(h).map((r) => Object.keys(r).sort());
+const POSTING_KEYS = ["at", "handle", "kind", "text", "v"];
+/** What the fake host received with a verdict besides its text. */
+const postOptions = (p: SyntheticCall) => ({ sessionID: p.sessionID, description: p.description, metadata: p.metadata, resume: p.resume });
+/** The options every held verdict is posted with (T11, the key absent): it resumes the parent. */
+const ordinaryPost = (child: string) => ({
+  sessionID: ORCH, description: "Model router verdict", metadata: { router: { kind: "held-verdict", handle: expect.any(String), child } }, resume: true,
+});
 
 /** A native `subagent` answer for the continuation: `during` runs as the child's round 2, then the child answers `text`. */
 function answers(text: string, during: () => Promise<void> = async () => undefined): NativeSubagentStub["respond"] {
@@ -267,8 +277,8 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(verdict).not.toContain(ROUND_1);
     expect(verdict).not.toContain("[router budget]");
     expect(verdict).toContain(CONTINUED);
-    expect(verdictPosts(s.h)[0]?.resume).toBe(true);
-    expect(postings(s.h).map((r) => "wake" in r)).toEqual([false]); // a waking verdict's journal line is today's
+    expect(verdictPosts(s.h).map(postOptions)).toEqual([ordinaryPost(CHILD)]);
+    expect(postingKeys(s.h)).toEqual([POSTING_KEYS]); // the continued dispatch's journal line has an ordinary verdict's shape
     await s.h.settled();
     expect(verdicts(s.h)).toHaveLength(1);
   }, 30_000);
@@ -339,6 +349,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
         expect(verdict).toContain(c.answer ?? ROUND_1);
         expect(count(verdict, "[router budget]")).toBe(c.notice ? 1 : 0);
         expect(verdict).not.toContain(CONTINUED);
+        expect(verdict).not.toContain("[router] not continued"); // never made continuing: no continuation was refused either
         expect(verdictPosts(s.h)[0]?.resume).toBe(true);
       }
       expect(continuations(s)).toEqual([]);
@@ -367,7 +378,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(continuations(s)).toEqual([]);
   }, 30_000);
 
-  it("T5: a parent interrupt while round 2 runs aborts the run and interrupts the child: one verdict, not waking the parent, no instruction to resume now", async () => {
+  it("T5: a parent interrupt while round 2 runs does not stop it (the run is not aborted, the child is not interrupted); round 2's answer gets one ordinary verdict", async () => {
     const s = await launch({ continuation: "once", hostRunner: true });
     const run = pending();
     s.stub.respond = run.respond;
@@ -375,24 +386,26 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     await vi.waitFor(() => expect(run.started()).toBe(true), { timeout: 20_000 });
     expect(verdicts(s.h)).toEqual([]);
     s.h.emit({ type: "session.execution.interrupted", id: `ev-int-r2-${seq}`, created: 3, data: { sessionID: ORCH } });
+    await s.h.drain();
+    for (let i = 0; i < 3; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(continuations(s)[0]?.signal?.aborted).toBe(false);
+    expect(s.h.interrupts).not.toContain(CHILD);
+    expect(verdicts(s.h)).toEqual([]);
+    run.release(ROUND_2);
     await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
-    await vi.waitFor(() => expect(s.h.interrupts).toContain(CHILD), { timeout: 20_000 });
-    expect(continuations(s)[0]?.signal?.aborted).toBe(true);
-    const post = verdictPosts(s.h)[0];
-    expect(post?.resume).toBe(false);
-    // Journaled with the flag: a re-post after a restart does not wake the parent either.
-    expect(postings(s.h).map((r) => r.wake)).toEqual([false]);
-    const verdict = post?.text ?? "";
-    expect(verdict).toContain('verdict="UNVERIFIABLE"');
-    expect(verdict).toContain(`${ROUND_1}\n[router] not verified: the dispatch ended interrupted`);
-    expect(count(verdict, continuationStoppedNotice(CHILD))).toBe(1);
+    const verdict = verdicts(s.h)[0] ?? "";
+    expect(verdict).toContain(ROUND_2);
+    expect(verdict).toContain(CONTINUED);
+    expect(verdict).not.toContain(ROUND_1);
     expect(verdict).not.toContain("[router budget]");
-    expect(verdict).not.toMatch(/NEXT: resume/);
+    expect(verdictPosts(s.h).map(postOptions)).toEqual([ordinaryPost(CHILD)]);
+    expect(postingKeys(s.h)).toEqual([POSTING_KEYS]);
     await s.h.settled();
     expect(verdicts(s.h)).toHaveLength(1);
+    expect(s.h.interrupts).not.toContain(CHILD);
   }, 30_000);
 
-  it("P3a: an interrupt of the parent after the eligibility check and before the run starts: the runner is never called; one verdict, not waking", async () => {
+  it("P3a: an interrupt of the parent after the eligibility check and before the run starts: the runner is never called; one ordinary verdict on round 1's text, its budget notice once and a 'not continued' line", async () => {
     let armed = false;
     let interrupted = false;
     const s = await launch({
@@ -411,20 +424,25 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
     expect(interrupted).toBe(true);
     expect(continuations(s)).toEqual([]);
-    const post = verdictPosts(s.h)[0];
-    expect(post?.resume).toBe(false);
-    expect(post?.text).toContain(continuationStoppedNotice(CHILD));
-    expect(post?.text).not.toContain("[router budget]");
+    expect(verdictPosts(s.h).map(postOptions)).toEqual([ordinaryPost(CHILD)]);
+    expect(postingKeys(s.h)).toEqual([POSTING_KEYS]);
+    const verdict = verdicts(s.h)[0] ?? "";
+    expect(verdict).toContain(ROUND_1);
+    expect(count(verdict, "[router budget]")).toBe(1);
+    expect(count(verdict, NOT_CONTINUED_INTERRUPTED)).toBe(1);
+    expect(verdict).not.toContain(CONTINUED);
+    await s.h.settled();
+    expect(verdicts(s.h)).toHaveLength(1);
   }, 30_000);
 
-  it("W1: the interrupt re-check at a continuation's start ends only its own dispatch: a held dispatch of the same parent acknowledged after the interrupt is continued and gets its own verdict", async () => {
+  it("W1: an interrupt keeps only the dispatches acknowledged before it from being continued: A, interrupted before its run starts, ends not continued; B, acknowledged after the interrupt, is continued and gets its own verdict", async () => {
     const CHILD_B = `${CHILD}-b`;
     let armed = false;
     let interrupted = false;
     let releaseA: () => void = () => undefined;
     const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
     // Dispatch A's round-1 role completion (after its eligibility check): the parent is interrupted there, and A stays inside it
-    // until the test lets it go on (the interrupt handler finds no continuation to abort yet).
+    // until the test lets it go on.
     const s = await launch({
       continuation: "once",
       onHostBudgetSettle: async (child) => {
@@ -467,23 +485,26 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
       s.h.emit({ type: "session.execution.succeeded", id: `ev-end-r1b-${seq}`, created: 4, data: { sessionID: CHILD_B } });
       await s.h.drain();
       await vi.waitFor(() => expect(runB.started()).toBe(true), { timeout: 20_000 });
-      // A leaves its round-1 completion: its start sees the interrupt and ends A, and only A.
+      // A leaves its round-1 completion: its start sees the interrupt, and A ends not continued; B's run goes on.
       releaseA();
-      await vi.waitFor(() => expect(verdicts(s.h).some((v) => v.includes(continuationStoppedNotice(CHILD)))).toBe(true), { timeout: 20_000 });
+      await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+      const first = verdictPosts(s.h)[0];
+      expect(first?.text).toContain(`sessionID="${CHILD}"`);
+      expect(first?.text).toContain(ROUND_1);
+      expect(count(first?.text ?? "", NOT_CONTINUED_INTERRUPTED)).toBe(1);
+      expect(verdictPosts(s.h).map(postOptions)).toEqual([ordinaryPost(CHILD)]);
+      expect(continuations(s)).toEqual([]); // A's run never started
       const callsB = s.stub.calls.filter((c) => c.args.sessionID === CHILD_B);
       expect(callsB).toHaveLength(1);
       expect(callsB[0]?.signal?.aborted).toBe(false);
-      expect(verdicts(s.h)).toHaveLength(1);
-      expect(verdictPosts(s.h)[0]?.resume).toBe(false);
-      expect(continuations(s)).toEqual([]); // A's run never started
       runB.release(ROUND_2);
       await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(2), { timeout: 20_000 });
       const own = verdictPosts(s.h)[1];
       expect(own?.text).toContain(`sessionID="${CHILD_B}"`);
       expect(own?.text).toContain(ROUND_2);
       expect(own?.text).toContain(CONTINUED);
-      expect(own?.text).not.toContain(continuationStoppedNotice(CHILD_B));
-      expect(own?.resume).toBe(true);
+      expect(own?.text).not.toContain("[router] not continued");
+      expect(own === undefined ? undefined : postOptions(own)).toEqual(ordinaryPost(CHILD_B));
       await s.h.settled();
       expect(verdicts(s.h)).toHaveLength(2);
     } finally {
@@ -510,6 +531,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(verdict).toContain(ROUND_1);
     expect(count(verdict, "[router budget]")).toBe(1);
     expect(verdict).not.toContain(CONTINUED);
+    expect(verdict).not.toContain("[router] not continued"); // the eligibility check saw the interrupt
     expect(continuations(s)).toEqual([]);
   }, 30_000);
 
@@ -612,19 +634,6 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
       await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
       await s.h.settled();
       expect(observeReturn.mock.calls.map((c) => c[0].text)).toEqual(e.expected);
-    }, 30_000);
-
-    it("interrupted: none", async () => {
-      const s = await launch({ continuation: "once" });
-      const observeReturn = vi.spyOn(finishApiOf(s.h), "observeReturn");
-      const run = pending();
-      s.stub.respond = run.respond;
-      await roundOne(s, ROUND_1, 4, true);
-      await vi.waitFor(() => expect(run.started()).toBe(true), { timeout: 20_000 });
-      s.h.emit({ type: "session.execution.interrupted", id: `ev-int-obs-${seq}`, created: 3, data: { sessionID: ORCH } });
-      await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
-      await s.h.settled();
-      expect(observeReturn.mock.calls).toEqual([]);
     }, 30_000);
 
     it("(contrast) the key off: observed once, on round 1's budget stop", async () => {
@@ -745,6 +754,9 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(continuations(s)).toEqual([]);
     const posts = verdictPosts(s.h).map((p) => ({ ...p, text: p.text.replace(/vrf_[0-9a-f]{24}/g, "vrf_<handle>").replaceAll(CHILD, "<child>") }));
     expect(posts.map((p) => [p.text, p.resume])).toEqual([[TODAY_ROLE_VERDICT, true]]);
+    // The reference the continued dispatches' verdicts are compared with: how an ordinary verdict is posted and journaled.
+    expect(verdictPosts(s.h).map(postOptions)).toEqual([ordinaryPost(CHILD)]);
+    expect(postingKeys(s.h)).toEqual([POSTING_KEYS]);
   }, 30_000);
 });
 

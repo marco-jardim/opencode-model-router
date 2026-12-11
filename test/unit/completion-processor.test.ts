@@ -29,7 +29,6 @@ import {
   type BackgroundDecision,
   type CallRecord,
   type CloseCause,
-  continuationStoppedNotice,
   type CompletionContinuation,
   type CompletionProcessor,
   type ContinuationOutcome,
@@ -2191,20 +2190,6 @@ describe("held results: placeholder, matcher, refusal, verdict delivery (memo 5,
     await r.held.settleRestored(HANDLE, false);
     expect(r.posts.map((p) => p.text)).toEqual(["journaled verdict"]);
     expect(r.records.map((x) => x.kind)).toEqual(["posting", "posted"]);
-    expect(r.posts.map((p) => p.resume)).toEqual([true]);
-    expect(r.records.some((x) => "wake" in x)).toBe(false);
-  });
-
-  it("P3b: a verdict journaled as posted without waking (`wake: false`) is re-posted after a restart without waking; persisted() keeps the flag", async () => {
-    const r = rig();
-    r.held.restore([
-      { v: 1, kind: "hold", handle: HANDLE, parent: PARENT, child: CHILD, callID: "c1" },
-      { v: 1, kind: "posting", handle: HANDLE, text: "journaled verdict", wake: false },
-    ]);
-    expect(r.held.persisted().filter((x) => x.kind === "posting")).toEqual([expect.objectContaining({ text: "journaled verdict", wake: false })]);
-    await r.held.settleRestored(HANDLE, false);
-    expect(r.posts.map((p) => [p.text, p.resume])).toEqual([["journaled verdict", false]]);
-    expect(r.records.map((x) => [x.kind, x.wake])).toEqual([["posting", false], ["posted", undefined]]);
   });
 
   it("a posted hold restores as an inactive placeholder: no repost, no gate, the raw completion stays hidden (QA-2.1-10)", () => {
@@ -2378,21 +2363,12 @@ describe("completion processor: continuing a held role child once after NEED MOR
   const echoPass = async (input: FinishInput): Promise<FinishResult> =>
     finishResult({ outputText: input.outputText, suffix: "", verification: { kind: "required", verdict: "PASS" } });
 
-  /** The verdicts of round 1 finished `status` (interrupted / failed) with every round-1 notice and `extra`. */
+  /** The verdict of round 1 finished `status` (failed) with every round-1 notice and `extra`. */
   const round1Unverifiable = (status: string, extra: readonly string[] = []) =>
     verdictText(HANDLE, CHILD, {
       verdict: "UNVERIFIABLE",
       text: [`${ROUND_1}\n[router] not verified: the dispatch ended ${status}`, BUDGET.text, AUTHORITY.text, ...extra].join("\n\n"),
     });
-
-  /**
-   * P3b: the verdict of a continuation an interrupt of the parent stopped: round 1's text and notices, its budget notice (and its
-   * instruction to resume now) replaced by the router's line saying why it stopped.
-   */
-  const interruptedVerdict = (): string => verdictText(HANDLE, CHILD, {
-    verdict: "UNVERIFIABLE",
-    text: [`${ROUND_1}\n[router] not verified: the dispatch ended interrupted`, AUTHORITY.text, continuationStoppedNotice(CHILD)].join("\n\n"),
-  });
 
   /** Each `roleCompletion` call's text and phase (absent = the dispatch's single, final call). */
   const phases = (r: Rig) => r.roleCompletions.map((c) => [c.text, c.from.phase ?? "final"]);
@@ -2551,35 +2527,6 @@ describe("completion processor: continuing a held role child once after NEED MOR
     });
   });
 
-  it("an interrupt of the parent's continuations aborts the run: one verdict, interrupted, with round 1's text and every round-1 notice", async () => {
-    const fake = fakeContinuation();
-    const r = rig({ continuation: fake.continuation });
-    const { a, done } = await heldBudgetStop(r);
-    r.behavior.notices = []; // the finishing call on round 1's text brings nothing new
-    expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: "ses_someone_else" })).toBe(0);
-    expect(fake.starts[0]?.signal.aborted).toBe(false);
-    expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT })).toBe(1);
-    await done;
-    expect(fake.starts[0]?.signal.aborted).toBe(true);
-    expect(r.finishCalls.map((f) => [f.outputText, f.status, f.heldHandle])).toEqual([[ROUND_1, "interrupted", undefined]]);
-    expect(phases(r)).toEqual([[ROUND_1, "continuing"], [ROUND_1, "continued"]]);
-    expect(verdicts(r)).toEqual([interruptedVerdict()]);
-    // P3b: an interrupt of the parent never starts a parent turn: the verdict waits for the parent's next one.
-    expect(r.posts.map((p) => p.resume)).toEqual([false]);
-    expect(processedRecords(r)).toHaveLength(1);
-    expect(a.state).toBe("released");
-  });
-
-  it("P3b: every other verdict of a continued dispatch is posted as today, waking the parent", async () => {
-    const fake = fakeContinuation();
-    const r = rig({ continuation: fake.continuation });
-    const { done } = await heldBudgetStop(r);
-    r.behavior.notices = [];
-    fake.fail(new Error("runner failed"));
-    await done;
-    expect(r.posts.map((p) => p.resume)).toEqual([true]);
-  });
-
   it("N3: a blank answer is a failed continuation: round 1's text and every notice stay", async () => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
@@ -2646,33 +2593,6 @@ describe("completion processor: continuing a held role child once after NEED MOR
   });
 
   describe("F1/F2: the processor owns the abort", () => {
-    it("an interrupt while the run is pending and never settles: one interrupted verdict at once, process() resolves, no continuation left", async () => {
-      const fake = fakeContinuation({ ignoresAbort: true });
-      const r = rig({ continuation: fake.continuation });
-      const { done } = await heldBudgetStop(r);
-      r.behavior.notices = [];
-      const run = track(done);
-      expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT })).toBe(1);
-      await flushAll();
-      expect(run.ended).toBe(true);
-      expect(verdicts(r)).toEqual([interruptedVerdict()]);
-      expect(r.proc.abortContinuations({ cause: "interrupt" })).toBe(0); // the entry is gone
-    });
-
-    it("an interrupt, then the run resolves with a text: still exactly one verdict, interrupted; the late text is dropped", async () => {
-      const fake = fakeContinuation({ ignoresAbort: true });
-      const r = rig({ continuation: fake.continuation });
-      const { done } = await heldBudgetStop(r);
-      r.behavior.notices = [];
-      const run = track(done);
-      r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT });
-      fake.answer("DONE: all five files changed");
-      await flushAll();
-      expect(run.ended).toBe(true);
-      expect(r.finishCalls.map((f) => [f.outputText, f.status])).toEqual([[ROUND_1, "interrupted"]]);
-      expect(verdicts(r)).toEqual([interruptedVerdict()]);
-    });
-
     it("a dispose of every parent while runs are pending: no verdict, finish, processed record, lease or handle release; each process() resolves", async () => {
       const fake = fakeContinuation({ ignoresAbort: true });
       const r = rig({ continuation: fake.continuation });
@@ -2694,35 +2614,6 @@ describe("completion processor: continuing a held role child once after NEED MOR
       expect(r.released).toEqual([]);
       expect(r.releasedHandles).toEqual([]);
       expect(r.held.isHeld(CHILD)).toBe(true);
-    });
-
-    it("W1: an abort scoped to one call ends that attempt as interrupted and leaves another continuation of the same parent running", async () => {
-      const fake = fakeContinuation({ ignoresAbort: true });
-      const r = rig({ continuation: fake.continuation });
-      await heldOn(r, PARENT, "c1", CHILD, HANDLE);
-      const second = await heldOn(r, PARENT, "c2", "ses_cont_two", "vrf_cont_two");
-      r.behavior.notices = [BUDGET, AUTHORITY];
-      r.behavior.finish = echoPass;
-      const one = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
-      const twoDone = r.proc.process("ses_cont_two", completion("completed", ROUND_1));
-      const two = track(twoDone);
-      await flushAll();
-      expect(fake.starts.map((s) => s.callID)).toEqual(["c1", "c2"]);
-      r.behavior.notices = [];
-      expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT, callID: "c1" })).toBe(1);
-      await flushAll();
-      expect([one.ended, two.ended]).toEqual([true, false]);
-      expect(fake.starts.map((s) => s.signal.aborted)).toEqual([true, false]);
-      expect(verdicts(r)).toEqual([interruptedVerdict()]);
-      expect(second.state).toBe("continuing");
-      fake.answer("DONE: c1's late answer"); // c1's run, already ended by its abort: dropped
-      fake.answer("DONE: all five files changed");
-      await twoDone;
-      expect(verdicts(r)).toEqual([
-        interruptedVerdict(),
-        verdictText("vrf_cont_two", "ses_cont_two", { verdict: "PASS", text: `DONE: all five files changed\n\n${AUTHORITY.text}\n\n${CONTINUED}` }),
-      ]);
-      expect(r.posts.map((p) => p.resume)).toEqual([false, true]);
     });
   });
 
@@ -2828,13 +2719,13 @@ describe("completion processor: continuing a held role child once after NEED MOR
     });
   });
 
-  it("F6: an interrupt at the moment round 1 leaves the attempt continuing, before the run would start: start is never called, one interrupted verdict", async () => {
+  it("F6: a dispose at the moment round 1 leaves the attempt continuing, before the run would start: start is never called, nothing is posted", async () => {
     const fake = fakeContinuation();
     const r = rig({ continuation: fake.continuation });
     const a = await launch(r, "c1", CHILD, { handle: HANDLE });
     r.behavior.role = (_text, from) => (from.phase === "continued" ? [] : [BUDGET, AUTHORITY]);
     r.behavior.finish = echoPass;
-    // The interrupt arrives exactly when the registry's attempt record becomes `continuing`.
+    // The dispose arrives exactly when the registry's attempt record becomes `continuing`.
     let state: AttemptState = a.state;
     Object.defineProperty(a, "state", {
       configurable: true,
@@ -2842,14 +2733,16 @@ describe("completion processor: continuing a held role child once after NEED MOR
       get: () => state,
       set: (next: AttemptState) => {
         state = next;
-        if (next === "continuing") r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT });
+        if (next === "continuing") r.proc.abortContinuations({ cause: "dispose" });
       },
     });
     const run = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
     await flushAll();
     expect(fake.starts).toEqual([]);
     expect(run.ended).toBe(true);
-    expect(verdicts(r)).toEqual([interruptedVerdict()]);
+    expect(r.posts).toEqual([]);
+    expect(r.finishCalls).toEqual([]);
+    expect(processedRecords(r)).toEqual([]);
   });
 
   describe("F7: a continued dispatch always ends with one verdict", () => {
@@ -3001,7 +2894,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
       expect(verdicts(r)).toEqual([round1Unverifiable("failed", ["[router] continuation failed: runner unavailable"])]);
     });
 
-    it.each(["answered", "not-started", "failed", "interrupted"] as const)("the leases and the hold handle are released exactly once (%s)", async (how) => {
+    it.each(["answered", "not-started", "failed"] as const)("the leases and the hold handle are released exactly once (%s)", async (how) => {
       const fake = fakeContinuation();
       const r = rig({ continuation: fake.continuation });
       const { done } = await heldBudgetStop(r);
@@ -3009,8 +2902,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
       expect([r.released, r.releasedHandles]).toEqual([[], []]);
       if (how === "answered") fake.answer("DONE: all five files changed");
       else if (how === "not-started") fake.notStarted("refused");
-      else if (how === "failed") fake.fail(new Error("runner failed"));
-      else r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT });
+      else fake.fail(new Error("runner failed"));
       await flushAll();
       expect(run.ended).toBe(true);
       expect(r.released).toEqual([CHILD]);

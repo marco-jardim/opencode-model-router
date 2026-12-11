@@ -790,11 +790,7 @@ export function createInFlightRegistry(deps: {
 
 // ---- held results (memo §5, §7) ----------------------------------------------------------------
 
-/**
- * `wake: false` (only the end of a continuation an interrupt of the parent stopped): the verdict is posted without resuming the
- * parent, so it waits for the parent's next turn; every other verdict resumes it.
- */
-export type HeldVerdict = { verdict: "PASS" | "FAIL" | "UNVERIFIABLE"; text: string; reason?: string; wake?: false };
+export type HeldVerdict = { verdict: "PASS" | "FAIL" | "UNVERIFIABLE"; text: string; reason?: string };
 
 export interface HeldSink {
   verdict(handle: string, v: HeldVerdict): Promise<void>;
@@ -982,8 +978,6 @@ interface HoldEntry extends HeldRecord {
   status: string;
   /** The verdict text being (or last) posted; journaled with `posting` (QA-2.1-2). */
   verdictText?: string;
-  /** `HeldVerdict.wake` of `verdictText`, journaled with it (`wake: false` on the `posting` line), so a re-post never wakes either. */
-  verdictWake?: false;
   /** The `hold` append is in flight; a verdict arriving meanwhile waits for it (QA-2.1-2). */
   ready?: Promise<boolean>;
 }
@@ -1093,19 +1087,17 @@ export function createHeldResults(deps: {
   }
 
   async function post(entry: HoldEntry, v: HeldVerdict): Promise<void> {
-    await postText(entry, verdictText(entry.handle, entry.childSessionID, v), v.wake !== false);
+    await postText(entry, verdictText(entry.handle, entry.childSessionID, v));
   }
 
   /**
    * QA-2.1-2: deliver one verdict text. The text is journaled with `posting` (so the next start can re-post it, R21),
    * a journal failure never blocks or repeats the post, and only a failed `synthetic` call is retried.
    */
-  async function postText(entry: HoldEntry, text: string, wake = true): Promise<void> {
+  async function postText(entry: HoldEntry, text: string): Promise<void> {
     entry.verdictText = text;
-    if (wake) delete entry.verdictWake;
-    else entry.verdictWake = false;
     try {
-      await deps.journal.append({ v: 1, kind: "posting", handle: entry.handle, text, ...(wake ? {} : { wake: false }), at: now() });
+      await deps.journal.append({ v: 1, kind: "posting", handle: entry.handle, text, at: now() });
     } catch (error) {
       warnSafe(deps.logger, "[router] held verdict posting not journaled; posting anyway", {
         handle: entry.handle,
@@ -1123,7 +1115,7 @@ export function createHeldResults(deps: {
           text,
           description: "Model router verdict",
           metadata: { router: { kind: "held-verdict", handle: entry.handle, child: entry.childSessionID } },
-          resume: wake,
+          resume: true,
         });
         delivered = true;
       } catch (error) {
@@ -1166,7 +1158,7 @@ export function createHeldResults(deps: {
           text: unheldVerdictText(rec.handle, rec.childSessionID, v),
           description: "Model router verdict",
           metadata: { router: { kind: "unheld-verdict", handle: rec.handle, child: rec.childSessionID } },
-          resume: v.wake !== false,
+          resume: true,
         });
         return;
       } catch (error) {
@@ -1387,8 +1379,6 @@ export function createHeldResults(deps: {
     restore(records) {
       const restored: HoldEntry[] = [];
       const postingText = new Map<string, string>();
-      /** Handles whose last `posting` line was a non-waking verdict (`wake: false`). */
-      const quietPostings = new Set<string>();
       const delivered = new Set<string>();
       const stored = new Map<string, StoredVerdict>();
       for (const r of records) {
@@ -1427,8 +1417,6 @@ export function createHeldResults(deps: {
           }
         } else if (r.kind === "posting" && typeof r.handle === "string") {
           if (typeof r.text === "string") postingText.set(r.handle, r.text);
-          if (r.wake === false) quietPostings.add(r.handle);
-          else quietPostings.delete(r.handle);
         } else if (r.kind === "posted" && typeof r.handle === "string") {
           delivered.add(r.handle);
         } else if (r.kind === "forget" && typeof r.session === "string") {
@@ -1449,7 +1437,6 @@ export function createHeldResults(deps: {
         const text = postingText.get(e.handle);
         if (text !== undefined) {
           e.verdictText = text;
-          if (quietPostings.has(e.handle)) e.verdictWake = false;
           e.posting = true;
           e.status = "posting";
           reposts.push({ handle: e.handle, parentSessionID: e.parentSessionID, childSessionID: e.childSessionID, text });
@@ -1489,7 +1476,7 @@ export function createHeldResults(deps: {
       if (text === undefined) return;
       entry.posting = true;
       try {
-        await postText(entry, text, entry.verdictWake !== false);
+        await postText(entry, text);
       } catch (error) {
         warnSafe(deps.logger, "[router] held verdict re-post failed", { handle, error: errorText(error) });
       } finally {
@@ -1516,9 +1503,7 @@ export function createHeldResults(deps: {
           continue;
         }
         if (e.childText !== undefined) out.push({ v: 1, kind: "hold-text", handle: e.handle, text: e.childText, status: "succeeded", at });
-        if (e.verdictText !== undefined) {
-          out.push({ v: 1, kind: "posting", handle: e.handle, text: e.verdictText, ...(e.verdictWake === false ? { wake: false } : {}), at });
-        }
+        if (e.verdictText !== undefined) out.push({ v: 1, kind: "posting", handle: e.handle, text: e.verdictText, at });
       }
       return out;
     },
@@ -1586,34 +1571,21 @@ export interface CompletionContinuation {
   eligible(a: Attempt, text: string): boolean | Promise<boolean>;
   /**
    * Runs the continuation, after the attempt's processing settled and never once `signal` is aborted. Resolves with what the run
-   * came to; a rejection, or a value that is not a `ContinuationOutcome`, is a failed continuation. The processor owns the abort
-   * (`CompletionProcessor.abortContinuations`): once `signal` aborts it ends the dispatch itself, and whatever this settles to later
-   * is dropped.
+   * came to; a rejection, or a value that is not a `ContinuationOutcome`, is a failed continuation. The processor owns the abort:
+   * `signal` aborts only when the dispatch is disposed of or closed (`CompletionProcessor.abortContinuations`, `closeUnknown`,
+   * `forgetSession`), the processor then posts nothing for the continuation, and whatever this settles to later is dropped.
    */
   start(a: Attempt, signal: AbortSignal): Promise<ContinuationOutcome>;
 }
 
 /**
- * Why a continuation is aborted (`CompletionProcessor.abortContinuations`): `interrupt` ends the dispatch `interrupted` with its
- * round 1 (one verdict); `dispose` posts nothing and journals no `processed` (a restart recovers the in-flight record).
+ * Why a continuation is aborted (`CompletionProcessor.abortContinuations`): `dispose` posts nothing and journals no `processed` (a
+ * restart recovers the in-flight record).
  */
-export type ContinuationAbortCause = "interrupt" | "dispose";
-
-/**
- * The line a continuation an interrupt of the parent stopped carries in place of round 1's budget notice (whose instruction is to
- * resume the child now): why the router stopped, and that the child can still be resumed.
- */
-export function continuationStoppedNotice(child: string): string {
-  return `[router] continuation stopped: the parent was interrupted. The child can be resumed with the same sessionID (${child}).`;
-}
+export type ContinuationAbortCause = "dispose";
 
 /** How the processor finishes a continued attempt (see `finishContinuation`). */
 interface ContinuedFinish {
-  /**
-   * An interrupt of the parent stopped the continuation: budget notices are dropped (the finishing call's and round 1's are already
-   * filtered from `carried`), and the verdict is posted without waking the parent (`HeldVerdict.wake`).
-   */
-  readonly interrupted?: true;
   /** Round 1's notices that ride on the verdict, after those of the finishing role completion. */
   readonly carried: readonly string[];
   /** Lines after them. */
@@ -1731,11 +1703,10 @@ export interface CompletionProcessor {
    */
   closeUnknown(a: Attempt, reason: string): Promise<void>;
   /**
-   * Aborts the continuations of `parentSessionID`'s attempts, or of every parent when it is absent (a dispose at cleanup), and returns
-   * how many it found; `callID` narrows it to that call's attempt. The processor ends each such dispatch at once, without waiting for
-   * the run (see `ContinuationAbortCause`).
+   * Aborts every continuation (a dispose at cleanup) and returns how many it found. The processor ends each such dispatch at once,
+   * without waiting for the run (see `ContinuationAbortCause`).
    */
-  abortContinuations(scope: { readonly cause: ContinuationAbortCause; readonly parentSessionID?: string; readonly callID?: string }): number;
+  abortContinuations(scope: { readonly cause: ContinuationAbortCause }): number;
 }
 
 export const PENDING_GUARANTEES_TEXT = "router guarantees pending";
@@ -2023,8 +1994,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     }
     // A continued attempt's end: each notice once (the `continued` role completion on round 1's text gives round 1's notices again),
     // compared as `held.annotate` keeps it (trimmed); the first occurrence stays, in order.
-    const own = finishing?.interrupted === true ? roleNotices.filter((n) => typeof n === "string" || n.kind !== "budget") : roleNotices;
-    const listed = [...own.map(noticeText), ...(finishing?.carried ?? []), ...(finishing?.extra ?? [])];
+    const listed = [...roleNotices.map(noticeText), ...(finishing?.carried ?? []), ...(finishing?.extra ?? [])];
     const notices = finishing === undefined ? listed : listed.filter((n, i) => listed.findIndex((m) => m.trim() === n.trim()) === i);
     // A held child reaches the parent only through its verdict, and the parent's call already ended with the running acknowledgement:
     // the router's notices (authority request, budget stop, catalog failure) ride on that verdict. They are computed (and consumed) once,
@@ -2075,7 +2045,6 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
         verdict: "UNVERIFIABLE",
         text: `${result.outputText}\n[router] not verified: the dispatch ended ${status}`,
         reason: `the dispatch ended ${status}`,
-        ...(finishing?.interrupted === true ? { wake: false as const } : {}),
       });
     } else if (v.kind === "required") {
       await verdictSafe(handle, { verdict: v.verdict, text: result.outputText });
@@ -2100,9 +2069,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       // A continued dispatch that fails while it is finished keeps round 1's notices and its lines, unless the hold has them already.
       if (finishing !== undefined && ctx.annotated !== true) deps.held.annotate(handle, [...finishing.carried, ...finishing.extra]);
       const shown = ctx.text === undefined ? "" : `${ctx.text}\n`;
-      await verdictSafe(handle, {
-        verdict: "UNVERIFIABLE", text: `${shown}[router] not verified: ${reason}`, reason, ...(finishing?.interrupted === true ? { wake: false as const } : {}),
-      });
+      await verdictSafe(handle, { verdict: "UNVERIFIABLE", text: `${shown}[router] not verified: ${reason}`, reason });
       releaseHandleSafe(handle);
     }
     a.state = deps.held.isHeld(a.childSessionID) ? "held" : handle !== undefined ? "released" : "annotated";
@@ -2187,7 +2154,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     } finally {
       if (continuations.get(a.key) === entry) continuations.delete(a.key);
     }
-    await finishContinuation(a, end, entry.cause);
+    await finishContinuation(a, end);
     if (entry.cause !== "dispose") delete a.carried;
   }
 
@@ -2195,14 +2162,13 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
    * Ends a continued attempt, only while it is `continuing` (the sweep or a superseding resume closed it otherwise, with its verdict:
    * the result is dropped). One verdict each way: round 2's answer is finished with its own notices, round 1's without its budget
    * notice and the continued-once line; a run refused before anything ran finishes round 1 as it would have been finished, with a
-   * `not continued` line; an interrupt ends round 1 `interrupted`, a failed run `failed` with the reason. Every one of them is
-   * finished through the `continued` role completion. An abort for a dispose or a close posts nothing and journals no `processed`:
-   * a restart recovers the in-flight record (a recovery is never continued); a close gives the dispatch its own verdict.
+   * `not continued` line, and a failed run ends round 1 `failed` with the reason. Every one of them is finished through the
+   * `continued` role completion. An abort (a dispose or a close) posts nothing and journals no `processed`: a restart recovers the
+   * in-flight record (a recovery is never continued); a close gives the dispatch its own verdict.
    */
-  async function finishContinuation(a: Attempt, end: ContinuationEnd, cause: ContinuationAbortCause | "closed" | undefined): Promise<void> {
+  async function finishContinuation(a: Attempt, end: ContinuationEnd): Promise<void> {
     const carried = a.carried;
-    if (a.state !== "continuing" || carried === undefined) return;
-    if (end.kind === "aborted" && (cause === "dispose" || cause === "closed")) return;
+    if (a.state !== "continuing" || carried === undefined || end.kind === "aborted") return;
     const at = deps.now();
     if (end.kind === "answered") {
       const kept = carried.notices.filter((n) => typeof n === "string" || n.kind !== "budget").map(noticeText);
@@ -2212,13 +2178,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     const all = carried.notices.map(noticeText);
     const round1 = (status: EndFact["outcome"], extra: readonly string[]): Promise<void> =>
       settle(a, { kind: "runner", status, text: carried.text, at }, { carried: all, extra, adopted: carried.adopted });
-    if (end.kind === "aborted") {
-      // An interrupt of the parent: one verdict that does not wake it, without round 1's instruction to resume the child now.
-      const kept = carried.notices.filter((n) => typeof n === "string" || n.kind !== "budget").map(noticeText);
-      await settle(a, { kind: "runner", status: "interrupted", text: carried.text, at },
-        { carried: kept, extra: [continuationStoppedNotice(a.childSessionID)], adopted: carried.adopted, interrupted: true });
-    }
-    else if (end.kind === "not-started") await round1("succeeded", [`[router] not continued: ${end.reason}`]);
+    if (end.kind === "not-started") await round1("succeeded", [`[router] not continued: ${end.reason}`]);
     else await round1("failed", [`[router] continuation failed: ${end.reason}`]);
   }
 
@@ -2319,11 +2279,9 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       }
     },
 
-    abortContinuations({ cause, parentSessionID, callID }) {
+    abortContinuations({ cause }) {
       let found = 0;
-      for (const [key, entry] of continuations) {
-        if (parentSessionID !== undefined && entry.attempt.parentSessionID !== parentSessionID) continue;
-        if (callID !== undefined && entry.attempt.callID !== callID) continue;
+      for (const key of continuations.keys()) {
         abortContinuation(key, cause);
         found += 1;
       }
