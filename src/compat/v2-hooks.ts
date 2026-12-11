@@ -2356,11 +2356,11 @@ export async function registerV2Hooks(
    * authority release), deferred from round 1's `continuing` role completion to the `continued` one. A dispatch that never gets one
    * (a close, a dispose) runs it there; bounded, the oldest run when it overflows, so none outlives the process's bound.
    */
-  const deferredRoleEnds = new Map<string, () => void>();
+  const deferredRoleEnds = new Map<string, { readonly parent: string; readonly end: () => void }>();
   const runDeferredRoleEnd = (callID: string): void => {
-    const end = deferredRoleEnds.get(callID);
+    const deferred = deferredRoleEnds.get(callID);
     deferredRoleEnds.delete(callID);
-    end?.();
+    deferred?.end();
   };
   /** The last interrupt seen of each session (the adapter's clock): a dispatch acknowledged before it is never continued. Bounded. */
   const sessionInterrupts = new Map<string, number>();
@@ -4580,7 +4580,7 @@ export async function registerV2Hooks(
             };
             if (from.phase === "continued") end();
             else {
-              deferredRoleEnds.set(attempt.callID, end);
+              deferredRoleEnds.set(attempt.callID, { parent: attempt.parentSessionID, end });
               while (deferredRoleEnds.size > MAX_DEFERRED_ROLE_ENDS) runDeferredRoleEnd(deferredRoleEnds.keys().next().value!);
             }
             return completed.notices;
@@ -5358,8 +5358,9 @@ export async function registerV2Hooks(
                   // DF-1-4: a `child-ended` attempt met an end before its turn had an answer to read: this end delivers it.
                   if (attempt.state === "acknowledged" || attempt.state === "child-ended") trackBackground(processor.process(sid, { kind: "end-event", outcome, eventID: event.id, at }));
                   // A foreground attempt was finished in-line at its completed result: its end event is expected, not a stray one.
-                  // `continuing`: the continued child's own end (its round 2); the router's continuation settles that attempt.
-                  else if (attempt.state !== "foreground" && attempt.state !== "continuing") ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
+                  // A continued attempt: the continued child's own end (its round 2), during the continuation or after it settled
+                  // the attempt; the router's continuation settles it, so the end is expected (spike S-E).
+                  else if (attempt.state !== "foreground" && attempt.state !== "continuing" && attempt.continued !== true) ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
                 } else if (sessionKinds.get(sid) !== "root") {
                   // A session whose kind is not yet known may be a child whose acknowledgement is still to come (bounded, TTL).
                   inflight.noteEarlyEnd(sid, { outcome, eventID: event.id, at });
@@ -5393,6 +5394,8 @@ export async function registerV2Hooks(
               seenCompletionElements.delete(data.sessionID);
               lastScannedElements.delete(data.sessionID);
               processor?.forgetSession(data.sessionID);
+              // A deleted parent's continued dispatch gets no `continued` role completion: its deferred end-of-call work runs now.
+              for (const [callID, deferred] of [...deferredRoleEnds]) if (deferred.parent === data.sessionID) runDeferredRoleEnd(callID);
               held.forgetSession(data.sessionID);
               leaseGuard?.releaseChild(data.sessionID);
               leaseHandle?.notifyReleased();

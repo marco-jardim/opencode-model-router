@@ -7,8 +7,9 @@
  * native `subagent` stub the runner calls. Every test asserts what the fake host received and what the parent was shown.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 import { RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import { resetBindingRegistryForTests } from "../../src/routing/roles/binding";
 import { lookupDispatch } from "../../src/router/sessions";
@@ -57,6 +58,8 @@ function overrides(continuation: "once" | "off" | undefined, verify: boolean): R
       delegation: "roles", engine: "shadow", background: { mode: "auto" }, leases: { mode: "off" },
       ...(continuation === undefined ? {} : { continuation: { budget: continuation } }),
     },
+    // The roles lane's real-host config (S-E): the explorer's tool-call budget is 3 on every tier, the guard enforced.
+    roleAgents: { explorer: { budget: { fast: 3, medium: 3 } } },
     // `verify: false`: the role gate verifies nothing, so the result is not held.
     enforcement: { mode: "enforced", ...(verify ? {} : { verify: { require: "never" } }) },
   };
@@ -99,16 +102,22 @@ async function launch(opts: Launch = {}): Promise<Scenario> {
   return { h, stub, prompt: String(sent.prompt), callID };
 }
 
-/** The child's tool calls: true for each one the router allowed, false for each it refused. */
+/**
+ * The child's tool calls, each as a host runs it (`execute.before`, then, when it was allowed, `execute.after`, where the guard
+ * charges it to the budget): true for each one the router allowed, false for each it refused.
+ */
 async function reads(h: BgHost, round: string, n: number): Promise<boolean[]> {
   const allowed: boolean[] = [];
   for (let i = 0; i < n; i += 1) {
+    const event = { sessionID: CHILD, agent: "explorer", messageID: `m-${round}-${i}`, id: `call-${round}-${seq}-${i}`, tool: "read", input: { path: join(h.project, `${round}-e${i}.txt`) } };
     try {
-      await h.before({ sessionID: CHILD, agent: "explorer", messageID: `m-${round}-${i}`, id: `call-${round}-${seq}-${i}`, tool: "read", input: { path: join(h.project, "found.txt") } });
-      allowed.push(true);
+      await h.before(event);
     } catch {
       allowed.push(false);
+      continue;
     }
+    await h.after({ ...event, status: "completed", result: { output: `file e${i}.txt` } });
+    allowed.push(true);
   }
   return allowed;
 }
@@ -118,8 +127,11 @@ const said = (prompt: string, ...answers: string[]): unknown[] => [
   ...answers.map((text) => ({ role: "assistant", content: [{ type: "text", text }], finish: "stop", time: { created: 1, completed: 2 } })),
 ];
 
-/** Round 1: the child binds, makes `n` reads, answers `answer`, and ends. */
-async function roundOne(s: Scenario, answer: string, n = 4): Promise<boolean[]> {
+/**
+ * Round 1: the child binds, makes `n` reads, answers `answer`, and ends. `pendingRun`: the continuation it starts stays running, so
+ * only the event loop is drained (the settled seam would wait for that run).
+ */
+async function roundOne(s: Scenario, answer: string, n = 4, pendingRun = false): Promise<boolean[]> {
   s.h.childContext.set(CHILD, said(s.prompt));
   // The child's first request (the context hook), as a host makes it before the child's first tool call.
   await s.h.context({
@@ -129,7 +141,8 @@ async function roundOne(s: Scenario, answer: string, n = 4): Promise<boolean[]> 
   const allowed = await reads(s.h, "r1", n);
   s.h.childContext.set(CHILD, said(s.prompt, answer));
   s.h.emit({ type: "session.execution.succeeded", id: `ev-end-r1-${seq}`, created: 2, data: { sessionID: CHILD } });
-  await s.h.settled();
+  if (pendingRun) await s.h.drain();
+  else await s.h.settled();
   return allowed;
 }
 
@@ -183,11 +196,12 @@ const report = (body: string) => ({
 });
 const user = (text: string) => ({ id: `m-user-${++elementSeq}`, role: "user", content: [{ type: "text", text }] });
 
-function decisionRows(h: BgHost): Array<Record<string, unknown>> {
-  const dir = join(h.home, "outcomes");
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => f.endsWith(".jsonl")).flatMap((f) => readFileSync(join(dir, f), "utf8").split("\n"))
-    .filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.kind === "decision");
+/** The plugin's FinishApi the adapter attached to: attaching again with the adapter's own inputs answers the same object. */
+function finishApiOf(h: BgHost): FinishApi {
+  const attach = (h.hooks as unknown as Record<symbol, FinishAttach | undefined>)[ROUTER_FINISH_ATTACH];
+  const api = attach?.(h.attachInput as unknown as Parameters<FinishAttach>[0]);
+  if (api === undefined) throw new Error("the plugin attached no finish API");
+  return api;
 }
 
 describe("routing.continuation.budget \"once\": a held role child that stops on its budget is continued once before its verdict", () => {
@@ -272,7 +286,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     const s = await launch({ continuation: "once" });
     const run = pending();
     s.stub.respond = run.respond;
-    await roundOne(s, ROUND_1);
+    await roundOne(s, ROUND_1, 4, true);
     await vi.waitFor(() => expect(run.started()).toBe(true), { timeout: 20_000 });
     expect(verdicts(s.h)).toEqual([]);
     s.h.emit({ type: "session.execution.interrupted", id: `ev-int-r2-${seq}`, created: 3, data: { sessionID: ORCH } });
@@ -318,7 +332,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     const s = await launch({ continuation: "once" });
     const run = pending();
     s.stub.respond = run.respond;
-    await roundOne(s, ROUND_1);
+    await roundOne(s, ROUND_1, 4, true);
     await vi.waitFor(() => expect(run.started()).toBe(true), { timeout: 20_000 });
     const journal = readFileSync(s.h.journalPath, "utf8");
     const records = journal.split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -359,45 +373,87 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(verdicts(s.h)).toHaveLength(1);
   }, 30_000);
 
-  it("T9: one decision row notes the continuation; round 1's budget stop is not observed as a second outcome of the dispatch", async () => {
+  // The outcome signals of a role return are made by the plugin's `observeReturn` (index.ts `observeRoleReturn` → `ingest.onSignal`),
+  // so the dispatch's single observation is pinned at that port. (The decision-row file of the fake host carries only the dispatch's
+  // own row: the annotation and signal rows are not written there, `note:binding:*` neither, so they are not asserted from it.)
+  it("T9: a continued dispatch is observed once, on the text that ends it (round 2), never on round 1's budget stop", async () => {
+    const s = await launch({ continuation: "once" });
+    const observeReturn = vi.spyOn(finishApiOf(s.h), "observeReturn");
+    s.stub.respond = answers(ROUND_2);
+    await roundOne(s, ROUND_1);
+    await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+    await s.h.settled();
+    expect(observeReturn.mock.calls.map((c) => [c[0].callID, c[0].text])).toEqual([[s.callID, ROUND_2]]);
+  }, 30_000);
+
+  it("T9 (contrast): with the key off the same dispatch is observed once, on round 1's budget stop", async () => {
+    const s = await launch({ continuation: "off" });
+    const observeReturn = vi.spyOn(finishApiOf(s.h), "observeReturn");
+    await roundOne(s, ROUND_1);
+    await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+    await s.h.settled();
+    expect(observeReturn.mock.calls.map((c) => [c[0].callID, c[0].text])).toEqual([[s.callID, ROUND_1]]);
+  }, 30_000);
+
+  it("T3 (later): a resume the parent itself makes after the verdict reaches it through its own verdict, as any held resume does", async () => {
     const s = await launch({ continuation: "once" });
     s.stub.respond = answers(ROUND_2);
     await roundOne(s, ROUND_1);
     await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
-    const decisionID = lookupDispatch(CHILD)?.decisionID;
-    await vi.waitFor(() => {
-      const notes = decisionRows(s.h).filter((r) => r.reason === "note:continuation:budget");
-      expect(notes).toHaveLength(1);
-      expect(notes[0]).toMatchObject({ decisionID, childSessionID: CHILD, resume: true, role: "explorer" });
-      expect(typeof notes[0]?.tier).toBe("string");
-    }, { timeout: 20_000 });
-    expect(decisionRows(s.h).filter((r) => r.childSessionID === CHILD && String(r.reason).startsWith("note:signal:budget:"))).toEqual([]);
+    seq += 1;
+    const resume = await s.h.before({
+      sessionID: ORCH, agent: "build", messageID: `m-resume-${seq}`, id: `call-resume-${seq}`, tool: "subagent",
+      input: { agent: "explorer", sessionID: CHILD, description: "summarize the parser", background: true, prompt: "summarize what you found" },
+    });
+    await s.h.after({ ...resume, status: "completed", result: structuredClone(RUNNING) });
+    await s.h.settled();
+    const summary = "DONE: the parser entry is parse(), in src/parse.ts";
+    s.h.childContext.set(CHILD, [...said(s.prompt, ROUND_1), ...said(String((resume.input as Record<string, unknown>).prompt), summary)]);
+    s.h.emit({ type: "session.execution.succeeded", id: `ev-end-resume-${seq}`, created: 5, data: { sessionID: CHILD } });
+    await s.h.settled();
+    await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(2), { timeout: 20_000 });
+    expect(verdicts(s.h)[1]).toContain(summary);
+    expect(verdicts(s.h)[1]).not.toContain(CONTINUED);
+    expect(continuations(s)).toHaveLength(1); // the parent's own resume is not the router's runner
+    const text = await shown(s.h, [user("go"), report(ROUND_1), report(ROUND_2), user("resumed"), report(summary)]);
+    expect(text).not.toContain(RUNNER_CHILD_REPORT_TEXT);
   }, 30_000);
 
-  it("T9 (contrast): with the key off the same dispatch's budget stop is observed as its outcome signal", async () => {
-    const s = await launch({ continuation: "off" });
-    await roundOne(s, ROUND_1);
-    await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
-    await vi.waitFor(() => {
-      expect(decisionRows(s.h).filter((r) => r.childSessionID === CHILD && String(r.reason).startsWith("note:signal:budget:"))).toHaveLength(1);
-    }, { timeout: 20_000 });
-    expect(decisionRows(s.h).filter((r) => r.reason === "note:continuation:budget")).toEqual([]);
-  }, 30_000);
+  it("T11: with the key absent a held tier dispatch's posts are byte-identical to those with the key set (nothing of the feature applies)", async () => {
+    const runs: string[][] = [];
+    for (const continuation of [undefined, "once"] as const) {
+      const s = await launch({ ...(continuation === undefined ? {} : { continuation }), agent: "fast" });
+      await roundOne(s, ROUND_1);
+      await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+      await s.h.settled();
+      // Only what differs from one boot to the next by design is normalized: the random hold handle and this file's call ids.
+      runs.push(s.h.synthetic.map((p) => JSON.stringify(p).replace(/vrf_[0-9a-f]{24}/g, "vrf_<handle>").replace(/call-cont-\d+/g, "call-cont-<n>")));
+      expect(continuations(s)).toEqual([]);
+      await s.h.dispose();
+      host = undefined;
+      restoreEnv();
+    }
+    expect(runs[1]).toEqual(runs[0]);
+  }, 60_000);
 
   it("T10: while continuing the dispatch is listed in flight, and the continued child's end logs no 'not awaiting one' warning", async () => {
     const warn = vi.spyOn(console, "warn");
     const s = await launch({ continuation: "once" });
     const run = pending();
     s.stub.respond = run.respond;
-    await roundOne(s, ROUND_1);
+    await roundOne(s, ROUND_1, 4, true);
     await vi.waitFor(() => expect(run.started()).toBe(true), { timeout: 20_000 });
     const state = await shown(s.h, [user("go on")]);
     expect(state).toContain("[router] In flight (background): 1");
     expect(state).toContain(`(${CHILD})`);
+    // The continued child's end while the router's run is still going, then (as on a real host) once more after the verdict.
     s.h.emit({ type: "session.execution.succeeded", id: `ev-end-r2-${seq}`, created: 3, data: { sessionID: CHILD } });
-    await s.h.settled();
+    await s.h.drain();
     run.release(ROUND_2);
     await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+    s.h.emit({ type: "session.execution.succeeded", id: `ev-end-r2-late-${seq}`, created: 4, data: { sessionID: CHILD } });
+    await s.h.settled();
     expect(warn.mock.calls.map((c) => c.join(" ")).filter((line) => line.includes("an end event met an attempt that is not awaiting one"))).toEqual([]);
+    expect(verdicts(s.h)).toHaveLength(1);
   }, 30_000);
 });
