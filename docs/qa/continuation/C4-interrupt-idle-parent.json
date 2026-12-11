@@ -1,0 +1,671 @@
+{
+  "scenario": "C4-interrupt-idle-parent",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "ef857988-485c-4169-9a53-e5cfc974fd1b",
+  "recordedAt": "2026-12-11T06:55:04.607Z",
+  "harness": {
+    "headSha": "29a3dcbdc204c877a1e1a3c5bce841f3a3a8ab92",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "8caefca8d6341000248197e66a073c4c860a070e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "With routing.continuation.budget = once and round 2's first reply held while the root is idle, session.interrupt on the root answers interrupted false (spike S-C: no event); the router does not see it, the continuation completes and the dispatch ends as in C1 (one verdict on round 2, continued-once line, no budget notice).",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 6179,
+      "dispatchAnswered": 4723,
+      "firstRoundTwoRequest": 5333,
+      "interruptAnswered": 3,
+      "verdictSeen": 11558,
+      "testTotal": 40850
+    },
+    "checks": [
+      {
+        "name": "the idle interrupt left no session.execution.interrupted event for the root (invisible to the plugin)",
+        "ok": true,
+        "detail": []
+      },
+      {
+        "name": "the child kept running after the idle interrupt",
+        "ok": true
+      },
+      {
+        "name": "exactly one <router-verdict> exists for the dispatch (one handle, at most one post)",
+        "ok": true,
+        "detail": {
+          "handles": [
+            "vrf_8deb1a190420df7b2317f452"
+          ],
+          "syntheticPosts": 0
+        }
+      },
+      {
+        "name": "the verdict is on round 2's text (carries the DONE: marker line)",
+        "ok": true,
+        "detail": [
+          "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1",
+          "",
+          "[router ✓ verified: checker]",
+          "",
+          "[router] continued once after NEED MORE: budget"
+        ]
+      },
+      {
+        "name": "the verdict carries \"[router] continued once after NEED MORE: budget\"",
+        "ok": true
+      },
+      {
+        "name": "the verdict does NOT carry the [router budget] notice",
+        "ok": true
+      },
+      {
+        "name": "the verdict is not on round 1's text (no partial line)",
+        "ok": true
+      },
+      {
+        "name": "a grader request reached the provider",
+        "ok": true,
+        "detail": {
+          "graderRequests": 1
+        }
+      },
+      {
+        "name": "the verdict word is PASS (the scripted grader passes; round 2 is a complete DONE: answer)",
+        "ok": true,
+        "detail": "PASS"
+      },
+      {
+        "name": "round 2 reached the child: provider requests of positions 0, 1 and 2",
+        "ok": true,
+        "detail": [
+          0,
+          1,
+          2
+        ]
+      },
+      {
+        "name": "every round-2 request is the explorer agent",
+        "ok": true,
+        "detail": [
+          "explorer",
+          "explorer",
+          "explorer"
+        ]
+      },
+      {
+        "name": "round 2 ran on the model and variant of round 1",
+        "ok": true,
+        "detail": {
+          "round1": [
+            "anthropic/claude-sonnet-5-5#low"
+          ],
+          "round2": [
+            "anthropic/claude-sonnet-5-5#low"
+          ]
+        }
+      },
+      {
+        "name": "the child's tool states: round 1's three reads completed and two were refused, round 2's two reads COMPLETED",
+        "ok": true,
+        "detail": [
+          "completed",
+          "completed",
+          "completed",
+          "error",
+          "error",
+          "completed",
+          "completed"
+        ]
+      },
+      {
+        "name": "round 1 was a budget stop (precondition of the continuation)",
+        "ok": true,
+        "detail": []
+      },
+      {
+        "name": "the root saw the HELD child only as the hold's placeholder before the verdict (a request carried the placeholder; none a raw text of either round or the neutral runner line of that child)",
+        "ok": true,
+        "detail": {
+          "firstVerdictRequest": 16,
+          "requestsBefore": 5,
+          "withPlaceholder": [
+            9,
+            13,
+            15
+          ],
+          "withRawText": []
+        }
+      },
+      {
+        "name": "the root made no subagent call other than the dispatch (it did not resume the child)",
+        "ok": true,
+        "detail": {
+          "subagentHooks": 1
+        }
+      },
+      {
+        "name": "one decision row note:continuation:budget (resume true) for the dispatch",
+        "ok": true,
+        "detail": {
+          "flushed": true,
+          "budgetSignalRows": 0,
+          "rows": [
+            {
+              "decisionID": "ses_d9c1e6e33ffeSbIvQZ5m21FHVE:1796972060882:053459134d5444ee:1",
+              "reason": "note:continuation:budget",
+              "childSessionID": "ses_d9c1e5ceeffeeFfy134O4i8c3W",
+              "resume": true,
+              "role": "explorer",
+              "tier": "fast"
+            }
+          ]
+        }
+      },
+      {
+        "name": "the router logged one continuation start and no 'an end event met an attempt that is not awaiting one' after it (the continued child's own end is expected)",
+        "ok": true,
+        "detail": {
+          "beforeTheContinuationStarted": 1,
+          "afterTheContinuationStarted": 0,
+          "continuationStartLines": 1
+        }
+      },
+      {
+        "name": "the scripted provider reported no error",
+        "ok": true,
+        "detail": []
+      }
+    ],
+    "hostVersion": "opencode v2.5.1",
+    "keyUnderTest": "routing.continuation.budget = once",
+    "dispatch": {
+      "callID": "toolu_smoke_1",
+      "parentToolStatus": "completed",
+      "parentToolOutput": {
+        "sessionID": "ses_d9c1e5ceeffeeFfy134O4i8c3W",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9c1e5ceeffeeFfy134O4i8c3W). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 620 chars]"
+      },
+      "child": "ses_d9c1e5ceeffeeFfy134O4i8c3W"
+    },
+    "roundOneBeforeRoundTwoAnswers": {
+      "toolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ],
+      "problems": []
+    },
+    "activeWhileRoundTwoHeld": [
+      "ses_d9c1e5ceeffeeFfy134O4i8c3W"
+    ],
+    "interrupt": {
+      "api": "host.client.session.interrupt({ sessionID: root })",
+      "activeAtInterrupt": [
+        "ses_d9c1e5ceeffeeFfy134O4i8c3W"
+      ],
+      "answer": {
+        "interrupted": false
+      },
+      "msSinceDispatch": 7366
+    },
+    "afterTheIdleInterrupt": {
+      "rootInterruptEvents": [],
+      "childStillActive": true
+    },
+    "afterTheContinuation": {
+      "changedForThisTest": "the root's idle interrupt came while round 2 was held; the router never saw it",
+      "verdicts": [
+        {
+          "handle": "vrf_8deb1a190420df7b2317f452",
+          "verdict": "PASS",
+          "where": [
+            "provider-request",
+            "event session.inbox.enqueued",
+            "session.context"
+          ],
+          "body": [
+            "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1",
+            "",
+            "[router ✓ verified: checker]",
+            "",
+            "[router] continued once after NEED MORE: budget"
+          ]
+        }
+      ],
+      "syntheticPostsOfTheVerdict": 0,
+      "rootRequestsCarryingTheVerdict": [
+        16
+      ],
+      "rootSawAboutTheChildInOrder": [
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "kinds": [
+            "background-result"
+          ],
+          "text": [
+            "The subagent is working in the background (sessionID: ses_d9c1e5ceeffeeFfy134O4i8c3W). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
+            "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+            "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+          ]
+        },
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "kinds": [],
+          "text": [
+            "[router] Running in the background (ses_d9c1e5ceeffeeFfy134O4i8c3W). Its result is held until verification finishes."
+          ]
+        },
+        {
+          "seq": 9,
+          "rootReply": "text",
+          "kinds": [
+            "held-placeholder"
+          ],
+          "text": [
+            "<subagent sessionID=\"ses_d9c1e5ceeffeeFfy134O4i8c3W\" state=\"held\">held — verdict pending (vrf_8deb1a190420df7b2317f452)</subagent>"
+          ]
+        },
+        {
+          "seq": 15,
+          "rootReply": "text",
+          "kinds": [
+            "background-result",
+            "neutral-runner-line"
+          ],
+          "text": [
+            "<background-result kind=\"subagent\" sessionID=\"ses_d9c1e41e7ffeC23swQftKYFicC\" state=\"completed\" description=\"Router result verification\">",
+            "[router] internal child finished; its result is handled by the router.",
+            "</background-result>"
+          ]
+        },
+        {
+          "seq": 16,
+          "rootReply": "text",
+          "kinds": [
+            "router-verdict",
+            "carries-round-2-text"
+          ],
+          "text": [
+            "<router-verdict handle=\"vrf_8deb1a190420df7b2317f452\" sessionID=\"ses_d9c1e5ceeffeeFfy134O4i8c3W\" verdict=\"PASS\">",
+            "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1",
+            "",
+            "[router ✓ verified: checker]",
+            "",
+            "[router] continued once after NEED MORE: budget",
+            "</router-verdict>"
+          ]
+        }
+      ],
+      "rootTurns": [
+        {
+          "seq": 1,
+          "tMs": 3667,
+          "reply": "tool",
+          "afterAToolResult": false,
+          "messages": 1,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "SPIKE_CALL={\"agent\":\"explorer\",\"description\":\"continuation held role budget\",\"background\":false,\"prompt\":\"[route class=search risk=low scope=single ti...[clipped, 1583 chars]"
+          }
+        },
+        {
+          "seq": 4,
+          "tMs": 4646,
+          "reply": "text",
+          "afterAToolResult": true,
+          "messages": 4,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "tool_result"
+            ],
+            "text": "The subagent is working in the background (sessionID: ses_d9c1e5ceeffeeFfy134O4i8c3W). You will receive a <background-result kind=\"subagent\"> message ...[clipped, 621 chars]"
+          }
+        },
+        {
+          "seq": 9,
+          "tMs": 5162,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 6,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c1e5ceeffeeFfy134O4i8c3W\" state=\"held\">held — verdict pending (vrf_8deb1a190420df7b2317f452)</subagent>"
+          }
+        },
+        {
+          "seq": 13,
+          "tMs": 10656,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 8,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c1e5ceeffeeFfy134O4i8c3W\" state=\"held\">held — verdict pending (vrf_8deb1a190420df7b2317f452)</subagent>"
+          }
+        },
+        {
+          "seq": 15,
+          "tMs": 11491,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 10,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9c1e41e7ffeC23swQftKYFicC\" state=\"completed\" description=\"Router result verification\">\n[router] internal child finished; its result is handled by the router.\n</background-result>"
+          }
+        },
+        {
+          "seq": 16,
+          "tMs": 11580,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 11,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<router-verdict handle=\"vrf_8deb1a190420df7b2317f452\" sessionID=\"ses_d9c1e5ceeffeeFfy134O4i8c3W\" verdict=\"PASS\">\nDONE: CONT-R2-DONE e3.txt:1 e4.txt:1\n\n[router ✓ verified: checker]\n\n[router] continued once after NEED MORE: budget\n</router-verdict>"
+          }
+        }
+      ],
+      "child": {
+        "agent": "explorer",
+        "model": "anthropic/claude-sonnet-5-5#low",
+        "outcome": "succeeded"
+      },
+      "childRound1Requests": [
+        {
+          "seq": 2,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 3,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 5,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 6,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 7,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 8,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "childRound2Requests": [
+        {
+          "seq": 10,
+          "position": 0,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        },
+        {
+          "seq": 11,
+          "position": 1,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        },
+        {
+          "seq": 12,
+          "position": 2,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "childToolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        }
+      ],
+      "childAnswers": [
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          "NEED MORE: budget",
+          "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1"
+        ]
+      ],
+      "childHistory": [
+        {
+          "id": "msg_263e1a317002yp7TkyFhdAZPYq",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\nVERIFY: required\nTASK: read the five e files\nCHILD_SC...[clipped, 1255 chars]"
+        },
+        {
+          "id": "msg_263e1a347001Cii85cUtJp1bMV",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1a3b3001Ssr0HKduwoCzDw",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1a46a001wRW5cgmLRWoR7J",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1a4c0001umPjRX6doaiAAH",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1a50e001VOxxYAhRI5Ux9V",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1a568001B0KaWvUnwWhYEP",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "NEED MORE: budget\nCONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        },
+        {
+          "id": "msg_263e1a58d001gfj2OnFVkl34Ng",
+          "type": "idle",
+          "outcome": "succeeded"
+        },
+        {
+          "id": "msg_263e1a5e30016tMrM35jT7R3Nq",
+          "type": "user",
+          "text": "continue and finish\nReply with one complete final report of the whole task: your parent sees only th...[clipped, 224 chars]"
+        },
+        {
+          "id": "msg_263e1a60e001XemW5meDG8VRMv",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1bab3001acTABIFfJ1c70T",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263e1bb0d001Vh0vwz3iO3cGwg",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "DONE: CONT-R2-DONE e3.txt:1 e4.txt:1"
+        },
+        {
+          "id": "msg_263e1bb39001HvhpIZPBSxwiS7",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "graderRequestsAtTheProvider": 1,
+      "gradersCounted": 1,
+      "rootSubagentCalls": [
+        {
+          "callID": "toolu_smoke_1",
+          "agent": "explorer",
+          "hasSessionID": false
+        }
+      ],
+      "rootToolReplies": 1,
+      "continuationRows": {
+        "flushed": true,
+        "budgetSignalRows": 0,
+        "rows": [
+          {
+            "decisionID": "ses_d9c1e6e33ffeSbIvQZ5m21FHVE:1796972060882:053459134d5444ee:1",
+            "reason": "note:continuation:budget",
+            "childSessionID": "ses_d9c1e5ceeffeeFfy134O4i8c3W",
+            "resume": true,
+            "role": "explorer",
+            "tier": "fast"
+          }
+        ]
+      },
+      "routerWarningLines": [],
+      "hostLogLines": [
+        "[model-router] [router] background: an end event met an attempt that is not awaiting one",
+        "[model-router] [router] continuation: continuing a held role child once after NEED MORE: budget",
+        "[model-router] [router] continuation: ended"
+      ],
+      "notAwaitingOneWarnings": {
+        "beforeTheContinuationStarted": 1,
+        "afterTheContinuationStarted": 0,
+        "continuationStartLines": 1
+      },
+      "reportsOfOtherRunnerChildrenBeforeTheVerdict": [
+        {
+          "seq": 15,
+          "tAfterDispatchMs": 11491,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9c1e41e7ffeC23swQftKYFicC\" state=\"completed\" description=\"Router result verification\">\n[router] internal child finished; its result is handled by the router.\n</background-result>"
+          }
+        }
+      ],
+      "hostErrors": [],
+      "providerErrors": []
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: all 19 checks hold",
+  "notes": []
+}
