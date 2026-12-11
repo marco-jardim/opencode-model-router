@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- `docs/GOAL.md` and ADR 0007 (O6) now document the uncounted model turn a `/router-goal` end notice starts.
+
 ## [2.16.0] - 2026-12-11
 
 ### Added
@@ -55,10 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process stopped before the proof ran, is repaired the first time a new process acquires its integration slot (the
   integration resume after a restart, which taking up this fix needs anyway), not by an unpause in the process that
   paused it.
-
-### Documentation
-
-- `docs/GOAL.md` and ADR 0007 (O6) now document the uncounted model turn a `/router-goal` end notice starts.
 
 ## [2.15.2] - 2026-12-10
 
