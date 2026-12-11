@@ -3688,6 +3688,8 @@ export async function registerV2Hooks(
             if (!open && attempt.state !== "processing") noteCompletionElement(element.child, signature);
             if (open) {
               taken.add(element.child);
+              // #328: a host reports a child to its parent before the child's end event reaches the plugin; that end is owed.
+              if (attempt.state === "acknowledged") attempt.endOwed = true;
               trackBackground(processor.process(element.child, { kind: "completion", state: element.state, body: element.body, at: nowMs() }));
             }
             if (!attempt.waitedOnce && !waits.includes(element.child)) {
@@ -5390,13 +5392,17 @@ export async function registerV2Hooks(
               if (bgActive() && processor !== undefined) {
                 const attempt = inflight.byChild(sid);
                 if (attempt !== undefined) {
+                  // #328: the first end after the completion element started the processing is the child's own, owed end; any later
+                  // one is a stray one. An end that meets a closed or cancelled attempt is one too.
+                  const owedEnd = attempt.endOwed === true && attempt.state !== "closed-unknown" && attempt.state !== "cancelled";
+                  delete attempt.endOwed;
                   // QA-2.1-21: tracked, so `dispose` and the settled seam wait for the completion it starts.
                   // DF-1-4: a `child-ended` attempt met an end before its turn had an answer to read: this end delivers it.
                   if (attempt.state === "acknowledged" || attempt.state === "child-ended") trackBackground(processor.process(sid, { kind: "end-event", outcome, eventID: event.id, at }));
                   // A foreground attempt was finished in-line at its completed result: its end event is expected, not a stray one.
                   // A continued attempt: the continued child's own end (its round 2), during the continuation or after it settled
                   // the attempt; the router's continuation settles it, so the end is expected (spike S-E).
-                  else if (attempt.state !== "foreground" && attempt.state !== "continuing" && attempt.continued !== true) ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
+                  else if (attempt.state !== "foreground" && attempt.state !== "continuing" && attempt.continued !== true && !owedEnd) ingestLogger.warn("[router] background: an end event met an attempt that is not awaiting one", { child: sid, state: attempt.state, outcome });
                 } else if (sessionKinds.get(sid) !== "root") {
                   // A session whose kind is not yet known may be a child whose acknowledgement is still to come (bounded, TTL).
                   inflight.noteEarlyEnd(sid, { outcome, eventID: event.id, at });
