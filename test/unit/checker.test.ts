@@ -7,6 +7,10 @@ import {
   runChecker,
   GRADER_RETRY_MARGIN_MS,
   GRADER_RETRY_MIN_MS,
+  BUDGET_INCOMPLETE_REASON,
+  budgetClaimHonoured,
+  budgetClaimObserved,
+  incompleteVerdict,
   type ArtefactView,
   type CheckerInput,
   type CheckerDeps,
@@ -14,6 +18,7 @@ import {
   type GraderResult,
 } from "../../src/verify/checker";
 import { RouterTimeoutError } from "../../src/verify/timeout";
+import type { BudgetSnapshot } from "../../src/guard/enforce";
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -674,5 +679,63 @@ describe("anti-rubber-stamp calibration", () => {
     );
     expect(result.pass).toBe(true);
     expect(result.method).toBe("checker");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// budgetClaimHonoured: the gate's rule for an honoured `NEED MORE: budget` claim, in one place
+// ---------------------------------------------------------------------------
+
+describe("budgetClaimHonoured", () => {
+  const usedUp: BudgetSnapshot = { tracked: true, stopped: false, usedUp: true };
+  const readCap: BudgetSnapshot = { tracked: true, stopped: false, usedUp: false, readCapReached: true };
+  const untracked: BudgetSnapshot = { tracked: false, stopped: false, usedUp: false };
+  const room: BudgetSnapshot = { tracked: true, stopped: false, usedUp: false, readCapReached: false };
+  const claim = "NEED MORE: budget\nChanged 3 of the 5 files; the last two are left.";
+
+  it("`NEED MORE: budget` with a snapshot that backs it (budget used up, read cap reached, or an untracked session) is honoured", () => {
+    expect(budgetClaimHonoured(claim, usedUp)).toBe(true);
+    expect(budgetClaimHonoured(claim, readCap)).toBe(true);
+    expect(budgetClaimHonoured(claim, untracked)).toBe(true);
+  });
+
+  it("the same claim on a tracked session with budget left is not honoured", () => {
+    expect(budgetClaimHonoured(claim, room)).toBe(false);
+  });
+
+  it("a DONE return is no budget claim", () => {
+    expect(budgetClaimHonoured("DONE: all five files changed", usedUp)).toBe(false);
+  });
+
+  it("`NEED MORE:` with another claim than budget is no budget claim", () => {
+    expect(budgetClaimHonoured("NEED MORE: authority to run the migrations", usedUp)).toBe(false);
+    expect(budgetClaimHonoured("NEED MORE: the staging API key", usedUp)).toBe(false);
+  });
+
+  it("an ESCALATE: first line decides: a later `NEED MORE: budget` line is not a claim", () => {
+    expect(budgetClaimHonoured("ESCALATE: the spec contradicts itself\nNEED MORE: budget", usedUp)).toBe(false);
+  });
+
+  it("a first line with no contract prefix lets a later line-start `NEED MORE: budget` claim (I7)", () => {
+    expect(budgetClaimHonoured("Changed 3 of the 5 files.\nNEED MORE: budget", usedUp)).toBe(true);
+    expect(budgetClaimHonoured("Changed 3 of the 5 files.\nNEED MORE: budget", room)).toBe(false);
+  });
+
+  it("is the gate's rule: incompleteVerdict reports a budget stop exactly when it holds, and budgetClaimObserved adds only `tracked`", () => {
+    const texts = [
+      claim, "DONE: all five files changed", "NEED MORE: authority to run the migrations",
+      "ESCALATE: the spec contradicts itself\nNEED MORE: budget", "Changed 3 of the 5 files.\nNEED MORE: budget",
+    ];
+    for (const text of texts) {
+      for (const snapshot of [usedUp, readCap, untracked, room]) {
+        const verdict = incompleteVerdict(
+          { finalReturnText: text, producerSessionID: "producer", producerTier: "fast", budget: snapshot },
+          { progressNotes: false },
+        );
+        expect(verdict?.reasons ?? null, `${JSON.stringify(text)} / ${JSON.stringify(snapshot)}`)
+          .toEqual(budgetClaimHonoured(text, snapshot) ? [BUDGET_INCOMPLETE_REASON] : null);
+        expect(budgetClaimObserved(text, snapshot)).toBe(snapshot.tracked && budgetClaimHonoured(text, snapshot));
+      }
+    }
   });
 });

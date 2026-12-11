@@ -363,6 +363,15 @@ export interface OrphansConfig {
   resume?: "refuse" | "allow";
 }
 
+/** `routing.continuation.budget` (OpenCode v2 only): `once` continues a held role child once after `NEED MORE: budget`. */
+export type ContinuationBudgetMode = "off" | "once";
+const CONTINUATION_BUDGET_MODES: readonly ContinuationBudgetMode[] = ["off", "once"];
+
+/** Continuing a held role dispatch (OpenCode v2 only). */
+export interface ContinuationConfig {
+  budget?: ContinuationBudgetMode;
+}
+
 /**
  * `routing.executor` (OpenCode v2 only), as written: every field optional. The trusted keys
  * (`slotsDir`, `integrationChecks`, `phaseSuite`, `provision`, `python`) are global only (D18).
@@ -377,6 +386,8 @@ export interface RoutingConfig {
   background?: BackgroundConfig;
   leases?: LeasesConfig;
   orphans?: OrphansConfig;
+  /** OpenCode v2 only; read through {@link resolveContinuation}, which gives the default on v1. */
+  continuation?: ContinuationConfig;
   /** OpenCode v2 only; v1 ignores the block (see configuredV2OnlyKeys). */
   executor?: ExecutorOverrides;
   engine?: RoutingEngine;
@@ -2024,6 +2035,20 @@ function sanitizeOrphans(value: unknown): TolerantBlock<OrphansConfig> {
   return { value: out, issues };
 }
 
+/** `routing.continuation` (OpenCode v2 only); tolerant, see {@link sanitizeBackground}. */
+function sanitizeContinuation(value: unknown): TolerantBlock<ContinuationConfig> {
+  const issues: string[] = [];
+  if (value === undefined) return { value: undefined, issues };
+  if (!isPlainObject(value)) {
+    issues.push(`routing.continuation must be an object (got ${showTolerant(value)}); ignored`);
+    return { value: undefined, issues };
+  }
+  const out: ContinuationConfig = {};
+  const budget = tolerantEnum(value, "budget", "routing.continuation", CONTINUATION_BUDGET_MODES, CONTINUATION_DEFAULTS.budget, issues);
+  if (budget !== undefined) out.budget = budget;
+  return { value: out, issues };
+}
+
 const EXECUTOR_APPROVE_MODES = ["ask", "auto"] as const;
 const EXECUTOR_CROSS_PHASE_MODES = ["gate", "inferred"] as const;
 const EXECUTOR_LAND_MODES = ["ff-when-clean", "manual"] as const;
@@ -2377,6 +2402,8 @@ function validateRouting(value: unknown): RoutingConfig | undefined {
   if (leases !== undefined) out.leases = leases;
   const orphans = sanitizeOrphans(routing.orphans).value;
   if (orphans !== undefined) out.orphans = orphans;
+  const continuation = sanitizeContinuation(routing.continuation).value;
+  if (continuation !== undefined) out.continuation = continuation;
   const executor = sanitizeExecutor(routing.executor).value;
   if (executor !== undefined) out.executor = executor;
 
@@ -3135,11 +3162,13 @@ const ROUTING_KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
     "background",
     "leases",
     "orphans",
+    "continuation",
     "executor",
   ],
   background: ["mode", "minPredictedMs"],
   leases: ["mode", "run"],
   orphans: ["resume"],
+  continuation: ["budget"],
   executor: [
     "maxParallel",
     "slotsDir",
@@ -3182,7 +3211,7 @@ export function findUnknownRoutingKeys(routing: unknown): string[] {
     }
   };
   check(routing, ROUTING_KNOWN_KEYS.routing!, "routing");
-  for (const block of ["detection", "classifier", "outcomes", "sessionReuse", "advisor", "background", "leases", "orphans"] as const) {
+  for (const block of ["detection", "classifier", "outcomes", "sessionReuse", "advisor", "background", "leases", "orphans", "continuation"] as const) {
     const value = routing[block];
     if (isPlainObject(value)) check(value, ROUTING_KNOWN_KEYS[block]!, `routing.${block}`);
   }
@@ -3223,7 +3252,7 @@ export function collectRoutingNotices(rawRouting: unknown, cfg: RouterConfig): s
 }
 
 /** The v2-only `routing` blocks: a v1 host ignores them, and logs one notice naming their keys instead. */
-const V2_ONLY_ROUTING_BLOCKS = ["background", "leases", "orphans", "executor"] as const;
+const V2_ONLY_ROUTING_BLOCKS = ["background", "leases", "orphans", "continuation", "executor"] as const;
 
 /**
  * {@link collectRoutingNotices}, each message tagged `v2Only` when it is about a v2-only block
@@ -3246,6 +3275,7 @@ function collectTaggedRoutingNotices(rawRouting: unknown, cfg: RouterConfig): Ar
       ...sanitizeBackground(rawRouting.background).issues,
       ...sanitizeLeases(rawRouting.leases).issues,
       ...sanitizeOrphans(rawRouting.orphans).issues,
+      ...sanitizeContinuation(rawRouting.continuation).issues,
       // QA-62C-2: the plan executor is inert off Windows, Linux and macOS (G-16), so its values are not validated there.
       ...(executorPlatformSupported() ? sanitizeExecutor(rawRouting.executor).issues : []),
     ]) {
@@ -4242,6 +4272,29 @@ export function resolveRouting(
     executor,
     applied: Object.freeze({ host, requestedEngine, engineCoerced, rolesSource }),
   });
+}
+
+/** The default of `routing.continuation` (OpenCode v2 only). */
+export const CONTINUATION_DEFAULTS = Object.freeze({ budget: "off" as ContinuationBudgetMode });
+
+/**
+ * `routing.continuation` with its default applied, for one host: read on v2 only (on v1 the block is ignored and the default
+ * applies, with no notice of its own). An invalid value warns once per text through `logger` (else `console.warn`) and the
+ * default applies, as in {@link resolveRouting}. Separate from {@link ResolvedRouting}, whose every leaf has a documented row.
+ */
+export function resolveContinuation(
+  cfg: RouterConfig | undefined,
+  host: RouterHost,
+  logger?: Pick<PluginLogger, "warn">,
+): Readonly<Required<ContinuationConfig>> {
+  const sanitized = sanitizeContinuation(host === "v2" ? cfg?.routing?.continuation : undefined);
+  for (const issue of sanitized.issues) {
+    if (warnedRoutingIssues.has(issue)) continue;
+    warnedRoutingIssues.add(issue);
+    if (logger) logger.warn(issue);
+    else console.warn(`[model-router] ${issue}`);
+  }
+  return Object.freeze({ budget: sanitized.value?.budget ?? CONTINUATION_DEFAULTS.budget });
 }
 
 /** The roles keys with their defaults applied, for one host (#84). Never mutates `cfg`. */

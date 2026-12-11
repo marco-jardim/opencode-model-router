@@ -143,14 +143,23 @@ function claimHonoured(snapshot: BudgetSnapshot): boolean {
 }
 
 /**
+ * Whether the gate treats `text` as an honoured `NEED MORE: budget` claim: the return claims it (`claimsNeedMoreBudget`: the
+ * return prefix, or with no prefix a line-start claim; a DONE:/ESCALATE: first line decides) and `snapshot` backs it
+ * (`claimHonoured`). The single definition of that rule: `incompleteVerdict` and `budgetClaimObserved` call it.
+ */
+export function budgetClaimHonoured(text: string, snapshot: BudgetSnapshot): boolean {
+  return claimsNeedMoreBudget(text) && claimHonoured(snapshot);
+}
+
+/**
  * QA-G-A3-1 (I7, §2.6): a budget stop the guard did not enforce. In advisory mode (the shipped default) nothing is refused, so
  * the guard never records a stop: its banner only TELLS a child out of budget to return `NEED MORE: budget`. Such a return is
- * an observed budget stop when the gate would honour the claim (`claimsNeedMoreBudget` + `claimHonoured`) on a session the guard
+ * an observed budget stop when the gate would honour the claim (`budgetClaimHonoured`) on a session the guard
  * TRACKED — its budget or refusals used up, or its read cap reached. An untracked session backs no claim here (nothing was
  * observed; the outcome signals keep it `unobserved`).
  */
 export function budgetClaimObserved(text: string | null | undefined, snapshot: BudgetSnapshot): boolean {
-  return snapshot.tracked && typeof text === "string" && claimsNeedMoreBudget(text) && claimHonoured(snapshot);
+  return snapshot.tracked && typeof text === "string" && budgetClaimHonoured(text, snapshot);
 }
 
 /**
@@ -159,7 +168,7 @@ export function budgetClaimObserved(text: string | null | undefined, snapshot: B
  * → read now through `budgetSnapshot`, default the live guard):
  * - budget: the guard STOPPED the producer in that round (enforced) and it
  *   returned no contract marker, or a `NEED MORE: budget` claim (return prefix, or, with no prefix, a line) the snapshot
- *   backs (claimHonoured) — for every agent;
+ *   backs (budgetClaimHonoured) — for every agent;
  * - progress note (only when `progressNotes`): for an agent that follows the
  *   return contract — `returnContract`, else a router tier of the ladder.
  * Incomplete is never accepted, never escalates and never moves evidence.
@@ -178,7 +187,7 @@ export function incompleteVerdict(
   const snapshot = input.budget ?? (opts.budgetSnapshot ?? captureBudget)(input.producerSessionID);
   if (
     (snapshot.stopped && !CONTRACT_MARKER_RE.test(text)) ||
-    (claimsNeedMoreBudget(text) && claimHonoured(snapshot))
+    budgetClaimHonoured(text, snapshot)
   ) {
     return incomplete(BUDGET_INCOMPLETE_REASON);
   }
