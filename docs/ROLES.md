@@ -878,7 +878,7 @@ the held placeholder for the report of each round and gets one verdict, in one o
 | answers | The verdict on its text, through the same gate, with `[router] continued once after NEED MORE: budget`. Round 1's `[router budget]` note is dropped. |
 | answers `NEED MORE: budget` again | The same verdict, with its own `[router budget]` note. There is no third round. |
 | could not start: the host refused the resume, no model was recorded, or the parent was interrupted after the eligibility check | The ordinary verdict on round 1's text, with the `[router budget]` note once and `[router] not continued: <reason>`. |
-| started and failed, or returned no text | An `UNVERIFIABLE` verdict on round 1's text, with the `[router budget]` note once and `[router] continuation failed: <reason>`. |
+| started and failed, or returned no text | An `UNVERIFIABLE` verdict on round 1's text followed by `[router] not verified: the dispatch ended failed`, with the `[router budget]` note once and `[router] continuation failed: <reason>`. |
 
 A continuation that starts adds a `note:continuation:budget` annotation row to the dispatch's decision row (see
 [Observability](#observability)); a refused resume adds none. How interrupts, a restart and the host's reports affect it

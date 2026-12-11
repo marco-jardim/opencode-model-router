@@ -2979,7 +2979,7 @@ export async function registerV2Hooks(
     }
     // `routing.continuation.budget`: a continuation in flight ends now, posting nothing (a restart recovers its in-flight record),
     // so the drain below does not wait for a child's whole round; the end-of-call work it deferred runs here.
-    executorProcessor?.abortContinuations({ cause: "dispose" });
+    executorProcessor?.abortContinuations();
     for (const callID of [...deferredRoleEnds.keys()]) runDeferredRoleEnd(callID);
     abort.abort();
     // QA-2.1-8: verdict posts, recoveries and reloads in flight finish (bounded) before anything they write to is torn down.

@@ -3251,7 +3251,10 @@ export function collectRoutingNotices(rawRouting: unknown, cfg: RouterConfig): s
   return collectTaggedRoutingNotices(rawRouting, cfg).map((notice) => notice.message);
 }
 
-/** The v2-only `routing` blocks: a v1 host ignores them, and logs one notice naming their keys instead. */
+/**
+ * The v2-only `routing` blocks: a v1 host ignores them and does not log their validation issues or unknown keys (tagged `v2Only`).
+ * Its one notice ({@link configuredV2OnlyKeys}) names the configured keys of every block but `continuation`, which v1 ignores silently.
+ */
 const V2_ONLY_ROUTING_BLOCKS = ["background", "leases", "orphans", "continuation", "executor"] as const;
 
 /**

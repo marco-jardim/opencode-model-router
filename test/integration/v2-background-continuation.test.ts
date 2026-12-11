@@ -435,7 +435,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(verdicts(s.h)).toHaveLength(1);
   }, 30_000);
 
-  it("W1: an interrupt keeps only the dispatches acknowledged before it from being continued: A, interrupted before its run starts, ends not continued; B, acknowledged after the interrupt, is continued and gets its own verdict", async () => {
+  it("I1: an interrupt keeps only the dispatches acknowledged before it from being continued: A, interrupted before its run starts, ends not continued; B, acknowledged after the interrupt, is continued and gets its own verdict", async () => {
     const CHILD_B = `${CHILD}-b`;
     let armed = false;
     let interrupted = false;
@@ -448,7 +448,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
       onHostBudgetSettle: async (child) => {
         if (!armed || interrupted || child !== CHILD) return;
         interrupted = true;
-        host?.emit({ type: "session.execution.interrupted", id: `ev-int-w1-${seq}`, created: 2, data: { sessionID: ORCH } });
+        host?.emit({ type: "session.execution.interrupted", id: `ev-int-i1-${seq}`, created: 2, data: { sessionID: ORCH } });
         await gateA;
       },
     });
@@ -512,7 +512,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     }
   }, 30_000);
 
-  it("W2: an interrupt of a root the session-kind caches no longer hold, after the acknowledgement, is still recorded: the dispatch is not continued", async () => {
+  it("I2: an interrupt of a root the session-kind caches no longer hold, after the acknowledgement, is still recorded: the dispatch is not continued", async () => {
     const s = await launch({ continuation: "once" });
     s.stub.respond = answers(ROUND_2);
     // Other roots, each seen once (`session.created`), push the parent out of both bounded caches the root check read: the adapter's
@@ -598,6 +598,14 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     await b.settled();
     expect(verdicts(b)).toHaveLength(1);
     expect(stubB.calls.filter((c) => c.args.sessionID === CHILD)).toEqual([]);
+    // docs/OPENCODE_V2.md (Continuing a budget stop, Restart): recovered in the same process, the dispatch gets the verdict of an
+    // interrupted dispatch, not the lost-in-restart one, and is not continued.
+    expect(verdicts(b).filter((v) => v.includes(`sessionID="${CHILD}"`))).toHaveLength(1);
+    const recovered = verdicts(b)[0] ?? "";
+    expect(recovered).toContain(`sessionID="${CHILD}" verdict="UNVERIFIABLE">`);
+    expect(recovered).toContain("not verified: the dispatch ended interrupted");
+    expect(recovered).not.toContain("lost in restart");
+    expect(recovered).not.toContain(CONTINUED);
   }, 60_000);
 
   it("T8: round 2 claims NEED MORE: budget again: one verdict with its own budget notice, no third round", async () => {

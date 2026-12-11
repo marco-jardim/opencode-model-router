@@ -25,8 +25,8 @@
  *  - "C5 restart during round 2"          C5-restart-during-round-2.json: a host restart while round 2 is held; one verdict, no
  *                                         second continuation.
  * The interrupt rule these pin (the product after the first run's C3): a visible interrupt of the parent only keeps a continuation from
- * STARTING; one while round 2 runs leaves it alone. The first run's C3 record (C3-interrupt-active-parent.json, the rule before) keeps its
- * W2 / W3a / W3b measurements; this file no longer makes them.
+ * STARTING; one while round 2 runs leaves it alone. The first run's C3 record (docs/qa/continuation/W2-abort-on-parent-interrupt.json, the
+ * rule before) keeps its measurements; this file no longer makes them.
  */
 import { afterAll, describe, it } from "vitest";
 import { execFileSync } from "node:child_process";

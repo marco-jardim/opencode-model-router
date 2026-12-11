@@ -1552,7 +1552,7 @@ describe("docs drift: defaults, ranges, ids and severities (QA-3.1-18)", () => {
     expect(host).toContain(
       "An interrupt of an idle parent is not visible to the plugin (the host sends no event and answers `interrupted: false`), so it prevents nothing.",
     );
-    expect(host).toContain("so the router never aborts one");
+    expect(host).toContain("so the router never aborts one because of an interrupt.");
     // the measured host limits: a restart loses round 2 and gives the lost-in-restart verdict; the continuation's own extra request
     expect(host).toContain(
       "The dispatch is not continued again: it gets the `UNVERIFIABLE` verdict of a held dispatch lost in a restart (`not verified: lost in restart`), which carries neither round's text",

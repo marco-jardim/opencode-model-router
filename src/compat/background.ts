@@ -1553,7 +1553,8 @@ export const CONTINUED_ONCE_NOTICE = "[router] continued once after NEED MORE: b
 
 /**
  * What a continuation's run came to (`CompletionContinuation.start`): `answered`, the child's new final text (round 2); `not-started`,
- * refused before anything ran (the runner's resume check), so round 1 is finished as it would have been, with `reason`.
+ * refused before anything ran (the runner's resume check, an interrupt of the parent since the eligibility check, or no model recorded
+ * for the dispatch), so round 1 is finished as it would have been, with `reason`.
  */
 export type ContinuationOutcome =
   | { readonly kind: "answered"; readonly text: string }
@@ -1577,12 +1578,6 @@ export interface CompletionContinuation {
    */
   start(a: Attempt, signal: AbortSignal): Promise<ContinuationOutcome>;
 }
-
-/**
- * Why a continuation is aborted (`CompletionProcessor.abortContinuations`): `dispose` posts nothing and journals no `processed` (a
- * restart recovers the in-flight record).
- */
-export type ContinuationAbortCause = "dispose";
 
 /** How the processor finishes a continued attempt (see `finishContinuation`). */
 interface ContinuedFinish {
@@ -1704,9 +1699,9 @@ export interface CompletionProcessor {
   closeUnknown(a: Attempt, reason: string): Promise<void>;
   /**
    * Aborts every continuation (a dispose at cleanup) and returns how many it found. The processor ends each such dispatch at once,
-   * without waiting for the run (see `ContinuationAbortCause`).
+   * without waiting for the run: it posts nothing and journals no `processed`, so a restart recovers the in-flight record.
    */
-  abortContinuations(scope: { readonly cause: ContinuationAbortCause }): number;
+  abortContinuations(): number;
 }
 
 export const PENDING_GUARANTEES_TEXT = "router guarantees pending";
@@ -1758,18 +1753,14 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
   const turns = new Map<string, number>();
   /**
    * The abort of each continuation, by attempt key: registered when round 1 makes the attempt `continuing` (so an abort is never lost
-   * before the run starts), removed when the run ends, however it ends. `cause` is the first abort's; `closed` (closeUnknown, a
-   * forgotten parent) posts nothing, like `dispose`: the close gives the dispatch its outcome.
+   * before the run starts), removed when the run ends, however it ends. Every abort (a dispose, closeUnknown, a forgotten parent)
+   * posts nothing for the continuation: a close gives the dispatch its outcome, a dispose leaves the in-flight record to a restart.
    */
-  const continuations = new Map<string, { attempt: Attempt; controller: AbortController; cause?: ContinuationAbortCause | "closed" }>();
+  const continuations = new Map<string, { attempt: Attempt; controller: AbortController }>();
 
-  /** Aborts the continuation of attempt `key`, if it has one; the first cause stays. */
-  function abortContinuation(key: string, cause: ContinuationAbortCause | "closed"): boolean {
-    const entry = continuations.get(key);
-    if (entry === undefined) return false;
-    if (entry.cause === undefined) entry.cause = cause;
-    entry.controller.abort();
-    return true;
+  /** Aborts the continuation of attempt `key`, if it has one. */
+  function abortContinuation(key: string): void {
+    continuations.get(key)?.controller.abort();
   }
 
   function turnOf(parent: string): number {
@@ -2155,7 +2146,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       if (continuations.get(a.key) === entry) continuations.delete(a.key);
     }
     await finishContinuation(a, end);
-    if (entry.cause !== "dispose") delete a.carried;
+    delete a.carried;
   }
 
   /**
@@ -2257,13 +2248,13 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     forgetSession(sessionID) {
       turns.delete(sessionID);
       // A deleted parent's continuations stop; nothing is posted for them.
-      for (const [key, entry] of continuations) if (entry.attempt.parentSessionID === sessionID) abortContinuation(key, "closed");
+      for (const [key, entry] of continuations) if (entry.attempt.parentSessionID === sessionID) abortContinuation(key);
     },
 
     async closeUnknown(a, reason) {
       try {
         // Its continuation stops (a superseding resume would otherwise prompt the same child at once); this close is its outcome.
-        abortContinuation(a.key, "closed");
+        abortContinuation(a.key);
         addBounded(processed, a.key, MAX_PROCESSED_KEYS);
         // 3.1.7 W3/W5: a plan child's leases are `until-integrated`: the executor releases them (`releaseTask`), never its end.
         if (isExecutorOwned(a)) return;
@@ -2279,10 +2270,10 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       }
     },
 
-    abortContinuations({ cause }) {
+    abortContinuations() {
       let found = 0;
       for (const key of continuations.keys()) {
-        abortContinuation(key, cause);
+        abortContinuation(key);
         found += 1;
       }
       return found;

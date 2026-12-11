@@ -2604,7 +2604,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
       const two = track(r.proc.process("ses_cont_two", completion("completed", ROUND_1)));
       await flushAll();
       expect(fake.starts.map((s) => s.callID)).toEqual(["c1", "c2"]);
-      expect(r.proc.abortContinuations({ cause: "dispose" })).toBe(2);
+      expect(r.proc.abortContinuations()).toBe(2);
       await flushAll();
       expect([one.ended, two.ended]).toEqual([true, true]);
       expect(fake.starts.map((s) => s.signal.aborted)).toEqual([true, true]);
@@ -2733,7 +2733,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
       get: () => state,
       set: (next: AttemptState) => {
         state = next;
-        if (next === "continuing") r.proc.abortContinuations({ cause: "dispose" });
+        if (next === "continuing") r.proc.abortContinuations();
       },
     });
     const run = track(r.proc.process(CHILD, completion("completed", ROUND_1)));
