@@ -982,6 +982,8 @@ interface HoldEntry extends HeldRecord {
   status: string;
   /** The verdict text being (or last) posted; journaled with `posting` (QA-2.1-2). */
   verdictText?: string;
+  /** `HeldVerdict.wake` of `verdictText`, journaled with it (`wake: false` on the `posting` line), so a re-post never wakes either. */
+  verdictWake?: false;
   /** The `hold` append is in flight; a verdict arriving meanwhile waits for it (QA-2.1-2). */
   ready?: Promise<boolean>;
 }
@@ -1100,8 +1102,10 @@ export function createHeldResults(deps: {
    */
   async function postText(entry: HoldEntry, text: string, wake = true): Promise<void> {
     entry.verdictText = text;
+    if (wake) delete entry.verdictWake;
+    else entry.verdictWake = false;
     try {
-      await deps.journal.append({ v: 1, kind: "posting", handle: entry.handle, text, at: now() });
+      await deps.journal.append({ v: 1, kind: "posting", handle: entry.handle, text, ...(wake ? {} : { wake: false }), at: now() });
     } catch (error) {
       warnSafe(deps.logger, "[router] held verdict posting not journaled; posting anyway", {
         handle: entry.handle,
@@ -1383,6 +1387,8 @@ export function createHeldResults(deps: {
     restore(records) {
       const restored: HoldEntry[] = [];
       const postingText = new Map<string, string>();
+      /** Handles whose last `posting` line was a non-waking verdict (`wake: false`). */
+      const quietPostings = new Set<string>();
       const delivered = new Set<string>();
       const stored = new Map<string, StoredVerdict>();
       for (const r of records) {
@@ -1421,6 +1427,8 @@ export function createHeldResults(deps: {
           }
         } else if (r.kind === "posting" && typeof r.handle === "string") {
           if (typeof r.text === "string") postingText.set(r.handle, r.text);
+          if (r.wake === false) quietPostings.add(r.handle);
+          else quietPostings.delete(r.handle);
         } else if (r.kind === "posted" && typeof r.handle === "string") {
           delivered.add(r.handle);
         } else if (r.kind === "forget" && typeof r.session === "string") {
@@ -1441,6 +1449,7 @@ export function createHeldResults(deps: {
         const text = postingText.get(e.handle);
         if (text !== undefined) {
           e.verdictText = text;
+          if (quietPostings.has(e.handle)) e.verdictWake = false;
           e.posting = true;
           e.status = "posting";
           reposts.push({ handle: e.handle, parentSessionID: e.parentSessionID, childSessionID: e.childSessionID, text });
@@ -1480,7 +1489,7 @@ export function createHeldResults(deps: {
       if (text === undefined) return;
       entry.posting = true;
       try {
-        await postText(entry, text);
+        await postText(entry, text, entry.verdictWake !== false);
       } catch (error) {
         warnSafe(deps.logger, "[router] held verdict re-post failed", { handle, error: errorText(error) });
       } finally {
@@ -1507,7 +1516,9 @@ export function createHeldResults(deps: {
           continue;
         }
         if (e.childText !== undefined) out.push({ v: 1, kind: "hold-text", handle: e.handle, text: e.childText, status: "succeeded", at });
-        if (e.verdictText !== undefined) out.push({ v: 1, kind: "posting", handle: e.handle, text: e.verdictText, at });
+        if (e.verdictText !== undefined) {
+          out.push({ v: 1, kind: "posting", handle: e.handle, text: e.verdictText, ...(e.verdictWake === false ? { wake: false } : {}), at });
+        }
       }
       return out;
     },

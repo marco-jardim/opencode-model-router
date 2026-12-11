@@ -2191,6 +2191,20 @@ describe("held results: placeholder, matcher, refusal, verdict delivery (memo 5,
     await r.held.settleRestored(HANDLE, false);
     expect(r.posts.map((p) => p.text)).toEqual(["journaled verdict"]);
     expect(r.records.map((x) => x.kind)).toEqual(["posting", "posted"]);
+    expect(r.posts.map((p) => p.resume)).toEqual([true]);
+    expect(r.records.some((x) => "wake" in x)).toBe(false);
+  });
+
+  it("P3b: a verdict journaled as posted without waking (`wake: false`) is re-posted after a restart without waking; persisted() keeps the flag", async () => {
+    const r = rig();
+    r.held.restore([
+      { v: 1, kind: "hold", handle: HANDLE, parent: PARENT, child: CHILD, callID: "c1" },
+      { v: 1, kind: "posting", handle: HANDLE, text: "journaled verdict", wake: false },
+    ]);
+    expect(r.held.persisted().filter((x) => x.kind === "posting")).toEqual([expect.objectContaining({ text: "journaled verdict", wake: false })]);
+    await r.held.settleRestored(HANDLE, false);
+    expect(r.posts.map((p) => [p.text, p.resume])).toEqual([["journaled verdict", false]]);
+    expect(r.records.map((x) => [x.kind, x.wake])).toEqual([["posting", false], ["posted", undefined]]);
   });
 
   it("a posted hold restores as an inactive placeholder: no repost, no gate, the raw completion stays hidden (QA-2.1-10)", () => {

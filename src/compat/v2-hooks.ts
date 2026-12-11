@@ -27,7 +27,7 @@ import { readApprovals, type RepoApproval } from "../routing/roles/approvals";
 import { approvalReloadLine, approvalsChangedOf } from "../commands/approvals";
 import { stripDelegateInstructions } from "../router/instructions";
 import { createPluginLogger } from "../router/logger";
-import { budgetClaimHonoured, budgetClaimObserved, GRADER_SYSTEM } from "../verify/checker";
+import { budgetClaimObserved, GRADER_SYSTEM } from "../verify/checker";
 import { EXECUTION_END_TYPES, FLUSH_EVENT_TYPES, NOOP_INGEST } from "../routing/outcomes/ingest";
 import type { Ingest } from "../routing/outcomes/ingest";
 import { createEngineRuntime } from "../routing/wire/runtime";

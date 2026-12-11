@@ -11,7 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { continuationStoppedNotice, ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
+import { ATTEMPT_SWEEP_AGE_MS, continuationStoppedNotice, ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 import { RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
 import { invalidateConfigCache, overridePath } from "../../src/router/config";
 import { captureBudget } from "../../src/guard/enforce";
@@ -176,6 +176,9 @@ const verdictPosts = (h: BgHost): SyntheticCall[] => h.synthetic.filter((p) => p
 const verdicts = (h: BgHost): string[] => verdictPosts(h).map((p) => p.text);
 const continuations = (s: Scenario): NativeSubagentCall[] => s.stub.calls.filter((c) => c.args.sessionID === CHILD);
 const count = (text: string, part: string): number => text.split(part).length - 1;
+/** The journal's `posting` lines (each verdict text as journaled before its post; a restart re-posts from them). */
+const postings = (h: BgHost): Array<Record<string, unknown>> => readFileSync(h.journalPath, "utf8").split("\n").filter((l) => l.trim() !== "")
+  .map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => r.kind === "posting");
 
 /** A native `subagent` answer for the continuation: `during` runs as the child's round 2, then the child answers `text`. */
 function answers(text: string, during: () => Promise<void> = async () => undefined): NativeSubagentStub["respond"] {
@@ -264,6 +267,7 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(verdict).not.toContain("[router budget]");
     expect(verdict).toContain(CONTINUED);
     expect(verdictPosts(s.h)[0]?.resume).toBe(true);
+    expect(postings(s.h).map((r) => "wake" in r)).toEqual([false]); // a waking verdict's journal line is today's
     await s.h.settled();
     expect(verdicts(s.h)).toHaveLength(1);
   }, 30_000);
@@ -375,6 +379,8 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
     expect(continuations(s)[0]?.signal?.aborted).toBe(true);
     const post = verdictPosts(s.h)[0];
     expect(post?.resume).toBe(false);
+    // Journaled with the flag: a re-post after a restart does not wake the parent either.
+    expect(postings(s.h).map((r) => r.wake)).toEqual([false]);
     const verdict = post?.text ?? "";
     expect(verdict).toContain('verdict="UNVERIFIABLE"');
     expect(verdict).toContain(`${ROUND_1}\n[router] not verified: the dispatch ended interrupted`);
@@ -574,6 +580,26 @@ describe("routing.continuation.budget \"once\": a held role child that stops on 
       expect(bindingRegistrySize().pending).toBe(pendingBefore - 1);
     }, 30_000);
 
+    it("a close (the registry's periodic sweep of an attempt open past its age)", async () => {
+      // The adapter's sweep runs on a 5-minute interval created at boot: that interval and the clock are the test's.
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      try {
+        const { s, pendingBefore } = await continuing();
+        vi.setSystemTime(Date.now() + ATTEMPT_SWEEP_AGE_MS + 60_000);
+        vi.advanceTimersByTime(5 * 60_000);
+        await vi.waitFor(() => expect(verdicts(s.h)).toHaveLength(1), { timeout: 20_000 });
+        expect(verdicts(s.h)[0]).toContain("[router] not verified: sweep");
+        expect(continuations(s)[0]?.signal?.aborted).toBe(true);
+        expect(bindingRegistrySize().pending).toBe(pendingBefore - 1);
+        await s.h.dispose();
+        host = undefined;
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 30_000);
+
+    // The deletion's own evictions (the parent's pending dispatches, its children's authority requests) run first, so this pins
+    // the effect, not which of the two removes it.
     it("a deleted parent", async () => {
       const { s, pendingBefore } = await continuing();
       s.h.emit({ type: "session.deleted", id: `ev-deleted-${seq}`, created: 5, data: { sessionID: ORCH } });
