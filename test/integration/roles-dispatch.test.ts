@@ -384,6 +384,34 @@ describe("detection and binding rows", () => {
     ]);
   });
 
+  // `routing.continuation.budget` (P4): the adapter notes the continuation once the run started; one row per dispatch.
+  it("continuation: noteContinuation writes one `note:continuation:budget` row for the dispatch (resume, its decision, role, tier, child); none for an unknown child or under engine static", async () => {
+    const world = makeWorld(config({ delegation: "roles", engine: "enforce", ...outcomesDir() }));
+    const input = { agent: "explorer", prompt: "[route class=search risk=low scope=single]\nfind c", description: "find c" };
+    const dispatch = call(world, input);
+    const routed = await world.router.route(dispatch);
+    world.router.commit(dispatch.callID, applied(input, routed));
+    world.router.onCallResult(dispatch.callID, "child-c"); // a background ack names the child
+    world.router.noteContinuation("child-c");
+    world.router.noteContinuation("child-c"); // a second call writes nothing more
+    world.router.noteContinuation("child-unknown");
+    const rows = await world.rows();
+    const dispatchRow = rows.find((r) => r.decisionID === routed.decisionID && !r.reason.startsWith("note:"));
+    expect(dispatchRow).toBeDefined();
+    const notes = rows.filter((r) => r.reason === "note:continuation:budget");
+    expect(notes.map((r) => [r.decisionID, r.childSessionID, r.resume, r.role, r.tier])).toEqual([
+      [routed.decisionID, "child-c", true, dispatchRow?.role, dispatchRow?.tier],
+    ]);
+
+    const quiet = makeWorld(config({ delegation: "roles", engine: "static", ...outcomesDir() }));
+    const staticCall = call(quiet, input);
+    const staticRouted = await quiet.router.route(staticCall);
+    quiet.router.commit(staticCall.callID, applied(input, staticRouted));
+    quiet.router.onCallResult(staticCall.callID, "child-s");
+    quiet.router.noteContinuation("child-s");
+    expect((await quiet.rows()).filter((r) => r.reason === "note:continuation:budget")).toEqual([]);
+  });
+
   // PR #306 review L1: the registry keeps a misclaimed child registered under the dispatch that wrongly claimed it (only marked);
   // its unknown binding names no decision id, so the registry's would credit that dispatch's row to the wrong child.
   it("L1: a child misclaimed for a dispatch that binds unknown is never credited with that dispatch's row", async () => {

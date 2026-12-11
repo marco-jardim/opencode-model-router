@@ -117,8 +117,8 @@ import { tierModel } from "../verify/dispatch";
 /** §7 grammar (`formatLaunchPrompt`): every launcher prompt starts with this line. */
 const PLAN_CONTEXT_PREFIX = "PLAN CONTEXT\n";
 const LIVE_STATES: ReadonlySet<Attempt["state"]> = new Set<Attempt["state"]>(["acknowledged", "child-ended", "processing", "continuing"]);
-/** Role dispatches whose end-of-call work waits for their continuation (`deferredRoleEnds`). */
-const MAX_DEFERRED_ROLE_ENDS = 200;
+/** Root sessions whose last interrupt is remembered (`sessionInterrupts`), the oldest dropped first. */
+const MAX_SESSION_INTERRUPTS = 1000;
 /**
  * `routing.continuation.budget: "once"`: the prompt the router continues a held role child with after its `NEED MORE: budget`; the
  * dispatch's `VERIFY:` lines and `[acceptance]` block follow it as a routed resume carries them (`withCarriedVerification`).
@@ -2357,13 +2357,33 @@ export async function registerV2Hooks(
    * (a close, a dispose) runs it there; bounded, the oldest run when it overflows, so none outlives the process's bound.
    */
   const deferredRoleEnds = new Map<string, { readonly parent: string; readonly end: () => void }>();
-  const runDeferredRoleEnd = (callID: string): void => {
+  const takeDeferredRoleEnd = (callID: string): { readonly parent: string; readonly end: () => void } | undefined => {
     const deferred = deferredRoleEnds.get(callID);
     deferredRoleEnds.delete(callID);
-    deferred?.end();
+    return deferred;
   };
-  /** The last interrupt seen of each session (the adapter's clock): a dispatch acknowledged before it is never continued. Bounded. */
+  const runDeferredRoleEnd = (callID: string): void => {
+    takeDeferredRoleEnd(callID)?.end();
+  };
+  /**
+   * Stores round 1's end-of-call work. The map is bounded by the dispatches still being continued: an entry whose attempt is no
+   * longer open (finished, closed, cancelled, gone from the registry) can never get its `continued` call and runs now; an open
+   * one is never run because of a bound (its round 2 may still need the binding). Open attempts are bounded by the registry.
+   */
+  const storeDeferredRoleEnd = (attempt: Attempt, end: () => void): void => {
+    deferredRoleEnds.set(attempt.callID, { parent: attempt.parentSessionID, end });
+    for (const callID of [...deferredRoleEnds.keys()]) {
+      const rec = inflight.byCall(callID);
+      const open = rec !== undefined && "state" in rec && (rec.state === "continuing" || rec.state === "processing");
+      if (!open) runDeferredRoleEnd(callID);
+    }
+  };
+  /** The last interrupt seen of each root session (the adapter's clock): a dispatch acknowledged before it is never continued. */
   const sessionInterrupts = new Map<string, number>();
+  const interruptedSinceAck = (attempt: Attempt): boolean => {
+    const at = sessionInterrupts.get(attempt.parentSessionID);
+    return at !== undefined && at >= (attempt.ackAt ?? attempt.at);
+  };
   let closeAttempt: ((attempt: Attempt, cause: string) => Promise<void>) | undefined;
   /**
    * ONE journal (memo §11): the plugin's `pending.jsonl` file journal, reached through the finish API once it is attached. The
@@ -4504,19 +4524,25 @@ export async function registerV2Hooks(
         // acknowledgement, and a known model. The processor asks only for a held, succeeded, live attempt.
         eligible: (attempt, text) => {
           const cfg = loadConfig(ctx.location.directory);
-          if (resolveContinuation(cfg, "v2").budget !== "once") return false;
+          if (resolveContinuation(cfg, "v2", ingestLogger).budget !== "once") return false;
           if (attempt.role === undefined || !rolesOf(cfg).has(attempt.agent) || isExecutorOwned(attempt)) return false;
+          // The stop the guard saw (the predicate of the budget notice): a child the guard never tracked is never continued.
           const snapshot = options.budgetSnapshot?.(attempt.childSessionID);
-          if (snapshot === undefined || !budgetClaimHonoured(text, snapshot)) return false;
-          const interrupted = sessionInterrupts.get(attempt.parentSessionID);
-          if (interrupted !== undefined && interrupted >= (attempt.ackAt ?? attempt.at)) return false;
+          if (snapshot === undefined || !budgetClaimObserved(text, snapshot)) return false;
+          if (interruptedSinceAck(attempt)) return false;
           return continuationModel(attempt.childSessionID) !== undefined;
         },
         start: async (attempt, signal) => {
           const child = attempt.childSessionID;
-          const prompt = withCarriedVerification(CONTINUATION_PROMPT, lookupDispatch(child)?.verification);
+          // An interrupt of the parent after the eligibility check (round 1's role completion ran in between): the run does not
+          // start, and the dispatch ends as an interrupt does during round 2 (the processor's own abort, cause `interrupt`).
+          if (interruptedSinceAck(attempt)) {
+            executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: attempt.parentSessionID });
+            return { kind: "not-started", reason: "the parent was interrupted" };
+          }
           const model = continuationModel(child);
-          dispatchRouter.noteContinuation(child);
+          if (model === undefined) return { kind: "not-started", reason: "no model recorded for the dispatch" };
+          const prompt = withCarriedVerification(CONTINUATION_PROMPT, lookupDispatch(child)?.verification);
           ingestLogger.info?.("[router] continuation: continuing a held role child once after NEED MORE: budget", { child, callID: attempt.callID, agent: attempt.agent });
           // Nothing ran until the runner registers the child (`onCreated`, after its ownership check): a refusal before that is
           // `not-started`; one after it (the host started another child instead) is a failed run.
@@ -4527,14 +4553,16 @@ export async function registerV2Hooks(
               ...(attempt.callerAgent === undefined ? {} : { callerAgent: attempt.callerAgent }),
               ...(attempt.callerMessageID === undefined ? {} : { callerMessageID: attempt.callerMessageID }),
             }, () => continuationRunner.run({
-              parentSessionID: attempt.parentSessionID, resumeSessionID: child, agent: attempt.agent, ...(model === undefined ? {} : { model }),
+              parentSessionID: attempt.parentSessionID, resumeSessionID: child, agent: attempt.agent, model,
               prompt, signal, internal: false,
               // A new guard round before the host runs the child (the plan executor's resume round): its per-dispatch count and its
-              // read-cap round restart, the cap and a routed `budget=` stay, the cumulative ceiling does not reset.
+              // read-cap round restart, the cap and a routed `budget=` stay, the cumulative ceiling does not reset. The run has started
+              // here (after the runner's ownership check): the decision row notes the continuation now, never for a refused resume.
               onCreated: async () => {
                 created = true;
                 hostBudget.begin(child);
                 options.executorChildGuard?.beginResumeRound(child, attempt.agent, prompt);
+                dispatchRouter.noteContinuation(child);
               },
             }));
             ingestLogger.info?.("[router] continuation: ended", { child, callID: attempt.callID, outcome: "answered" });
@@ -4558,6 +4586,11 @@ export async function registerV2Hooks(
         readChildResult: lastAssistantText,
         // The `!running` half of `roleAfterCall`: budget and authority notices, plus its evictions (run through its own `finish`).
         roleCompletion: async (attempt, text, from) => {
+          // The end-of-call work round 1 stored is taken out first: a dispose meanwhile cannot run it before this call has read the
+          // authority request, and it runs here (finally) only when this call does not run its own (it threw, or the role is gone).
+          const stored = from.phase === "continued" ? takeDeferredRoleEnd(attempt.callID) : undefined;
+          let ended = stored === undefined;
+          try {
           const completed = await roleAfterCall({
             id: attempt.callID, sessionID: attempt.parentSessionID, status: "completed",
             result: { output: { status: "completed", output: text, sessionID: attempt.childSessionID }, content: [{ type: "text", text }] },
@@ -4565,24 +4598,23 @@ export async function registerV2Hooks(
           });
           // `routing.continuation.budget` (the processor's phase): round 1 of a dispatch it continues (`continuing`) observes nothing
           // and defers the end-of-call work (round 2 needs the binding and the authority state); the call that finishes it
-          // (`continued`) makes the single return observation of the dispatch, on the text that ends it, and runs that work once.
+          // (`continued`) runs that work once and makes the dispatch's single return observation, on the text that ends it, when it
+          // ended succeeded (round 2's answer, or round 1's text when the run never started), as for any dispatch.
           if (from.phase !== undefined) {
-            if (from.phase === "continued" && !from.recovery && !isExecutorOwned(attempt)) {
+            if (from.phase === "continued" && attempt.outcome === "succeeded" && !from.recovery && !isExecutorOwned(attempt)) {
               api.observeReturn?.({
                 callID: attempt.callID, childSessionID: attempt.childSessionID, text, ...(from.restored === undefined ? {} : { restored: from.restored }),
               });
             }
-            deferredRoleEnds.delete(attempt.callID);
             if (completed === undefined) return [];
             const end = (): void => {
               completed.finish();
               evictCall(attempt.parentSessionID, attempt.callID);
             };
-            if (from.phase === "continued") end();
-            else {
-              deferredRoleEnds.set(attempt.callID, { parent: attempt.parentSessionID, end });
-              while (deferredRoleEnds.size > MAX_DEFERRED_ROLE_ENDS) runDeferredRoleEnd(deferredRoleEnds.keys().next().value!);
-            }
+            if (from.phase === "continued") {
+              end();
+              ended = true;
+            } else storeDeferredRoleEnd(attempt, end);
             return completed.notices;
           }
           // The parent's call returned the running acknowledgement, so the legacy after-hook never saw this answer: its role
@@ -4601,6 +4633,9 @@ export async function registerV2Hooks(
           completed.finish();
           evictCall(attempt.parentSessionID, attempt.callID);
           return completed.notice === undefined ? [] : [completed.notice];
+          } finally {
+            if (!ended) stored?.end();
+          }
         },
         releaseLeases: (holderID) => { leaseGuard?.releaseChild(holderID); leaseHandle?.notifyReleased(); },
         held, persist: journal, now: nowMs, logger: ingestLogger,
@@ -5310,9 +5345,12 @@ export async function registerV2Hooks(
               if (outcome === "interrupted") {
                 // `routing.continuation.budget`: an interrupt of a parent stops its running continuations (one `interrupted` verdict
                 // each) and keeps its dispatches acknowledged before it from being continued. An idle parent's interrupt sends no event.
-                sessionInterrupts.delete(sid);
-                sessionInterrupts.set(sid, nowMs());
-                while (sessionInterrupts.size > MAX_DEFERRED_ROLE_ENDS) sessionInterrupts.delete(sessionInterrupts.keys().next().value!);
+                // Only a root's interrupt is recorded (a continued dispatch's parent is one).
+                if (sessionKinds.get(sid) === "root" || timings?.isRootSession(sid) === true) {
+                  sessionInterrupts.delete(sid);
+                  sessionInterrupts.set(sid, nowMs());
+                  while (sessionInterrupts.size > MAX_SESSION_INTERRUPTS) sessionInterrupts.delete(sessionInterrupts.keys().next().value!);
+                }
                 executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: sid });
               }
               const created: unknown = (event as { created?: unknown }).created;

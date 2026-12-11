@@ -1031,7 +1031,6 @@ export function pendingResumeRaise(childSessionID: string, parentSessionID: stri
   return raise.parentSessionID === parentSessionID ? raise.tier : null;
 }
 
-/** `prompt` with `line` as its LAST line (every byte of `prompt` kept). */
 /** QA-G-B-1: the lines a resume carries from the dispatch it resumes: its `VERIFY:` lines (when the resume names none), then its block. */
 function carriedVerificationText(ownDirectives: readonly string[], carried: CarriedVerification): string {
   return [...(ownDirectives.length === 0 ? carried.directives : []), carried.block].join("\n");
@@ -1047,6 +1046,7 @@ export function withCarriedVerification(prompt: string, carried: CarriedVerifica
   return own.block !== null ? prompt : withLastLine(prompt, carriedVerificationText(own.directives, carried));
 }
 
+/** `prompt` with `line` as its LAST line (every byte of `prompt` kept). */
 function withLastLine(prompt: string, line: string): string {
   if (prompt === "") return line;
   return prompt.endsWith("\n") ? `${prompt}${line}` : `${prompt}\n${line}`;

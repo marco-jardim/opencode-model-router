@@ -29,6 +29,7 @@ import {
   type BackgroundDecision,
   type CallRecord,
   type CloseCause,
+  continuationStoppedNotice,
   type CompletionContinuation,
   type CompletionProcessor,
   type ContinuationOutcome,
@@ -2370,6 +2371,15 @@ describe("completion processor: continuing a held role child once after NEED MOR
       text: [`${ROUND_1}\n[router] not verified: the dispatch ended ${status}`, BUDGET.text, AUTHORITY.text, ...extra].join("\n\n"),
     });
 
+  /**
+   * P3b: the verdict of a continuation an interrupt of the parent stopped: round 1's text and notices, its budget notice (and its
+   * instruction to resume now) replaced by the router's line saying why it stopped.
+   */
+  const interruptedVerdict = (): string => verdictText(HANDLE, CHILD, {
+    verdict: "UNVERIFIABLE",
+    text: [`${ROUND_1}\n[router] not verified: the dispatch ended interrupted`, AUTHORITY.text, continuationStoppedNotice(CHILD)].join("\n\n"),
+  });
+
   /** Each `roleCompletion` call's text and phase (absent = the dispatch's single, final call). */
   const phases = (r: Rig) => r.roleCompletions.map((c) => [c.text, c.from.phase ?? "final"]);
 
@@ -2539,9 +2549,44 @@ describe("completion processor: continuing a held role child once after NEED MOR
     expect(fake.starts[0]?.signal.aborted).toBe(true);
     expect(r.finishCalls.map((f) => [f.outputText, f.status, f.heldHandle])).toEqual([[ROUND_1, "interrupted", undefined]]);
     expect(phases(r)).toEqual([[ROUND_1, "continuing"], [ROUND_1, "continued"]]);
-    expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+    expect(verdicts(r)).toEqual([interruptedVerdict()]);
+    // P3b: an interrupt of the parent never starts a parent turn: the verdict waits for the parent's next one.
+    expect(r.posts.map((p) => p.resume)).toEqual([false]);
     expect(processedRecords(r)).toHaveLength(1);
     expect(a.state).toBe("released");
+  });
+
+  it("P3b: every other verdict of a continued dispatch is posted as today, waking the parent", async () => {
+    const fake = fakeContinuation();
+    const r = rig({ continuation: fake.continuation });
+    const { done } = await heldBudgetStop(r);
+    r.behavior.notices = [];
+    fake.fail(new Error("runner failed"));
+    await done;
+    expect(r.posts.map((p) => p.resume)).toEqual([true]);
+  });
+
+  it("N3: a blank answer is a failed continuation: round 1's text and every notice stay", async () => {
+    const fake = fakeContinuation();
+    const r = rig({ continuation: fake.continuation });
+    const { done } = await heldBudgetStop(r);
+    r.behavior.notices = [];
+    fake.answer("  \n ");
+    await done;
+    expect(verdicts(r)).toEqual([round1Unverifiable("failed", ["[router] continuation failed: the continuation returned no answer text"])]);
+  });
+
+  it("P2: a notice the finishing call on round 1's text gives again is carried once", async () => {
+    const fake = fakeContinuation();
+    const r = rig({ continuation: fake.continuation });
+    const { done } = await heldBudgetStop(r);
+    // The adapter's `continued` role completion on round 1's text annotates the same budget notice again.
+    r.behavior.notices = [BUDGET];
+    fake.notStarted("refused");
+    await done;
+    expect(verdicts(r)).toEqual([
+      verdictText(HANDLE, CHILD, { verdict: "PASS", text: `${ROUND_1}\n\n${BUDGET.text}\n\n${AUTHORITY.text}\n\n[router] not continued: refused` }),
+    ]);
   });
 
   it("a resume refused before anything ran (not-started): round 1 is finished as it would have been, with every notice and a 'not continued' line", async () => {
@@ -2583,7 +2628,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
       expect(r.proc.abortContinuations({ cause: "interrupt", parentSessionID: PARENT })).toBe(1);
       await flushAll();
       expect(run.ended).toBe(true);
-      expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+      expect(verdicts(r)).toEqual([interruptedVerdict()]);
       expect(r.proc.abortContinuations({ cause: "interrupt" })).toBe(0); // the entry is gone
     });
 
@@ -2598,7 +2643,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
       await flushAll();
       expect(run.ended).toBe(true);
       expect(r.finishCalls.map((f) => [f.outputText, f.status])).toEqual([[ROUND_1, "interrupted"]]);
-      expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+      expect(verdicts(r)).toEqual([interruptedVerdict()]);
     });
 
     it("a dispose of every parent while runs are pending: no verdict, finish, processed record, lease or handle release; each process() resolves", async () => {
@@ -2748,7 +2793,7 @@ describe("completion processor: continuing a held role child once after NEED MOR
     await flushAll();
     expect(fake.starts).toEqual([]);
     expect(run.ended).toBe(true);
-    expect(verdicts(r)).toEqual([round1Unverifiable("interrupted")]);
+    expect(verdicts(r)).toEqual([interruptedVerdict()]);
   });
 
   describe("F7: a continued dispatch always ends with one verdict", () => {

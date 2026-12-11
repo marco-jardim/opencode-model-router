@@ -790,7 +790,11 @@ export function createInFlightRegistry(deps: {
 
 // ---- held results (memo §5, §7) ----------------------------------------------------------------
 
-export type HeldVerdict = { verdict: "PASS" | "FAIL" | "UNVERIFIABLE"; text: string; reason?: string };
+/**
+ * `wake: false` (only the end of a continuation an interrupt of the parent stopped): the verdict is posted without resuming the
+ * parent, so it waits for the parent's next turn; every other verdict resumes it.
+ */
+export type HeldVerdict = { verdict: "PASS" | "FAIL" | "UNVERIFIABLE"; text: string; reason?: string; wake?: false };
 
 export interface HeldSink {
   verdict(handle: string, v: HeldVerdict): Promise<void>;
@@ -1087,14 +1091,14 @@ export function createHeldResults(deps: {
   }
 
   async function post(entry: HoldEntry, v: HeldVerdict): Promise<void> {
-    await postText(entry, verdictText(entry.handle, entry.childSessionID, v));
+    await postText(entry, verdictText(entry.handle, entry.childSessionID, v), v.wake !== false);
   }
 
   /**
    * QA-2.1-2: deliver one verdict text. The text is journaled with `posting` (so the next start can re-post it, R21),
    * a journal failure never blocks or repeats the post, and only a failed `synthetic` call is retried.
    */
-  async function postText(entry: HoldEntry, text: string): Promise<void> {
+  async function postText(entry: HoldEntry, text: string, wake = true): Promise<void> {
     entry.verdictText = text;
     try {
       await deps.journal.append({ v: 1, kind: "posting", handle: entry.handle, text, at: now() });
@@ -1115,7 +1119,7 @@ export function createHeldResults(deps: {
           text,
           description: "Model router verdict",
           metadata: { router: { kind: "held-verdict", handle: entry.handle, child: entry.childSessionID } },
-          resume: true,
+          resume: wake,
         });
         delivered = true;
       } catch (error) {
@@ -1158,7 +1162,7 @@ export function createHeldResults(deps: {
           text: unheldVerdictText(rec.handle, rec.childSessionID, v),
           description: "Model router verdict",
           metadata: { router: { kind: "unheld-verdict", handle: rec.handle, child: rec.childSessionID } },
-          resume: true,
+          resume: v.wake !== false,
         });
         return;
       } catch (error) {
@@ -1584,8 +1588,21 @@ export interface CompletionContinuation {
  */
 export type ContinuationAbortCause = "interrupt" | "dispose";
 
+/**
+ * The line a continuation an interrupt of the parent stopped carries in place of round 1's budget notice (whose instruction is to
+ * resume the child now): why the router stopped, and that the child can still be resumed.
+ */
+export function continuationStoppedNotice(child: string): string {
+  return `[router] continuation stopped: the parent was interrupted. The child can be resumed with the same sessionID (${child}).`;
+}
+
 /** How the processor finishes a continued attempt (see `finishContinuation`). */
 interface ContinuedFinish {
+  /**
+   * An interrupt of the parent stopped the continuation: budget notices are dropped (the finishing call's and round 1's are already
+   * filtered from `carried`), and the verdict is posted without waking the parent (`HeldVerdict.wake`).
+   */
+  readonly interrupted?: true;
   /** Round 1's notices that ride on the verdict, after those of the finishing role completion. */
   readonly carried: readonly string[];
   /** Lines after them. */
@@ -1635,7 +1652,8 @@ type ContinuationEnd =
 /** A run's resolved value: anything that is not a `ContinuationOutcome` is a failed continuation. */
 function continuationEnd(value: unknown): ContinuationEnd {
   const rec = asRecord(value);
-  if (rec?.kind === "answered" && typeof rec.text === "string") return { kind: "answered", text: rec.text };
+  // A blank answer is none: round 1's text and notices stay (a failed continuation).
+  if (rec?.kind === "answered" && typeof rec.text === "string" && rec.text.trim() !== "") return { kind: "answered", text: rec.text };
   if (rec?.kind === "not-started") return { kind: "not-started", reason: typeof rec.reason === "string" ? rec.reason : "no reason given" };
   return { kind: "failed", reason: "the continuation returned no answer text" };
 }
@@ -1991,7 +2009,10 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       a.state = "continuing";
       return;
     }
-    const notices = [...roleNotices.map(noticeText), ...(finishing?.carried ?? []), ...(finishing?.extra ?? [])];
+    // A continued attempt's end: each notice once (the `continued` role completion on round 1's text gives round 1's notices again).
+    const own = finishing?.interrupted === true ? roleNotices.filter((n) => typeof n === "string" || n.kind !== "budget") : roleNotices;
+    const listed = [...own.map(noticeText), ...(finishing?.carried ?? []), ...(finishing?.extra ?? [])];
+    const notices = finishing === undefined ? listed : [...new Set(listed)];
     // A held child reaches the parent only through its verdict, and the parent's call already ended with the running acknowledgement:
     // the router's notices (authority request, budget stop, catalog failure) ride on that verdict. They are computed (and consumed) once,
     // before the gate can post, so no path drops them. An unheld attempt shows them through the `completed` turn-state provider.
@@ -2041,6 +2062,7 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
         verdict: "UNVERIFIABLE",
         text: `${result.outputText}\n[router] not verified: the dispatch ended ${status}`,
         reason: `the dispatch ended ${status}`,
+        ...(finishing?.interrupted === true ? { wake: false as const } : {}),
       });
     } else if (v.kind === "required") {
       await verdictSafe(handle, { verdict: v.verdict, text: result.outputText });
@@ -2065,7 +2087,9 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
       // A continued dispatch that fails while it is finished keeps round 1's notices and its lines, unless the hold has them already.
       if (finishing !== undefined && ctx.annotated !== true) deps.held.annotate(handle, [...finishing.carried, ...finishing.extra]);
       const shown = ctx.text === undefined ? "" : `${ctx.text}\n`;
-      await verdictSafe(handle, { verdict: "UNVERIFIABLE", text: `${shown}[router] not verified: ${reason}`, reason });
+      await verdictSafe(handle, {
+        verdict: "UNVERIFIABLE", text: `${shown}[router] not verified: ${reason}`, reason, ...(finishing?.interrupted === true ? { wake: false as const } : {}),
+      });
       releaseHandleSafe(handle);
     }
     a.state = deps.held.isHeld(a.childSessionID) ? "held" : handle !== undefined ? "released" : "annotated";
@@ -2175,7 +2199,12 @@ export function createCompletionProcessor(reg: InFlightRegistry, deps: Completio
     const all = carried.notices.map(noticeText);
     const round1 = (status: EndFact["outcome"], extra: readonly string[]): Promise<void> =>
       settle(a, { kind: "runner", status, text: carried.text, at }, { carried: all, extra, adopted: carried.adopted });
-    if (end.kind === "aborted") await round1("interrupted", []);
+    if (end.kind === "aborted") {
+      // An interrupt of the parent: one verdict that does not wake it, without round 1's instruction to resume the child now.
+      const kept = carried.notices.filter((n) => typeof n === "string" || n.kind !== "budget").map(noticeText);
+      await settle(a, { kind: "runner", status: "interrupted", text: carried.text, at },
+        { carried: kept, extra: [continuationStoppedNotice(a.childSessionID)], adopted: carried.adopted, interrupted: true });
+    }
     else if (end.kind === "not-started") await round1("succeeded", [`[router] not continued: ${end.reason}`]);
     else await round1("failed", [`[router] continuation failed: ${end.reason}`]);
   }
