@@ -472,7 +472,13 @@ where the path lives and what to do:
   repo=<name>.`
 
 Any other path outside the read set keeps the earlier text (`read: <path> is outside this dispatch's work root <root>
-(use an absolute path inside it)`). The worktree re-checks and `router_git_*` check against the binding's repository;
+(use an absolute path inside it)`). On Windows, a path written with an 8.3 short name (`PROGRA~1`) stays refused, and
+so does every relative path when the session directory is spelled that way; the text says why instead. When the long
+form lies in the work root it is named: `read: <path> uses an 8.3 short name; use the long path <long> (8.3 spellings
+are refused)`; otherwise `read: <path> uses an 8.3 short name; 8.3 spellings are refused (use the absolute long
+path)`. For a relative path, `<path> is relative to the session directory <dir>, which uses an 8.3 short name` takes
+the place of `<path> uses an 8.3 short name`. The long path is looked up for the message only and never allows the
+call. The worktree re-checks and `router_git_*` check against the binding's repository;
 a `router_git_*` call with `root` checks against the repository it names.
 A host `ask` for `external_directory` inside the work root or the read set is lifted to `allow` for an exactly bound
 session when cross-repo is in use; a deny is never changed, and the session's own tool-output directory is never

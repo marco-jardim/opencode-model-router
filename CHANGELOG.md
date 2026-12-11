@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   child's single end event then met it under way: every held role dispatch logged the warning once, on its normal path.
   The first end event after such a report is now expected and logs nothing; a second end event of the same run, or one
   that meets a closed or cancelled dispatch, still warns. The verdict and the rest of the completion are unchanged.
+- **OpenCode v2 roles mode: an 8.3 short-name path is refused with a message that says so (#330).** On Windows a role
+  child's `read`, `edit`, `glob`, `grep` or `external_directory` path written with an 8.3 segment (`MARQUI~1`), or a
+  relative path whose session directory is spelled that way, was refused as "outside this dispatch's work root" even
+  when it pointed inside it. It stays refused, and the message now says it uses an 8.3 short name and, when the long
+  form lies in the work root, names that long path (`read: <path> uses an 8.3 short name; use the long path <long>
+  (8.3 spellings are refused)`). The long path is used only in the message. Paths that are really outside keep the
+  earlier text. See [ROLES.md](docs/ROLES.md#repositories-below-parent-directories-cross-repo).
 
 ### Documentation
 
