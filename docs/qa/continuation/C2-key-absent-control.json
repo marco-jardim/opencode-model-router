@@ -1,0 +1,390 @@
+{
+  "scenario": "C2-key-absent-control",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "07a7d43f-6520-4da6-9ffc-c0704179fe23",
+  "recordedAt": "2026-12-11T06:51:44.419Z",
+  "harness": {
+    "headSha": "29a3dcbdc204c877a1e1a3c5bce841f3a3a8ab92",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "8caefca8d6341000248197e66a073c4c860a070e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "With no routing.continuation block the same dispatch gives today's result: the root gets the UNVERIFIABLE verdict on round 1's text with the [router budget] notice, the child makes no further provider request and there is no note:continuation:budget row. This is what makes C1's result a consequence of the key.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 7371,
+      "dispatchAnswered": 5185,
+      "verdictSeen": 6798,
+      "verdictAndQuiet": 35190,
+      "testTotal": 42585
+    },
+    "checks": [
+      {
+        "name": "precondition: round 1 was a budget stop",
+        "ok": true,
+        "detail": []
+      },
+      {
+        "name": "exactly one <router-verdict> for the dispatch",
+        "ok": true,
+        "detail": [
+          "vrf_6722aa1ac5add74a5fa4b045"
+        ]
+      },
+      {
+        "name": "the verdict word is UNVERIFIABLE",
+        "ok": true,
+        "detail": "UNVERIFIABLE"
+      },
+      {
+        "name": "the verdict is on round 1's text",
+        "ok": true,
+        "detail": [
+          "",
+          "NEED MORE: budget",
+          "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+          "",
+          "",
+          "[router ⚠ INCOMPLETE] The delegate stopped before a final result:",
+          "- incomplete: the delegate stopped at its tool-call budget (NEED MORE: budget), not with a result; resume the same delegation to let it finish",
+          "NEXT: resume the same delegation so it can finish; do not treat the prior result as complete.",
+          "",
+          "[router budget] @explorer stopped on its tool-call budget before finishing: this is not a failed result. NEXT: resume the same sessionID (\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\") with @explorer and the prompt \"continue"
+        ]
+      },
+      {
+        "name": "the verdict carries the [router budget] notice",
+        "ok": true
+      },
+      {
+        "name": "the verdict does not carry the continued-once line",
+        "ok": true
+      },
+      {
+        "name": "the child made no round-2 request (no continuation prompt reached it) and no request after the verdict",
+        "ok": true,
+        "detail": {
+          "round2": 0,
+          "atVerdict": 6,
+          "now": 6
+        }
+      },
+      {
+        "name": "the child's tool states stay 3 completed + 2 refused",
+        "ok": true,
+        "detail": [
+          "completed",
+          "completed",
+          "completed",
+          "error",
+          "error"
+        ]
+      },
+      {
+        "name": "precondition: the outcomes store flushed (the dispatch's note:signal:budget row exists)",
+        "ok": true,
+        "detail": {
+          "flushed": true,
+          "budgetSignalRows": 1,
+          "rows": []
+        }
+      },
+      {
+        "name": "no note:continuation:budget row",
+        "ok": true,
+        "detail": []
+      },
+      {
+        "name": "the scripted provider reported no error",
+        "ok": true,
+        "detail": []
+      }
+    ],
+    "hostVersion": "opencode v2.5.1",
+    "keyUnderTest": "routing.continuation absent",
+    "dispatch": {
+      "callID": "toolu_smoke_1",
+      "parentToolStatus": "completed",
+      "parentToolOutput": {
+        "sessionID": "ses_d9c2170a0ffevdU9jVFWUq5Hx0",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9c2170a0ffevdU9jVFWUq5Hx0). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 620 chars]"
+      },
+      "child": "ses_d9c2170a0ffevdU9jVFWUq5Hx0"
+    },
+    "afterTheVerdict": {
+      "verdicts": [
+        {
+          "handle": "vrf_6722aa1ac5add74a5fa4b045",
+          "verdict": "UNVERIFIABLE",
+          "where": [
+            "provider-request",
+            "event session.inbox.enqueued",
+            "session.context"
+          ],
+          "body": [
+            "",
+            "NEED MORE: budget",
+            "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+            "",
+            "",
+            "[router ⚠ INCOMPLETE] The delegate stopped before a final result:",
+            "- incomplete: the delegate stopped at its tool-call budget (NEED MORE: budget), not with a result; resume the same delegation to let it finish",
+            "NEXT: resume the same delegation so it can finish; do not treat the prior result as complete.",
+            "",
+            "[router budget] @explorer stopped on its tool-call budget before finishing: this is not a failed result. NEXT: resume the same sessionID (\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\") with @explorer and the prompt \"continue and finish\"; do not start a new task and do not set `model` (the router keeps the child's tier)."
+          ]
+        }
+      ],
+      "rootSawAboutTheChildInOrder": [
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "kinds": [
+            "background-result"
+          ],
+          "text": [
+            "The subagent is working in the background (sessionID: ses_d9c2170a0ffevdU9jVFWUq5Hx0). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
+            "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+            "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+          ]
+        },
+        {
+          "seq": 4,
+          "rootReply": "text",
+          "kinds": [],
+          "text": [
+            "[router] Running in the background (ses_d9c2170a0ffevdU9jVFWUq5Hx0). Its result is held until verification finishes."
+          ]
+        },
+        {
+          "seq": 9,
+          "rootReply": "text",
+          "kinds": [
+            "held-placeholder"
+          ],
+          "text": [
+            "<subagent sessionID=\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\" state=\"held\">held — verdict pending (vrf_6722aa1ac5add74a5fa4b045)</subagent>"
+          ]
+        },
+        {
+          "seq": 10,
+          "rootReply": "text",
+          "kinds": [
+            "router-verdict",
+            "budget-notice",
+            "carries-round-1-text"
+          ],
+          "text": [
+            "<router-verdict handle=\"vrf_6722aa1ac5add74a5fa4b045\" sessionID=\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\" verdict=\"UNVERIFIABLE\">",
+            "",
+            "NEED MORE: budget",
+            "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+            "",
+            "",
+            "[router ⚠ INCOMPLETE] The delegate stopped before a final result:",
+            "- incomplete: the delegate stopped at its tool-call budget (NEED MORE: budget), not with a result; resume the same delegation to let it finish",
+            "NEXT: resume the same delegation so it can finish; do not treat the prior result as complete.",
+            "",
+            "[router budget] @explorer stopped on its tool-call budget before finishing: this is not a failed result. NEXT: resume the same sessionID (\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\") with @explorer and the prompt \"continue and finish\"; do not start a new task and do not set `model` (the router keeps the child's tier).",
+            "</router-verdict>"
+          ]
+        }
+      ],
+      "rootTurns": [
+        {
+          "seq": 1,
+          "tMs": 3679,
+          "reply": "tool",
+          "afterAToolResult": false,
+          "messages": 1,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "SPIKE_CALL={\"agent\":\"explorer\",\"description\":\"continuation held role budget\",\"background\":false,\"prompt\":\"[route class=search risk=low scope=single ti...[clipped, 1563 chars]"
+          }
+        },
+        {
+          "seq": 4,
+          "tMs": 5079,
+          "reply": "text",
+          "afterAToolResult": true,
+          "messages": 4,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "tool_result"
+            ],
+            "text": "The subagent is working in the background (sessionID: ses_d9c2170a0ffevdU9jVFWUq5Hx0). You will receive a <background-result kind=\"subagent\"> message ...[clipped, 621 chars]"
+          }
+        },
+        {
+          "seq": 9,
+          "tMs": 5733,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 6,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\" state=\"held\">held — verdict pending (vrf_6722aa1ac5add74a5fa4b045)</subagent>"
+          }
+        },
+        {
+          "seq": 10,
+          "tMs": 6707,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 7,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<router-verdict handle=\"vrf_6722aa1ac5add74a5fa4b045\" sessionID=\"ses_d9c2170a0ffevdU9jVFWUq5Hx0\" verdict=\"UNVERIFIABLE\">\n\nNEED MORE: budget\nCONT-R1-PA...[clipped, 836 chars]"
+          }
+        }
+      ],
+      "childRequests": [
+        {
+          "seq": 2,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 3,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 5,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 6,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 7,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "tool"
+        },
+        {
+          "seq": 8,
+          "agent": "explorer",
+          "catalogModel": "anthropic/claude-sonnet-5-5#low",
+          "reply": "text"
+        }
+      ],
+      "childRequestsAtTheVerdict": 6,
+      "childToolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ],
+      "childHistory": [
+        {
+          "id": "msg_263de8f6c001UL1dzuseJyuV1C",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\nVERIFY: required\nTASK: read the five e files\nCHILD_SC...[clipped, 1240 chars]"
+        },
+        {
+          "id": "msg_263de8fc4001tH0ejVUTHDO5Lh",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263de904f0010JNJgzAJyJsa5k",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263de9169001Sv8Wezw6WJP5r8",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263de91de001AKMXz9NctKkOmr",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263de92510017zxkaTeuanmtH1",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263de92e4001QdfFMV4Wu4fKI0",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "NEED MORE: budget\nCONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        },
+        {
+          "id": "msg_263de931b00110rCqKQOO8NAaO",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "graderRequestsAtTheProvider": 0,
+      "decisionRows": {
+        "flushed": true,
+        "budgetSignalRows": 1,
+        "rows": []
+      },
+      "routerWarningLines": [],
+      "hostLogLines": [
+        "[model-router] [router] background: an end event met an attempt that is not awaiting one"
+      ],
+      "notAwaitingOneWarnings": {
+        "beforeTheContinuationStarted": 1,
+        "afterTheContinuationStarted": 0,
+        "continuationStartLines": 0
+      },
+      "hostErrors": [],
+      "providerErrors": []
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: all 11 checks hold",
+  "notes": []
+}
