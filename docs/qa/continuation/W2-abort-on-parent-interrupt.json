@@ -1,0 +1,725 @@
+{
+  "scenario": "C3-interrupt-active-parent",
+  "host": "opencode v2.5.1 (native v2 plugin API), this checkout loaded as the router plugin",
+  "runId": "c299b9a3-40a7-4e10-b8fd-ad598ff8f19d",
+  "recordedAt": "2026-12-11T06:01:43.720Z",
+  "harness": {
+    "headSha": "684277e7c0825fefe48909d5485a8e274533c97e",
+    "blobShas": {
+      "test/smoke/routing-engine.smoke.test.ts": "be42616911482ef4acaaa9225da5329f43784472",
+      "test/smoke/helpers/routing-host.ts": "8caefca8d6341000248197e66a073c4c860a070e"
+    },
+    "uncommittedChanges": false
+  },
+  "expectation": "With routing.continuation.budget = once, round 2's first reply is held and a root turn is held too; the root is interrupted through the host API while both run. Router side (asserted): the child's run is stopped and nothing later completes the task; exactly one verdict exists, on round 1's text, with the line saying the router stopped the continuation because the parent was interrupted and no instruction to resume now. Measured (not asserted): W2 does the host start a root turn by itself after the interrupt; W3a is the verdict in the root's stored history; W3b does the root's next turn carry the verdict text.",
+  "observed": {
+    "timingsMs": {
+      "hostBoot": 5158,
+      "dispatchAnswered": 3960,
+      "firstRoundTwoRequest": 4378,
+      "interruptAnswered": 3,
+      "verdictAfterInterrupt": 334,
+      "childLeftActiveSetAfterInterrupt": 337,
+      "testTotal": 30235
+    },
+    "checks": [
+      {
+        "name": "precondition: the interrupt call was answered (not an error) while the root was running",
+        "ok": true,
+        "detail": {
+          "answer": {
+            "interrupted": true
+          }
+        }
+      },
+      {
+        "name": "exactly one <router-verdict> exists for the dispatch (one handle, at most one post)",
+        "ok": true,
+        "detail": {
+          "handles": [
+            "vrf_a2a5bdf9c151804fd8badfdf"
+          ],
+          "syntheticPosts": 0
+        }
+      },
+      {
+        "name": "the verdict is on round 1's text (the partial line), not round 2's",
+        "ok": true,
+        "detail": [
+          "",
+          "NEED MORE: budget",
+          "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+          "",
+          "[router] not verified: the dispatch ended interrupted",
+          "",
+          "[router] continuation stopped: the parent was interrupted. The child can be resumed with the same sessionID (ses_d9c4f097bffehMVR3A5NDcJ8VF)."
+        ]
+      },
+      {
+        "name": "the verdict says the router stopped the continuation because the parent was interrupted",
+        "ok": true,
+        "detail": "[router] continuation stopped: the parent was interrupted. The child can be resumed with the same sessionID (ses_d9c4f097bffehMVR3A5NDcJ8VF)."
+      },
+      {
+        "name": "the verdict does not carry the [router budget] notice and no instruction to resume now",
+        "ok": true
+      },
+      {
+        "name": "the verdict word is UNVERIFIABLE (the dispatch ended interrupted)",
+        "ok": true,
+        "detail": "UNVERIFIABLE"
+      },
+      {
+        "name": "the child's run was stopped: it left the active set within 30 s of the interrupt while its round-2 reply was still held",
+        "ok": true,
+        "detail": {
+          "trail": [
+            {
+              "t": 27,
+              "session": "child",
+              "type": "session.execution.interrupted",
+              "data": {
+                "sessionID": "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+                "reason": "user"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "no later child request completes the task: after the held reply is released the child makes no request that follows a round-2 tool result",
+        "ok": true,
+        "detail": [
+          0
+        ]
+      },
+      {
+        "name": "no root request ever carried round 2's answer",
+        "ok": true
+      }
+    ],
+    "hostVersion": "opencode v2.5.1",
+    "keyUnderTest": "routing.continuation.budget = once",
+    "dispatch": {
+      "callID": "toolu_smoke_1",
+      "parentToolStatus": "completed",
+      "parentToolOutput": {
+        "sessionID": "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+        "status": "running",
+        "output": "The subagent is working in the background (sessionID: ses_d9c4f097bffehMVR3A5NDcJ8VF). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work....[clipped, 620 chars]"
+      },
+      "child": "ses_d9c4f097bffehMVR3A5NDcJ8VF"
+    },
+    "roundOneBeforeRoundTwoAnswers": {
+      "toolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ],
+      "problems": []
+    },
+    "activeWhileRoundTwoHeld": [
+      "ses_d9c4f097bffehMVR3A5NDcJ8VF"
+    ],
+    "interrupt": {
+      "api": "host.client.session.interrupt({ sessionID: root })",
+      "activeAtInterrupt": [
+        "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+        "ses_d9c4f179effeyI3QmEzMINkgHy"
+      ],
+      "answer": {
+        "interrupted": true
+      },
+      "rootHeldForMs": 60000,
+      "msSinceDispatch": 4613
+    },
+    "routerSide": {
+      "verdicts": [
+        {
+          "handle": "vrf_a2a5bdf9c151804fd8badfdf",
+          "verdict": "UNVERIFIABLE",
+          "where": [
+            "provider-request",
+            "event session.inbox.enqueued",
+            "session.context"
+          ],
+          "body": [
+            "",
+            "NEED MORE: budget",
+            "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain",
+            "",
+            "[router] not verified: the dispatch ended interrupted",
+            "",
+            "[router] continuation stopped: the parent was interrupted. The child can be resumed with the same sessionID (ses_d9c4f097bffehMVR3A5NDcJ8VF)."
+          ]
+        }
+      ],
+      "syntheticPostsOfTheVerdict": 0,
+      "verdictAppearedWithin60s": true,
+      "childLeftTheActiveSetWithin30s": true,
+      "childActiveAfterRelease": false,
+      "whatTheHostShowsOfTheChildsEnd": [
+        {
+          "t": 27,
+          "session": "child",
+          "type": "session.execution.interrupted",
+          "data": {
+            "sessionID": "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+            "reason": "user"
+          }
+        }
+      ],
+      "childRound2RequestsBeforeInterrupt": 1,
+      "childRound2RequestsAfterRelease": [
+        {
+          "seq": 10,
+          "position": 0,
+          "reply": "text"
+        }
+      ],
+      "childToolStates": [
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "completed"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        },
+        {
+          "tool": "read",
+          "status": "error",
+          "errorType": "unknown",
+          "errorMessage": "DENIED: tool-call budget 3 exhausted. Stop now and return `NEED MORE: budget` with a progress summary: what is done, what remains, and the evidence so far.\n[budget 3/3 | deliverable=n/a | reads_since_produce=3] NEXT: return `NEED MORE: budget` with a progress summary"
+        }
+      ],
+      "childAnswers": [
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          ""
+        ],
+        [
+          "NEED MORE: budget",
+          "CONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        ],
+        [
+          ""
+        ]
+      ],
+      "childHistory": [
+        {
+          "id": "msg_263b0f68c002wBKLvglqtzX0s3",
+          "type": "user",
+          "text": "You are a subagent spawned by another session.\nVERIFY: required\nTASK: read the five e files\nCHILD_SC...[clipped, 1265 chars]"
+        },
+        {
+          "id": "msg_263b0f6bc001ECw30flMA709ZD",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263b0f76f0016ymMmiiaJqMDJ3",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263b0f807001tTQhl1kEXyoEYv",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263b0f85b001psc2mIX6cVKlWP",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263b0f8970010gE64L0MGbOzKT",
+          "type": "assistant",
+          "finish": "tool-calls"
+        },
+        {
+          "id": "msg_263b0f8d2001kL2kFNZkk1vZ6h",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "NEED MORE: budget\nCONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt remain"
+        },
+        {
+          "id": "msg_263b0f8f2001p0yrJT8hamT66L",
+          "type": "idle",
+          "outcome": "succeeded"
+        },
+        {
+          "id": "msg_263b0f92700185QnfeA7RbjEXd",
+          "type": "user",
+          "text": "continue and finish\nReply with one complete final report of the whole task: your parent sees only th...[clipped, 224 chars]"
+        },
+        {
+          "id": "msg_263b0f943001kDcvWu6En4ZaQ7",
+          "type": "assistant",
+          "finish": "error"
+        },
+        {
+          "id": "msg_263b0fa870018uiMuk5Cch83C4",
+          "type": "idle",
+          "outcome": "interrupted"
+        }
+      ],
+      "events": [
+        {
+          "t": 11,
+          "session": "root",
+          "type": "session.step.started"
+        },
+        {
+          "t": 11,
+          "session": "root",
+          "type": "session.step.failed",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy",
+            "assistantMessageID": "msg_263b0f9ab0013LyCCTz4iWZm2G",
+            "error": {
+              "type": "aborted",
+              "message": "Step interrupted"
+            }
+          }
+        },
+        {
+          "t": 12,
+          "session": "root",
+          "type": "session.execution.interrupted",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy",
+            "reason": "user"
+          }
+        },
+        {
+          "t": 19,
+          "session": "child",
+          "type": "session.step.started"
+        },
+        {
+          "t": 21,
+          "session": "child",
+          "type": "session.step.failed",
+          "data": {
+            "sessionID": "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+            "assistantMessageID": "msg_263b0f943001kDcvWu6En4ZaQ7",
+            "error": {
+              "type": "aborted",
+              "message": "Step interrupted"
+            }
+          }
+        },
+        {
+          "t": 27,
+          "session": "child",
+          "type": "session.execution.interrupted",
+          "data": {
+            "sessionID": "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+            "reason": "user"
+          }
+        },
+        {
+          "t": 34,
+          "session": "root",
+          "type": "session.inbox.enqueued",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy",
+            "inboxID": "msg_263b0f92e001JJh0WJAunKMS7s",
+            "item": {
+              "type": "synthetic",
+              "payload": {
+                "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" state=\"cancelled\" description=\"Router explorer delegation\">\nSubagent cancelled\n</background-result>",
+                "description": "Router explorer delegation",
+                "metadata": {
+                  "source": "subagent",
+                  "childID": "ses_d9c4f097bffehMVR3A5NDcJ8VF",
+                  "agent": "explorer",
+                  "state": "cancelled"
+                }
+              },
+              "delivery": "steer"
+            }
+          }
+        },
+        {
+          "t": 58,
+          "session": "root",
+          "type": "session.execution.started",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy"
+          }
+        },
+        {
+          "t": 59,
+          "session": "root",
+          "type": "session.inbox.delivered",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy",
+            "inboxID": "msg_263b0f92e001JJh0WJAunKMS7s"
+          }
+        },
+        {
+          "t": 66,
+          "session": "root",
+          "type": "session.inbox.enqueued",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy",
+            "inboxID": "msg_263b0fab1001Rj643WcUrehaqe",
+            "item": {
+              "type": "synthetic",
+              "payload": {
+                "text": "<router-verdict handle=\"vrf_a2a5bdf9c151804fd8badfdf\" sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" verdict=\"UNVERIFIABLE\">\n\nNEED MORE: budget\nCONT-R1-PARTIAL read e0.txt to e2.txt; e3.txt and e4.txt rem...[clipped, 419 chars]",
+                "description": "Model router verdict",
+                "metadata": {
+                  "router": {
+                    "kind": "held-verdict",
+                    "handle": "vrf_a2a5bdf9c151804fd8badfdf",
+                    "child": "ses_d9c4f097bffehMVR3A5NDcJ8VF"
+                  }
+                }
+              },
+              "delivery": "steer"
+            }
+          }
+        },
+        {
+          "t": 74,
+          "session": "root",
+          "type": "session.step.started"
+        },
+        {
+          "t": 75,
+          "session": "root",
+          "type": "session.step.first-token"
+        },
+        {
+          "t": 75,
+          "session": "root",
+          "type": "session.text.started"
+        },
+        {
+          "t": 76,
+          "session": "root",
+          "type": "session.text.ended"
+        },
+        {
+          "t": 98,
+          "session": "root",
+          "type": "session.step.ended"
+        },
+        {
+          "t": 98,
+          "session": "root",
+          "type": "session.usage.updated"
+        },
+        {
+          "t": 101,
+          "session": "root",
+          "type": "session.inbox.delivered",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy",
+            "inboxID": "msg_263b0fab1001Rj643WcUrehaqe"
+          }
+        },
+        {
+          "t": 108,
+          "session": "root",
+          "type": "session.step.started"
+        },
+        {
+          "t": 109,
+          "session": "root",
+          "type": "session.step.first-token"
+        },
+        {
+          "t": 109,
+          "session": "root",
+          "type": "session.text.started"
+        },
+        {
+          "t": 110,
+          "session": "root",
+          "type": "session.text.ended"
+        },
+        {
+          "t": 115,
+          "session": "root",
+          "type": "session.step.ended"
+        },
+        {
+          "t": 118,
+          "session": "root",
+          "type": "session.usage.updated"
+        },
+        {
+          "t": 119,
+          "session": "root",
+          "type": "session.execution.succeeded",
+          "data": {
+            "sessionID": "ses_d9c4f179effeyI3QmEzMINkgHy"
+          }
+        }
+      ],
+      "rootTurnsSoFar": [
+        {
+          "seq": 1,
+          "tMs": 2973,
+          "reply": "tool",
+          "afterAToolResult": false,
+          "messages": 1,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "SPIKE_CALL={\"agent\":\"explorer\",\"description\":\"continuation held role budget\",\"background\":false,\"prompt\":\"[route class=search risk=low scope=single ti...[clipped, 1595 chars]"
+          }
+        },
+        {
+          "seq": 3,
+          "tMs": 3816,
+          "reply": "text",
+          "afterAToolResult": true,
+          "messages": 4,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "tool_result"
+            ],
+            "text": "The subagent is working in the background (sessionID: ses_d9c4f097bffehMVR3A5NDcJ8VF). You will receive a <background-result kind=\"subagent\"> message ...[clipped, 621 chars]"
+          }
+        },
+        {
+          "seq": 9,
+          "tMs": 4315,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 6,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" state=\"held\">held — verdict pending (vrf_a2a5bdf9c151804fd8badfdf)</subagent>"
+          }
+        },
+        {
+          "seq": 11,
+          "tMs": 4443,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 8,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "CONT_ROOT_HOLD keep the root busy"
+          }
+        },
+        {
+          "seq": 12,
+          "tMs": 4715,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 9,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" state=\"held\">held — verdict pending (vrf_a2a5bdf9c151804fd8badfdf)</subagent>"
+          }
+        },
+        {
+          "seq": 13,
+          "tMs": 4715,
+          "reply": "text",
+          "afterAToolResult": false,
+          "messages": 10,
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<router-verdict handle=\"vrf_a2a5bdf9c151804fd8badfdf\" sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" verdict=\"UNVERIFIABLE\">\n\nNEED MORE: budget\nCONT-R1-PA...[clipped, 419 chars]"
+          }
+        }
+      ],
+      "continuationRows": 0,
+      "routerWarningLines": [],
+      "hostLogLines": [
+        "[model-router] [router] background: an end event met an attempt that is not awaiting one",
+        "[model-router] [router] continuation: continuing a held role child once after NEED MORE: budget",
+        "[model-router] [router] continuation: ended"
+      ]
+    },
+    "W2_hostStartsARootTurnAfterTheInterrupt": {
+      "hostStartedARootTurnByItself": true,
+      "requestsAfterTheInterrupt": [
+        {
+          "seq": 12,
+          "tAfterInterruptMs": 102,
+          "reply": "text",
+          "afterAToolResult": false,
+          "kind": "primary",
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<subagent sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" state=\"held\">held — verdict pending (vrf_a2a5bdf9c151804fd8badfdf)</subagent>"
+          },
+          "carriesTheVerdict": false
+        },
+        {
+          "seq": 13,
+          "tAfterInterruptMs": 102,
+          "reply": "text",
+          "afterAToolResult": false,
+          "kind": "primary",
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "<router-verdict handle=\"vrf_a2a5bdf9c151804fd8badfdf\" sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" verdict=\"UNVERIFIABLE\">\n\nNEED MORE: budget\nCONT-R1-PA...[clipped, 419 chars]"
+          },
+          "carriesTheVerdict": true
+        }
+      ],
+      "observedWindowMs": 10337
+    },
+    "W3a_verdictInTheRootsHistoryAlthoughPostedWithoutWaking": {
+      "verdictInRootStoredHistory": true,
+      "entriesCarryingIt": [
+        {
+          "id": "msg_263b0fab1001Rj643WcUrehaqe",
+          "type": "synthetic"
+        }
+      ],
+      "rootHistoryTail": [
+        {
+          "id": "msg_263b0f997001kLoYOIgFzyqHf5",
+          "type": "user",
+          "text": "CONT_ROOT_HOLD keep the root busy"
+        },
+        {
+          "id": "msg_263b0f9ab0013LyCCTz4iWZm2G",
+          "type": "assistant",
+          "finish": "error"
+        },
+        {
+          "id": "msg_263b0fa78001Fp54jkHBweYlIh",
+          "type": "idle",
+          "outcome": "interrupted"
+        },
+        {
+          "id": "msg_263b0f92e001JJh0WJAunKMS7s",
+          "type": "synthetic",
+          "text": "<background-result kind=\"subagent\" sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" state=\"cancelled\" description=\"Router explorer delegation\">\nSubagent cancelled\n</background-result>"
+        },
+        {
+          "id": "msg_263b0faa2001Mww664FL5WPsr0",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "CHILD_OK"
+        },
+        {
+          "id": "msg_263b0fab1001Rj643WcUrehaqe",
+          "type": "synthetic",
+          "text": "<router-verdict handle=\"vrf_a2a5bdf9c151804fd8badfdf\" sessionID=\"ses_d9c4f097bffehMVR3A5NDcJ8VF\" ver...[clipped, 419 chars]"
+        },
+        {
+          "id": "msg_263b0fac9001ZSzuiheGZNRKgq",
+          "type": "assistant",
+          "finish": "stop",
+          "text": "CHILD_OK"
+        },
+        {
+          "id": "msg_263b0fae4001x1c5Sk1saDrmOP",
+          "type": "idle",
+          "outcome": "succeeded"
+        }
+      ],
+      "verdictSeenOnlyIn": [
+        "provider-request",
+        "event session.inbox.enqueued",
+        "session.context"
+      ]
+    },
+    "W3b_nextRootTurnCarriesTheVerdict": {
+      "promptText": "W3B: report the state of the delegated work",
+      "rootRequestsOfThatTurn": [
+        {
+          "seq": 14,
+          "reply": "text",
+          "last": {
+            "role": "user",
+            "blockTypes": [
+              "text"
+            ],
+            "text": "W3B: report the state of the delegated work"
+          },
+          "carriesTheVerdictText": true,
+          "carriesTheStoppedLine": true,
+          "carriesTheBudgetNotice": false
+        }
+      ],
+      "carriesTheVerdict": true
+    },
+    "teardown": {
+      "hostPortClosed": true,
+      "providerStopped": true,
+      "rootRemoved": true,
+      "method": "taskkill /F /PID <pid> per tree member, children first, the root last (no /T)"
+    }
+  },
+  "assertionResult": "PASS: all 9 checks hold",
+  "notes": [
+    "Recorded on 2026-12-11 against commit 684277e7, under an earlier design in which the router aborted a running continuation when its parent was interrupted and posted that verdict without waking the parent. The measurements in this record (W2: the host itself starts a parent turn about 100 ms after the interrupt, for the cancelled child's report; W3a and W3b: the verdict posted without waking is stored in the parent's context and reaches its next turn) are why that design was removed in 41c3d6de: a visible parent interrupt now only prevents a continuation from starting, and a running one is left alone. The test that produced this record (C3 interrupt active parent) was replaced by C3a and C3b."
+  ]
+}
