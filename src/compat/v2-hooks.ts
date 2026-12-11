@@ -4535,14 +4535,8 @@ export async function registerV2Hooks(
         start: async (attempt, signal) => {
           const child = attempt.childSessionID;
           // An interrupt of the parent after the eligibility check (round 1's role completion ran in between): the run does not
-          // start, and the dispatch ends as an interrupt does during round 2 (the processor's own abort, cause `interrupt`). Only
-          // this attempt's: the interrupt handler already aborted every continuation the parent had then, and another dispatch of
-          // the parent acknowledged after the interrupt is not stopped by it.
-          if (interruptedSinceAck(attempt)) {
-            executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: attempt.parentSessionID, callID: attempt.callID });
-            // Never read: the abort above has already ended the dispatch, and the processor drops what `start` settles to after it.
-            return { kind: "not-started", reason: "the parent was interrupted" };
-          }
+          // start, and round 1 gets its ordinary verdict with a `not continued` line.
+          if (interruptedSinceAck(attempt)) return { kind: "not-started", reason: "the parent was interrupted" };
           const model = continuationModel(child);
           if (model === undefined) return { kind: "not-started", reason: "no model recorded for the dispatch" };
           const prompt = withCarriedVerification(CONTINUATION_PROMPT, lookupDispatch(child)?.verification);
@@ -5346,8 +5340,9 @@ export async function registerV2Hooks(
             } else if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
               const outcome = event.type === "session.execution.succeeded" ? "succeeded" : event.type === "session.execution.failed" ? "failed" : "interrupted";
               if (outcome === "interrupted") {
-                // `routing.continuation.budget`: an interrupt of a parent stops its running continuations (one `interrupted` verdict
-                // each) and keeps its dispatches acknowledged before it from being continued. An idle parent's interrupt sends no event.
+                // `routing.continuation.budget`: an interrupt of a parent keeps its dispatches acknowledged before it from being
+                // continued; a continuation already running goes on (the host stops no background child of an interrupted parent, and
+                // stopping one makes the host start a parent turn for its report). An idle parent's interrupt sends no event.
                 // A continued dispatch's parent is a root: the interrupt is recorded unless the session is known to be a child (the
                 // kind caches are bounded, so an evicted root is not missed), and always for a parent with dispatches in flight.
                 if (sessionKinds.get(sid) !== "child" || inflight.listForParent(sid).some((attempt) => LIVE_STATES.has(attempt.state))) {
@@ -5355,7 +5350,6 @@ export async function registerV2Hooks(
                   sessionInterrupts.set(sid, nowMs());
                   while (sessionInterrupts.size > MAX_SESSION_INTERRUPTS) sessionInterrupts.delete(sessionInterrupts.keys().next().value!);
                 }
-                executorProcessor?.abortContinuations({ cause: "interrupt", parentSessionID: sid });
               }
               const created: unknown = (event as { created?: unknown }).created;
               const at = created instanceof Date ? created.getTime() : typeof created === "number" ? created : nowMs();
