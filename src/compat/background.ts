@@ -459,6 +459,11 @@ export interface Attempt extends CallRecord {
   /** The attempt was continued once; it never is again. */
   continued?: boolean;
   /**
+   * #328: the v2 adapter started the attempt's processing from its completion element before any end event of the child reached it:
+   * the child's own end is still owed and expected once. Cleared by the first end event the adapter sees for the attempt.
+   */
+  endOwed?: boolean;
+  /**
    * A continued attempt's round 1, used when the attempt is finished: its text, the notices its role completion returned, and its
    * adopted dispatch (`restoredDispatch` hands that over once). Cleared once the dispatch is finished.
    */

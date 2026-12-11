@@ -23,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once more, for the second round's report. Ignored on OpenCode v1. See
   [ROLES.md](docs/ROLES.md#continuing-a-budget-stop) and [OPENCODE_V2.md](docs/OPENCODE_V2.md#continuing-a-budget-stop).
 
+### Fixed
+
+- **OpenCode v2: a background dispatch whose report reaches the parent before the child's end event no longer logs
+  `an end event met an attempt that is not awaiting one` (#328).** OpenCode 2.5.1 hands the parent the child's
+  `<background-result>` before the plugin sees the child's end event, so the report started the completion and the
+  child's single end event then met it under way: every held role dispatch logged the warning once, on its normal path.
+  The first end event after such a report is now expected and logs nothing; a second end event of the same run, or one
+  that meets a closed or cancelled dispatch, still warns. The verdict and the rest of the completion are unchanged.
+
 ### Documentation
 
 - `docs/GOAL.md` and ADR 0007 (O6) now document the uncounted model turn a `/router-goal` end notice starts.

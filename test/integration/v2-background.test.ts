@@ -232,6 +232,83 @@ describe("#191: off on a host that backgrounds every child", () => {
     expect(verdicts(h)).toHaveLength(1);
   }, 60_000);
 
+  /** #328: the router's "not awaiting" warnings logged so far. */
+  const notAwaiting = (warn: { mock: { calls: unknown[][] } }): string[] =>
+    warn.mock.calls.map((c) => String(c[0])).filter((line) => line.includes("an end event met an attempt that is not awaiting one"));
+
+  /** #328: a verifying call the 2.3+ host backgrounds, acknowledged and held; its handle. */
+  async function heldCall(h: BgHost): Promise<string> {
+    writeFileSync(join(h.project, PRESENT), "ok");
+    h.emit(created(CHILD, ORCH));
+    const call = await h.before(dispatch(checked));
+    await h.after({ ...call, status: "completed", result: structuredClone(RUNNING) });
+    const handle = /vrf_[0-9a-f]{24}/.exec(tail(await request(h, [user("go on")])))?.[0];
+    if (handle === undefined) throw new Error("no held handle");
+    childSays(h, CHILD, "SECRET off answer");
+    return handle;
+  }
+
+  it("#328: the host's report first, then the child's single end event: one verdict, and the end is not taken for a stray one", async () => {
+    const h = await boot("off");
+    const handle = await heldCall(h);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      // OpenCode 2.5.1's order: the parent's request holds the <background-result> before the child's end event reaches the plugin.
+      const first = await request(h, [user("go on"), backgroundResult(CHILD, "SECRET off answer")]);
+      expect(allText(first)).not.toContain("SECRET");
+      h.emit(ended(CHILD));
+      await h.settled();
+      await vi.waitFor(() => expect(verdicts(h)).toHaveLength(1), { timeout: 20_000 });
+      await h.settled();
+      expect(notAwaiting(warn)).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(verdicts(h)).toHaveLength(1);
+    expect(verdicts(h)[0]).toContain(`<router-verdict handle="${handle}" sessionID="${CHILD}" verdict="PASS">`);
+    expect(verdicts(h)[0]).toContain(VERIFIED);
+  }, 60_000);
+
+  it("#328: after the report and the child's end, a second end event of the same run (another event id) still warns, once", async () => {
+    const h = await boot("off");
+    await heldCall(h);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      await request(h, [user("go on"), backgroundResult(CHILD, "SECRET off answer")]);
+      h.emit(ended(CHILD));
+      await h.settled();
+      await vi.waitFor(() => expect(verdicts(h)).toHaveLength(1), { timeout: 20_000 });
+      await h.settled();
+      h.emit({ type: "session.execution.succeeded", id: `ev-end-${CHILD}-redelivered`, created: 3, data: { sessionID: CHILD } });
+      await h.settled();
+      expect(notAwaiting(warn)).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(verdicts(h)).toHaveLength(1);
+  }, 60_000);
+
+  it("#328: the child's end event first, then the host's report: one verdict and no warning", async () => {
+    const h = await boot("off");
+    const handle = await heldCall(h);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      // The end is handled in full (its timing write included) before the report reaches the parent's request.
+      h.emit(ended(CHILD));
+      await h.settled();
+      const first = await request(h, [user("go on"), backgroundResult(CHILD, "SECRET off answer")]);
+      expect(allText(first)).not.toContain("SECRET");
+      await h.settled();
+      await vi.waitFor(() => expect(verdicts(h)).toHaveLength(1), { timeout: 20_000 });
+      await h.settled();
+      expect(notAwaiting(warn)).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(verdicts(h)).toHaveLength(1);
+    expect(verdicts(h)[0]).toContain(`<router-verdict handle="${handle}" sessionID="${CHILD}" verdict="PASS">`);
+  }, 60_000);
+
   it("a verifying call answered in the foreground (2.0.x) is verified in-line as before: no hold, no verdict entry, no state", async () => {
     const h = await boot("off");
     writeFileSync(join(h.project, PRESENT), "ok");
