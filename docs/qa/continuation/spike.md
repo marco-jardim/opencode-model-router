@@ -25,6 +25,38 @@ Go/no-go measurement for a planned feature: the router continues, once, a held r
 | S-C | Interrupt of the root while it is idle | Answer `{ interrupted: false }`. No event for the root or the child. No new request. |
 | S-D | Interrupt of the root while it runs a turn and the child runs the continuation | Answer `{ interrupted: true }`. The root got `session.step.failed` (`aborted`) and `session.execution.interrupted` with `reason: "user"`. The child stayed active (25 of 26 one-second samples), finished about 25 s later and answered `R2`. Its report then started a new root turn. |
 
+## S-E: a held role child that stops on its budget
+
+Added after the five scenarios above, and run twice with the same facts both times. Roles mode, enforcement on, an
+`explorer` dispatch with `VERIFY: required` and an `[acceptance]` block, a tool-call budget of 3, and a child scripted
+to make five reads and then answer `NEED MORE: budget`. Record: `S-E-held-role-budget.json` (second run).
+
+What the router does today, before any plugin call:
+
+- The child's fourth and fifth reads are refused by the guard (`DENIED: tool-call budget 3 exhausted…`), and the child
+  answers `NEED MORE: budget` with a partial report.
+- The root runs four turns: the dispatch; the turn after the tool result (the host's `running` acknowledgement and the
+  router's "held until verification finishes" line); a turn for the child's report, which the root sees only as the
+  placeholder `<subagent … state="held">held — verdict pending (vrf_…)</subagent>`; and a turn for the verdict.
+- The verdict is `<router-verdict … verdict="UNVERIFIABLE">` carrying the child's text, an `[router ⚠ INCOMPLETE]`
+  block and the `[router budget] … resume the same sessionID … "continue and finish"` notice. No grader request
+  reached the provider.
+
+Then the probe plugin continued the child through the product's runner
+(`childRunner.run({ resumeSessionID, agent: "explorer", model, prompt: "continue and finish", internal: false })`),
+with a scripted answer that makes no tool call:
+
+- Accepted; the runner returned the child's new answer (`DONE: …`). The child's new request was still the `explorer`
+  agent on the same model and variant.
+- No plugin tool hook fired for the plugin's call, and no decision row was added.
+- The child's new report started one root turn, and the root saw it as the SAME placeholder, with the handle of the
+  verdict it had already received. No raw report and no second verdict reached the root.
+- The router logged `background: an end event met an attempt that is not awaiting one`.
+
+Not covered by S-E: the continuation here came after the verdict (today's router delivers it at once), and it made no
+tool call, because the probe runs in its own plugin instance and cannot open a new budget round in the router's guard.
+A continuation that reads files, started before the verdict, can only be shown by the feature's own test.
+
 ## What it means for the feature
 
 - The host accepts a plugin-initiated resume of a child whose parent call was answered `running`, and the product's
@@ -42,7 +74,7 @@ Go/no-go measurement for a planned feature: the router continues, once, a held r
 ## Not measured
 
 - OpenCode 2.4.x, Linux and macOS.
-- A role agent as the child, a held dispatch (verification required), and a child that ends on a budget stop: the
-  spike used a tier agent that answered normally.
+- In S-A to S-D the child is a tier agent that answered normally, with enforcement off. S-E covers a role agent, a held
+  dispatch and a budget stop, within the limits stated in its section.
 - The ESC key of the TUI.
 - More than one continuation of the same child.
