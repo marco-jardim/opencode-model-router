@@ -9,7 +9,7 @@
  * what the parent was shown.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ATTEMPT_SWEEP_AGE_MS, ROUTER_FINISH_ATTACH, type FinishApi, type FinishAttach } from "../../src/compat/background";
 import { RUNNER_CHILD_REPORT_TEXT } from "../../src/compat/v2-hooks";
@@ -126,16 +126,35 @@ async function launch(opts: Launch = {}): Promise<Scenario> {
 }
 
 /**
+ * The project directory in the canonical long form the dispatch's work root has (the router resolves the session directory with
+ * `realpathSync.native`): a temp directory given in 8.3 form (`C:\Users\RUNNER~1\…`, the Windows runner) is expanded, as the
+ * role authority check refuses an 8.3 spelling in a tool path.
+ */
+const projectDir = (h: BgHost): string => realpathSync.native(h.project);
+
+/**
+ * The guard's own budget refusals (src/guard/guards.ts: `iteration_cap`, `cumulative_iteration_cap`, `denied_cap`, the stops of
+ * src/guard/enforce.ts `STOP_GUARDS`), thrown by the plugin's before-hook with the guard's text first. The guard exports no
+ * constant for them, so the stable prefix of each is matched; any other refusal (a role authority one starts `[router] Refused`)
+ * is not a budget stop.
+ */
+const BUDGET_REFUSAL = /^DENIED: (?:tool-call budget \d+ exhausted\.|cumulative tool-call budget \d+ exhausted |\d+ refused tool calls in this dispatch \(limit \d+\)\.)/;
+const budgetRefusal = (error: unknown): boolean => error instanceof Error && BUDGET_REFUSAL.test(error.message);
+
+/**
  * The child's tool calls, each as a host runs it (`execute.before`, then, when it was allowed, `execute.after`, where the guard
- * charges it to the budget): true for each one the router allowed, false for each it refused.
+ * charges it to the budget): true for each one the router allowed, false for each the guard refused on its budget. Any other
+ * refusal or error fails the test with its own message.
  */
 async function reads(h: BgHost, round: string, n: number, agent = "explorer", child = CHILD): Promise<boolean[]> {
   const allowed: boolean[] = [];
+  const project = projectDir(h);
   for (let i = 0; i < n; i += 1) {
-    const event = { sessionID: child, agent, messageID: `m-${round}-${i}`, id: `call-${round}-${seq}-${i}`, tool: "read", input: { path: join(h.project, `${round}-e${i}.txt`) } };
+    const event = { sessionID: child, agent, messageID: `m-${round}-${i}`, id: `call-${round}-${seq}-${i}`, tool: "read", input: { path: join(project, `${round}-e${i}.txt`) } };
     try {
       await h.before(event);
-    } catch {
+    } catch (error) {
+      if (!budgetRefusal(error)) throw error;
       allowed.push(false);
       continue;
     }
