@@ -97,7 +97,7 @@ tier) is dispatched; under
 The roles live in code (`SHIPPED_ROLE_SPECS`), not in `tiers.json`, so no configuration can widen their authority.
 `roleAgents.<name>` (global layer only) may disable a role, replace its description or prompt (the router contract
 block is always appended), narrow its tier range, change its budget (at most 2 × the shipped value) and `deny`
-actions. Tier ranges are placed on the active preset's cost order; the bundled presets all order
+actions. Tier ranges are placed on the active preset's tier order (the cost order, adjusted by capability score on OpenCode v2); the bundled presets all order
 `fast` < `medium` < `heavy`, so the ranges below apply as written.
 
 <!-- roles-table -->

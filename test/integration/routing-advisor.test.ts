@@ -16,9 +16,9 @@ import ModelRouterPlugin from "../../src/index";
 import { PLAN_HELP_LINES } from "../../src/commands/output";
 import * as platformModule from "../../src/executor/platform";
 import type { RouterPluginInput } from "../../src/compat/child-session";
-import { invalidateConfigCache, loadConfig, overridePath, resolveRolesRouting, routerStatusLines, validateConfig } from "../../src/router/config";
+import { invalidateConfigCache, loadConfig, overridePath, resolveRolesRouting, routerStatusLines, setConfigBuildHost, validateConfig } from "../../src/router/config";
 import { locationOutsideWorkRoots } from "../../src/router/work-roots";
-import { DECISIONS_FILE, acquireOutcomes, createSideLogs, makeKey, nodePersistDeps } from "../../src/routing/outcomes";
+import { DECISIONS_FILE, acquireOutcomes, createPersister, createSideLogs, makeKey, nodePersistDeps } from "../../src/routing/outcomes";
 import type { DecisionRow, DispatchTimingRow, OrchestratorTurnRow } from "../../src/routing/outcomes";
 import { readLastCheckpoint } from "../../src/routing/commands/stats";
 import { recordRoleOrphan, resetRoleOrphansForTests } from "../../src/routing/roles/orphans";
@@ -27,7 +27,16 @@ import type { AdvisorFs, AdvisorNotifierDeps, AdvisorSettings } from "../../src/
 import type { RouterConfig, TierConfig } from "../../src/router/config";
 import { buildEscalatePolicy } from "../../src/escalate/ladder";
 import { withLegacyPresets } from "../helpers/legacy-presets";
+
+// A pass-through spy on the persister factory the plugin's advisor gatherer reads the decision log with (3.4 wiring tests).
+vi.mock("../../src/routing/outcomes", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/routing/outcomes")>();
+  return { ...actual, createPersister: vi.fn(actual.createPersister) };
+});
 import {
+  CAPABILITY_EVIDENCE_MIN_GAP,
+  CAPABILITY_EVIDENCE_MIN_SAMPLES,
+  CAPABILITY_EVIDENCE_MIN_Z,
   HOST_SMALL_MODEL_FAMILIES,
   catalogFromProviders,
   cheapestTitleModel,
@@ -37,8 +46,10 @@ import {
   hostSmallModel,
   noticeWorthy,
   runAdvisor,
+  twoProportionZ,
 } from "../../src/routing/advisor";
-import type { AdvisorCatalogModel, Finding, FindingId, HostConfigView } from "../../src/routing/advisor";
+import type { AdvisorCatalogModel, AdvisorExtras, Finding, FindingId, HostConfigView } from "../../src/routing/advisor";
+import type { CapabilityStatsRow } from "../../src/routing/outcomes";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const shipped: Record<string, unknown> = JSON.parse(readFileSync(join(here, "../../tiers.json"), "utf-8"));
@@ -1594,6 +1605,166 @@ describe("cost doctor: findings on bundled tiers never notify (QA-2.4-5)", () =>
   });
 });
 
+describe("cost doctor: dominated-rung (OpenCode v2, built-in cost and capability tables)", () => {
+  // sonnet#max costs 29.5x for score 55; opus#xhigh costs 17.8x for score 58: the first is dominated by the second
+  const DOMINATED = {
+    fast: { model: SONNET, variant: "low" },
+    medium: { model: OPUS, variant: "xhigh" },
+    heavy: { model: SONNET, variant: "max" },
+  } as const;
+  const dominated = (tiers: Record<string, Partial<TierConfig>> = DOMINATED) => cfgOf({ preset: "tst", presets: { tst: tiers } });
+
+  afterEach(() => {
+    setConfigBuildHost(undefined);
+  });
+
+  it("fires on a v2 user preset with a scored rung that another, cheaper rung beats, naming both", () => {
+    setConfigBuildHost("v2");
+    const findings = runAdvisor(dominated(), noHost, CATALOG);
+    const found = findings.filter((f) => f.id === "dominated-rung");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "info", target: "router", subject: "heavy", snippet: null, notify: false, bundledTier: false });
+    expect(found[0]!.message).toContain(`${SONNET}#max (29.5x, score 55) is dominated by ${OPUS}#xhigh (17.8x, score 58)`);
+    expect(noticeWorthy(findings)).toBe(false);
+    expect(formatNotice(findings)).toBeNull();
+    expect(formatFindings(findings).some((l) => l.includes("[info] dominated-rung (heavy)"))).toBe(true);
+  });
+
+  it("names the cheapest dominating rung and reports each dominated rung once, also when it is listed in two tiers", () => {
+    setConfigBuildHost("v2");
+    const cfg = dominated({
+      fast: { model: OPUS, variant: "high", candidates: [{ variant: "high" }, { variant: "xhigh" }] }, // 10.2x/52, 17.8x/58
+      medium: { model: SONNET, variant: "xhigh", candidates: [{ variant: "xhigh" }, { variant: "max" }] }, // 12x/50, 29.5x/55
+      heavy: { model: SONNET, variant: "max" }, // the same rung as medium's second candidate
+    });
+    const messages = runAdvisor(cfg, noHost, CATALOG).filter((f) => f.id === "dominated-rung").map((f) => f.message);
+    // sonnet#xhigh is beaten by opus#high (the cheapest rung with a score of 50 or more below 12x); sonnet#max by opus#xhigh
+    expect(messages.filter((m) => m.startsWith(`${SONNET}#xhigh (12x, score 50) is dominated by ${OPUS}#high (10.2x, score 52)`))).toHaveLength(1);
+    expect(messages.filter((m) => m.startsWith(`${SONNET}#max (29.5x, score 55) is dominated by ${OPUS}#xhigh (17.8x, score 58)`))).toHaveLength(1);
+    expect(messages).toHaveLength(2);
+  });
+
+  it("is silent on every bundled preset as shipped", () => {
+    setConfigBuildHost("v2");
+    for (const preset of Object.keys(shipped.presets as Record<string, unknown>)) {
+      const found = runAdvisor(cfgOf({ preset }), noHost, CATALOG).filter((f) => f.id === "dominated-rung");
+      expect(found.map((f) => f.message), preset).toEqual([]);
+    }
+  });
+
+  it("is silent on OpenCode v1 and with the host unset, where no rung has a score", () => {
+    setConfigBuildHost("v2");
+    const cfg = dominated();
+    expect(find(runAdvisor(cfg, noHost, CATALOG), "dominated-rung")).toBeDefined();
+    for (const host of ["v1", undefined] as const) {
+      setConfigBuildHost(host);
+      expect(find(runAdvisor(cfg, noHost, CATALOG), "dominated-rung"), String(host)).toBeUndefined();
+      expect(find(runAdvisor(dominated(), noHost, CATALOG), "dominated-rung"), String(host)).toBeUndefined();
+    }
+  });
+
+  it("ignores rungs without a score: they neither dominate nor are dominated", () => {
+    setConfigBuildHost("v2");
+    const cfg = dominated({
+      fast: { model: "x/cheap", costRatio: 0.1 }, // cheaper than everything, but unscored: dominates nothing
+      medium: { model: OPUS, variant: "xhigh" },
+      heavy: { model: "x/dear", costRatio: 100 }, // dearer than everything, but unscored: dominated by nothing
+    });
+    expect(runAdvisor(cfg, noHost, CATALOG).filter((f) => f.id === "dominated-rung")).toEqual([]);
+  });
+});
+
+describe("cost doctor: capability-evidence (OpenCode v2, first-attempt verdicts against the built-in scores)", () => {
+  // sonnet#high scores 41, opus#xhigh 58 (built-in table); the preset below holds both
+  const LOW = `${SONNET}#high`;
+  const HIGH = `${OPUS}#xhigh`;
+  const preset = () => cfgOf({ preset: "tst", presets: { tst: { fast: { model: SONNET, variant: "low" }, medium: { model: SONNET, variant: "high" }, heavy: { model: OPUS, variant: "xhigh" } } } });
+  const stat = (cls: string, ref: string, passes: number, n: number): CapabilityStatsRow => ({ class: cls, ref, n, passes, rate: passes / n });
+  const run = (stats: readonly CapabilityStatsRow[] | null | undefined, extras: AdvisorExtras = { host: "v2" }, cfg: RouterConfig = preset()) =>
+    runAdvisor(cfg, noHost, CATALOG, undefined, stats === undefined ? extras : { ...extras, capabilityStats: stats }).filter((f) => f.id === "capability-evidence");
+  /** The lower-scored rung passes `lowPasses` of `lowN`, the higher-scored one `highPasses` of `highN`, in class implement. */
+  const pair = (lowPasses: number, lowN: number, highPasses: number, highN: number) => [stat("implement", LOW, lowPasses, lowN), stat("implement", HIGH, highPasses, highN)];
+
+  beforeEach(() => {
+    setConfigBuildHost("v2");
+  });
+  afterEach(() => {
+    setConfigBuildHost(undefined);
+  });
+
+  it("pins the thresholds: 20 first-attempt verdicts, a gap of 0.10 and a one-sided z of 1.64", () => {
+    expect([CAPABILITY_EVIDENCE_MIN_SAMPLES, CAPABILITY_EVIDENCE_MIN_GAP, CAPABILITY_EVIDENCE_MIN_Z]).toEqual([20, 0.1, 1.64]);
+    expect(twoProportionZ(18, 20, 12, 20)).toBeCloseTo(0.3 / Math.sqrt(0.75 * 0.25 * 0.1), 10);
+    expect(twoProportionZ(10, 20, 10, 20)).toBe(0);
+    expect(twoProportionZ(20, 20, 20, 20)).toBe(0); // no variance, no evidence
+    expect(twoProportionZ(5, 0, 5, 20)).toBe(0);
+  });
+
+  it("fires on v2 when the lower-scored rung passes clearly more often, with the exact message", () => {
+    const found = run(pair(18, 20, 12, 20));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: "capability-evidence", severity: "info", target: "router", subject: "implement", snippet: null, notify: false, bundledTier: false });
+    expect(found[0]!.message).toBe(
+      `For implement tasks, ${LOW} (score 41) passed 18 of 20 first-attempt verifications (90%), more than ${HIGH} (score 58) with 12 of 20 (60%): ` +
+        "the built-in capability scores (Artificial Analysis Intelligence Index, external data) rank them the other way. Evidence, not a verdict: the work routed to each rung differs.",
+    );
+    expect(noticeWorthy(run(pair(18, 20, 12, 20)))).toBe(false);
+    expect(formatFindings(found).some((l) => l.includes("[info] capability-evidence (implement)"))).toBe(true);
+  });
+
+  it("is silent when either rung has fewer than 20 first-attempt verdicts", () => {
+    expect(run(pair(18, 19, 12, 20))).toEqual([]);
+    expect(run(pair(18, 20, 11, 19))).toEqual([]);
+    expect(run(pair(19, 19, 0, 19))).toEqual([]);
+    expect(run(pair(18, 20, 12, 20))).toHaveLength(1); // the same evidence at 20 each
+  });
+
+  it("is silent when the gap is below 0.10, and fires at a gap of exactly 0.10 once z allows it", () => {
+    expect(run(pair(13, 20, 12, 20))).toEqual([]); // 0.05
+    expect(run(pair(279, 400, 240, 400))).toEqual([]); // 0.0975: z is large, the gap is not enough
+    expect(run(pair(280, 400, 240, 400))).toHaveLength(1); // 0.70 - 0.60: the boundary is inclusive
+  });
+
+  it("is silent when z is below 1.64, however large the gap", () => {
+    expect(run(pair(15, 20, 13, 20))).toEqual([]); // gap 0.10, z 0.69
+    expect(run(pair(36, 60, 28, 60))).toEqual([]); // gap 0.13, z 1.46
+    expect(run(pair(38, 60, 28, 60))).toHaveLength(1); // gap 0.17, z 1.84
+  });
+
+  it("is silent when the higher-scored rung passes at least as often, or in another class", () => {
+    expect(run(pair(12, 20, 18, 20))).toEqual([]);
+    expect(run(pair(15, 20, 15, 20))).toEqual([]);
+    expect(run([stat("implement", LOW, 18, 20), stat("review", HIGH, 12, 20)])).toEqual([]);
+  });
+
+  it("reports one finding per class of contradicting rungs, sorted by class", () => {
+    const found = run([stat("implement", LOW, 18, 20), stat("implement", HIGH, 12, 20), stat("review", LOW, 19, 20), stat("review", HIGH, 10, 20)]);
+    expect(found.map((f) => f.subject)).toEqual(["implement", "review"]);
+  });
+
+  it("is silent without statistics", () => {
+    expect(run(undefined)).toEqual([]);
+    expect(run(null)).toEqual([]);
+    expect(run([])).toEqual([]);
+  });
+
+  it("is silent on OpenCode v1 and when the host is unknown, however clear the evidence", () => {
+    expect(run(pair(18, 20, 12, 20))).toHaveLength(1);
+    expect(run(pair(18, 20, 12, 20), { host: "v1" })).toEqual([]);
+    expect(run(pair(18, 20, 12, 20), {})).toEqual([]);
+    setConfigBuildHost("v1");
+    expect(run(pair(18, 20, 12, 20))).toEqual([]); // no scores on a v1 build
+    setConfigBuildHost(undefined);
+    expect(run(pair(18, 20, 12, 20))).toEqual([]);
+  });
+
+  it("is silent when a rung has no known score, or is not a rung of the preset", () => {
+    const unscored = cfgOf({ preset: "tst", presets: { tst: { fast: { model: "x/cheap", costRatio: 1 }, medium: { model: SONNET, variant: "high" }, heavy: { model: OPUS, variant: "xhigh" } } } });
+    expect(run([stat("implement", "x/cheap#default", 20, 20), stat("implement", HIGH, 10, 20)], { host: "v2" }, unscored)).toEqual([]);
+    expect(run([stat("implement", `${SONNET}#max`, 20, 20), stat("implement", HIGH, 10, 20)])).toEqual([]); // sonnet#max is not in this preset
+    expect(run([stat("implement", LOW, 18, 20), stat("implement", "x/other#default", 12, 20)])).toEqual([]);
+  });
+});
 // ---------------------------------------------------------------------------
 // In the plugin: the /router section and the notice in the orchestrator's context
 // ---------------------------------------------------------------------------
@@ -1656,10 +1827,10 @@ describe("cost doctor in the plugin", { timeout: 60_000 }, () => {
     model("opencode-go/deepseek-v4.1-flash", { cost: [{ input: 0.15, output: 0.6, cache: { read: 0, write: 0 } }] }),
   ];
 
-  async function plugin(over: { routing?: Record<string, unknown> | null; host?: "v1" | "v2"; agents?: Host["agents"]; catalog?: Host["catalog"]; parents?: Record<string, string>; synthetic?: boolean | "fail" }): Promise<{ hooks: Hooks; host: Host }> {
+  async function plugin(over: { routing?: Record<string, unknown> | null; host?: "v1" | "v2"; agents?: Host["agents"]; catalog?: Host["catalog"]; parents?: Record<string, string>; synthetic?: boolean | "fail"; preset?: string }): Promise<{ hooks: Hooks; host: Host }> {
     const routing = over.routing === undefined ? null : over.routing;
     mkdirSync(dirname(overridePath()), { recursive: true });
-    writeFileSync(overridePath(), JSON.stringify({ activePreset: "anthropic", ...(routing === null ? {} : { routing }) }));
+    writeFileSync(overridePath(), JSON.stringify({ activePreset: over.preset ?? "anthropic", ...(routing === null ? {} : { routing }) }));
     invalidateConfigCache();
     const logs: string[] = [];
     let agentCalls = 0;
@@ -1755,6 +1926,82 @@ describe("cost doctor in the plugin", { timeout: 60_000 }, () => {
     expect(text).toContain("[warning] variant-effort"); // the bundled anthropic preset carries variant + effort (QA-2.3-13)
     expect(text).toContain("Decision log: a ladder-attempt row's confidence"); // decision 16
     expect(text.indexOf("router: engine=shadow")).toBeLessThan(text.indexOf("Cost doctor: "));
+  });
+
+  describe("capability-evidence through the plugin's own gatherer (3.4)", () => {
+    const decisionLogReads = (): number => vi.mocked(createPersister).mock.calls.filter(([dir]) => dir === store).length;
+    /** 20 first-attempt verdicts on each of the bundled anthropic `medium` (Sonnet high, score 41) and `heavy` (Opus xhigh, 58) rungs. */
+    function seedEvidence(): void {
+      const sonnet = makeKey("implement", { origin: "router", id: "medium" }, "anthropic", "claude-sonnet-5-5", "high");
+      const opus = makeKey("implement", { origin: "router", id: "heavy" }, "anthropic", "claude-opus-5-5", "xhigh");
+      const ts = new Date().toISOString();
+      const rows: unknown[] = [];
+      for (const [prefix, key, passes] of [["s", sonnet, 18], ["o", opus, 12]] as const) {
+        for (let i = 0; i < 20; i++) {
+          const id = `${prefix}${i}`;
+          rows.push({ v: 1, kind: "verdict", ts, sessionID: "s1", decisionID: id, childSessionID: `c-${id}`, attemptID: `c-${id}:0`, key, verdict: i < passes ? "pass" : "fail", step: "dispatch" });
+        }
+      }
+      mkdirSync(store, { recursive: true });
+      writeFileSync(join(store, DECISIONS_FILE), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    }
+
+    beforeEach(() => {
+      vi.mocked(createPersister).mockClear();
+      setConfigBuildHost("v2"); // what the v2 adapter (server.ts) sets before the plugin loads its config
+    });
+    afterEach(() => {
+      setConfigBuildHost(undefined);
+    });
+
+    it("/router on a v2 tiers-mode live engine shows the capability-evidence line, reading the decision log once", async () => {
+      seedEvidence();
+      const { hooks } = await plugin({ routing: { engine: "shadow", outcomes: { path: store } } });
+      const before = decisionLogReads();
+      const text = await ask(hooks);
+      expect(text).toContain("[info] capability-evidence (implement)");
+      expect(text).toContain("anthropic/claude-sonnet-5-5#high (score 41) passed 18 of 20");
+      expect(decisionLogReads() - before).toBe(1);
+    });
+
+    it("/router reads nothing when no rung of the active preset has a capability score", async () => {
+      seedEvidence();
+      const { hooks } = await plugin({ routing: { engine: "shadow", outcomes: { path: store } }, preset: "openai" });
+      const before = decisionLogReads();
+      const text = await ask(hooks);
+      expect(text).toContain("Cost doctor: ");
+      expect(text).not.toContain("capability-evidence");
+      expect(decisionLogReads() - before).toBe(0);
+    });
+
+    it("a static engine has no decision log to read", async () => {
+      seedEvidence();
+      const { hooks } = await plugin({ routing: { engine: "static", outcomes: { path: store } } });
+      const before = decisionLogReads();
+      expect(await ask(hooks)).not.toContain("capability-evidence");
+      expect(decisionLogReads() - before).toBe(0);
+    });
+
+    it("on v1 (and in tiers mode, no roles) nothing reads the log and no line appears", async () => {
+      seedEvidence();
+      const { hooks } = await plugin({ routing: { engine: "shadow", outcomes: { path: store } }, host: "v1" });
+      const before = decisionLogReads();
+      expect(await ask(hooks)).not.toContain("capability-evidence");
+      expect(decisionLogReads() - before).toBe(0);
+    });
+
+    it("the periodic notifier never asks for the capability statistics: no read of the log in tiers mode", async () => {
+      seedEvidence();
+      const { hooks, host } = await plugin({ routing: { engine: "advise", outcomes: { path: store } } });
+      const before = decisionLogReads();
+      await turn(hooks);
+      await until(async () => {
+        await userMessage(hooks, "root-1", "hello");
+        return host.agentCalls() > 0 && host.providerCalls() > 0; // the notifier's check has gathered its inputs
+      });
+      expect(decisionLogReads() - before).toBe(0);
+      expect(host.synthetic.every((n) => !n.text.includes("capability-evidence"))).toBe(true);
+    });
   });
 
   it.each(["allow", "refuse"] as const)("v2 /router reports stale resumes as info, not a notice, with resume=%s", async (resume) => {

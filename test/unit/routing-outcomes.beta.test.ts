@@ -10,6 +10,7 @@ import {
   mergeBeta,
   observe,
   posteriorOf,
+  priorForOffset,
   priorForRankOffset,
   sanitizeTuning,
 } from "../../src/routing/outcomes/beta";
@@ -500,5 +501,48 @@ describe("beta evidence through the outcome store", () => {
     expect(p.n).toBeGreaterThan(0.9);
     expect(p.n).toBeLessThanOrEqual(2);
     expect(Number.isFinite(store.snapshot().entries[KEY]?.beta.updatedAt ?? Number.NaN)).toBe(true);
+  });
+});
+
+describe("priorForOffset (the D7 curve without rounding)", () => {
+  it("equals priorForRankOffset at every integer offset, -5..5", () => {
+    for (let offset = -5; offset <= 5; offset++) {
+      expect(priorForOffset(offset), `offset ${offset}`).toStrictEqual(priorForRankOffset(offset));
+    }
+  });
+
+  it("priorForRankOffset rounds, then reads the same curve", () => {
+    for (const x of [-2.5, -1.5, -0.6, -0.4, 0.4, 0.5, 1.49, 2.51, 7.2]) {
+      expect(priorForRankOffset(x), `x ${x}`).toStrictEqual(priorForOffset(Math.round(x)));
+    }
+    expect(priorForRankOffset(Number.NaN)).toStrictEqual(priorForOffset(0));
+    expect(priorForRankOffset(Number.POSITIVE_INFINITY)).toStrictEqual(priorForOffset(0));
+  });
+
+  it("interpolates between integers: +5 hundredths per rank above, -25 per rank below, floor 0.30, cap 0.95", () => {
+    const meanAt = (x: number): number => mean(priorForOffset(x));
+    expect(meanAt(0.5)).toBeCloseTo(0.825, 12);
+    expect(meanAt(0.2)).toBeCloseTo(0.81, 12);
+    expect(meanAt(2.95)).toBeCloseTo(0.9475, 12);
+    expect(meanAt(-0.5)).toBeCloseTo(0.675, 12);
+    expect(meanAt(-0.25)).toBeCloseTo(0.7375, 12);
+    expect(meanAt(-1.5)).toBeCloseTo(0.425, 12);
+    expect(meanAt(-2.5)).toBeCloseTo(0.3, 12);
+    expect(meanAt(3.4)).toBeCloseTo(0.95, 12);
+    expect(priorForOffset(0.5)).toEqual({ alpha: 4.125, beta: 0.875 });
+  });
+
+  it("is monotone, always a valid Beta of strength 5, and a non-finite offset is 0", () => {
+    let last = -Infinity;
+    for (let x = -4; x <= 4; x += 0.125) {
+      const prior = priorForOffset(x);
+      expect(prior.alpha + prior.beta).toBeCloseTo(PRIOR_STRENGTH, 12);
+      expect(prior.alpha).toBeGreaterThan(0);
+      expect(prior.beta).toBeGreaterThan(0);
+      expect(mean(prior)).toBeGreaterThanOrEqual(last);
+      last = mean(prior);
+    }
+    expect(priorForOffset(Number.NaN)).toStrictEqual(priorForOffset(0));
+    expect(priorForOffset(Number.NEGATIVE_INFINITY)).toStrictEqual(priorForOffset(0));
   });
 });

@@ -123,6 +123,7 @@ export {
   runStatsCli,
   summarize,
   summarizeCacheShare,
+  summarizeCapability,
   summarizeDurations,
   summarizeRoles,
 } from "./stats";

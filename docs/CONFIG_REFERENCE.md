@@ -904,7 +904,7 @@ Every key is optional. Types and ranges are enforced by `validateConfig`; defaul
 | Key | Type | Default | Values / range | Notes |
 |---|---|---|---|---|
 | `engine` | `string` | `"static"` | `static \| shadow \| advise \| enforce` | See [Engine modes](#engine-modes). Forced to `static` on v1. |
-| `profile` | `string` | `"balanced"` | `frugal \| balanced \| safe` | Price of giving up on a task, per risk level, in cost units where `fast = 1`: `frugal` {low 3, medium 8, high 20}, `balanced` {5, 15, 40}, `safe` {10, 30, 100}. |
+| `profile` | `string` | `"balanced"` | `frugal \| balanced \| safe` | Price of giving up on a task, per risk level, in cost units where `fast = 1` (the same units as the tiers' `costRatio`, which on v2 may come from the [built-in Anthropic cost table](#built-in-anthropic-cost-table-opencode-v2)): `frugal` {low 3, medium 8, high 20}, `balanced` {5, 15, 40}, `safe` {10, 30, 100}. |
 | `margin` | `number` | `0.2` | `[0, 0.9]` | `enforce` only: the engine replaces the orchestrator's choice only if `C(best) < (1 − margin) · C(chosen)` — **strictly** less: exactly at the boundary the choice is kept, and a `best` equal to the `chosen` is never a switch. |
 | `minClassConfidence` | `number` | `0.7` | `[0, 1]` | Below this the engine does not trust the task class: it asks the classifier backend (when one is configured) and otherwise keeps the orchestrator's choice. The extremes: `0` never calls the backend (the rules class is always trusted); `1` calls it on every dispatch, each call bounded by `classifier.timeoutMs`. |
 | `detection.deterministic` | `number` | `0.95` | `[0, 1]` | Probability that a wrong result is caught, by verification depth: a deterministic `[acceptance]` check is present. The three values must satisfy `deterministic ≥ grader ≥ none` (a deeper check cannot catch less), compared on the effective values, defaults included. |
@@ -1094,14 +1094,79 @@ A tier may list the `(model, variant, costRatio)` rungs the engine can use for i
 |---|---|---|---|
 | `model` | `string` | the tier's `model` | `provider/model`. |
 | `variant` | `string` | none — the model's default variant | **Not** inherited from the tier. Non-empty, no whitespace, no `#`. |
-| `costRatio` | `number` | the tier's `costRatio` (or its conventional default: `fast` 1, `medium` 5, `heavy` 20, other 1) | Must be `> 0`. |
+| `costRatio` | `number` | the tier's own rung: the tier's `costRatio`; any other rung: on OpenCode v2 the [built-in Anthropic cost table](#built-in-anthropic-cost-table-opencode-v2) value for its `(model, variant)` when it has one, else the tier's `costRatio` (the tier's own being its stated one, else on v2 the one its own rung states, then the table's, else its conventional default: `fast` 1, `medium` 5, `heavy` 20, other 1) | Must be `> 0`. |
 
 - Without `candidates`, or with `candidates: []`, the tier's ladder is exactly one rung: its own `(model, variant, costRatio)`.
-- With `candidates` the ladder is those rungs, **in escalation order**: a failed attempt moves to the next rung. The list **should contain the tier's own rung** (the tier's `model` and `variant`, a variant-less tier being the variant-less entry of its model), because the static choice has to be one of the candidates, and that rung's `costRatio` must equal the tier's or be omitted. This is checked at load but is **not an error**: if the list lacks the own rung or states another `costRatio` for it (for instance after a plugin update changed the bundled tier's variant), the whole list is ignored (and removed from the loaded config, so nothing can read it by mistake), the tier's ladder is just its own rung, and a config notice says so; the rest of your override file still applies. A malformed entry is an error as before. The effective `costRatio` (an omitted one is the tier's) **must not decrease** along the list; equal ratios are fine, and rungs cheaper than the own rung may precede it.
+- With `candidates` the ladder is those rungs, **in escalation order**: a failed attempt moves to the next rung. The list **should contain the tier's own rung** (the tier's `model` and `variant`, a variant-less tier being the variant-less entry of its model), because the static choice has to be one of the candidates, and that rung's `costRatio` must equal the tier's or be omitted. On OpenCode v2 a tier that states no `costRatio` takes the one its own rung states, so there the own rung's price cannot differ from the tier's unless the tier states one. This is checked at load but is **not an error**: if the list lacks the own rung or states another `costRatio` for it (for instance after a plugin update changed the bundled tier's variant), the whole list is ignored (and removed from the loaded config, so nothing can read it by mistake), the tier's ladder is just its own rung, and a config notice says so; the rest of your override file still applies. A malformed entry is an error as before. The price of each rung, as 2.17.0 resolved it (the entry's own `costRatio`, else the tier's stated one, else the default of the tier's name; no table), **must not decrease** along the list; equal ratios are fine, and rungs cheaper than the own rung may precede it. A descent in those prices is the only error. On OpenCode v2 the order is judged by the [capability score](#built-in-anthropic-capability-score-table-opencode-v2) first: where both rungs of an adjacent pair are in the built-in tables, a later rung with a score **not below** the earlier one is in order whatever it costs, so a stronger rung may be priced under the one before it. A later rung that is **weaker** is a config notice (candidates are walked upward on failure, so a weaker rung is not an escalation), unless the pair also descends in the 2.17.0 prices, which is the error. A descent that only the built-in cost table creates is a config notice too, never an error: where a rung has no score, the cost decides, and a rung the table does not cover inherits the tier's price, so `[{ "variant": "high" }, { "variant": "xhigh" }, { "variant": "fast-mode" }]` on a Sonnet tier prices 4.8, 12, then the tier's 4.8 for `fast-mode` (a notice that the price descends only because `xhigh` is table-priced). (`[{ "variant": "high" }, { "variant": "medium" }]` is 4.8 then 2.3 by the table, but both rungs are scored and `medium` is weaker, so that is the weaker-rung notice; an Opus rung followed by a Sonnet rung is the same.) Every config this refuses is one 2.17.0 refused with the same message, and a weaker later rung that also descends at the 2.17.0 prices still throws. On OpenCode v1 only the 2.17.0 price rule applies.
 - No two rungs may name the same effective `(model, variant)` once the omitted `model` is filled in from the tier; two variant-less rungs of one model count as the same rung.
-- Within one preset a `(model, variant)` has **one `costRatio`**: a candidates list may not quote another ratio for a pair that another tier's own rung or candidates list quotes (the engine prices a candidate by that pair). Only pairs involving an explicit `candidates` entry are compared; the tiers' own rungs among themselves are not (shipped tiers share a model at different effort levels and ratios).
+- Within one preset a `(model, variant)` has **one `costRatio`**: a candidates list may not quote another ratio for a pair that another tier's own rung or candidates list quotes (the engine prices a candidate by that pair). Only pairs involving an explicit `candidates` entry are compared; the tiers' own rungs among themselves are not (shipped tiers share a model at different effort levels and ratios). On OpenCode v2 a difference is an error only when it also exists among the rungs as 2.17.0 had them (no table: the entry's `costRatio`, else the tier's stated one, else its name default, and a `candidates` list counted only where 2.17.0 used it, that is, where the own rung's price equalled the tier's name default); any other difference, whether it exists only because one side is priced from the [built-in table](#built-in-anthropic-cost-table-opencode-v2) or because the list is one that 2.17.0 ignored, is a v2 config notice, never an error. Where exactly one side **states** its price (an entry's `costRatio`, or the tier's own, for its own rung), that stated price applies to both sides, so the price of a `(model, variant)` does not depend on which tier is asked; where both or neither state one, each tier keeps its own price (state the same `costRatio` on both to align them). Example (loads clean, with one notice): `medium: { model: "openai/x", candidates: [{ costRatio: 4 }, { variant: "high" }] }` with `heavy: { model: "openai/x", variant: "high", costRatio: 20 }`; `medium`'s `high` rung prices 20.
 - A tier's own `variant`, when set, must be a non-empty string without whitespace or `#`.
 - `resolveCandidates(tierName, cfg)` returns the resolved ladder for the active preset (an unknown tier yields `[]`); `hasExplicitCandidates(tier)` says whether a tier lists any (an empty list counts as none).
+
+### Built-in Anthropic cost table (OpenCode v2)
+
+On **OpenCode v2** only, a tier or a `candidates` rung that states no `costRatio` and runs a model the table covers is
+priced from it. Precedence for a tier: its own `costRatio` > the `costRatio` its own rung states in `candidates` > the
+table > the conventional default of its name (`fast` 1, `medium` 5, `heavy` 20, other 1). For a rung: its own
+`costRatio` > the tier's price for the tier's own rung > the table > the tier's price.
+
+<!-- anthropic-cost-table -->
+| Family | `low` | `medium` | `high` | `xhigh` | `max` |
+|---|---|---|---|---|---|
+| Haiku | 0.4 | 1 | 1.9 | 3.2 | 5.5 |
+| Sonnet | 1.5 | 2.3 | 4.8 | 12 | 29.5 |
+| Opus | 2.9 | 7.2 | 10.2 | 17.8 | 29.5 |
+| Fable | 9.1 | 11.2 | 26.7 | 43.6 | 78.1 |
+
+- **Source:** Artificial Analysis Intelligence Index v5.0.2, cost per task at list price, fetched 2026-12-16,
+  normalized to Haiku 5.5 at `medium` = 1 and rounded to one decimal. The high-effort runs there include Claude Code's
+  refusal fallback, so their cost carries that path too. State `costRatio` on a tier or rung when your pricing differs.
+- **Covered models:** the measured ones, as direct refs: `anthropic/claude-haiku-5-5`, `anthropic/claude-sonnet-5-5`,
+  `anthropic/claude-opus-5-5` and `anthropic/claude-fable-5-2`, each optionally followed by a date (`-20260922`) or a
+  name suffix (`-latest`). Any other version (`claude-opus-4-1`, `claude-sonnet-4-6`, `claude-fable-5-1`),
+  `github-copilot/*`, `openrouter/anthropic/*` and older ids such as `claude-3-5-sonnet` are not covered.
+- **Effort column:** the `variant` when it is one of `low|medium|high|xhigh|max` (case-sensitive), else the tier's
+  `effort`. A rung has no `effort` of its own, so a rung is looked up by its `variant` only. Neither set: not covered.
+- **Bundled presets on v2:** `anthropic` resolves to `fast` 1 (Haiku medium, stated, equal to the table), `medium` 4.8
+  (Sonnet high), `heavy` 17.8 (Opus xhigh); `hybrid`'s `heavy` (Opus high) to 10.2. The other bundled presets state
+  their ratios and are unchanged.
+- **OpenCode v1:** the table is not used; every omitted `costRatio` is the name default, as before (`anthropic` 1 / 5 /
+  20, `hybrid` heavy 20).
+- **Validation on v2:** a tier `costRatio` that is set must be a number > 0 (see [Validation](#validation)). The
+  non-decreasing check on a `candidates` list uses the prices 2.17.0 gave (no table) and, where both rungs of a pair
+  have a capability score, the score: a list whose omitted ratios descend only once priced from the table (an Opus rung
+  followed by a Sonnet rung, `high` followed by `medium`) or whose later rung is weaker is a config notice, not an
+  error (see the candidates rules above). A `(model, variant)` priced differently only because of this
+  version (the table, or a list that 2.17.0 ignored) is a notice, not an error, and a stated price applies to both sides
+  (see above), and an own rung that states a `costRatio` on a tier that states none
+  sets the tier's price instead of making the list ignored.
+- **The escalation runner** prices a rung from the loaded config: the table values of non-own rungs are filled into the
+  loaded `candidates` entries, and the tier's `costRatio` is filled in, so the cost ceiling counts them.
+
+### Built-in Anthropic capability score table (OpenCode v2)
+
+A second table scores the same `(family, effort)` cells, from the same source: the
+Artificial Analysis Intelligence Index v5.0.2 score as published (fetched 2026-12-16; the high-effort runs include
+Claude Code's refusal fallback). Higher is more capable. It covers the same models and reads the effort the same way as the cost table.
+
+<!-- anthropic-capability-table -->
+| Family | `low` | `medium` | `high` | `xhigh` | `max` |
+|---|---|---|---|---|---|
+| Haiku | 19 | 25 | 30 | 35 | 37 |
+| Sonnet | 26 | 31 | 41 | 50 | 55 |
+| Opus | 35 | 48 | 52 | 58 | 59 |
+| Fable | 54 | 56 | 62 | 62 | 65 |
+
+- Within a family the score never decreases with effort. Across families it does not follow the names alone: Sonnet at
+  `max` (55) scores below Opus at `xhigh` (58), Opus at `low` (35) above Sonnet at `medium` (31), and Fable at `low`
+  (54) below Opus at `xhigh` (58).
+- **OpenCode v2 only:** `rungCapabilityScore(model, variant, effort?)`,
+  `tierCapabilityScore(tier)` and `resolveCandidateScores(tierName, cfg)` (index-aligned with `resolveCandidates`; the
+  own rung reads the tier's `effort`, other rungs their `variant` only) return the score, or `undefined` on v1, with
+  the host unset, or for a rung the table does not cover.
+- **What uses it (v2):** the engine kernel's prior for a rung within its tier (up to half a rank) and its never-down
+  rule, the tier order of roles, health and grader (the `costRatio` order adjusted by score), the order check of a
+  `candidates` list, and the cost doctor's `dominated-rung` and `capability-evidence` findings (both `info`).
 
 ### `escalate.variantSteps`
 
@@ -1131,7 +1196,7 @@ The seven shipped role agents (`explorer`, `researcher`, `runner`, `implementer`
 - **Assurance.** `runner` ships `deterministic` (its result is a router-observed run); every other role ships `none`. This default is descriptive only and never enters the routing: a dispatch's effective detection is `deterministic` when the router's gate runs its acceptance checks in the dispatch's work root, else the weaker of the route line's `d=` claim and the prompt's `[acceptance]` block (capped at `grader`), and `none` for every role when the dispatch carries neither. Unlike a tier dispatch, a role dispatch without `d=` is `none` even when its prompt has an `[acceptance]` block (unless the gate runs its checks): write `d=grader` or `d=deterministic` on the route line to claim it. When no verification will run at all, a role dispatch's detection is `none` whatever its claim or block: `enforcement.verify.require: "never"`, enforcement `off`, `/bypass`, or a requested `cwd` outside the root the gate verifies in.
 - **#81 `agents` with a role name** (roles mode only; in tiers mode and on v1 they are validated and registered exactly as before). An entry that passes the separation rule replaces the shipped role of that name (notice `agents.<name> replaces the shipped role agent <name> in roles mode`). One that fails it (for example `read` together with `webfetch`, or a read-only agent that also gets the context7 tools) is dropped in roles mode with a notice, and the shipped role stays.
 - **#81 `agents` edit-tool keys on OpenCode v2** (every `agents` entry, in either delegation mode). The v2 host checks the `edit` permission for `write`, `patch`, `multiedit` and `apply_patch`, so a `permission` key naming one of them can only narrow it (a deny of the tool's own name removes it) and `edit` decides. A key that allows or asks for something the agent's own `edit` rules deny gets a config notice (the agent is kept; the notice starts ``on OpenCode v2 the host checks `edit` for these tools``), and the tool is not offered there: grant `edit` instead.
-- **Tier ranges** are positions in the active preset's cost order (`costRatio`, else listing order). A role keeps the preset's tiers inside its shipped range, starting at the cheapest one: a `fast`/`medium`/`heavy` tier outside the range ends it, and a tier with another name (`mini`) between two of its tiers is kept with the role's smallest shipped budget (notice; `roleAgents.<name>.budget` may raise it to twice that). A role with no tier of the preset inside its range is disabled with a notice. So is a role whose range spans tiers that the preset's `costRatio` orders against their names (say `heavy` cheaper than `medium`): its tier floors are names, and on such an order they would invert, so the role fails closed. The bundled presets are all ordered `fast` < `medium` < `heavy`.
+- **Tier ranges** are positions in the active preset's cost order (`costRatio`, else listing order). On OpenCode v2 the tiers that have a capability score (the built-in Anthropic table) are re-sorted by it among the slots they already occupy, so a tier without a score keeps its place; the same order is the health ladder's and the graders'. That re-sort is refused, and the cost order kept with one notice, when it would put `fast`/`medium`/`heavy` against their names, so it never disables a role. When the `costRatio` order alone puts two of those names against their order but the capability order does not, the roles stay enabled and one notice names the pair (check the `costRatio`). A role keeps the preset's tiers inside its shipped range, starting at the cheapest one: a `fast`/`medium`/`heavy` tier outside the range ends it, and a tier with another name (`mini`) between two of its tiers is kept with the role's smallest shipped budget (notice; `roleAgents.<name>.budget` may raise it to twice that). A role with no tier of the preset inside its range is disabled with a notice. So is a role whose range spans tiers that the preset's `costRatio` orders against their names (say `heavy` cheaper than `medium`): its tier floors are names, and on such an order they would invert, so the role fails closed. The bundled presets are all ordered `fast` < `medium` < `heavy`.
 - **`deny` cannot gut a role.** A role left without any action of the class it is defined by (`researcher`: egress; `runner`: `router_run`; every other role: local reads) is disabled with a notice.
 
 | Key | Type | Default | Values / range | Layers |
@@ -1287,7 +1352,8 @@ and every unknown key, for example
 | `proportional.trivialBypass` must be a boolean. |
 | A tier's `effort` (when present) must be one of `low \| medium \| high \| xhigh \| max`. Error: `tiers.json: preset '<preset>' tier '<tier>': effort must be one of low, medium, high, xhigh, max`. |
 | `escalate.variantSteps` must be `auto` or `none`. |
-| A tier's `candidates` (when present) must be an array of objects; `model` (when present) must be `provider/model`, `variant` a non-empty string without whitespace or `#`, `costRatio` a number > 0; no two entries may share an effective `(model, variant)`; the effective `costRatio` must not decrease along the list; within a preset one `(model, variant)` has one `costRatio` (pairs involving a candidates entry). A tier's own `variant` must be a non-empty string without whitespace or `#`. (A list that lacks the tier's own rung, or states another `costRatio` for it, is **not** an error: it is ignored with a notice.) |
+| **OpenCode v2 only:** a tier's `costRatio` (when present) must be a finite number > 0. Error: `tiers.json: '<preset>.<tier>.costRatio' must be a number > 0 (got <value>)`. On v1 an invalid one is not checked and the tier keeps it, as before. |
+| A tier's `candidates` (when present) must be an array of objects; `model` (when present) must be `provider/model`, `variant` a non-empty string without whitespace or `#`, `costRatio` a number > 0; no two entries may share an effective `(model, variant)`; the `costRatio` (as 2.17.0 priced it) must not decrease along the list, except, on OpenCode v2, between two rungs whose capability score does not go down; within a preset one `(model, variant)` has one `costRatio` (pairs involving a candidates entry). A tier's own `variant` must be a non-empty string without whitespace or `#`. (A list that lacks the tier's own rung, or states another `costRatio` for it, is **not** an error: it is ignored with a notice.) |
 | `routing` must be an object; every key of the [`routing` table](#keys) must be of its type and within its range, and a classifier backend other than `rules` needs a `provider/model[#variant]` model (plus an `http(s)` `baseUrl` for `openai-compatible` and `typesafe`) — for the top level and for every `classifier.presets` entry. `roles` classes must be one of `search|recon|mechanical|implement|debug|design|review|other`, agent ids must match `^[A-Za-z0-9][A-Za-z0-9_./-]*$` without `.`/`..`/empty segments or a trailing `/` or `.`, and each class is an array (empty allowed). |
 
 An invalid value in the bundled `tiers.json` throws at load. The same value in an

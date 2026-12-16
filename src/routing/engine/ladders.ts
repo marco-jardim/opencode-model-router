@@ -17,8 +17,11 @@
 import {
   ROUTING_RESERVED_AGENTS,
   resolveCandidates,
+  resolveCandidateScores,
   resolveActiveTiers,
   resolvePresetName,
+  rungCapabilityScore,
+  tierCapabilityScore,
   type ResolvedRouting,
   type ResolvedCandidate,
   type RouterConfig,
@@ -251,6 +254,36 @@ function modelOfAgent(info: HostAgentInfo, parentModel: string | null | undefine
   return nonEmpty(info.model) ?? nonEmpty(parentModel);
 }
 
+/** A resolved rung with its built-in capability score (OpenCode v2, covered Anthropic rungs only; absent otherwise). */
+type ScoredRung = ResolvedCandidate & { readonly score?: number };
+
+/** `resolveCandidates` with `resolveCandidateScores` zipped in; an unscored rung is returned as is (no `score` key). */
+function scoredRungs(cfg: RouterConfig, tier: string): readonly ScoredRung[] {
+  const rungs = resolveCandidates(tier, cfg);
+  const scores = resolveCandidateScores(tier, cfg);
+  return rungs.map((rung, i): ScoredRung => {
+    const score = scores[i];
+    return score === undefined ? rung : { ...rung, score };
+  });
+}
+
+/** `{ capabilityScore }` for a scored rung, `{}` otherwise: no `undefined`-valued key, so unscored objects stay unchanged. */
+function capabilityOf(score: number | undefined): { readonly capabilityScore?: number } {
+  return score === undefined ? {} : { capabilityScore: score };
+}
+
+/**
+ * `{ baseScores }` for a ladder on the tier order `order`: the capability score of each tier's own rung, by rank. `{}` when
+ * no tier is scored (always off OpenCode v2), so a v1 or unset-host ladder has no `baseScores` key.
+ */
+function baseScoresOf(cfg: RouterConfig, order: readonly string[]): { readonly baseScores?: readonly (number | undefined)[] } {
+  const scores = order.map((tier) => {
+    const config = tierConfigOf(cfg, tier);
+    return config === undefined ? undefined : tierCapabilityScore(config);
+  });
+  return scores.some((score) => score !== undefined) ? { baseScores: scores } : {};
+}
+
 /** The base rung of a tier: its own model, variant and ratio (the rung `resolveCandidates` lists for it). */
 function tierBaseRung(cfg: RouterConfig, tier: string): RunnerRung | undefined {
   const config = tierConfigOf(cfg, tier);
@@ -266,9 +299,9 @@ function tierBaseRung(cfg: RouterConfig, tier: string): RunnerRung | undefined {
  * A25: the rungs of a tier the 1.5 runner can walk — the ones on the tier's own model. A `candidates` rung on
  * another model is escalation territory: the runner never runs it, so it is not modelled (`dropped`).
  */
-function modelledRungs(cfg: RouterConfig, tier: string): { readonly kept: readonly ResolvedCandidate[]; readonly dropped: readonly ResolvedCandidate[] } {
+function modelledRungs(cfg: RouterConfig, tier: string): { readonly kept: readonly ScoredRung[]; readonly dropped: readonly ScoredRung[] } {
   const model = tierConfigOf(cfg, tier)?.model;
-  const rungs = resolveCandidates(tier, cfg);
+  const rungs = scoredRungs(cfg, tier);
   if (typeof model !== "string") return { kept: rungs, dropped: [] };
   return { kept: rungs.filter((rung) => rung.model === model), dropped: rungs.filter((rung) => rung.model !== model) };
 }
@@ -329,7 +362,7 @@ export function buildLadder(input: LadderBuildInput): Ladder {
     const unavailable = info !== undefined && agentUnavailable(info);
     const grants = info?.grants ?? null;
     const { kept, dropped } = modelledRungs(cfg, tier);
-    const routerRung = (rung: ResolvedCandidate): Candidate => ({
+    const routerRung = (rung: ScoredRung): Candidate => ({
       agent: { origin: "router", id: tier },
       model: rung.model,
       variant: normalizedVariant(rung.variant),
@@ -339,6 +372,7 @@ export function buildLadder(input: LadderBuildInput): Ladder {
       source: "tier",
       grants,
       ...priced(input, rung.model),
+      ...capabilityOf(rung.score),
     });
     for (const rung of dropped) {
       const candidate = routerRung(rung);
@@ -408,6 +442,7 @@ export function buildLadder(input: LadderBuildInput): Ladder {
         source: "role-own-model",
         grants: info.grants,
         ...priced(input, model),
+        ...capabilityOf(matched !== undefined ? matched.capabilityScore : rungCapabilityScore(model, ref.variant ?? undefined)),
       };
       chain.push(own);
     }
@@ -422,6 +457,7 @@ export function buildLadder(input: LadderBuildInput): Ladder {
         source: "role-tier-rung",
         grants: info.grants,
         ...priced(input, rung.model),
+        ...capabilityOf(rung.score),
       };
       if (own !== null && sameRung(own, candidate)) {
         excludedOf(id, "duplicate", info);
@@ -465,6 +501,10 @@ export function buildLadder(input: LadderBuildInput): Ladder {
       source: "tier",
       grants: agents?.find((agent) => agent.id === rung.tier)?.grants ?? null,
       ...priced(input, rung.model),
+      ...capabilityOf(
+        presetRungs.find((p) => p.tier === rung.tier && sameRung(p, rung))?.capabilityScore
+          ?? rungCapabilityScore(rung.model, rung.variant ?? undefined),
+      ),
     });
     return candidates.length + reachable.length - 1;
   };
@@ -514,7 +554,13 @@ export function buildLadder(input: LadderBuildInput): Ladder {
     ...(reachable.length > 0 ? { reachable } : {}),
     paths,
     // A34 (QA-G-B1): the capability table. A role rung's rank stays capped at the owning tier; the pick's capability is read here.
-    presetRungs: presetRungs.map((rung) => ({ model: rung.model, variant: rung.variant, rank: rung.rank })),
+    presetRungs: presetRungs.map((rung) => ({
+      model: rung.model,
+      variant: rung.variant,
+      rank: rung.rank,
+      ...(rung.capabilityScore !== undefined ? { score: rung.capabilityScore } : {}),
+    })),
+    ...baseScoresOf(cfg, order),
   };
 }
 
@@ -557,14 +603,16 @@ function windowSpan(order: readonly string[], window: Pick<RoleWindow, "floor" |
 }
 
 /**
- * The tier order of every role dispatch (QA-P12-1-5, plan R7): `presetTierOrder` of the active preset (cheapest to
- * dearest by `costRatio`, else listing order — the order role tier ranges are placed on), restricted to tiers with at
+ * The tier order of every role dispatch (QA-P12-1-5, plan R7): `presetTierOrder` of the active preset (by `costRatio`,
+ * adjusted by built-in capability score on OpenCode v2, else listing order — the order role tier ranges are placed on),
+ * restricted to tiers with at
  * least one rung. Pass it as `tierBounds(..., { tiers })` AND build the
  * ladder with the same `cfg`/`session` ({@link buildRoleLadder}, {@link roleEscalatePolicy} use it), so the window and
  * the ladder can never disagree on tier names.
  */
 export function roleTierOrder(cfg: RouterConfig, _session?: LadderSessionPolicyInput): readonly string[] {
-  // One tier order for role ranges (`router/roles.ts`) and role ladders: the active preset's cost order. The only
+  // One tier order for role ranges (`router/roles.ts`) and role ladders: the active preset's tier order (the cost
+  // order, capability-adjusted on v2, see `presetTierOrderDetail`). The only
   // narrowing is the one every ladder applies: tiers without a rung are left out. The session never changes tiers.
   return ladderOf(cfg, presetTierOrder(resolveActiveTiers(cfg)));
 }
@@ -620,7 +668,14 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
   const classRank = classAt >= 0 ? classAt : null;
   const presetRungs: PresetRung[] = [];
   order.forEach((tier, rank) => {
-    for (const rung of resolveCandidates(tier, cfg)) presetRungs.push({ model: rung.model, variant: normalizedVariant(rung.variant), rank });
+    for (const rung of scoredRungs(cfg, tier)) {
+      presetRungs.push({
+        model: rung.model,
+        variant: normalizedVariant(rung.variant),
+        rank,
+        ...(rung.score !== undefined ? { score: rung.score } : {}),
+      });
+    }
   });
 
   const span = windowSpan(order, input.window);
@@ -635,6 +690,7 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
       excluded: [],
       paths: [],
       presetRungs,
+      ...baseScoresOf(cfg, order),
       floorRank: null,
       ceilingRank: null,
       tiers: [],
@@ -648,7 +704,11 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
   const candidates: Candidate[] = [];
   const excluded: ExcludedCandidate[] = [];
   const tiers: RoleLadderTier[] = [];
-  const roleRung = (rung: { readonly model: string; readonly variant: string | null; readonly costRatio: number }, tier: string, rank: number): Candidate => ({
+  const roleRung = (
+    rung: { readonly model: string; readonly variant: string | null; readonly costRatio: number; readonly score?: number },
+    tier: string,
+    rank: number,
+  ): Candidate => ({
     agent,
     model: rung.model,
     variant: normalizedVariant(rung.variant),
@@ -658,6 +718,7 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
     source: "role-range",
     grants,
     ...priced(input, rung.model),
+    ...capabilityOf(rung.score),
   });
   for (let rank = span.floor; rank <= span.ceiling; rank++) {
     const tier = order[rank]!;
@@ -665,7 +726,11 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
     for (const rung of dropped) excluded.push({ agent, model: rung.model, variant: normalizedVariant(rung.variant), why: "not-modelled" });
     let first: number | null = null;
     for (const rung of kept) {
-      const candidate = roleRung({ model: rung.model, variant: normalizedVariant(rung.variant), costRatio: rung.costRatio }, tier, rank);
+      const candidate = roleRung(
+        { model: rung.model, variant: normalizedVariant(rung.variant), costRatio: rung.costRatio, ...(rung.score !== undefined ? { score: rung.score } : {}) },
+        tier,
+        rank,
+      );
       if (candidates.some((c) => sameRung(c, candidate))) {
         excluded.push({ agent, model: candidate.model, variant: candidate.variant, why: "duplicate" });
         continue;
@@ -686,7 +751,9 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
     if (known >= 0) return candidates.length + known;
     const rank = order.indexOf(rung.tier);
     if (rank < span.floor || rank > span.ceiling) return null; // unreachable under the window policy; defensive
-    reachable.push(roleRung(rung, rung.tier, rank));
+    const score = presetRungs.find((p) => p.rank === rank && sameRung(p, rung))?.score
+      ?? rungCapabilityScore(rung.model, rung.variant ?? undefined);
+    reachable.push(roleRung(score === undefined ? rung : { ...rung, score }, rung.tier, rank));
     return candidates.length + reachable.length - 1;
   };
   const paths = candidates.map((start) => {
@@ -743,6 +810,7 @@ export function buildRoleLadder(input: RoleLadderInput): RoleLadder {
     ...(reachable.length > 0 ? { reachable } : {}),
     paths,
     presetRungs,
+    ...baseScoresOf(cfg, order),
     floorRank: span.floor,
     ceilingRank: span.ceiling,
     tiers,

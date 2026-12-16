@@ -14,6 +14,7 @@ import {
   renderMarkdown,
   runStatsCli,
   summarize,
+  summarizeCapability,
 } from "../../src/routing/outcomes/stats";
 import { createOutcomeStore } from "../../src/routing/outcomes/store";
 import { createPersister, nodePersistFs } from "../../src/routing/outcomes/persist";
@@ -1477,5 +1478,87 @@ describe("summarize: resumes are outside every routing metric (QA-2.4-R2-3, A30)
     expect(table.agreement).toEqual({ num: 0, den: 0, rate: null });
     expect(table.switched.share).toEqual({ num: 0, den: 0, rate: null });
     expect(table.orchestratorResumes).toEqual({ resumed: 2, total: 2 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// summarizeCapability (3.4): first-attempt verdicts per (class, rung)
+// ---------------------------------------------------------------------------
+
+describe("summarizeCapability", () => {
+  const WINDOW = { since: iso(SINCE), until: iso(UNTIL) };
+  const AT = "2026-10-06T12:00:00.000Z";
+  const SONNET_HIGH = makeKey("implement", { origin: "router", id: "medium" }, "anthropic", "claude-sonnet-5-5", "high");
+  const SONNET_HIGH_HOST = makeKey("implement", { origin: "host", id: "general" }, "anthropic", "claude-sonnet-5-5", "high");
+  const OPUS_XHIGH = makeKey("implement", { origin: "router", id: "heavy" }, "anthropic", "claude-opus-5-5", "xhigh");
+  const SONNET_REVIEW = makeKey("review", { origin: "router", id: "medium" }, "anthropic", "claude-sonnet-5-5", "high");
+  const NO_VARIANT = makeKey("implement", { origin: "router", id: "fast" }, "anthropic", "claude-haiku-4-5");
+
+  it("groups by class and provider/model#variant, ignoring the agent, and reports n, passes and rate", () => {
+    const rows: LogRow[] = [
+      verdict("a1", AT, SONNET_HIGH, "pass"),
+      verdict("a2", AT, SONNET_HIGH_HOST, "pass"), // another agent, same rung: the same group
+      verdict("a3", AT, SONNET_HIGH, "fail"),
+      verdict("a4", AT, OPUS_XHIGH, "pass"),
+      verdict("a5", AT, SONNET_REVIEW, "fail"),
+      verdict("a6", AT, NO_VARIANT, "pass"),
+    ];
+    expect(summarizeCapability(rows, WINDOW)).toEqual([
+      { class: "implement", ref: "anthropic/claude-haiku-4-5#default", n: 1, passes: 1, rate: 1 },
+      { class: "implement", ref: "anthropic/claude-opus-5-5#xhigh", n: 1, passes: 1, rate: 1 },
+      { class: "implement", ref: "anthropic/claude-sonnet-5-5#high", n: 3, passes: 2, rate: 2 / 3 },
+      { class: "review", ref: "anthropic/claude-sonnet-5-5#high", n: 1, passes: 0, rate: 0 },
+    ]);
+  });
+
+  it("counts first attempts only: variant, retry and escalate verdicts are left out", () => {
+    const rows: LogRow[] = [
+      verdict("b1", AT, SONNET_HIGH, "pass", "dispatch"),
+      verdict("b2", AT, SONNET_HIGH, "pass", "variant"),
+      verdict("b3", AT, SONNET_HIGH, "fail", "retry"),
+      verdict("b4", AT, SONNET_HIGH, "fail", "escalate"),
+      refusal("b5", AT, SONNET_HIGH, "variant"),
+    ];
+    expect(summarizeCapability(rows, WINDOW)).toEqual([{ class: "implement", ref: "anthropic/claude-sonnet-5-5#high", n: 1, passes: 1, rate: 1 }]);
+  });
+
+  it("ignores unverifiable verdicts and decision rows", () => {
+    const rows: LogRow[] = [decision("c1", AT), verdict("c2", AT, SONNET_HIGH, "unverifiable"), verdict("c3", AT, SONNET_HIGH, "pass")];
+    expect(summarizeCapability(rows, WINDOW)).toEqual([{ class: "implement", ref: "anthropic/claude-sonnet-5-5#high", n: 1, passes: 1, rate: 1 }]);
+  });
+
+  it("counts a refusal as a failure, and a refusal that overrides a pass moves that pass to a fail", () => {
+    const overridden: RefusalRow = { ...refusal("d2", AT, SONNET_HIGH), attemptID: "c-d2:0", overrides: "pass" };
+    const rows: LogRow[] = [
+      verdict("d1", AT, SONNET_HIGH, "pass"),
+      refusal("d3", AT, SONNET_HIGH), // an attempt of its own: a fail
+      verdict("d2", AT, SONNET_HIGH, "pass"),
+      overridden,
+    ];
+    expect(summarizeCapability(rows, WINDOW)).toEqual([{ class: "implement", ref: "anthropic/claude-sonnet-5-5#high", n: 3, passes: 1, rate: 1 / 3 }]);
+  });
+
+  it("applies the window as since <= ts < until", () => {
+    const rows: LogRow[] = [
+      verdict("e1", "2026-10-05T23:59:59.000Z", SONNET_HIGH, "pass"), // before
+      verdict("e2", SINCE, SONNET_HIGH, "pass"), // at since: in
+      verdict("e3", UNTIL, SONNET_HIGH, "fail"), // at until: out
+    ];
+    expect(summarizeCapability(rows, WINDOW)).toEqual([{ class: "implement", ref: "anthropic/claude-sonnet-5-5#high", n: 1, passes: 1, rate: 1 }]);
+    expect(summarizeCapability(rows, { since: null, until: null })).toHaveLength(1);
+    expect(summarizeCapability(rows, { since: null, until: null })[0]).toMatchObject({ n: 3, passes: 2 });
+  });
+
+  it("counts a repeated row (a retried append) once", () => {
+    const row = verdict("f1", AT, SONNET_HIGH, "fail");
+    expect(summarizeCapability([row, row, { ...row }], WINDOW)).toEqual([{ class: "implement", ref: "anthropic/claude-sonnet-5-5#high", n: 1, passes: 0, rate: 0 }]);
+  });
+
+  it("is empty without rows and does not touch its input", () => {
+    expect(summarizeCapability([], WINDOW)).toEqual([]);
+    const rows: LogRow[] = [verdict("g1", AT, SONNET_HIGH, "pass")];
+    const copy = JSON.stringify(rows);
+    summarizeCapability(rows, WINDOW);
+    expect(JSON.stringify(rows)).toBe(copy);
   });
 });

@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode v2: a built-in Anthropic capability score table.** The Artificial Analysis Intelligence Index v5.0.2
+  score (fetched 2026-12-16; high-effort runs include Claude Code's refusal fallback) per family and effort, low /
+  medium / high / xhigh / max: Haiku 19 / 25 / 30 / 35 / 37, Sonnet 26 / 31 / 41 / 50 / 55, Opus 35 / 48 / 52 / 58 /
+  59, Fable 54 / 56 / 62 / 62 / 65. `rungCapabilityScore`, `tierCapabilityScore` and `resolveCandidateScores`
+  (index-aligned with `resolveCandidates`) return it on v2 and `undefined` elsewhere. It feeds the engine's kernel
+  prior and never-down rule, the tier order of roles, health and grader, the validation of `candidates` order and two
+  cost doctor findings (below). See
+  [CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md#built-in-anthropic-capability-score-table-opencode-v2).
+
+- **OpenCode v2: cost doctor `dominated-rung` (info).** A rung that costs more than another rung of the same preset
+  without a higher capability score. Listed in `/router`, never in a notice; silent on the bundled presets, on v1 and
+  for rungs without a built-in score.
+
+- **OpenCode v2: cost doctor `capability-evidence` (info).** First-attempt verdicts that contradict the built-in
+  capability scores: a lower-scored rung that passed at least 0.10 more often than a higher-scored one (20+ verdicts
+  each, one-sided z of 1.64 or more). Listed in `/router`, never in a notice.
+
+### Changed
+
+- **OpenCode v2: a built-in Anthropic cost table prices the tiers and `candidates` rungs that state no `costRatio`.**
+  Source: Artificial Analysis Intelligence Index v5.0.2 cost per task at list price, fetched 2026-12-16, normalized
+  to Haiku 5.5 medium = 1 (one decimal; high-effort runs include Claude Code's refusal fallback). Keyed by model
+  family and effort (the `variant` when it is an effort level, else the tier's `effort`), low / medium / high / xhigh /
+  max: Haiku 0.4 / 1 / 1.9 / 3.2 / 5.5, Sonnet 1.5 / 2.3 / 4.8 / 12 / 29.5, Opus 2.9 / 7.2 / 10.2 / 17.8 / 29.5,
+  Fable 9.1 / 11.2 / 26.7 / 43.6 / 78.1. It covers the measured models only: `anthropic/claude-haiku-5-5`,
+  `anthropic/claude-sonnet-5-5`, `anthropic/claude-opus-5-5` and `anthropic/claude-fable-5-2`, each optionally
+  followed by a date such as `-20260922`. Any other version (`claude-opus-4-1`, `claude-sonnet-4-6`,
+  `claude-fable-5-1`) and any other provider (`github-copilot/*`, `openrouter/anthropic/*`) is not covered.
+  Precedence for a tier: an explicit `costRatio` > the `costRatio` its own rung states in `candidates` > the table >
+  the tier name's default (1 / 5 / 20). A rung that is not the tier's own takes the table's value by its model and
+  variant, else the tier's; the tier's own rung costs what the tier costs. The bundled `tiers.json` drops the
+  `costRatio` of `anthropic.medium`, `anthropic.heavy` and `hybrid.heavy` (the Haiku tiers keep 1, the table's own
+  value), so on v2 the `anthropic` preset is 1 / 4.8 / 17.8 (was 1 / 5 / 20) and the protocol line shows
+  `@medium=claude-sonnet-5-5/high(4.8x) @heavy=claude-opus-5-5/xhigh(17.8x)`; `hybrid`'s `heavy` (Opus high) is 10.2
+  (was 20). The default escalation shapes stay the same: from `medium`, `anthropic` (4.8, 9.6, 27.4 > 19.2) and
+  `hybrid` (5, 10, 20.2 > 20) both give up on the cost ceiling after one `heavy` attempt. OpenCode v1 is unchanged: no
+  table, 1 / 5 / 20. A `(model, variant)` that two tiers price differently only because of this version (the table,
+  or a `candidates` list that 2.17.0 ignored) is a config notice, not an error: where exactly one side states its
+  price, that price applies to both sides; otherwise each tier keeps its own. A difference that 2.17.0 prices (no
+  table) have too is still an error. See
+  [CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md#built-in-anthropic-cost-table-opencode-v2).
+- OpenCode v2: `candidates` are checked in capability-score order where both rungs are in the built-in tables; a
+  weaker later rung, or a descent caused only by table prices, is a config notice. A later rung whose price descends
+  at the 2.17.0 prices (no table) is still an error, as in 2.17.0, even when its capability score is lower.
+- OpenCode v2: role, health and grader tier order is the `costRatio` order adjusted by the capability score among
+  Anthropic-table tiers, never at the cost of disabling a role. A preset whose `costRatio` order inverts
+  `fast`/`medium`/`heavy` but whose capability order does not keeps its roles on v2, with one notice per preset asking
+  to check the `costRatio`.
+- OpenCode v2: within a tier, a rung's capability score shifts its kernel prior by up to half a rank. The engine's
+  never-down rule (a dispatch with `risk: high` and no detection, per rank) also refuses a rung at the pick's rank
+  with a lower capability score, and a rung counts as above another when its score is higher; the exploration target
+  and resume check use the same comparison.
+- **OpenCode v2: a tier `costRatio` that is set must be a number > 0.** `0`, negatives, non-numbers, `NaN` and
+  `Infinity` are refused with `tiers.json: '<preset>.<tier>.costRatio' must be a number > 0 (got <value>)`; in an
+  override layer the key is dropped with a config notice and the tier falls back to the table or the name default. On
+  v1 an invalid tier `costRatio` is not checked, as before.
+- The cost advisor recognises an unmodified bundled tier when `tiers.json` omits its `costRatio`: both sides of its
+  comparison are now taken with the defaults applied (the bundled `anthropic.medium` and `heavy` omit it on v2).
+
 ## [2.17.0] - 2026-12-11
 
 ### Added

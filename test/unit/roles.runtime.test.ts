@@ -22,7 +22,7 @@ import {
   defangChildResult, defangRouterLines, firstMessageText, registerV2Hooks, roleAuthorityNotice, roleBudgetNotice,
 } from "../../src/compat/v2-hooks";
 import type { RouterPluginInput } from "../../src/compat/child-session";
-import { invalidateConfigCache, loadConfig, overridePath, resetRolesWarnings, resolveCandidates, type RouterConfig } from "../../src/router/config";
+import { invalidateConfigCache, loadConfig, overridePath, resetRolesWarnings, resolveCandidates, setConfigBuildHost, type RouterConfig } from "../../src/router/config";
 import { getActiveTiers } from "../../src/router/protocol";
 import { acquireOutcomes } from "../../src/routing/outcomes";
 import { assembleRolesSystemPrompt, assembleSystemPrompt } from "../../src/router/protocol";
@@ -1222,7 +1222,27 @@ describe("P2.2 surfaces in the plugin", () => {
     const tiers = home({ routing: { engine: "shadow", outcomes: { path: outcomes } } });
     advisor.mockClear();
     await routerText((await plugin(tiers.dir)).hooks);
+    // No rung of the config built without the v2 build host has a capability score: nothing to compare, nothing read.
     expect(advisor.mock.calls.at(-1)?.[4]).toEqual({ host: "v2" });
+  });
+
+  it("tiers mode on v2 with scored rungs: /router adds capabilityStats ({ host, capabilityStats }), roles mode keeps its extras", async () => {
+    const advisor = vi.mocked(runAdvisor);
+    const outcomes = temp("omr-p21c-outcomes-");
+    setConfigBuildHost("v2");
+    try {
+      const tiers = home({ routing: { engine: "shadow", outcomes: { path: outcomes } } });
+      advisor.mockClear();
+      await routerText((await plugin(tiers.dir)).hooks);
+      expect(advisor.mock.calls.at(-1)?.[4]).toEqual({ host: "v2", capabilityStats: [] });
+
+      const roles = home({ routing: { delegation: "roles", engine: "shadow", outcomes: { path: outcomes } } });
+      advisor.mockClear();
+      await routerText((await plugin(roles.dir)).hooks);
+      expect(advisor.mock.calls.at(-1)?.[4]).toMatchObject({ host: "v2", tierDispatches: 0, capabilityStats: [] });
+    } finally {
+      setConfigBuildHost(undefined);
+    }
   });
 });
 

@@ -27,7 +27,17 @@ const MIN_PRIOR_OFFSET_CENTI = 30;
  * +2 → 0.90, ≥ +3 → 0.95 (cap). Integer hundredths keep every value exact in binary.
  */
 export function priorForRankOffset(offset: number): BetaPrior {
-  const o = Number.isFinite(offset) ? Math.round(offset) : 0;
+  return priorForOffset(Number.isFinite(offset) ? Math.round(offset) : 0);
+}
+
+/**
+ * The D7 prior curve at a fractional offset: the same piecewise-linear curve as {@link priorForRankOffset} (+5 hundredths per
+ * rank above, −25 per rank below, floor 0.30, cap 0.95) without the rounding. At an integer it equals
+ * `priorForRankOffset`; between integers it interpolates. A non-finite offset is 0. Used for a capability-adjusted offset
+ * (a rung's score shifts its rank by up to half a rank, see `engine/kernel.ts`).
+ */
+export function priorForOffset(offset: number): BetaPrior {
+  const o = Number.isFinite(offset) ? offset : 0;
   const centi =
     o >= 0
       ? Math.min(MAX_PRIOR_OFFSET_CENTI, 80 + 5 * o)

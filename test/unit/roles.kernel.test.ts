@@ -787,3 +787,93 @@ describe("effectiveFacts (§2.3 raise-only)", () => {
     expect(effectiveFacts(base, { routeLine: { risk: "high" }, classifier: { risk: "low", scope: "repo" } })).toMatchObject({ risk: "high", scope: "repo" });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Capability scores (OpenCode v2): same-rank never-down, resume and exploration compare scores
+// ---------------------------------------------------------------------------
+
+describe("role kernel: capability score at the same rank", () => {
+  // Two rungs of one tier (rank 1): a scored default and a cheaper, lower-scored rung of another model.
+  const scoredLadder = (scores: readonly [number | undefined, number | undefined], defaultIndex: 0 | 1 = 0): RoleLadder => {
+    const base = ladderFor("implement", win("medium", "medium"));
+    const own = base.candidates[0]!;
+    const mk = (model: string, variant: string, costRatio: number, score: number | undefined): Candidate => ({
+      ...own,
+      model,
+      variant,
+      costRatio,
+      ...(score === undefined ? {} : { capabilityScore: score }),
+    });
+    const candidates = [mk(SONNET, "high", 5, scores[0]), mk(HAIKU, "high", 1, scores[1])];
+    return {
+      ...base,
+      candidates,
+      next: [null, null],
+      paths: [null, null],
+      tiers: [{ tier: "medium", rank: own.rank, first: 0 }],
+      staticDefault: defaultIndex,
+      pinnedIndex: null,
+      reasons: [],
+    };
+  };
+  const keys = (ladder: RoleLadder): [OutcomeKey, OutcomeKey] => [keyOfCandidate("implement", ladder.candidates[0]!), keyOfCandidate("implement", ladder.candidates[1]!)];
+  const evidenced = (ladder: RoleLadder): EngineStoreView => {
+    const [a, b] = keys(ladder);
+    return storeOf({ p: { [a]: 0.5, [b]: 0.99 }, n: { [a]: 20, [b]: 20 } });
+  };
+  const highRisk = facts({ risk: "high" });
+
+  it("never-down: with high risk and no detection the lower-scored rung of the pick's rank is ineligible", () => {
+    const ladder = scoredLadder([41, 30]);
+    const d = decideRole(input(ladder, { facts: highRisk, detection: "none", store: evidenced(ladder) }));
+    expect(d.decision.ineligible[keys(ladder)[1]]).toBe("never-down");
+    expect(d.decision.switched).toBe(false);
+    expect(d.dispatch).toBe(ladder.candidates[0]);
+    // Control: with detection the cheaper rung with evidence wins (the rule, not the margin, held it).
+    const detected = decideRole(input(ladder, { facts: highRisk, detection: "deterministic", store: evidenced(ladder) }));
+    expect(detected.switched).toBe(true);
+    expect(detected.dispatch).toBe(ladder.candidates[1]);
+  });
+
+  it("an unscored rung is not compared: the same ladder without scores switches", () => {
+    for (const scores of [[undefined, undefined], [41, undefined], [undefined, 30]] as const) {
+      const ladder = scoredLadder(scores);
+      const d = decideRole(input(ladder, { facts: highRisk, detection: "none", store: evidenced(ladder) }));
+      expect(d.decision.ineligible[keys(ladder)[1]], JSON.stringify(scores)).toBeUndefined();
+      expect(d.switched, JSON.stringify(scores)).toBe(true);
+    }
+  });
+
+  it("resume: a running rung with a higher score at the default's rank raises the base; a lower one does not", () => {
+    const ladder = scoredLadder([30, 41], 0);
+    const up = decideRole(input(ladder, { resume: { model: HAIKU, variant: "high" } }));
+    expect(up.base).toBe(ladder.candidates[1]);
+    expect(up.reasons).toContain("resume:running");
+    const flat = scoredLadder([undefined, undefined], 0);
+    const same = decideRole(input(flat, { resume: { model: HAIKU, variant: "high" } }));
+    expect(same.base).toBe(flat.candidates[0]);
+    expect(same.reasons).not.toContain("resume:running");
+    const lower = scoredLadder([41, 30], 0);
+    const down = decideRole(input(lower, { resume: { model: HAIKU, variant: "high" } }));
+    expect(down.base).toBe(lower.candidates[0]);
+  });
+
+  it("exploration: a lower-scored rung of the default's rank is an exploration target, an unscored one is not", () => {
+    const ids = Array.from({ length: 200 }, (_, i) => `decision-${i}`);
+    const scoredRun = scoredLadder([41, 30]);
+    const explored = ids
+      .map((decisionID) => decideRole(input(scoredRun, { exploration: { rate: 0.2, decisionID } })))
+      .filter((d) => d.explore);
+    expect(explored.length).toBeGreaterThan(10);
+    for (const d of explored) {
+      expect(d.dispatch).toBe(scoredRun.candidates[1]);
+      expect(d.propensity).toBeCloseTo(0.2, 10);
+    }
+    const plain = scoredLadder([undefined, undefined]);
+    for (const decisionID of ids) {
+      const d = decideRole(input(plain, { exploration: { rate: 0.2, decisionID } }));
+      expect(d.explore).toBe(false);
+      expect(d.propensity).toBe(1);
+    }
+  });
+});

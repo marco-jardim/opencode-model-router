@@ -7,6 +7,7 @@ import {
   ROUTING_ENGINES,
   ROUTING_TASK_CLASSES,
   CONTINUATION_DEFAULTS,
+  EFFORT_LEVELS,
   collectRoutingNotices,
   configuredV2OnlyKeys,
   resetRoutingWarnings,
@@ -17,6 +18,8 @@ import {
   validateConfig,
   ROLE_NOTICE_PREFIX,
 } from "../../src/router/config";
+import { ANTHROPIC_CAPABILITY_TABLE, ANTHROPIC_COST_TABLE, defaultAnthropicCostRatio } from "../../src/router/cost-table";
+import { bundledOnV2 } from "../helpers/bundled-config";
 import { DEFAULT_DELEGATE_PROMPT_TIMEOUT_MS, GRADER_TIMEOUT_MS_BY_TIER, graderTimeoutMs } from "../../src/verify/timeout";
 import { resolveEnforcementMode } from "../../src/router/enforcement";
 import {
@@ -274,9 +277,8 @@ describe("docs drift", () => {
     // `validateConfig(tiers.json)` unmodified IS the documented measurement
     // basis: the bundled anthropic preset in normal mode, i.e. the shipped
     // activePreset/activeMode defaults.
-    const cfg = validateConfig(
-      JSON.parse(read("tiers.json")),
-    ) as unknown as RouterConfig;
+    // The README documents OpenCode v2, where the built-in cost table prices the tiers that state no costRatio.
+    const cfg = bundledOnV2(JSON.parse(read("tiers.json"))) as unknown as RouterConfig;
     const claude = "anthropic/claude-sonnet-4-6";
 
     const figures = {
@@ -3573,11 +3575,59 @@ function readmeCommandProblems(readme: string, surface = readmeCommandSurface): 
   ];
 }
 
+describe("docs drift: the built-in Anthropic tables (OpenCode v2) are the code's constants", () => {
+  /** The body rows of the first markdown table after `marker`: family (lower case) -> effort -> the cell as a number. */
+  const tableAfter = (text: string, marker: string): Record<string, Record<string, number>> => {
+    const start = text.indexOf(marker);
+    expect(start, marker).toBeGreaterThanOrEqual(0);
+    const lines = text.slice(start + marker.length).split(/\r?\n/);
+    const header = lines.findIndex((line) => line.startsWith("|"));
+    const rows: Record<string, Record<string, number>> = {};
+    for (const line of lines.slice(header + 2)) {
+      if (!line.startsWith("|")) break;
+      const cells = line.split("|").slice(1, -1).map((cell) => cell.trim());
+      rows[cells[0]!.toLowerCase()] = Object.fromEntries(EFFORT_LEVELS.map((level, i) => [level, Number(cells[i + 1])]));
+    }
+    return rows;
+  };
+  const SOURCE = "Artificial Analysis Intelligence Index v5.0.2";
+  const reference = read("docs/CONFIG_REFERENCE.md");
+  const readmeText = read("README.md");
+
+  it("the cost table of CONFIG_REFERENCE.md and of README.md is ANTHROPIC_COST_TABLE, cell for cell", () => {
+    expect(tableAfter(reference, "<!-- anthropic-cost-table -->")).toEqual(ANTHROPIC_COST_TABLE);
+    expect(tableAfter(readmeText, "#### Built-in Anthropic cost table (OpenCode v2)")).toEqual(ANTHROPIC_COST_TABLE);
+  });
+
+  it("the capability table of CONFIG_REFERENCE.md is ANTHROPIC_CAPABILITY_TABLE, cell for cell", () => {
+    expect(tableAfter(reference, "<!-- anthropic-capability-table -->")).toEqual(ANTHROPIC_CAPABILITY_TABLE);
+  });
+
+  it("names the source and its date wherever a table appears, and in the [Unreleased] notes", () => {
+    const near = (text: string, heading: string): string => text.slice(text.indexOf(heading), text.indexOf(heading) + 2500);
+    for (const [where, text] of [
+      ["CONFIG_REFERENCE cost", near(reference, "### Built-in Anthropic cost table (OpenCode v2)")],
+      ["CONFIG_REFERENCE capability", near(reference, "### Built-in Anthropic capability score table (OpenCode v2)")],
+      ["README cost", near(readmeText, "#### Built-in Anthropic cost table (OpenCode v2)")],
+      ["CHANGELOG", sectionOf(read("CHANGELOG.md"), "## [Unreleased]")],
+    ] as const) {
+      expect(text, where).toContain(SOURCE);
+      expect(text, where).toContain("2026-12-16");
+    }
+  });
+
+  it("mutation self-test: one edited cell, or a missing row, no longer matches", () => {
+    expect(tableAfter(reference.replace("| Opus | 2.9 |", "| Opus | 3 |"), "<!-- anthropic-cost-table -->")).not.toEqual(ANTHROPIC_COST_TABLE);
+    expect(tableAfter(reference.replace("| Haiku | 19 |", "| Haiku | 20 |"), "<!-- anthropic-capability-table -->")).not.toEqual(ANTHROPIC_CAPABILITY_TABLE);
+    expect(tableAfter(reference.replace(/^\| Fable \| 9\.1 .*\r?\n/m, ""), "<!-- anthropic-cost-table -->")).not.toEqual(ANTHROPIC_COST_TABLE);
+  });
+});
+
 describe("docs drift: README in step with the code (2.13.2)", () => {
   const readme = read("README.md").replace(/\r\n/g, "\n");
   const bundledText = read("tiers.json");
   const bundled = JSON.parse(bundledText) as Record<string, unknown>;
-  const cfg = validateConfig(JSON.parse(bundledText)) as unknown as RouterConfig;
+  const cfg = bundledOnV2(JSON.parse(bundledText)) as unknown as RouterConfig;
 
   it("the protocol sample is buildDelegationProtocol of the bundled tiers.json, its Tiers line rebuilt as protocol.ts does", () => {
     const sample = fencedAfter(readme, "protocol-sample");
@@ -3585,12 +3635,17 @@ describe("docs drift: README in step with the code (2.13.2)", () => {
     expect(sample).toBe(buildDelegationProtocol(cfg));
     // The Tiers line again, built from tiers.json itself the way buildDelegationProtocol writes it.
     const { activePreset, activeMode, presets } = bundled as {
-      activePreset: string; activeMode: string; presets: Record<string, Record<string, { model: string; variant?: string; costRatio?: number }>>;
+      activePreset: string; activeMode: string; presets: Record<string, Record<string, { model: string; variant?: string; effort?: string; costRatio?: number }>>;
     };
     const tierLine = Object.entries(presets[activePreset]!)
-      .map(([name, t]) => `@${name}=${t.model.split("/").pop()}${t.variant ? `/${t.variant}` : ""}${t.costRatio != null ? `(${t.costRatio}x)` : ""}`)
+      .map(([name, t]) => {
+        const cost = t.costRatio ?? defaultAnthropicCostRatio(t.model, t.variant, t.effort);
+        return `@${name}=${t.model.split("/").pop()}${t.variant ? `/${t.variant}` : ""}${cost != null ? `(${cost}x)` : ""}`;
+      })
       .join(" ");
     expect(sample!.split("\n")).toContain(`Preset: ${activePreset}. Tiers: ${tierLine}. mode:${activeMode}`);
+    // The literal the README quotes: Sonnet 5.5 high 4.8x, Opus 5.5 xhigh 17.8x, from the built-in table.
+    expect(sample).toContain("@medium=claude-sonnet-5-5/high(4.8x) @heavy=claude-opus-5-5/xhigh(17.8x)");
     // Mutation self-test: an edited sample, or one without its marker, no longer passes.
     expect(fencedAfter(readme.replace(tierLine, tierLine.replace("(1x)", "(2x)")), "protocol-sample")).not.toBe(buildDelegationProtocol(cfg));
     expect(fencedAfter(readme.replace("<!-- protocol-sample -->", ""), "protocol-sample")).toBeUndefined();

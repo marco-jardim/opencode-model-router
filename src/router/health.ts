@@ -222,8 +222,9 @@ export function createHealthResolver(deps: HealthResolverDeps): HealthResolver {
 
 /**
  * The ladder the preflight walks (dispatch and grader alike): the tiers of the active preset, resolved by `resolveActiveTiers`
- * (the case-insensitive `resolvePresetName` the candidates use, as role ranges do), in `presetTierOrder` (cheapest first by
- * `costRatio` when every tier has one, else as listed), without a tier an override removed (`null`). A preset that lists
+ * (the case-insensitive `resolvePresetName` the candidates use, as role ranges do), in `presetTierOrder` (weakest first: by
+ * `costRatio` when every tier has one, else as listed; on OpenCode v2 the tiers with a capability score are re-sorted by it
+ * among the slots they occupy, never against the `fast`/`medium`/`heavy` names), without a tier an override removed (`null`). A preset that lists
  * `heavy` before `fast` with those costs still escalates upward.
  */
 export function healthLadder(cfg: RouterConfig): string[] {
