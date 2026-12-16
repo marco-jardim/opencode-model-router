@@ -420,7 +420,7 @@ Merge semantics: objects merge recursively; arrays and scalars are replaced whol
 
 #### Defining a whole new preset
 
-An overrides file can add a brand-new preset, not just tweak the bundled ones. `model` is the only required field per tier. `costRatio` and `steps` are optional — when omitted, `steps` falls back to **`30` / `50` / `120`** and `costRatio` to the conventional **`1` / `5` / `20`** (by tier name); on OpenCode v2 an omitted `costRatio` of an `anthropic/claude-{haiku,sonnet,opus,fable}-*` tier comes from the [built-in cost table](#built-in-anthropic-cost-table-opencode-v2) first. `description`/`whenToUse` are display-only.
+An overrides file can add a brand-new preset, not just tweak the bundled ones. `model` is the only required field per tier. `costRatio` and `steps` are optional — when omitted, `steps` falls back to **`30` / `50` / `120`** and `costRatio` to the conventional **`1` / `5` / `20`** (by tier name); on OpenCode v2 an omitted `costRatio` of a tier on a measured Anthropic model (`anthropic/claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` or `claude-fable-5-2`, optionally with a date or `-latest` suffix) comes from the [built-in cost table](#built-in-anthropic-cost-table-opencode-v2) first. `description`/`whenToUse` are display-only.
 
 ```jsonc
 {
@@ -630,9 +630,10 @@ other rung takes the table's value on v2 when it has one (by its `model` and `va
 
 #### Built-in Anthropic cost table (OpenCode v2)
 
-On OpenCode v2 only, a tier or rung on `anthropic/claude-haiku-*`, `anthropic/claude-sonnet-*`,
-`anthropic/claude-opus-*` or `anthropic/claude-fable-*` (any version) without its own `costRatio` is priced by model
-family and effort. The effort is the `variant` when it is an effort level, else the tier's `effort`:
+On OpenCode v2 only, a tier or rung on one of the measured models, `anthropic/claude-haiku-5-5`,
+`anthropic/claude-sonnet-5-5`, `anthropic/claude-opus-5-5` or `anthropic/claude-fable-5-2` (each optionally followed by
+a date such as `-20260922` or a name suffix such as `-latest`), without its own `costRatio` is priced by model family
+and effort. The effort is the `variant` when it is an effort level, else the tier's `effort`:
 
 | Family | low | medium | high | xhigh | max |
 |--------|-----|--------|------|-------|-----|
@@ -645,11 +646,40 @@ Source: Artificial Analysis Intelligence Index v5.0.2, cost per task at list pri
 Haiku 5.5 at medium effort = 1 and rounded to one decimal. The high-effort runs there include Claude Code's refusal
 fallback, so their cost carries that path too. Set `costRatio` on a tier or rung when your pricing differs.
 
-Other providers (including `github-copilot/*` and `openrouter/anthropic/*`) and older names such as
-`claude-3-5-sonnet` are not covered and keep the name defaults. This is why the bundled `anthropic` preset prices
+Any other version (`claude-opus-4-1`, `claude-sonnet-4-6`, `claude-fable-5-1`), other providers (`github-copilot/*`,
+`openrouter/anthropic/*`) and older names such as `claude-3-5-sonnet` are not covered and keep the name defaults. This is why the bundled `anthropic` preset prices
 `@medium` 4.8x and `@heavy` 17.8x, and `hybrid`'s `@heavy` (Opus high) 10.2x, on OpenCode v2; the bundled Haiku tiers
 state 1, the table's own value. On OpenCode v1 nothing changes: 1 / 5 / 20. On v2 a tier `costRatio` that is set must be a number > 0; an override layer with an invalid one
 has that key dropped with a config notice.
+
+#### Built-in Anthropic capability score table (OpenCode v2)
+
+A second table scores the same `(family, effort)` cells, from the same source: the Artificial Analysis Intelligence
+Index v5.0.2 score as published (fetched 2026-12-16; the high-effort runs include Claude Code's refusal fallback).
+Higher is more capable. It covers the same models and reads the effort the same way as the cost table:
+
+| Family | low | medium | high | xhigh | max |
+|--------|-----|--------|------|-------|-----|
+| Haiku | 19 | 25 | 30 | 35 | 37 |
+| Sonnet | 26 | 31 | 41 | 50 | 55 |
+| Opus | 35 | 48 | 52 | 58 | 59 |
+| Fable | 54 | 56 | 62 | 62 | 65 |
+
+Within a family the score never decreases with effort; across families it does not follow the names alone (Sonnet at
+`max`, 55, scores below Opus at `xhigh`, 58). See the
+[configuration reference](docs/CONFIG_REFERENCE.md#built-in-anthropic-capability-score-table-opencode-v2) for the
+accessors and everything that reads it.
+
+#### Cost vs capability (OpenCode v2)
+
+Cost and capability are separate axes: the cost table says what a rung costs, the capability table says how strong it
+is, and neither is derived from the other. The score table drives the candidate order check, the tier order of roles,
+health and grader, the engine kernel's prior and its never-down rule. The cost doctor reads both and reports two
+findings, each of severity `info`, in `/router`. `dominated-rung` flags a rung that costs more without a higher score
+(for example Sonnet at `max`, 29.5x with a score of 55, against Opus at `xhigh`, 17.8x with 58). `capability-evidence`
+flags first-attempt verdicts that contradict the scores; it needs `routing.engine` set to `shadow` or above, because
+that is what collects the verdicts. Both tables apply on OpenCode v2 only; OpenCode v1 is unchanged and uses the name
+defaults.
 
 ### Rules
 
