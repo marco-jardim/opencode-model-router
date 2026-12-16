@@ -1,5 +1,5 @@
 import { DETECTIONS, type Detection } from "../routing/classify/types";
-import { resolveActiveTiers, type Preset, type RouterConfig } from "./config";
+import { EFFORT_LEVELS, resolveActiveTiers, tierCapabilityScore, type EffortLevel, type Preset, type RouterConfig, type TierConfig } from "./config";
 import { GIT_TOOL_NAMES } from "./git-tools";
 import { pluginAgentPolicy, type PluginAgentConfig } from "./plugin-agents";
 import { CONTEXT7_DOC_TOOLS, permissionMatches, permissionRules, type PermissionMap } from "./read-only";
@@ -422,20 +422,93 @@ export function withContract(prompt: string, shipped: RoleSpec): string {
 }
 
 /**
- * Tier names of a preset from cheapest to dearest: by `costRatio` when every tier has one,
- * else as listed. Role tier ranges are positions in this order; consumers must use it too.
+ * Tier names of a preset from cheapest (weakest) to dearest (strongest); see {@link presetTierOrderDetail}. Role tier
+ * ranges are positions in this order; consumers must use it too.
  */
 export function presetTierOrder(preset: Preset): string[] {
-  const names = Object.keys(preset);
-  const costs = names.map((n) => (preset[n] as { costRatio?: unknown } | undefined)?.costRatio);
-  if (!costs.every((c) => typeof c === "number" && Number.isFinite(c))) return names;
-  return names.map((n, i) => ({ n, c: costs[i] as number, i })).sort((a, b) => a.c - b.c || a.i - b.i).map((x) => x.n);
+  return presetTierOrderDetail(preset).order;
+}
+
+/** The tier order of a preset and what decided it. */
+export interface PresetTierOrderDetail {
+  readonly order: string[];
+  /**
+   * `listing`: a tier has no `costRatio`, so the order is as listed. `costRatio`: by `costRatio`, ties in listing
+   * order. `capability`: the `costRatio` order with its scored tiers re-sorted by capability score (OpenCode v2).
+   */
+  readonly by: "capability" | "costRatio" | "listing";
+  /**
+   * Set when the capability re-sort was refused because it would put two canonical tier names against their order
+   * (`[lowerName, higherName]`, as {@link costInversion} reports): the `costRatio` order is kept instead.
+   */
+  readonly kept?: readonly [string, string];
+  /**
+   * Set with `by: "capability"` when the `costRatio` order alone puts two canonical tier names against their order
+   * (`[lowerName, higherName]`) and the capability order does not: the roles stay enabled, and the cost is suspect.
+   */
+  readonly costInverted?: readonly [string, string];
 }
 
 /**
- * The shipped range placed on the active preset's cost order, narrowing only (QA-P11-1-2). It
- * starts at the cheapest canonical tier (fast/medium/heavy) inside the shipped range and runs up
- * the cost order while it stays inside: a canonical tier outside the shipped range ends it and
+ * The order of {@link presetTierOrder}, with its reason. Without a `costRatio` on every tier it is the listing order.
+ * Otherwise it starts from the `costRatio` order (cheapest first, ties in listing order); on OpenCode v2 the tiers that
+ * have a capability score (`tierCapabilityScore`, the built-in Anthropic table) are then re-sorted among the slots
+ * they already occupy, by score, then `costRatio`, then listing order, so an unscored tier keeps its place. A re-sort
+ * that would put two of `fast`/`medium`/`heavy` against their names is refused (`kept`): role ranges and floors are
+ * those names, and the capability order must never disable a role the `costRatio` order enables.
+ */
+export function presetTierOrderDetail(preset: Preset): PresetTierOrderDetail {
+  const names = Object.keys(preset);
+  const costs = names.map((n) => (preset[n] as { costRatio?: unknown } | undefined)?.costRatio);
+  if (!costs.every((c) => typeof c === "number" && Number.isFinite(c))) return { order: names, by: "listing" };
+  const byCost = names.map((n, i) => ({ n, c: costs[i] as number, i })).sort((a, b) => a.c - b.c || a.i - b.i);
+  const costOrder = byCost.map((x) => x.n);
+  const scored = byCost
+    .map((entry, slot) => ({ ...entry, slot, score: scoreOf(preset[entry.n]) }))
+    .filter((entry): entry is typeof entry & { score: number } => entry.score !== undefined);
+  if (scored.length < 2) return { order: costOrder, by: "costRatio" };
+  const resorted = [...scored].sort((a, b) => a.score - b.score || a.c - b.c || a.i - b.i);
+  const order = [...costOrder];
+  scored.forEach((entry, k) => {
+    order[entry.slot] = resorted[k]!.n;
+  });
+  const inverted = canonicalInversion(order);
+  if (inverted !== undefined) return { order: costOrder, by: "costRatio", kept: inverted };
+  const costInverted = canonicalInversion(costOrder);
+  return costInverted === undefined ? { order, by: "capability" } : { order, by: "capability", costInverted };
+}
+
+/** The capability score of a tier (OpenCode v2 only), tolerating a tier that is not a full `TierConfig`. */
+function scoreOf(tier: unknown): number | undefined {
+  if (tier === null || typeof tier !== "object") return undefined;
+  const t = tier as { model?: unknown; variant?: unknown; effort?: unknown };
+  if (typeof t.model !== "string") return undefined;
+  return tierCapabilityScore({
+    model: t.model,
+    ...(typeof t.variant === "string" ? { variant: t.variant } : {}),
+    ...(isEffortLevel(t.effort) ? { effort: t.effort } : {}),
+  });
+}
+
+/** True for one of the effort levels a tier may set. */
+function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === "string" && EFFORT_LEVELS.some((level) => level === value);
+}
+
+/** Two canonical tiers `order` puts against their canonical name order (`[lowerName, higherName]`), or undefined. */
+function canonicalInversion(order: readonly string[]): readonly [string, string] | undefined {
+  const present = CANONICAL_TIERS.filter((t) => order.includes(t));
+  for (let i = 1; i < present.length; i++) {
+    if (order.indexOf(present[i]!) < order.indexOf(present[i - 1]!)) return [present[i - 1]!, present[i]!];
+  }
+  return undefined;
+}
+
+/**
+ * The shipped range placed on the active preset's tier order, narrowing only (QA-P11-1-2). The order is the cost
+ * order, adjusted by capability score on OpenCode v2 ({@link presetTierOrderDetail}). It
+ * starts at the lowest canonical tier (fast/medium/heavy) inside the shipped range and runs up
+ * the order while it stays inside: a canonical tier outside the shipped range ends it and
  * is never included; a non-canonical tier (say `mini`) is included only below a canonical tier
  * that is inside. Undefined when no canonical tier of the preset lies inside the range.
  */
@@ -517,11 +590,31 @@ export function resolveRoleTable(
 ): RoleTable {
   if (host !== "v2" || cfg.routing?.delegation !== "roles") return emptyTable();
   const shipped = opts.shipped ?? SHIPPED_ROLE_SPECS;
-  const order = presetTierOrder(resolveActiveTiers(cfg));
+  const detail = presetTierOrderDetail(resolveActiveTiers(cfg));
+  const order = detail.order;
   const custom = cfg.roleAgents ?? {};
   const agents: Record<string, unknown> = cfg.agents ?? {};
   const roles = new Map<string, RoleSpec>();
   const issues: RolesIssue[] = [];
+  // The costRatio order puts two canonical names against their order but the capability order does not: roles stay on,
+  // and the costRatio is suspect; say so once. (An order that stays inverted disables roles with its own, pinned, message.)
+  if (detail.costInverted !== undefined) {
+    const [lower, higher] = detail.costInverted;
+    const tiers = resolveActiveTiers(cfg);
+    const cost = (name: string): number | undefined => (tiers[name] as { costRatio?: number } | undefined)?.costRatio;
+    issues.push({
+      path: "tiers",
+      message: `presets.${cfg.activePreset}: \`${higher}\` costs less than \`${lower}\` (${cost(higher)}x vs ${cost(lower)}x); roles stay on because capability scores order them correctly — check the costRatio.`,
+    });
+  }
+  // The capability order was refused (it would invert the canonical names) while the costRatio order it falls back to
+  // is sound: say so once.
+  if (detail.kept !== undefined && canonicalInversion(order) === undefined) {
+    issues.push({
+      path: "tiers",
+      message: `preset ${cfg.activePreset}: ordering its tiers by capability score would make ${detail.kept[1]} weaker than ${detail.kept[0]}, against the tier names role ranges and floors use; the costRatio order is kept`,
+    });
+  }
   const droppedAgents: string[] = [];
   const replacedRoles: string[] = [];
   const names = new Set(shipped.map((s) => s.agent));

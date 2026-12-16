@@ -1019,6 +1019,18 @@ export interface StatsWindow {
   readonly until: number | null;
 }
 
+/**
+ * One (class, rung) group of first-attempt verdicts (`summarizeCapability`): `ref` is `provider/model#variant` (variant
+ * `default` when none), `n` the decisive first attempts (`pass` or `fail`), `passes` the passed ones, `rate = passes / n`.
+ */
+export interface CapabilityStatsRow {
+  readonly class: string;
+  readonly ref: string;
+  readonly n: number;
+  readonly passes: number;
+  readonly rate: number;
+}
+
 /** A rate with its parts; `rate` is null (rendered `n/a`) when `den` is 0. */
 export interface RatioCell {
   readonly num: number;

@@ -11,6 +11,7 @@
 // ---------------------------------------------------------------------------
 
 import type {
+  CapabilityStatsRow,
   ClassStatsRow,
   CostUnit,
   CostUnitRow,
@@ -319,6 +320,62 @@ export function summarize(store: OutcomeStoreView | null, rows: readonly LogRow[
     gate: { keptEvidence: routedFresh.filter((r) => r.reason.startsWith("kept:evidence")).length, argmin },
     neverDown: { below: neverDownBelow, recorded: audited.length },
   };
+}
+
+// ---------------------------------------------------------------------------
+// summarizeCapability (3.4): first-attempt verdicts per (class, rung), the evidence the cost doctor weighs the
+// built-in capability scores against. Pure; knows no score (outcome modules import no router table).
+// ---------------------------------------------------------------------------
+
+/**
+ * First-attempt (`step === "dispatch"`) verdicts of the rows with `since ≤ ts < until`, grouped by (class, `provider/model#variant`)
+ * of the outcome key (the agent is not part of the group). One outcome per attempt: a `pass` or `fail` verdict (an `unverifiable`
+ * one counts nothing); a refusal makes its attempt a fail, whatever else the attempt recorded (a `pass` it overrides is moved to a fail,
+ * as `summarize` does). Repeated rows (a retried append) count once. Sorted by class,
+ * then ref; a group with no decisive attempt is absent.
+ */
+export function summarizeCapability(rows: readonly LogRow[], window: StatsWindow): CapabilityStatsRow[] {
+  const converted = new Set<string>();
+  for (const row of rows) if (row.kind === "refusal" && row.overrides === "pass") converted.add(row.attemptID);
+
+  interface Attempt { key: OutcomeKey; pass: boolean; fail: boolean; refused: boolean }
+  const attempts = new Map<string, Attempt>();
+  const seen = new Set<string>();
+  const slot = (attemptID: string, key: OutcomeKey): Attempt => {
+    let attempt = attempts.get(attemptID);
+    if (attempt === undefined) {
+      attempt = { key, pass: false, fail: false, refused: false };
+      attempts.set(attemptID, attempt);
+    }
+    return attempt;
+  };
+  for (const row of rows) {
+    if (row.kind === "decision" || row.step !== "dispatch" || !rowInWindow(row.ts, window)) continue;
+    const id = JSON.stringify([row.kind, row.decisionID, row.attemptID, row.kind === "verdict" ? row.verdict : row.overrides ?? null]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const attempt = slot(row.attemptID, row.key);
+    if (row.kind === "refusal") attempt.refused = true;
+    else if (row.verdict === "fail") attempt.fail = true;
+    else if (row.verdict === "pass" && !converted.has(row.attemptID)) attempt.pass = true;
+  }
+
+  const groups = new Map<string, { cls: string; ref: string; n: number; passes: number }>();
+  for (const attempt of attempts.values()) {
+    const decisive = attempt.pass || attempt.fail || attempt.refused;
+    if (!decisive) continue;
+    const parts = parseKey(attempt.key);
+    if (parts === null) continue;
+    const ref = `${parts.provider}/${parts.model}#${parts.variant}`;
+    const id = JSON.stringify([parts.cls, ref]);
+    const group = groups.get(id) ?? { cls: parts.cls, ref, n: 0, passes: 0 };
+    group.n += 1;
+    if (attempt.pass && !attempt.fail && !attempt.refused) group.passes += 1;
+    groups.set(id, group);
+  }
+  return [...groups.values()]
+    .sort((a, b) => compareCodeUnits(a.cls, b.cls) || compareCodeUnits(a.ref, b.ref))
+    .map((g) => ({ class: g.cls, ref: g.ref, n: g.n, passes: g.passes, rate: g.passes / g.n }));
 }
 
 // ---------------------------------------------------------------------------

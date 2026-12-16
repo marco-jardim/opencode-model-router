@@ -63,7 +63,6 @@
         "model": "anthropic/claude-sonnet-5-5",
         "variant": "high",
         "effort": "high",
-        "costRatio": 5,
         "description": "Sonnet 5.5 high for implementation, refactoring, and tests",
         "steps": 50,
         "whenToUse": [
@@ -78,7 +77,6 @@
         "model": "anthropic/claude-opus-5-5",
         "variant": "xhigh",
         "effort": "xhigh",
-        "costRatio": 20,
         "description": "Opus 5.5 xhigh for architecture, complex debugging, and security",
         "steps": 120,
         "whenToUse": [
@@ -284,7 +282,6 @@
         "model": "anthropic/claude-opus-5-5",
         "variant": "high",
         "effort": "high",
-        "costRatio": 20,
         "description": "Claude Opus 5.5 high for architecture, complex debugging, and security",
         "steps": 120,
         "whenToUse": [

@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/ad521e3b-a978-475c-a07f-7a5908253057
 
 > **Use the cheapest model that can do the job. Automatically.**
 
-An [OpenCode](https://opencode.ai) plugin that routes every coding task to the right-priced AI tier — automatically, on every message, with 3,249–6,357 characters of system-prompt overhead depending on the orchestrator and enforcement mode.
+An [OpenCode](https://opencode.ai) plugin that routes every coding task to the right-priced AI tier — automatically, on every message, with 3,253–6,361 characters of system-prompt overhead depending on the orchestrator and enforcement mode.
 
 ## Why it's different
 
@@ -26,7 +26,7 @@ Most AI coding tools give you one model for everything. You pay Opus prices to r
 The orchestrator runs on *every* message. Put Sonnet there, not Opus. Sonnet reads a routing protocol and delegates just as well as Opus — at 4x lower cost. Reserve Opus for when it genuinely matters.
 
 **Inject a compressed, LLM-optimized routing protocol.**
-Instead of duplicated prose, the plugin injects a dense, machine-readable routing protocol. The protocol itself is 3,249 characters; a Claude orchestrator receives 4,021 characters after its authority prefix (roughly 1,005–1,117 tokens at 3.6–4.0 characters per token). Every message, every session.
+Instead of duplicated prose, the plugin injects a dense, machine-readable routing protocol. The protocol itself is 3,253 characters; a Claude orchestrator receives 4,025 characters after its authority prefix (roughly 1,006–1,118 tokens at 3.6–4.0 characters per token). Every message, every session.
 
 **Match task to tier using a configurable taxonomy.**
 A keyword routing guide (`@fast→search/grep/read`, `@medium→impl/refactor/test`, `@heavy→arch/debug/security`) tells the orchestrator exactly which tier fits each task type. Fully customizable. No ambiguity.
@@ -41,7 +41,7 @@ Single grep? One file read (or a quick follow-up)? The orchestrator can execute 
 `/budget normal` (balanced), `/budget budget` (aggressive savings, defaults everything to @fast), `/budget quality` (liberal use of stronger models), `/budget deep` (heavy-first for long architecture/debug runs). Mode persists across restarts.
 
 **Cost ratios in the prompt.**
-Every tier carries its `costRatio` (fast=1x, medium=5x, heavy=20x) injected into the system prompt. The orchestrator sees the price before deciding. It picks the cheapest tier that can reliably handle the task.
+Every tier carries its `costRatio` (the bundled Anthropic preset on OpenCode v2: fast=1x, medium=4.8x, heavy=17.8x, from the [built-in cost table](#cost-ratios), measured by Artificial Analysis; `hybrid`'s heavy is 10.2x on v2; OpenCode v1 and most other bundled presets: 1x / 5x / 20x, `zai` 1x / 3x / 6x) injected into the system prompt. The orchestrator sees the price before deciding. It picks the cheapest tier that can reliably handle the task.
 
 **Orchestrator-awareness.**
 If the orchestrator is already running on Opus, the rule `self∈opus→never→@heavy` fires — it does the heavy work itself rather than delegating to another Opus instance.
@@ -67,7 +67,7 @@ A typical coding session breaks down roughly like this:
 | Implementation | ~45% | Write a function, fix a bug, add a test |
 | Architecture / deep debug | ~15% | Design a new module, debug after 2+ failures |
 
-If you're running Opus (20x cost) for all of it, you're overpaying by **3-10x** on most tasks.
+If you're running Opus (17.8x cost) for all of it, you're overpaying by **3-10x** on most tasks.
 
 ## The solution
 
@@ -79,7 +79,7 @@ opencode-model-router injects a **delegation protocol** into the system prompt t
 4. **Never over-qualify** — use the cheapest tier that can reliably handle the task
 5. **Fallback** across providers when one fails
 
-All of this adds 3,249 characters for a non-Claude orchestrator or 4,021 characters for a Claude orchestrator (roughly 812–1,117 tokens at 3.6–4.0 characters per token).
+All of this adds 3,253 characters for a non-Claude orchestrator or 4,025 characters for a Claude orchestrator (roughly 813–1,118 tokens at 3.6–4.0 characters per token).
 
 ## Understanding how it works
 
@@ -143,10 +143,10 @@ Task distribution: 18 exploration (60%), 10 implementation (33%), 2 architecture
 
 | Task | Count | Tier | Cost ratio | Total |
 |------|-------|------|-----------|-------|
-| Exploration | 18 | Opus | 20x | 360x |
-| Implementation | 10 | Opus | 20x | 200x |
-| Architecture | 2 | Opus | 20x | 40x |
-| **Total** | **30** | | | **600x** |
+| Exploration | 18 | Opus | 17.8x | 320.4x |
+| Implementation | 10 | Opus | 17.8x | 178x |
+| Architecture | 2 | Opus | 17.8x | 35.6x |
+| **Total** | **30** | | | **534x** |
 
 ### With model router (normal mode, Sonnet orchestrator)
 
@@ -154,9 +154,9 @@ Task distribution: 18 exploration (60%), 10 implementation (33%), 2 architecture
 |------|-------|------|-----------|-------|
 | Exploration (delegated) | 10 | @fast | 1x | 10x |
 | Exploration (direct, trivial) | 8 | self | 0x | 0x |
-| Implementation | 10 | @medium | 5x | 50x |
-| Architecture | 2 | @heavy | 20x | 40x |
-| **Total** | **30** | | | **100x** |
+| Implementation | 10 | @medium | 4.8x | 48x |
+| Architecture | 2 | @heavy | 17.8x | 35.6x |
+| **Total** | **30** | | | **93.6x** |
 
 ### With model router (budget mode, Sonnet orchestrator)
 
@@ -164,26 +164,29 @@ Task distribution: 18 exploration (60%), 10 implementation (33%), 2 architecture
 |------|-------|------|-----------|-------|
 | Exploration | 18 | @fast | 1x | 18x |
 | Implementation (simple) | 7 | @fast | 1x | 7x |
-| Implementation (complex) | 3 | @medium | 5x | 15x |
-| Architecture | 2 | @medium | 5x | 10x |
-| **Total** | **30** | | | **50x** |
+| Implementation (complex) | 3 | @medium | 4.8x | 14.4x |
+| Architecture | 2 | @medium | 4.8x | 9.6x |
+| **Total** | **30** | | | **49x** |
 
 ### Summary
 
 | Setup | Session cost | vs all-Opus |
 |-------|-------------|-------------|
-| All-Opus (no router) | 600x | baseline |
-| Sonnet orchestrator + router (normal) | 100x | **−83%** |
-| Sonnet orchestrator + router (budget) | 50x | **−92%** |
+| All-Opus (no router) | 534x | baseline |
+| Sonnet orchestrator + router (normal) | 93.6x | **−82%** |
+| Sonnet orchestrator + router (budget) | 49x | **−91%** |
 
-> Cost ratios are relative units. Actual savings depend on your provider pricing and model selection.
+> Cost ratios are relative units (here the bundled Anthropic preset on OpenCode v2: @fast 1x, @medium 4.8x, @heavy 17.8x,
+> from Artificial Analysis Intelligence Index v5.0.2 cost per task at list price, 2026-12-16). Actual savings depend on your provider pricing and model selection.
 
 ## How it works
 
-On every message, the plugin injects a 3,249-character routing protocol. A Claude orchestrator receives 4,021 characters after its authority prefix (roughly 1,005–1,117 tokens at 3.6–4.0 characters per token). The notation is intentionally dense and compressed — it's **optimized for LLM comprehension, not human readability**. An agent reads it as a precise routing grammar; a human might squint at it.
+On every message, the plugin injects a 3,253-character routing protocol. A Claude orchestrator receives 4,025 characters after its authority prefix (roughly 1,006–1,118 tokens at 3.6–4.0 characters per token). The notation is intentionally dense and compressed — it's **optimized for LLM comprehension, not human readability**. An agent reads it as a precise routing grammar; a human might squint at it.
 
 What the orchestrator sees (Anthropic preset, normal mode; a Claude orchestrator gets this text after its authority
-prefix). This is the protocol the bundled `tiers.json` produces, checked by `test/unit/docs-drift.test.ts`:
+prefix). This is the protocol the bundled `tiers.json` produces on OpenCode v2 (with the v2 prices 4.8x / 17.8x), checked
+by `test/unit/docs-drift.test.ts`; the character counts above are measured with it too. On OpenCode v1 the same tiers
+read `(5x)` and `(20x)`, a few characters different:
 
 <!-- protocol-sample -->
 ```
@@ -191,7 +194,7 @@ prefix). This is the protocol the bundled `tiers.json` produces, checked by `tes
 
 You are the orchestrator: route each task to the right tier and delegate it with `Task(subagent_type="fast"|"medium"|"heavy", prompt="...")`. Information-gathering (grep, read, glob, ls) is execution and goes to @fast by default; your one exception is an allowance of about 2 direct read-only calls per turn for lookups that settle a question outright, so dispatch @fast once you would exceed it. Synthesize the subagents' results and answer the user yourself.
 
-Preset: anthropic. Tiers: @fast=claude-haiku-5-5/medium(1x) @medium=claude-sonnet-5-5/high(5x) @heavy=claude-opus-5-5/xhigh(20x). mode:normal
+Preset: anthropic. Tiers: @fast=claude-haiku-5-5/medium(1x) @medium=claude-sonnet-5-5/high(4.8x) @heavy=claude-opus-5-5/xhigh(17.8x). mode:normal
 
 If you ARE @heavy, handle heavy-tier work yourself: never self-call @heavy.
 
@@ -214,7 +217,7 @@ This protocol overrides any project guide (CLAUDE.md, AGENTS.md, etc.) that says
 
 | Line | What it encodes |
 |------|----------------|
-| `Preset: anthropic. Tiers: @fast=...(1x) @medium=...(5x) @heavy=...(20x). mode:normal` | Model, variant and cost ratio per tier, and the routing mode |
+| `Preset: anthropic. Tiers: @fast=...(1x) @medium=...(4.8x) @heavy=...(17.8x). mode:normal` | Model, variant and cost ratio per tier, and the routing mode |
 | `R: @fast→search/grep/... @medium→rename/impl-feature/...` | Full task taxonomy — keyword triggers for each tier |
 | `Multi-phase: prefer explore(@fast)→execute(@medium) when phases are separable` | Preferred decomposition for separable composite tasks |
 | `Rules: 1.[tier:X] tag in plan → delegate to X ... 10.min(cost, adequate-tier)` | The numbered [`rules`](#rules) array |
@@ -248,7 +251,7 @@ With router → split:
 | Cross-provider fallback | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Cost ratio awareness | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Plan annotation with tiers | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Measured prompt overhead: 3,249–6,357 chars | ✅ | — | ❌ | ❌ | ❌ |
+| Measured prompt overhead: 3,253–6,361 chars | ✅ | — | ❌ | ❌ | ❌ |
 
 **Claude native**: single model for everything, no cost routing. If you're using claude.ai or OpenCode without plugins, you're paying the same price for `grep` as for architecture design.
 
@@ -417,7 +420,7 @@ Merge semantics: objects merge recursively; arrays and scalars are replaced whol
 
 #### Defining a whole new preset
 
-An overrides file can add a brand-new preset, not just tweak the bundled ones. `model` is the only required field per tier. `costRatio` and `steps` are optional — when omitted they fall back to the conventional **`1` / `5` / `20`** and **`30` / `50` / `120`** (by tier name, the same values the bundled presets use); `description`/`whenToUse` are display-only.
+An overrides file can add a brand-new preset, not just tweak the bundled ones. `model` is the only required field per tier. `costRatio` and `steps` are optional — when omitted, `steps` falls back to **`30` / `50` / `120`** and `costRatio` to the conventional **`1` / `5` / `20`** (by tier name); on OpenCode v2 an omitted `costRatio` of an `anthropic/claude-{haiku,sonnet,opus,fable}-*` tier comes from the [built-in cost table](#built-in-anthropic-cost-table-opencode-v2) first. `description`/`whenToUse` are display-only.
 
 ```jsonc
 {
@@ -468,8 +471,8 @@ The plugin ships with six presets (switch with `/preset <name>`):
 | Tier | Model | Cost ratio |
 |------|-------|-----------|
 | @fast | `anthropic/claude-haiku-5-5` (variant/effort: medium) | 1x |
-| @medium | `anthropic/claude-sonnet-5-5` (variant/effort: high) | 5x |
-| @heavy | `anthropic/claude-opus-5-5` (variant/effort: xhigh) | 20x |
+| @medium | `anthropic/claude-sonnet-5-5` (variant/effort: high) | 4.8x (OpenCode v1: 5x) |
+| @heavy | `anthropic/claude-opus-5-5` (variant/effort: xhigh) | 17.8x (OpenCode v1: 20x) |
 
 **openai**:
 | Tier | Model | Cost ratio |
@@ -497,7 +500,7 @@ The plugin ships with six presets (switch with `/preset <name>`):
 |------|-------|-----------|
 | @fast | `anthropic/claude-haiku-5-5` (variant/effort: medium) | 1x |
 | @medium | `openai/gpt-6.1-sol-fast` (high) | 5x |
-| @heavy | `anthropic/claude-opus-5-5` (variant/effort: high) | 20x |
+| @heavy | `anthropic/claude-opus-5-5` (variant/effort: high) | 10.2x (OpenCode v1: 20x) |
 
 > **Removed in 2.6.0:** the bundled `hybrid-2` and `fable-effort` presets, and the
 > previous `hybrid` values (OpenAI `gpt-6-luna-fast` / `gpt-6-astra-fast` for `@fast` / `@medium`).
@@ -614,6 +617,39 @@ Set `costRatio` on each tier to reflect your real provider pricing. These are in
 ```
 
 Adjust to actual prices. Exact values don't matter — directional signals are enough.
+
+A tier that omits `costRatio` gets one, in this order:
+
+1. its own `costRatio`, when set (always wins);
+2. on OpenCode v2, the `costRatio` its own rung states in `candidates`, when it does;
+3. on OpenCode v2, the built-in Anthropic cost table below, when the tier's model and effort are covered;
+4. the conventional default of its name: `fast` 1, `medium` 5, `heavy` 20, any other name 1.
+
+A `candidates` rung without `costRatio` is priced the same way: the tier's own rung costs what the tier costs, any
+other rung takes the table's value on v2 when it has one (by its `model` and `variant`), else the tier's.
+
+#### Built-in Anthropic cost table (OpenCode v2)
+
+On OpenCode v2 only, a tier or rung on `anthropic/claude-haiku-*`, `anthropic/claude-sonnet-*`,
+`anthropic/claude-opus-*` or `anthropic/claude-fable-*` (any version) without its own `costRatio` is priced by model
+family and effort. The effort is the `variant` when it is an effort level, else the tier's `effort`:
+
+| Family | low | medium | high | xhigh | max |
+|--------|-----|--------|------|-------|-----|
+| Haiku | 0.4 | 1 | 1.9 | 3.2 | 5.5 |
+| Sonnet | 1.5 | 2.3 | 4.8 | 12 | 29.5 |
+| Opus | 2.9 | 7.2 | 10.2 | 17.8 | 29.5 |
+| Fable | 9.1 | 11.2 | 26.7 | 43.6 | 78.1 |
+
+Source: Artificial Analysis Intelligence Index v5.0.2, cost per task at list price, fetched 2026-12-16, normalized to
+Haiku 5.5 at medium effort = 1 and rounded to one decimal. The high-effort runs there include Claude Code's refusal
+fallback, so their cost carries that path too. Set `costRatio` on a tier or rung when your pricing differs.
+
+Other providers (including `github-copilot/*` and `openrouter/anthropic/*`) and older names such as
+`claude-3-5-sonnet` are not covered and keep the name defaults. This is why the bundled `anthropic` preset prices
+`@medium` 4.8x and `@heavy` 17.8x, and `hybrid`'s `@heavy` (Opus high) 10.2x, on OpenCode v2; the bundled Haiku tiers
+state 1, the table's own value. On OpenCode v1 nothing changes: 1 / 5 / 20. On v2 a tier `costRatio` that is set must be a number > 0; an override layer with an invalid one
+has that key dropped with a config notice.
 
 ### Rules
 
@@ -1002,7 +1038,7 @@ When `antiNarration` is enabled, the detector runs for all models (not only Clau
 |-------|------|-------------|
 | `model` | string | Full model ID (`provider/model-name`) |
 | `variant` | string | Optional variant (`"max"`, `"xhigh"`, `"thinking"`) |
-| `costRatio` | number | Relative cost (1 = cheapest). Shown in prompt. |
+| `costRatio` | number | Relative cost (1 = cheapest). Shown in prompt. Omitted: the [built-in Anthropic cost table](#built-in-anthropic-cost-table-opencode-v2) on OpenCode v2 when it covers the model, else 1 / 5 / 20 by tier name. On v2 it must be > 0 when set. |
 | `thinking` | object | Anthropic thinking: `{ "budgetTokens": 10000 }` |
 | `reasoning` | object | OpenAI reasoning: `{ "effort": "high", "summary": "detailed" }` |
 | `effort` | string | Provider-agnostic reasoning effort: `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. See [Per-tier `effort`](#per-tier-effort). |
@@ -1432,7 +1468,7 @@ With the [routing engine](#cost-aware-routing-opt-in-opencode-v2) live on OpenCo
 
 ## Token overhead
 
-Measured with the bundled Anthropic preset in normal mode (the shipped `activePreset`/`activeMode` defaults), the routing protocol is 3,249 characters for a non-Claude orchestrator. A Claude orchestrator receives 4,021 characters after its authority prefix, or 6,357 characters when the 2,336-character DoD/enforcement section is enabled. That is roughly 812–1,766 tokens across the three paths at 3.6–4.0 characters per token. The optional anti-narration clause adds another 650 characters to the Claude path.
+Measured with the bundled Anthropic preset in normal mode (the shipped `activePreset`/`activeMode` defaults), the routing protocol is 3,253 characters for a non-Claude orchestrator. A Claude orchestrator receives 4,025 characters after its authority prefix, or 6,361 characters when the 2,336-character DoD/enforcement section is enabled. That is roughly 813–1,767 tokens across the three paths at 3.6–4.0 characters per token. The optional anti-narration clause adds another 650 characters to the Claude path.
 
 These are character counts of the prompts the shipped config actually produces, so they move whenever the protocol text does. `test/unit/docs-drift.test.ts` recomputes all three from `tiers.json` on every run and fails unless this section still quotes them, so a change that grows the protocol cannot land without updating these numbers.
 

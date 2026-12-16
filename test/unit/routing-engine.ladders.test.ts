@@ -1,6 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import {
   buildLadder,
+  buildRoleLadder,
   escalateLadder,
   floorRankOf,
   grantsFromTools,
@@ -9,7 +10,7 @@ import {
 } from "../../src/routing/engine/ladders";
 import { candidateKey, decide } from "../../src/routing/engine/kernel";
 import type { HostAgentInfo, Ladder } from "../../src/routing/engine/types";
-import { DEFAULT_V2_ROLES, resolveRouting } from "../../src/router/config";
+import { DEFAULT_V2_ROLES, resolveRouting, setConfigBuildHost } from "../../src/router/config";
 import type { RouterConfig, TierConfig } from "../../src/router/config";
 import { buildEscalatePolicy, type LadderSessionPolicyInput } from "../../src/escalate/ladder";
 import type { CatalogModel } from "../../src/escalate/variants";
@@ -1162,5 +1163,117 @@ describe("buildLadder — acyclic by construction (property, 500 seeded random l
   it("static tiers of the classes are consistent with the scenario classes", () => {
     // Guard for the generator: every class either has a static tier or is `other`.
     for (const c of TASK_CLASSES) expect(CLASS_STATIC_TIER[c] === null).toBe(c === "other");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Capability scores (OpenCode v2 only): plumbed as data, absent everywhere else
+// ---------------------------------------------------------------------------
+
+describe("buildLadder / buildRoleLadder - capability scores (v2 only)", () => {
+  const OPENAI = "openai/gpt-5";
+  // sonnet low 26, medium 31, high 41, xhigh 50; opus xhigh 58 (Artificial Analysis v5.0.2).
+  const scoredCfg = (): RouterConfig =>
+    cfgOf({
+      fast: tier(SONNET, "low", 1),
+      medium: tier(SONNET, "medium", 5, { candidates: [{ variant: "medium" }, { variant: "high", costRatio: 8 }, { variant: "xhigh", costRatio: 12 }] }),
+      heavy: tier(OPUS, "xhigh", 20),
+    });
+  const build = (cfg: RouterConfig) => buildLadder({ cfg, routing: { roles: {} }, facts: facts("implement"), agents: routerAgents() });
+  const window = { floor: "fast", ceiling: "heavy", pinned: null } as const;
+  const scoreOfRung = (ladder: Ladder, tierId: string, variant: string): number | undefined =>
+    ladder.candidates.find((c) => c.tier === tierId && c.variant === variant)?.capabilityScore;
+
+  afterEach(() => setConfigBuildHost(undefined));
+
+  it("v2: Anthropic router rungs carry capabilityScore, presetRungs carry score, baseScores is by rank", () => {
+    setConfigBuildHost("v2");
+    const ladder = build(scoredCfg());
+    expect(scoreOfRung(ladder, "fast", "low")).toBe(26);
+    expect(scoreOfRung(ladder, "medium", "medium")).toBe(31);
+    expect(scoreOfRung(ladder, "medium", "high")).toBe(41);
+    expect(scoreOfRung(ladder, "medium", "xhigh")).toBe(50);
+    expect(scoreOfRung(ladder, "heavy", "xhigh")).toBe(58);
+    expect(ladder.baseScores).toEqual([26, 31, 58]);
+    expect(ladder.presetRungs?.map((r) => [r.rank, r.variant, r.score])).toEqual([
+      [0, "low", 26],
+      [1, "medium", 31],
+      [1, "high", 41],
+      [1, "xhigh", 50],
+      [2, "xhigh", 58],
+    ]);
+  });
+
+  it("v2: rungs only the runner reaches (a variant step) are scored by their model and variant", () => {
+    setConfigBuildHost("v2");
+    const cfg = cfgOf({ fast: tier(SONNET, "low", 1), medium: tier(SONNET, "medium", 5), heavy: tier(OPUS, "xhigh", 20) });
+    const ladder = buildLadder({ cfg, routing: { roles: {} }, facts: facts("implement"), agents: routerAgents(), session: { host: "v2", catalog } });
+    const reachable = ladder.reachable ?? [];
+    expect(reachable.length).toBeGreaterThan(0);
+    for (const r of reachable) {
+      expect(r.capabilityScore, `${r.tier}#${r.variant}`).toBeTypeOf("number");
+    }
+  });
+
+  it("v1 and an unset host: no capabilityScore, score or baseScores key anywhere (deep-equal to the unscored shape)", () => {
+    const cfg = scoredCfg();
+    const unset = build(cfg);
+    setConfigBuildHost("v1");
+    const v1 = build(cfg);
+    expect(v1).toStrictEqual(unset);
+    for (const ladder of [unset, v1]) {
+      expect("baseScores" in ladder).toBe(false);
+      for (const c of [...ladder.candidates, ...(ladder.reachable ?? [])]) expect("capabilityScore" in c).toBe(false);
+      for (const r of ladder.presetRungs ?? []) expect(Object.keys(r).sort()).toEqual(["model", "rank", "variant"]);
+    }
+  });
+
+  it("v2: a non-Anthropic rung has no score; baseScores keeps its slot undefined, and is absent when no tier is scored", () => {
+    setConfigBuildHost("v2");
+    const mixed = cfgOf({ fast: tier(OPENAI, undefined, 1), medium: tier(SONNET, "medium", 5), heavy: tier(OPUS, "xhigh", 20) });
+    const ladder = build(mixed);
+    expect("capabilityScore" in ladder.candidates.find((c) => c.tier === "fast")!).toBe(false);
+    expect(ladder.baseScores).toEqual([undefined, 31, 58]);
+    expect(ladder.presetRungs?.[0]).toStrictEqual({ model: OPENAI, variant: null, rank: 0 });
+    const none = build(cfgOf({ fast: tier(OPENAI, undefined, 1), medium: tier("openai/gpt-5-mini", undefined, 5) }));
+    expect("baseScores" in none).toBe(false);
+    for (const c of none.candidates) expect("capabilityScore" in c).toBe(false);
+  });
+
+  it("v2: role rungs inherit the tier rung's score; an own-model rung takes its preset rung's, else its own model's", () => {
+    setConfigBuildHost("v2");
+    const cfg = scoredCfg();
+    const roles = { implement: ["general"] };
+    const agents = [...routerAgents(), nativeAgent("general", `${SONNET}#high`, ["shell", "web", "edit", "network"])];
+    const ladder = buildLadder({ cfg, routing: { roles }, facts: facts("implement"), agents });
+    const own = ladder.candidates.find((c) => c.source === "role-own-model")!;
+    expect(own.capabilityScore).toBe(41);
+    const tierRungs = ladder.candidates.filter((c) => c.source === "role-tier-rung");
+    expect(tierRungs.map((c) => [c.variant, c.capabilityScore])).toEqual([["medium", 31], ["xhigh", 50]]); // "high" is the own-model rung (a duplicate)
+    const off = buildLadder({ cfg, routing: { roles }, facts: facts("implement"), agents: [...routerAgents(), nativeAgent("general", `${OPUS}#high`, ["shell", "web", "edit", "network"])] });
+    expect(off.candidates.find((c) => c.source === "role-own-model")!.capabilityScore).toBe(52); // opus high, not a preset rung
+    const unscored = buildLadder({ cfg, routing: { roles }, facts: facts("implement"), agents: [...routerAgents(), nativeAgent("general", OPENAI, ["shell", "web", "edit", "network"])] });
+    expect("capabilityScore" in unscored.candidates.find((c) => c.source === "role-own-model")!).toBe(false);
+  });
+
+  it("buildRoleLadder: scores on v2, none on v1", () => {
+    const cfg = scoredCfg();
+    const roleLadder = () => buildRoleLadder({ cfg, facts: facts("implement"), role: "general", window });
+    setConfigBuildHost("v2");
+    const scored = roleLadder();
+    expect(scored.candidates.map((c) => [c.tier, c.variant, c.capabilityScore])).toEqual([
+      ["fast", "low", 26],
+      ["medium", "medium", 31],
+      ["medium", "high", 41],
+      ["medium", "xhigh", 50],
+      ["heavy", "xhigh", 58],
+    ]);
+    expect(scored.baseScores).toEqual([26, 31, 58]);
+    expect(scored.presetRungs?.map((r) => r.score)).toEqual([26, 31, 41, 50, 58]);
+    setConfigBuildHost("v1");
+    const plain = roleLadder();
+    expect("baseScores" in plain).toBe(false);
+    for (const c of plain.candidates) expect("capabilityScore" in c).toBe(false);
+    for (const r of plain.presetRungs ?? []) expect("score" in r).toBe(false);
   });
 });

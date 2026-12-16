@@ -66,6 +66,11 @@ export interface Candidate {
   readonly grants: readonly Need[] | null;
   /** Catalog `cost` of `model`; absent/empty/all-zero = unpriced (A1). */
   readonly pricing?: ModelPricing;
+  /**
+   * Built-in capability score of the rung (Artificial Analysis Intelligence Index, `router/cost-table.ts`). OpenCode v2 and
+   * covered Anthropic rungs only; absent otherwise. Shifts the kernel prior within a rank and drives same-rank never-down.
+   */
+  readonly capabilityScore?: number;
 }
 
 /**
@@ -107,6 +112,12 @@ export interface Ladder {
    * the router rungs of `candidates` and `reachable` stand in for it.
    */
   readonly presetRungs?: readonly PresetRung[];
+  /**
+   * Capability score of each tier's own (base) rung, by rank on the same scale as `Candidate.rank` (`undefined` = not
+   * scored). The reference a rung's score is compared with when the kernel shifts its prior. Absent off OpenCode v2 and
+   * when no tier is scored.
+   */
+  readonly baseScores?: readonly (number | undefined)[];
 }
 
 /** A34: one rung of the active preset and the rank of its tier on the escalate ladder. */
@@ -115,6 +126,8 @@ export interface PresetRung {
   readonly model: string;
   readonly variant: string | null;
   readonly rank: number;
+  /** Capability score of the rung (see {@link Candidate.capabilityScore}); absent when not scored. */
+  readonly score?: number;
 }
 
 export type ExclusionReason =

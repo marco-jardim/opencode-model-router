@@ -32,6 +32,7 @@ import type { AdvisorCatalogModel, Finding, FindingTarget, HostAgentView, HostCo
 
 export { FINDING_IDS, FINDING_TARGET, HOST_SMALL_MODEL_FAMILIES, SUBSCRIPTION_PROVIDERS, cheapestTitleModel, hostSmallModel, splitModelRef } from "./findings";
 export { ROLE_BUDGET_LOW_SHARE, ROLE_STATS_MIN_DISPATCHES } from "./findings";
+export { CAPABILITY_EVIDENCE_MIN_GAP, CAPABILITY_EVIDENCE_MIN_SAMPLES, CAPABILITY_EVIDENCE_MIN_Z, twoProportionZ } from "./findings";
 export type { AdvisorExtras, AdvisorCatalogModel, Finding, FindingId, FindingSeverity, FindingTarget, HostAgentView, HostConfigView } from "./findings";
 
 export interface AdvisorLogger {

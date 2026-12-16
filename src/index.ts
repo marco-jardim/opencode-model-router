@@ -96,14 +96,14 @@ import { createCatalogPricing, createIngest, ingestSettings } from "./routing/ou
 import type { Ingest } from "./routing/outcomes/ingest";
 import { isAnnotationRow, verdictGraderOf, verdictOf, type LogRow } from "./routing/outcomes/types";
 import { createPersister, nodePersistDeps, summarizeRoles } from "./routing/outcomes";
-import { countUnknownBindings } from "./routing/outcomes/stats";
+import { countUnknownBindings, summarizeCapability } from "./routing/outcomes/stats";
 import { roleAgentSteps } from "./router/role-agents";
 import type { HostBudgetObservation } from "./compat/v2-hooks";
 import { ROUTER_TURN_STATE_ATTACH, TURN_STATE_ROOT, type TurnStateRegistry } from "./compat/turn-state";
 import { v2Instructions } from "./compat/v2-vocabulary";
 import { ADOPTION_REFUSED, ROUTER_FINISH_ATTACH, type AdoptedRecords, type AdoptionRefused, type FinishApi, type FinishAttach, type FinishInput, type FinishResult, type HeldSink, type InflightJournal, type LeaseGuard, type PersistedRecord, type RestoredDispatch, type RoutedRoleSnapshot } from "./compat/background";
 import type { DispatchDelta } from "./verify/dispatch";
-import { configAsWritten, configuredV2OnlyKeys, setConfigNoticeHost } from "./router/config";
+import { configAsWritten, configuredV2OnlyKeys, resolveCandidateScores, setConfigNoticeHost } from "./router/config";
 import { V1_DEPRECATION_NOTICE } from "./router/roles-config";
 
 /** Phase 2.1: the v2-only config keys already announced as ignored on a v1 host (once per key per process). */
@@ -1608,33 +1608,54 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   /**
    * #84 P2.2: the extras of the cost doctor's roles checks — the host and, in roles mode with a live engine, the role × tier
    * statistics, unknown-binding counts and tier dispatch count over {@link ADVISOR_ROLE_WINDOW_MS}, plus process-lifetime orphan
-   * counters. The v2 adapter uses this same gatherer. Tiers mode and v1 read nothing (`{ host }` only); a read failure leaves
-   * the windowed statistics out but keeps the process counters.
+   * counters. The v2 adapter uses this same gatherer. On a v2 host, only for the on-demand `/router` doctor
+   * (`options.capability`), the first-attempt capability statistics are read too, and only when some rung of the active
+   * preset has a built-in capability score: the periodic notifier never asks (capability evidence is `info`, never a
+   * notice), and a tiers-mode v1 host reads nothing (`{ host }` only). A read failure leaves the windowed statistics out
+   * but keeps the process counters; the capability statistics fail on their own and never drop the role statistics.
    */
-  const advisorExtras = async (): Promise<AdvisorExtras> => {
+  const advisorExtras = async (options: { capability?: boolean } = {}): Promise<AdvisorExtras> => {
     const host = isV2Host ? "v2" as const : "v1" as const;
-    if (rolesNow().size === 0) return { host };
-    const orphanCounters = readRoleOrphans().counters;
+    const inRoles = rolesNow().size > 0;
+    const wantCapability = options.capability === true && host === "v2" && anyRungScored();
+    if (!inRoles && !wantCapability) return { host };
+    const orphanCounters = inRoles ? readRoleOrphans().counters : undefined;
+    const base: AdvisorExtras = orphanCounters === undefined ? { host } : { host, orphanCounters };
     const live = ingestSettings(cfg, "v2");
-    if (live === null) return { host, orphanCounters }; // engine static: no decision log
+    if (live === null) return base; // engine static: no decision log
+    let rows: readonly LogRow[];
     try {
-      const read = await createPersister(live.outcomesDir, nodePersistDeps({ warn: () => undefined })).readRows();
-      const since = Date.now() - ADVISOR_ROLE_WINDOW_MS;
-      const window = { since, until: null };
-      return {
-        host,
-        roleStats: summarizeRoles(null, read.rows, window),
-        tierDispatches: tierDispatchCount(read.rows, since),
-        unknownBindings: countUnknownBindings(read.rows, window),
-        orphanCounters,
-      };
+      rows = (await createPersister(live.outcomesDir, nodePersistDeps({ warn: () => undefined })).readRows()).rows;
     } catch (error) {
-      logger.warn("[router] cost doctor: the role statistics are unavailable", { error: describeError(error) });
-      return { host, orphanCounters };
+      logger.warn("[router] cost doctor: the outcome statistics are unavailable", { error: describeError(error) });
+      return base;
     }
+    const since = Date.now() - ADVISOR_ROLE_WINDOW_MS;
+    const window = { since, until: null };
+    let extras: AdvisorExtras = base;
+    if (inRoles) {
+      extras = {
+        ...extras,
+        roleStats: summarizeRoles(null, rows, window),
+        tierDispatches: tierDispatchCount(rows, since),
+        unknownBindings: countUnknownBindings(rows, window),
+      };
+    }
+    if (wantCapability) {
+      try {
+        extras = { ...extras, capabilityStats: summarizeCapability(rows, window) };
+      } catch (error) {
+        logger.warn("[router] cost doctor: the capability statistics are unavailable", { error: describeError(error) });
+      }
+    }
+    return extras;
   };
+  /** True when some rung of the active preset has a built-in capability score (v2 only; otherwise nothing to compare). */
+  const anyRungScored = (): boolean =>
+    Object.keys(getActiveTiers(cfg) ?? {}).some((name) => resolveCandidateScores(name, cfg).some((score) => score !== undefined));
   const gatherAdvisorInputs = async (
     prefetched?: { raw: unknown } | null,
+    options: { capability?: boolean } = {},
   ): Promise<{ host: HostConfigView | null; catalog: AdvisorCatalogModel[] | null; extras: AdvisorExtras }> => {
     const attempt = async <T>(label: string, call: (() => Promise<T>) | undefined): Promise<T | null> => {
       if (call === undefined) return null;
@@ -1648,7 +1669,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     const [agents, providers, extras] = await Promise.all([
       attempt("host agent list", ctx.routerAgents),
       prefetched !== undefined ? Promise.resolve(prefetched) : attempt("model catalog", fetchCatalogRaw),
-      advisorExtras(),
+      advisorExtras(options),
     ]);
     return {
       host: agents === null ? null : hostConfigFromAgents(agents, lastPrimary),
@@ -1657,7 +1678,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
     };
   };
   const advisorNotifier = ctx.routerHost === "v2"
-    ? createAdvisorNotifier({ settings: () => advisorSettings(cfg, "v2", { project: projectDir }), config: () => cfg, gather: gatherAdvisorInputs, logger })
+    ? createAdvisorNotifier({ settings: () => advisorSettings(cfg, "v2", { project: projectDir }), config: () => cfg, gather: () => gatherAdvisorInputs(), logger })
     : undefined;
   // `/annotate-plan` (Phase 2.4.4): its own engine runtime (agent list, catalog, classifier backend, outcome store), created on the first use
   // and only on v2; with `routing.engine: static` its `prepare()` answers null before any host call, store or file.
@@ -1740,7 +1761,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   const buildCostDoctorLines = async (prefetched?: { raw: unknown } | null): Promise<string[]> => {
     const routing = resolveRouting(cfg, "v2");
     if (!routing.advisor.enabled) return ["Cost doctor: disabled (routing.advisor.enabled is false)."];
-    const { host, catalog, extras } = await gatherAdvisorInputs(prefetched);
+    const { host, catalog, extras } = await gatherAdvisorInputs(prefetched, { capability: true });
     const lines = formatFindings(runAdvisor(cfg, host, catalog, logger, extras), {
       hostKnown: host !== null,
       catalogKnown: catalog !== null && catalog.length > 0,

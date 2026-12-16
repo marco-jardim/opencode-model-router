@@ -21,7 +21,7 @@ import { registerV2Hooks } from "../../src/compat/v2-hooks";
 import { TURN_STATE_MAX_CHARS, type TurnStateRegistry } from "../../src/compat/turn-state";
 import { ROUTER_TURN_STATE_ATTACH } from "../../src/compat/turn-state";
 import ModelRouterPlugin from "../../src/index";
-import { invalidateConfigCache } from "../../src/router/config";
+import { invalidateConfigCache, setConfigBuildHost } from "../../src/router/config";
 import type { LateNotice, PendingRegistry } from "../../src/verify/pending";
 import type { DoD } from "../../src/verify/dod";
 
@@ -114,6 +114,7 @@ describe("v2 turn state goldens (Phase 1.2)", () => {
       else process.env[key] = saved[key];
     }
     delete process.env.MODEL_ROUTER_ENFORCE;
+    setConfigBuildHost(undefined);
     invalidateConfigCache();
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
@@ -123,6 +124,8 @@ describe("v2 turn state goldens (Phase 1.2)", () => {
     const overrides = join(home, ".config/opencode/opencode-model-router.overrides.jsonc");
     mkdirSync(dirname(overrides), { recursive: true });
     writeFileSync(overrides, JSON.stringify({ enforcement: { verify: { background: true } }, ...(routing ? { routing } : {}) }), "utf-8");
+    // The v2 entry (src/v2.ts) sets the build host before its first loadConfig(); this boot goes straight to the plugin.
+    setConfigBuildHost("v2");
     invalidateConfigCache();
     const hooks = await ModelRouterPlugin({
       directory: root,

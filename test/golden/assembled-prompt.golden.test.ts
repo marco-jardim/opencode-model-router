@@ -1,15 +1,34 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
-import { validateConfig } from "../../src/router/config";
 import { assembleSystemPrompt } from "../../src/router/protocol";
 import type { RouterConfig } from "../../src/index";
+import { bundledOnUnsetHost, bundledOnV2 } from "../helpers/bundled-config";
 
 describe("assembled-prompt golden", () => {
   const raw = JSON.parse(
     readFileSync(join(process.cwd(), "tiers.json"), "utf-8"),
   );
-  const base = validateConfig(raw);
+  // Built as the unset host (and OpenCode v1) builds it: the per-tier defaults fill the bundled tiers that state no costRatio
+  // (1x / 5x / 20x), so the original snapshots below stay pinned byte for byte.
+  const base = bundledOnUnsetHost(raw);
+  // Built as on OpenCode v2: the built-in cost table prices those tiers (4.8x / 17.8x).
+  const v2 = bundledOnV2(raw);
+
+  for (const { label, modelID } of [
+    { label: "claude", modelID: "anthropic/claude-sonnet-4-6" },
+    { label: "undefined", modelID: undefined },
+  ]) {
+    it(`assembled-prompt-v2-anthropic-model-${label}`, () => {
+      const cfg: RouterConfig = { ...v2, activePreset: "anthropic", activeMode: undefined };
+      expect(assembleSystemPrompt(cfg, modelID)).toMatchSnapshot(`assembled-prompt-v2-anthropic-model-${label}`);
+    });
+  }
+
+  it("assembled-prompt-v2-anthropic-enforcement-on", () => {
+    const cfg: RouterConfig = { ...v2, activePreset: "anthropic", activeMode: undefined };
+    expect(assembleSystemPrompt(cfg, "anthropic/claude-sonnet-4-6", true)).toMatchSnapshot("assembled-prompt-v2-anthropic-enforcement-on");
+  });
 
   const modelCases: Array<{ label: string; modelID: string | undefined }> = [
     { label: "claude", modelID: "anthropic/claude-sonnet-4-6" },

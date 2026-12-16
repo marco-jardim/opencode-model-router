@@ -15,7 +15,8 @@
 
 import { readFileSync } from "node:fs";
 import type { RouterConfig, TierConfig } from "../../router/config";
-import { configPath, resolveCandidates, resolveClassifierForPreset, resolveRouting, resolveVariantSteps, validateConfig } from "../../router/config";
+import { configPath, resolveCandidateScores, resolveCandidates, resolveClassifierForPreset, resolveRouting, resolveVariantSteps, tierWithDefaults, validateConfig } from "../../router/config";
+import { anthropicCostFamily } from "../../router/cost-table";
 import { getActiveTiers } from "../../router/protocol";
 import { buildEscalatePolicy } from "../../escalate/ladder";
 import type { TierVariantInfo } from "../../escalate/ladder";
@@ -23,7 +24,7 @@ import { DEFAULT_VARIANT, catalogVariantIds, nextVariant, variantCovered, varian
 import type { VariantLadder } from "../../escalate/variants";
 import { CLASS_STATIC_TIER } from "../classify/types";
 import { isUnpriced, selectPriceEntry } from "../outcomes/cost";
-import type { RoleStatsTable } from "../outcomes/types";
+import type { CapabilityStatsRow, RoleStatsTable } from "../outcomes/types";
 import { resolveRoleTable } from "../../router/roles";
 
 // ---------------------------------------------------------------------------
@@ -48,6 +49,8 @@ export const FINDING_IDS = [
   "attempts-without-variants",
   "unpriced-model",
   "subscription-pricing",
+  "dominated-rung",
+  "capability-evidence",
   "native-role-unmatched-rung",
   "tier-agent-unavailable",
   "classifier-model-missing",
@@ -82,6 +85,8 @@ export const FINDING_TARGET: Readonly<Record<FindingId, FindingTarget>> = {
   "attempts-without-variants": "router",
   "unpriced-model": "router",
   "subscription-pricing": "router",
+  "dominated-rung": "router",
+  "capability-evidence": "router",
   "native-role-unmatched-rung": "router",
   "tier-agent-unavailable": "router",
   "classifier-model-missing": "router",
@@ -273,7 +278,16 @@ export interface AdvisorExtras {
   readonly unknownBindings?: Readonly<{ fresh: number; resumed: number }>;
   /** Process-lifetime orphan actions, independent of the decision-log window. */
   readonly orphanCounters?: Readonly<{ refused: number; lost: number }>;
+  /** OpenCode v2 only: `summarizeCapability` over the same window; `null`/absent = no statistics (and always absent on v1). */
+  readonly capabilityStats?: readonly CapabilityStatsRow[] | null;
 }
+
+/** `capability-evidence`: fewest first-attempt verdicts each of two rungs needs before they are compared. */
+export const CAPABILITY_EVIDENCE_MIN_SAMPLES = 20;
+/** `capability-evidence`: how much higher the lower-scored rung's pass rate must be (absolute, 0.10 = ten points). */
+export const CAPABILITY_EVIDENCE_MIN_GAP = 0.1;
+/** `capability-evidence`: the one-sided two-proportion z the gap must reach (1.64 ≈ 95 %). */
+export const CAPABILITY_EVIDENCE_MIN_Z = 1.64;
 
 /** A role whose budget ran out in at least this share of its dispatches (and at least {@link ROLE_STATS_MIN_DISPATCHES} of them) has a budget that is too low. */
 export const ROLE_BUDGET_LOW_SHARE = 0.2;
@@ -419,7 +433,11 @@ const variantWithEffort: Check = ({ cfg, byRef }) => {
       severity: "warning",
       subject: name,
       message: `Tier ${name} sets variant ${tier.variant} together with ${[tier.effort !== undefined ? "effort" : null, tier.thinking !== undefined ? "thinking" : null, tier.reasoning !== undefined ? "reasoning" : null].filter((s) => s !== null).join("/")}: effort is delivered by the effort path only, so the tier has no variant steps, and an escalation across it starts a fresh session instead of resuming the child. Drop the effort setting from the tier and list its variants as \`candidates\`${
-        snippet === null ? "" : " (snippet: the variants the catalog offers above it; give each higher rung its own costRatio, it inherits the tier's otherwise, which understates it)"
+        snippet === null
+          ? ""
+          : anthropicCostFamily(tier.model) !== undefined
+            ? " (snippet: the variants the catalog offers above it; a rung whose variant is an effort level is priced from the built-in cost table, give any other rung its own costRatio, it inherits the tier's otherwise, which understates it)"
+            : " (snippet: the variants the catalog offers above it; give each higher rung its own costRatio, it inherits the tier's otherwise, which understates it)"
       }.`,
       snippet,
     });
@@ -582,6 +600,98 @@ const pricing: Check = ({ cfg, byRef }) => {
       message: `Provider${subscription.length > 1 ? "s" : ""} ${subscription.join(", ")} ${subscription.length > 1 ? "are" : "is a"} subscription provider${subscription.length > 1 ? "s" : ""}: catalog prices are not what is billed, so the engine uses them as relative weights only.`,
       snippet: null,
     });
+  }
+  return findings;
+};
+
+/**
+ * OpenCode v2 only (the built-in capability scores exist on v2 alone): a rung that costs more than another rung of the active preset
+ * without a higher capability score. A rung with no score (a model the built-in table does not cover, or any rung off v2) is never
+ * compared. Each dominated rung is reported once, against the cheapest rung that dominates it. The scores and prices are external
+ * data, so this is `info`: listed in `/router`, never in a notice.
+ */
+const dominatedRung: Check = ({ cfg }) => {
+  interface Scored { readonly tier: string; readonly key: string; readonly cost: number; readonly score: number }
+  const rungs: Scored[] = [];
+  const seen = new Set<string>();
+  for (const name of Object.keys(getActiveTiers(cfg) ?? {})) {
+    const candidates = resolveCandidates(name, cfg);
+    const scores = resolveCandidateScores(name, cfg);
+    candidates.forEach((rung, index) => {
+      const score = scores[index];
+      if (score === undefined) return;
+      const key = `${rung.model}#${rung.variant ?? DEFAULT_VARIANT}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      rungs.push({ tier: name, key, cost: rung.costRatio, score });
+    });
+  }
+  const findings: RawFinding[] = [];
+  for (const a of rungs) {
+    let best: Scored | undefined;
+    for (const b of rungs) {
+      if (b.cost >= a.cost || b.score < a.score) continue;
+      if (best === undefined || b.cost < best.cost || (b.cost === best.cost && b.score > best.score)) best = b;
+    }
+    if (best === undefined) continue;
+    findings.push({
+      id: "dominated-rung",
+      severity: "info",
+      subject: a.tier,
+      message: `${a.key} (${a.cost}x, score ${a.score}) is dominated by ${best.key} (${best.cost}x, score ${best.score}): it costs more without a higher capability score. The scores are the Artificial Analysis Intelligence Index, the costs the built-in price table; both are external data.`,
+      snippet: null,
+    });
+  }
+  return findings;
+};
+
+/** One-sided two-proportion z (pooled variance) for "rate 1 exceeds rate 2"; `0` when the pooled rate is 0 or 1 (no variance, no evidence). */
+export function twoProportionZ(passes1: number, n1: number, passes2: number, n2: number): number {
+  if (n1 <= 0 || n2 <= 0) return 0;
+  const pooled = (passes1 + passes2) / (n1 + n2);
+  const se = Math.sqrt(pooled * (1 - pooled) * (1 / n1 + 1 / n2));
+  return se > 0 ? (passes1 / n1 - passes2 / n2) / se : 0;
+}
+
+/**
+ * OpenCode v2 only (`extras.host === "v2"`, and the built-in capability scores exist on v2 alone): first-attempt verdicts that
+ * contradict the scores. For two scored rungs of the active preset and one task class, each with at least
+ * {@link CAPABILITY_EVIDENCE_MIN_SAMPLES} first-attempt verdicts, it reports the one with the LOWER score when its pass rate is
+ * higher by {@link CAPABILITY_EVIDENCE_MIN_GAP} or more and the one-sided two-proportion z reaches {@link CAPABILITY_EVIDENCE_MIN_Z}.
+ * Says nothing otherwise (no statistics, unknown host, an unscored rung, too few samples). The scores are external data, so `info`.
+ */
+const capabilityEvidence: Check = ({ cfg, extras }) => {
+  const stats = extras.capabilityStats;
+  if (extras.host !== "v2" || stats === undefined || stats === null || stats.length === 0) return [];
+  const scores = new Map<string, number>();
+  for (const name of Object.keys(getActiveTiers(cfg) ?? {})) {
+    const candidates = resolveCandidates(name, cfg);
+    const ofRung = resolveCandidateScores(name, cfg);
+    candidates.forEach((rung, index) => {
+      const score = ofRung[index];
+      const key = `${rung.model}#${rung.variant ?? DEFAULT_VARIANT}`;
+      if (score !== undefined && !scores.has(key)) scores.set(key, score);
+    });
+  }
+  const eligible = stats.filter((row) => row.n >= CAPABILITY_EVIDENCE_MIN_SAMPLES && scores.has(row.ref));
+  const findings: RawFinding[] = [];
+  for (const low of eligible) {
+    for (const high of eligible) {
+      if (low.class !== high.class) continue;
+      const lowScore = scores.get(low.ref) as number;
+      const highScore = scores.get(high.ref) as number;
+      if (lowScore >= highScore) continue;
+      if (low.passes / low.n - high.passes / high.n < CAPABILITY_EVIDENCE_MIN_GAP - 1e-9) continue;
+      if (twoProportionZ(low.passes, low.n, high.passes, high.n) < CAPABILITY_EVIDENCE_MIN_Z) continue;
+      const pct = (row: CapabilityStatsRow): string => `${Math.round(100 * row.rate)}%`;
+      findings.push({
+        id: "capability-evidence",
+        severity: "info",
+        subject: low.class,
+        message: `For ${low.class} tasks, ${low.ref} (score ${lowScore}) passed ${low.passes} of ${low.n} first-attempt verifications (${pct(low)}), more than ${high.ref} (score ${highScore}) with ${high.passes} of ${high.n} (${pct(high)}): the built-in capability scores (Artificial Analysis Intelligence Index, external data) rank them the other way. Evidence, not a verdict: the work routed to each rung differs.`,
+        snippet: null,
+      });
+    }
   }
   return findings;
 };
@@ -818,6 +928,8 @@ const CHECKS: ReadonlyArray<readonly [string, Check]> = [
   ["variant-ladders", variantLadders],
   ["attempts", attemptsWithoutVariants],
   ["pricing", pricing],
+  ["dominated-rung", dominatedRung],
+  ["capability-evidence", capabilityEvidence],
   ["native-roles", nativeRoles],
   ["tier-agents", tierAgents],
   ["classifier-model", classifierModel],
@@ -847,6 +959,7 @@ const CONFIG_SHAPE: ReadonlySet<FindingId> = new Set<FindingId>([
   "covered-tier",
   "variant-ladder-budget",
   "effort-not-offered",
+  "dominated-rung",
 ]);
 
 function stable(value: unknown): string {
@@ -881,7 +994,9 @@ function bundledConfig(cfg: RouterConfig, onError: (check: string, error: unknow
 function isUnmodifiedBundledTier(cfg: RouterConfig, tierName: string, onError: (check: string, error: unknown) => void): boolean {
   const live = cfg.presets[cfg.activePreset]?.[tierName];
   const shipped = bundledConfig(cfg, onError)?.presets[cfg.activePreset]?.[tierName];
-  return live !== undefined && shipped !== undefined && stable(live) === stable(shipped);
+  // Compared with the defaults applied: a bundled tier may omit `costRatio` (the v2 table fills it), and the live
+  // one has it filled by loadConfig.
+  return live !== undefined && shipped !== undefined && stable(tierWithDefaults(tierName, live)) === stable(tierWithDefaults(tierName, shipped));
 }
 
 /**

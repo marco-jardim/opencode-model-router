@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { executorPlatformSupported } from "../executor/platform";
 import { EXECUTOR_LIMITS, type ExecutorConfig, type RunCommandRef } from "../executor/types";
 import { formatRouterLine } from "./build-info";
+import { defaultAnthropicCapability, defaultAnthropicCostRatio } from "./cost-table";
 import { parseJsonc } from "./jsonc";
 import type { DelegateInstructionsPolicy } from "./instructions";
 import type { PluginLogger } from "./logger";
@@ -289,7 +290,8 @@ export type RouterHost = "v1" | "v2";
 /**
  * One rung of a tier's ladder. `model` falls back to the tier's own model;
  * `variant` is NOT inherited (omitted = the model's default variant); `costRatio`
- * falls back to the tier's.
+ * falls back to the tier's own for the tier's own rung, else (v2) to the built-in
+ * Anthropic cost table, else to the tier's.
  */
 export interface TierCandidate {
   model?: string;
@@ -612,6 +614,11 @@ export function setConfigNoticeHost(host: RouterHost | undefined): void {
 /** The host the configs of this process are built for (#80); `undefined` until the v2 entry sets it, built as on v1. */
 let configBuildHost: RouterHost | undefined;
 
+/** The host the configs are being built for right now (see {@link setConfigBuildHost}); a seam for code that sets and restores it. */
+export function getConfigBuildHost(): RouterHost | undefined {
+  return configBuildHost;
+}
+
 /**
  * #80: set by the OpenCode v2 entry (src/v2.ts) before its first loadConfig(). On `v2` a `null` inside an override layer's
  * `presets` removes the inherited key (see {@link mergeLayerData}); otherwise, as on v1, that `null` is a value, which
@@ -878,7 +885,7 @@ function validatePresets(obj: Record<string, unknown>): Record<string, unknown> 
       throw new Error(`tiers.json: preset '${presetName}' must be an object`);
     }
     const tiers = preset as Record<string, unknown>;
-    const presetRungs: PresetRung[] = [];
+    const presetRungs: PresetRungs = { current: [], legacy: [] };
     for (const [tierName, tier] of Object.entries(tiers)) {
       if (typeof tier !== "object" || tier === null) {
         throw new Error(
@@ -930,6 +937,18 @@ function validatePresets(obj: Record<string, unknown>): Record<string, unknown> 
           `tiers.json: preset '${presetName}' tier '${tierName}': effort must be one of ${EFFORT_LEVELS.join(", ")}`,
         );
       }
+      // On v2 a tier's costRatio prices its rung in the router's decisions, and
+      // the built-in table makes the key optional: a stated one must be usable
+      // (v1 keeps ignoring a bad one and falling back to the name's default).
+      if (
+        configBuildHost === "v2" &&
+        t.costRatio !== undefined &&
+        (typeof t.costRatio !== "number" || !Number.isFinite(t.costRatio) || t.costRatio <= 0)
+      ) {
+        throw new Error(
+          `tiers.json: '${presetName}.${tierName}.costRatio' must be a number > 0 (got ${describeValue(t.costRatio)})`,
+        );
+      }
       // Same reasoning as effort: a typo'd style would otherwise load clean and
       // silently fall back to the prescriptive prompt with nothing said.
       if (
@@ -947,31 +966,9 @@ function validatePresets(obj: Record<string, unknown>): Record<string, unknown> 
         );
       }
       const candidates = validateTierCandidates(t, `${presetName}.${tierName}`, tierName);
-      const tierVariant = typeof t.variant === "string" ? t.variant : undefined;
-      const tierCostRatio = tierCostRatioOf(tierName, t.costRatio);
-      if (
-        candidates !== undefined &&
-        candidates.length > 0 &&
-        ownRungProblem(t.model, tierVariant, tierCostRatio, candidates) === undefined
-      ) {
-        candidates.forEach((c, i) =>
-          presetRungs.push({
-            model: c.model ?? t.model as string,
-            variant: c.variant,
-            costRatio: c.costRatio ?? tierCostRatio,
-            source: `${tierName}.candidates[${i}]`,
-            explicit: true,
-          }),
-        );
-      } else {
-        presetRungs.push({
-          model: t.model,
-          variant: tierVariant,
-          costRatio: tierCostRatio,
-          source: `${tierName} (own rung)`,
-          explicit: false,
-        });
-      }
+      const rungs = tierPresetRungs(tierName, t, t.model, candidates);
+      presetRungs.current.push(...rungs.current);
+      presetRungs.legacy.push(...rungs.legacy);
     }
     assertConsistentRungCosts(presetName, presetRungs);
   }
@@ -2467,11 +2464,94 @@ function rungKey(model: string, variant: string | undefined): string {
   return `${model}\u0000${variant ?? ""}`;
 }
 
-/** A tier's own costRatio: the one it states, else the conventional default of its name. */
-function tierCostRatioOf(tierName: string, costRatio: unknown): number {
-  return typeof costRatio === "number" && Number.isFinite(costRatio) && costRatio > 0
-    ? costRatio
-    : tierDefaultsFor(tierName).costRatio;
+/** The keys of a tier (raw or validated) the cost resolution reads. */
+interface CostSource {
+  model?: unknown;
+  variant?: unknown;
+  effort?: unknown;
+  costRatio?: unknown;
+  candidates?: unknown;
+}
+
+/** A usable costRatio: a finite number above 0. */
+function isCostRatio(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/** The built-in Anthropic table's value for a rung; on `v2` only (v1 and an unset host keep the per-tier defaults). */
+function tableCostRatio(model: unknown, variant: unknown, effort: unknown): number | undefined {
+  return configBuildHost === "v2" ? defaultAnthropicCostRatio(model, variant, effort) : undefined;
+}
+
+/**
+ * The built-in capability score of a rung (Artificial Analysis Intelligence Index, see `cost-table.ts`), on `v2`
+ * only: `undefined` on v1, with the host unset, or for a model or effort the table does not cover. A tier's own rung
+ * passes the tier's `effort`; any other rung has none of its own and is looked up by its `variant` only.
+ */
+export function rungCapabilityScore(model: string, variant: string | undefined, effort?: string): number | undefined {
+  return configBuildHost === "v2" ? defaultAnthropicCapability(model, variant, effort) : undefined;
+}
+
+/** The capability score of a tier's own rung, by its `(model, variant, effort)`; see {@link rungCapabilityScore}. */
+export function tierCapabilityScore(tier: TierConfig): number | undefined {
+  return rungCapabilityScore(tier.model, tier.variant, tier.effort);
+}
+
+/**
+ * The `costRatio` the tier's own rung states in its `candidates` (the first entry naming the tier's own
+ * `(model, variant)`, as {@link ownRungProblem} finds it), when it is usable. Tolerates an unvalidated list.
+ */
+function ownRungStatedCost(tier: CostSource): number | undefined {
+  const listed = tier.candidates;
+  if (!Array.isArray(listed) || typeof tier.model !== "string") return undefined;
+  const ownKey = rungKey(tier.model, typeof tier.variant === "string" ? tier.variant : undefined);
+  for (const entry of listed) {
+    if (!isPlainObject(entry)) continue;
+    const model = entry.model === undefined ? tier.model : entry.model;
+    const variant = entry.variant;
+    if (typeof model !== "string" || (variant !== undefined && typeof variant !== "string")) continue;
+    if (rungKey(model, variant) !== ownKey) continue;
+    return isCostRatio(entry.costRatio) ? entry.costRatio : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * A tier's own costRatio: the one it states; else (on v2) the one its own rung states in `candidates`, then the
+ * built-in table's for its `(model, variant, effort)`; else the conventional default of its name.
+ */
+function tierCostRatioOf(tierName: string, tier: CostSource): number {
+  const explicit = tier.costRatio;
+  if (isCostRatio(explicit)) return explicit;
+  if (configBuildHost === "v2") {
+    const own = ownRungStatedCost(tier);
+    if (own !== undefined) return own;
+  }
+  return tableCostRatio(tier.model, tier.variant, tier.effort) ?? tierDefaultsFor(tierName).costRatio;
+}
+
+/** A tier's costRatio as 2.17.0 resolved it: the one it states, else the conventional default of its name (no table). */
+function legacyTierCostRatioOf(tierName: string, tier: CostSource): number {
+  const explicit = tier.costRatio;
+  return isCostRatio(explicit) ? explicit : tierDefaultsFor(tierName).costRatio;
+}
+
+/**
+ * The costRatio of one `candidates` entry: the one it states; the tier's own
+ * when it is the tier's own rung (a rung has one price); else (on v2) the
+ * built-in table's for `(model, variant)`, which has no effort of its own; else
+ * the tier's.
+ */
+function candidateCostRatioOf(
+  tierModel: string,
+  tierVariant: string | undefined,
+  tierCost: number,
+  c: CandidateSpec,
+): number {
+  if (c.costRatio !== undefined) return c.costRatio;
+  const model = c.model ?? tierModel;
+  if (rungKey(model, c.variant) === rungKey(tierModel, tierVariant)) return tierCost;
+  return tableCostRatio(model, c.variant, undefined) ?? tierCost;
 }
 
 /**
@@ -2481,7 +2561,8 @@ function tierCostRatioOf(tierName: string, costRatio: unknown): number {
  * - it must contain the tier's own effective `(model, variant)`: the static choice
  *   has to be one of the rungs, or the engine's degenerate case (D2) would have
  *   nothing to start from;
- * - that rung's `costRatio` is the tier's own, so it must equal it or be omitted.
+ * - that rung's `costRatio` is the tier's own (explicit, else the v2 table's, else
+ *   the name's default), so it must equal it or be omitted.
  *
  * It is a *problem*, not a validation error: a plugin update that changes a
  * bundled tier's variant would otherwise make a user's override file invalid and
@@ -2512,10 +2593,15 @@ function ownRungProblem(
  * Throws for anything malformed; returns the validated entries.
  *
  * - `model` falls back to the tier's own; an omitted `variant` is the model's
- *   default variant; an omitted `costRatio` is the tier's.
+ *   default variant; an omitted `costRatio` is the tier's own for its own rung,
+ *   else (on v2) the built-in table's for a covered Anthropic rung, else the tier's.
  * - No two rungs may name the same effective `(model, variant)`.
- * - Effective `costRatio` must not decrease along the list (QA-1.1-12): the list
- *   is walked upward on failure, and a cheaper later rung is not an escalation.
+ * - Order (QA-1.1-12): the list is walked upward on failure, and a cheaper later rung
+ *   is not an escalation. The error is the 2.17.0 one: the price a pair has without the
+ *   built-in table (the entry's, else the tier's stated one, else the name's default) must
+ *   not decrease, unless on v2 both rungs have a capability score and the later one is no
+ *   weaker. A weaker later rung, or a descent only the table's prices create, is a notice
+ *   ({@link collectPresetLadderNotices}), never an error.
  *
  * The own-rung rules are NOT enforced here: see {@link ownRungProblem}.
  */
@@ -2530,9 +2616,8 @@ function validateTierCandidates(
     throw new Error(`tiers.json: '${label}.candidates' must be an array`);
   }
   const seen = new Map<string, number>();
-  const tierCostRatio = tierCostRatioOf(tierName, tier.costRatio);
+  const tierModel = String(tier.model);
   const specs: CandidateSpec[] = [];
-  const effectiveCosts: number[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const entry: unknown = candidates[i];
     const where = `${label}.candidates[${i}]`;
@@ -2561,7 +2646,7 @@ function validateTierCandidates(
         `tiers.json: '${where}.costRatio' must be a number > 0 (got ${describeValue(costRatio)})`,
       );
     }
-    const effectiveModel = typeof model === "string" ? model : String(tier.model);
+    const effectiveModel = typeof model === "string" ? model : tierModel;
     const key = rungKey(effectiveModel, typeof variant === "string" ? variant : undefined);
     const first = seen.get(key);
     if (first !== undefined) {
@@ -2575,14 +2660,126 @@ function validateTierCandidates(
     if (typeof variant === "string") spec.variant = variant;
     if (typeof costRatio === "number") spec.costRatio = costRatio;
     specs.push(spec);
-    effectiveCosts.push(spec.costRatio ?? tierCostRatio);
   }
-  for (let i = 1; i < effectiveCosts.length; i++) {
-    if (effectiveCosts[i]! < effectiveCosts[i - 1]!) {
-      throw new Error(
-        `tiers.json: '${label}.candidates[${i}]' has costRatio ${effectiveCosts[i]}, lower than candidates[${i - 1}] (${effectiveCosts[i - 1]}): candidates are listed in escalation order, so costRatio must not decrease`,
-      );
+  const rungs = ladderRungsOf(tierName, tier, specs);
+  const verdict = ladderVerdicts(rungs).find((v) => v.kind === "throw");
+  if (verdict !== undefined) {
+    const i = verdict.index;
+    // The prices 2.17.0 gave the pair (no table), so a list that throws here would have thrown before the table.
+    throw new Error(
+      `tiers.json: '${label}.candidates[${i}]' has costRatio ${rungs[i]!.legacyCostRatio}, lower than candidates[${i - 1}] (${rungs[i - 1]!.legacyCostRatio}): candidates are listed in escalation order, so costRatio must not decrease`,
+    );
+  }
+  return specs;
+}
+
+/** One rung of a `candidates` list with the prices and score the ordering rule compares. */
+interface LadderRung {
+  model: string;
+  variant: string | undefined;
+  /** The price in effect (the table's on v2 when nothing states one). */
+  costRatio: number;
+  /** The price 2.17.0 gave it: the entry's, else the tier's stated one, else the name default (no table). */
+  legacyCostRatio: number;
+  /** The built-in capability score (OpenCode v2, covered Anthropic rungs only). */
+  score: number | undefined;
+}
+
+/** The comparable rungs of a tier's `candidates` list; the tier's own rung is scored with the tier's `effort`. */
+function ladderRungsOf(tierName: string, tier: CostSource, specs: readonly CandidateSpec[]): LadderRung[] {
+  const tierModel = String(tier.model);
+  const tierVariant = typeof tier.variant === "string" ? tier.variant : undefined;
+  const tierEffort = typeof tier.effort === "string" ? tier.effort : undefined;
+  const tierCost = tierCostRatioOf(tierName, tier);
+  const legacyTierCost = legacyTierCostRatioOf(tierName, tier);
+  return specs.map((c) => {
+    const model = c.model ?? tierModel;
+    const own = rungKey(model, c.variant) === rungKey(tierModel, tierVariant);
+    return {
+      model,
+      variant: c.variant,
+      costRatio: candidateCostRatioOf(tierModel, tierVariant, tierCost, c),
+      legacyCostRatio: c.costRatio ?? legacyTierCost,
+      score: rungCapabilityScore(model, c.variant, own ? tierEffort : undefined),
+    };
+  });
+}
+
+/**
+ * What the ordering rule makes of each adjacent pair `(index - 1, index)` that is not in order. `throw`: the list
+ * descends in the prices 2.17.0 gave it, and no score excuses that. `weaker`: both rungs are scored and the later one
+ * is weaker, without a 2.17.0 price descent. `price`: a rung has no score, and only table prices make the cost descend.
+ * A pair whose later rung is no weaker by score is in order whatever it costs.
+ */
+function ladderVerdicts(rungs: readonly LadderRung[]): Array<{ index: number; kind: "throw" | "weaker" | "price" }> {
+  const out: Array<{ index: number; kind: "throw" | "weaker" | "price" }> = [];
+  for (let i = 1; i < rungs.length; i++) {
+    const prev = rungs[i - 1]!;
+    const cur = rungs[i]!;
+    const legacyDown = cur.legacyCostRatio < prev.legacyCostRatio;
+    if (prev.score !== undefined && cur.score !== undefined) {
+      if (!(cur.score < prev.score)) continue;
+      out.push({ index: i, kind: legacyDown ? "throw" : "weaker" });
+    } else if (legacyDown) {
+      out.push({ index: i, kind: "throw" });
+    } else if (cur.costRatio < prev.costRatio) {
+      out.push({ index: i, kind: "price" });
     }
+  }
+  return out;
+}
+
+/**
+ * v2: the candidate-order findings that are notices, never errors (see {@link ladderVerdicts}): a later rung weaker
+ * than the one before it by capability score, or a descent in cost that only the built-in table creates. Reads the
+ * tiers as validated, before {@link applyTierDefaults} fills prices in. A tier whose list cannot be read is skipped
+ * (validation already threw on it). `[]` off v2.
+ */
+export function collectPresetLadderNotices(rawPresets: unknown): ConfigNotice[] {
+  if (configBuildHost !== "v2" || !isPlainObject(rawPresets)) return [];
+  const notices: ConfigNotice[] = [];
+  for (const [presetName, preset] of Object.entries(rawPresets)) {
+    if (!isPlainObject(preset)) continue;
+    for (const [tierName, tier] of Object.entries(preset)) {
+      if (!isPlainObject(tier) || typeof tier.model !== "string" || !Array.isArray(tier.candidates)) continue;
+      const specs = readCandidateSpecs(tier.candidates);
+      if (specs === undefined || specs.length === 0) continue;
+      // A list that is ignored (no own rung, or a different price on it) is not walked: nothing to say about its order.
+      const tierVariant = typeof tier.variant === "string" ? tier.variant : undefined;
+      if (ownRungProblem(tier.model, tierVariant, tierCostRatioOf(tierName, tier), specs) !== undefined) continue;
+      const rungs = ladderRungsOf(tierName, tier, specs);
+      for (const { index, kind } of ladderVerdicts(rungs)) {
+        if (kind === "throw") continue;
+        const prev = rungs[index - 1]!;
+        const cur = rungs[index]!;
+        const where = `presets.${presetName}.${tierName}.candidates[${index}]`;
+        notices.push({
+          v2Only: true,
+          message:
+            kind === "weaker"
+              ? `${where} has a lower capability score (${cur.score}) than candidates[${index - 1}] (${prev.score}): candidates are walked upward on failure, so a weaker later rung is not an escalation`
+              : `${where} costs ${cur.costRatio}, lower than candidates[${index - 1}] (${prev.costRatio}), only because the built-in Anthropic cost table prices one of them: candidates are listed in escalation order (state costRatio on the rungs to set the order)`,
+        });
+      }
+    }
+  }
+  return notices;
+}
+
+/** The entries of a `candidates` list when every one is shaped as validation requires, else `undefined`. */
+function readCandidateSpecs(list: readonly unknown[]): CandidateSpec[] | undefined {
+  const specs: CandidateSpec[] = [];
+  for (const entry of list) {
+    if (!isPlainObject(entry)) return undefined;
+    const { model, variant, costRatio } = entry;
+    if (model !== undefined && typeof model !== "string") return undefined;
+    if (variant !== undefined && typeof variant !== "string") return undefined;
+    if (costRatio !== undefined && !isCostRatio(costRatio)) return undefined;
+    const spec: CandidateSpec = {};
+    if (model !== undefined) spec.model = model;
+    if (variant !== undefined) spec.variant = variant;
+    if (costRatio !== undefined) spec.costRatio = costRatio;
+    specs.push(spec);
   }
   return specs;
 }
@@ -2596,6 +2793,81 @@ interface PresetRung {
   source: string;
   /** True for a rung of an explicit `candidates` list (the tier's own implicit rung is not). */
   explicit: boolean;
+  /** True when the user wrote this rung's price down (an entry's costRatio, or the tier's for its own rung). */
+  stated: boolean;
+  /** The tier it belongs to. */
+  tier: string;
+  /** True for the tier's own rung (its price is the tier's `costRatio`). */
+  own: boolean;
+  /** The index in the tier's `candidates` (`undefined` for the own rung standing alone). */
+  index: number | undefined;
+}
+
+/** The rungs of a preset as the one-price check sees them: those of this version, and those 2.17.0 had (no table). */
+interface PresetRungs {
+  current: PresetRung[];
+  legacy: PresetRung[];
+}
+
+/**
+ * The rungs a validated tier adds to its preset's one-price check: its `candidates` when the list is usable next
+ * to the tier's own rung, else that own rung alone. Twice: as this version has them (`current`) and as 2.17.0 had
+ * them, with the prices and the list usability of that version (`legacy`; the same as `current` off v2).
+ */
+function tierPresetRungs(
+  tierName: string,
+  tier: CostSource,
+  tierModel: string,
+  candidates: readonly CandidateSpec[] | undefined,
+): PresetRungs {
+  const tierVariant = typeof tier.variant === "string" ? tier.variant : undefined;
+  const tierCostRatio = tierCostRatioOf(tierName, tier);
+  const legacyTierCost = legacyTierCostRatioOf(tierName, tier);
+  const ownStated = isCostRatio(tier.costRatio) || (configBuildHost === "v2" && ownRungStatedCost(tier) !== undefined);
+  const listed = candidates !== undefined && candidates.length > 0 ? candidates : undefined;
+  const ownRung = (costRatio: number, stated: boolean): PresetRung => ({
+    model: tierModel,
+    variant: tierVariant,
+    costRatio,
+    source: `${tierName} (own rung)`,
+    explicit: false,
+    stated,
+    tier: tierName,
+    own: true,
+    index: undefined,
+  });
+  const current: PresetRung[] =
+    listed !== undefined && ownRungProblem(tierModel, tierVariant, tierCostRatio, listed) === undefined
+      ? listed.map((c, i) => {
+          const own = rungKey(c.model ?? tierModel, c.variant) === rungKey(tierModel, tierVariant);
+          return {
+            model: c.model ?? tierModel,
+            variant: c.variant,
+            costRatio: candidateCostRatioOf(tierModel, tierVariant, tierCostRatio, c),
+            source: `${tierName}.candidates[${i}]`,
+            explicit: true,
+            stated: c.costRatio !== undefined || (own && ownStated),
+            tier: tierName,
+            own,
+            index: i,
+          };
+        })
+      : [ownRung(tierCostRatio, isCostRatio(tier.costRatio))];
+  const legacy: PresetRung[] =
+    listed !== undefined && ownRungProblem(tierModel, tierVariant, legacyTierCost, listed) === undefined
+      ? listed.map((c, i) => ({
+          model: c.model ?? tierModel,
+          variant: c.variant,
+          costRatio: c.costRatio ?? legacyTierCost,
+          source: `${tierName}.candidates[${i}]`,
+          explicit: true,
+          stated: c.costRatio !== undefined,
+          tier: tierName,
+          own: rungKey(c.model ?? tierModel, c.variant) === rungKey(tierModel, tierVariant),
+          index: i,
+        }))
+      : [ownRung(legacyTierCost, isCostRatio(tier.costRatio))];
+  return { current, legacy };
 }
 
 /**
@@ -2605,18 +2877,124 @@ interface PresetRung {
  * choice depend on which tier asked. Only pairs involving an explicit
  * `candidates` entry are checked: several bundled tiers legitimately share one
  * model at different effort levels and ratios, and say nothing about variants.
+ *
+ * `hard` is the first difference among the rungs as 2.17.0 had them (`legacy`: no table, and a `candidates` list
+ * counts only where 2.17.0 used it): an error. Every other difference among the rungs of this version (`current`)
+ * is `soft`: a notice, never an error. On v1 both views are the same, so every difference is hard, as before.
+ * A soft difference where exactly one side states its price gets that price on both sides (`price`, applied by
+ * {@link alignStatedRungPrices}); where both or neither state one, each tier keeps its own.
  */
-function assertConsistentRungCosts(presetName: string, rungs: readonly PresetRung[]): void {
-  const first = new Map<string, PresetRung>();
-  for (const rung of rungs) {
+function rungCostConflicts(presetName: string, rungs: PresetRungs): { hard?: string; soft: SoftConflict[] } {
+  // The pairs 2.17.0 would have refused: the rungs it had (a list it ignored contributes none) at its prices.
+  const legacyConflicts = new Set<string>();
+  const legacyFirst = new Map<string, PresetRung>();
+  for (const rung of rungs.legacy) {
     const key = rungKey(rung.model, rung.variant);
-    const prior = first.get(key);
+    const prior = legacyFirst.get(key);
+    if (prior === undefined) legacyFirst.set(key, rung);
+    else if (prior.costRatio !== rung.costRatio && (prior.explicit || rung.explicit)) legacyConflicts.add(key);
+  }
+  const pairOf = (rung: PresetRung): string => `(model, variant) = (${rung.model}, ${rung.variant ?? "default"})`;
+  const soft: SoftConflict[] = [];
+  const seen = new Map<string, PresetRung>();
+  for (const rung of rungs.current) {
+    const key = rungKey(rung.model, rung.variant);
+    const prior = seen.get(key);
     if (prior === undefined) {
-      first.set(key, rung);
-    } else if (prior.costRatio !== rung.costRatio && (prior.explicit || rung.explicit)) {
-      throw new Error(
-        `tiers.json: preset '${presetName}': (model, variant) = (${rung.model}, ${rung.variant ?? "default"}) has costRatio ${rung.costRatio} in '${rung.source}' but ${prior.costRatio} in '${prior.source}'; within a preset one (model, variant) has one costRatio`,
-      );
+      seen.set(key, rung);
+      continue;
+    }
+    if (prior.costRatio === rung.costRatio || !(prior.explicit || rung.explicit)) continue;
+    if (legacyConflicts.has(key)) {
+      return {
+        hard: `tiers.json: preset '${presetName}': ${pairOf(rung)} has costRatio ${rung.costRatio} in '${rung.source}' but ${prior.costRatio} in '${prior.source}'; within a preset one (model, variant) has one costRatio`,
+        soft: [],
+      };
+    }
+    const price = prior.stated && !rung.stated ? prior.costRatio : rung.stated && !prior.stated ? rung.costRatio : undefined;
+    soft.push({
+      message:
+        `presets.${presetName}: ${pairOf(rung)} costs ${rung.costRatio} in '${rung.source}' but ${prior.costRatio} in '${prior.source}', a difference that the 2.17.0 prices (no built-in Anthropic cost table, a candidates list used only next to a matching own rung) do not have; ` +
+        (price !== undefined
+          ? `the stated price ${price} applies to both`
+          : "each tier keeps its own price (state the same costRatio on both to align them)"),
+      price,
+      rungs: [prior, rung],
+    });
+  }
+  return { soft };
+}
+
+/** A soft price difference of one preset: the notice, the price both sides take (when exactly one states it), and the two rungs. */
+interface SoftConflict {
+  message: string;
+  price: number | undefined;
+  rungs: [PresetRung, PresetRung];
+}
+
+/** Throws the first hard price difference of a preset (see {@link rungCostConflicts}). */
+function assertConsistentRungCosts(presetName: string, rungs: PresetRungs): void {
+  const { hard } = rungCostConflicts(presetName, rungs);
+  if (hard !== undefined) throw new Error(hard);
+}
+
+/** The soft price differences of every preset of a validated config, by preset name (v2 only; `[]` elsewhere). */
+function presetSoftConflicts(cfg: RouterConfig): Array<{ presetName: string; conflicts: SoftConflict[] }> {
+  if (configBuildHost !== "v2") return [];
+  return Object.entries(cfg.presets).map(([presetName, preset]) => {
+    const all: PresetRungs = { current: [], legacy: [] };
+    for (const [tierName, tier] of Object.entries(preset)) {
+      const rungs = tierPresetRungs(tierName, tier, tier.model, tier.candidates);
+      all.current.push(...rungs.current);
+      all.legacy.push(...rungs.legacy);
+    }
+    return { presetName, conflicts: rungCostConflicts(presetName, all).soft };
+  });
+}
+
+/**
+ * v2: the soft price differences of every preset (see {@link rungCostConflicts}), one message each. Reads the tiers
+ * as validated, before {@link applyTierDefaults} fills prices in (which would hide what the user stated).
+ */
+function presetRungCostNotices(cfg: RouterConfig): string[] {
+  return presetSoftConflicts(cfg).flatMap(({ conflicts }) => conflicts.map((c) => c.message));
+}
+
+/**
+ * v2: gives both sides of a soft price difference the one price that exactly one side states, so the price of a
+ * `(model, variant)` does not depend on which tier is asked. Runs before {@link applyTierDefaults} on the validated
+ * config. A tier's own rung takes it as the tier's `costRatio` (the tier's other unpriced rungs keep the price they
+ * had, pinned on their entries); another rung takes it as its entry's `costRatio`. A `candidates` array and its
+ * entries are replaced, never mutated in place (merged layers share them); the tier object itself is written, as
+ * {@link applyTierDefaults} writes it.
+ */
+export function alignStatedRungPrices(cfg: RouterConfig): void {
+  for (const { presetName, conflicts } of presetSoftConflicts(cfg)) {
+    const preset = cfg.presets[presetName]!;
+    for (const conflict of conflicts) {
+      if (conflict.price === undefined) continue;
+      for (const rung of conflict.rungs) {
+        if (rung.stated || rung.costRatio === conflict.price) continue;
+        const tier = preset[rung.tier];
+        if (tier === undefined) continue;
+        if (!rung.own) {
+          const listed = tier.candidates;
+          if (rung.index === undefined || listed === undefined || listed[rung.index] === undefined) continue;
+          tier.candidates = listed.map((c, i) => (i === rung.index ? { ...c, costRatio: conflict.price } : c));
+          continue;
+        }
+        // The tier's own price: pin the price every other unpriced rung of the list has now, then reprice the tier.
+        const oldTierCost = tierCostRatioOf(rung.tier, tier);
+        if (Array.isArray(tier.candidates)) {
+          const ownKey = rungKey(tier.model, tier.variant);
+          tier.candidates = tier.candidates.map((c) =>
+            c.costRatio !== undefined || rungKey(c.model ?? tier.model, c.variant) === ownKey
+              ? c
+              : { ...c, costRatio: candidateCostRatioOf(tier.model, tier.variant, oldTierCost, c) },
+          );
+        }
+        tier.costRatio = conflict.price;
+      }
     }
   }
 }
@@ -2634,7 +3012,7 @@ export function hasExplicitCandidates(tier: TierConfig): boolean {
 export function candidatesProblem(tierName: string, tier: TierConfig): string | undefined {
   const listed = tier.candidates;
   if (listed === undefined || listed.length === 0) return undefined;
-  return ownRungProblem(tier.model, tier.variant, tierCostRatioOf(tierName, tier.costRatio), listed);
+  return ownRungProblem(tier.model, tier.variant, tierCostRatioOf(tierName, tier), listed);
 }
 
 /**
@@ -2984,9 +3362,11 @@ export function warnConfigIssues(
 }
 
 /**
- * Canonical per-tier defaults, keyed by the conventional tier names. These are
- * the same values every bundled preset uses, so a preset defined in an overrides
- * file with only `model` per tier gets a sensible cost ladder and turn budgets.
+ * Canonical per-tier defaults, keyed by the conventional tier names. They are
+ * the last resort of `costRatio` (on v2 the built-in Anthropic cost table comes
+ * first, see {@link tierCostRatioOf}) and the only source of `steps`, so a preset
+ * defined in an overrides file with only `model` per tier gets a sensible cost
+ * ladder and turn budgets.
  */
 const TIER_DEFAULTS: Record<string, { costRatio: number; steps: number }> = {
   fast: { costRatio: 1, steps: 30 },
@@ -3001,17 +3381,46 @@ function tierDefaultsFor(tierName: string): { costRatio: number; steps: number }
 }
 
 /**
- * Fill in `costRatio`/`steps` for any tier that omits them, by tier name. Runs
- * after merge so override-defined presets behave well without restating the
- * conventional values; the effective numbers then show up in `/tiers` and the
- * injected protocol. Bundled presets already set both, so this is a no-op there.
+ * `tier` with `costRatio`/`steps` filled in where it omits them (a copy; `tier`,
+ * its `candidates` array and its entries are never mutated, merged layers share
+ * them). `costRatio`: the built-in table on v2, else the conventional default of
+ * the tier's name (a `costRatio` that is not `undefined` is kept as is, as on v1).
+ * `candidates`: on v2 a rung that is not the tier's own and omits `costRatio` gets
+ * the table's value when it has one (as a new entry), so the ladder runner, which
+ * reads only an explicit `costRatio`, prices it.
  */
-function applyTierDefaults(cfg: RouterConfig): void {
+export function tierWithDefaults(tierName: string, tier: TierConfig): TierConfig {
+  const out: TierConfig = {
+    ...tier,
+    costRatio: tier.costRatio !== undefined ? tier.costRatio : tierCostRatioOf(tierName, tier),
+    steps: tier.steps !== undefined ? tier.steps : tierDefaultsFor(tierName).steps,
+  };
+  const listed = tier.candidates;
+  if (Array.isArray(listed) && listed.length > 0) {
+    const ownKey = rungKey(tier.model, tier.variant);
+    let changed = false;
+    const filled = listed.map((c) => {
+      if (c.costRatio !== undefined || rungKey(c.model ?? tier.model, c.variant) === ownKey) return c;
+      const priced = tableCostRatio(c.model ?? tier.model, c.variant, undefined);
+      if (priced === undefined) return c;
+      changed = true;
+      return { ...c, costRatio: priced };
+    });
+    if (changed) out.candidates = filled;
+  }
+  return out;
+}
+
+/**
+ * Fill in `costRatio`/`steps` for any tier that omits them (see
+ * {@link tierWithDefaults}). Runs after merge so override-defined presets behave
+ * well without restating the conventional values; the effective numbers then
+ * show up in `/tiers` and the injected protocol.
+ */
+export function applyTierDefaults(cfg: RouterConfig): void {
   for (const preset of Object.values(cfg.presets)) {
     for (const [tierName, tier] of Object.entries(preset)) {
-      const d = tierDefaultsFor(tierName);
-      if (tier.costRatio === undefined) tier.costRatio = d.costRatio;
-      if (tier.steps === undefined) tier.steps = d.steps;
+      Object.assign(tier, tierWithDefaults(tierName, tier));
     }
   }
 }
@@ -3726,6 +4135,10 @@ function buildConfig(
     });
   }
 
+  // Before the defaults are filled in: the soft price differences depend on which prices the user stated.
+  for (const message of presetRungCostNotices(cfg)) notices.push({ message, v2Only: true });
+  notices.push(...collectPresetLadderNotices(cfg.presets));
+  alignStatedRungPrices(cfg);
   applyTierDefaults(cfg);
   const rawRouting = isPlainObject(rawUsed) ? rawUsed.routing : undefined;
   // QA-4.1-9, QA-4.1-19: a notice about a v2-only block (background, leases, executor) is not logged on v1
@@ -4438,26 +4851,62 @@ const NO_CANDIDATES: readonly ResolvedCandidate[] = Object.freeze([]);
  *
  * Without `candidates` (or with an empty list) it is exactly one rung: the
  * tier's own `(model, variant, costRatio)`. With `candidates` it is those
- * entries, in order, each completed from the tier: `model` and `costRatio`
- * are inherited when omitted, `variant` is not. An unknown tier yields an
+ * entries, in order, each completed from the tier: `model` is inherited when
+ * omitted, `variant` is not, and `costRatio` is the entry's own, else (on v2) the
+ * built-in table's for a covered Anthropic rung, else the tier's. An unknown tier yields an
  * empty ladder. Never throws.
  */
 export function resolveCandidates(tierName: string, cfg: RouterConfig): readonly ResolvedCandidate[] {
-  const presetName = resolvePresetName(cfg, cfg.activePreset);
-  const preset = presetName !== undefined && Object.hasOwn(cfg.presets, presetName) ? cfg.presets[presetName] : undefined;
-  const tier = preset !== undefined && Object.hasOwn(preset, tierName) ? preset[tierName] : undefined;
+  const tier = activeTierOf(tierName, cfg);
   if (tier === undefined) return NO_CANDIDATES;
 
-  const tierCostRatio = tier.costRatio ?? tierDefaultsFor(tierName).costRatio;
+  const tierCostRatio = tier.costRatio ?? tierCostRatioOf(tierName, tier);
   const rung = (model: string, variant: string | undefined, costRatio: number): ResolvedCandidate =>
     Object.freeze(variant === undefined ? { model, costRatio } : { model, variant, costRatio });
 
-  const listed = tier.candidates;
-  if (listed === undefined || candidatesProblem(tierName, tier) !== undefined || !hasExplicitCandidates(tier)) {
-    return Object.freeze([rung(tier.model, tier.variant, tierCostRatio)]);
-  }
+  const listed = ladderEntries(tierName, tier);
+  if (listed === undefined) return Object.freeze([rung(tier.model, tier.variant, tierCostRatio)]);
   return Object.freeze(
-    listed.map((c) => rung(c.model ?? tier.model, c.variant, c.costRatio ?? tierCostRatio)),
+    listed.map((c) =>
+      rung(c.model ?? tier.model, c.variant, candidateCostRatioOf(tier.model, tier.variant, tierCostRatio, c)),
+    ),
+  );
+}
+
+/** The tier `tierName` of the active preset (own keys only), or `undefined`. */
+function activeTierOf(tierName: string, cfg: RouterConfig): TierConfig | undefined {
+  const presetName = resolvePresetName(cfg, cfg.activePreset);
+  const preset = presetName !== undefined && Object.hasOwn(cfg.presets, presetName) ? cfg.presets[presetName] : undefined;
+  return preset !== undefined && Object.hasOwn(preset, tierName) ? preset[tierName] : undefined;
+}
+
+/** The tier's usable `candidates` list, or `undefined` when its ladder is its own rung alone. */
+function ladderEntries(tierName: string, tier: TierConfig): readonly TierCandidate[] | undefined {
+  const listed = tier.candidates;
+  return listed === undefined || candidatesProblem(tierName, tier) !== undefined || !hasExplicitCandidates(tier)
+    ? undefined
+    : listed;
+}
+
+const NO_SCORES: readonly (number | undefined)[] = Object.freeze([]);
+
+/**
+ * The capability score of each rung of {@link resolveCandidates}, index-aligned with it (the same length, the same
+ * order). The tier's own rung is scored by the tier's `(model, variant, effort)`, any other rung by its
+ * `(model, variant)` only. OpenCode v2 only: on v1 or with the host unset every entry is `undefined`, as is the entry
+ * of a rung the built-in table does not cover. An unknown tier yields `[]`. Never throws.
+ */
+export function resolveCandidateScores(tierName: string, cfg: RouterConfig): readonly (number | undefined)[] {
+  const tier = activeTierOf(tierName, cfg);
+  if (tier === undefined) return NO_SCORES;
+  const listed = ladderEntries(tierName, tier);
+  if (listed === undefined) return Object.freeze([tierCapabilityScore(tier)]);
+  const ownKey = rungKey(tier.model, tier.variant);
+  return Object.freeze(
+    listed.map((c) => {
+      const model = c.model ?? tier.model;
+      return rungKey(model, c.variant) === ownKey ? tierCapabilityScore(tier) : rungCapabilityScore(model, c.variant);
+    }),
   );
 }
 /**

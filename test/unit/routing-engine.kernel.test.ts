@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import {
   DEFAULT_REMAINING_TURNS,
   GIVE_UP_COST,
@@ -12,7 +12,8 @@ import {
   lowerEffortOnSameModel,
 } from "../../src/routing/engine/kernel";
 import { buildLadder, resolveChosen } from "../../src/routing/engine/ladders";
-import { resolveRouting } from "../../src/router/config";
+import { ANTHROPIC_CAPABILITY_TABLE, CAPABILITY_SCORE_PER_RANK } from "../../src/router/cost-table";
+import { resolveRouting, setConfigBuildHost } from "../../src/router/config";
 import type { RouterConfig, TierConfig } from "../../src/router/config";
 import type {
   Candidate,
@@ -1137,5 +1138,182 @@ describe("purity", () => {
     times.sort((x, y) => x - y);
     // Target: <2 ms; 25x margin for coverage instrumentation and shared runners.
     expect(times[Math.floor(runs / 2)]!).toBeLessThan(50);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Capability scores (OpenCode v2): the prior shift and the same-rank never-down
+// ---------------------------------------------------------------------------
+
+describe("capability scores in the kernel (v2): prior shift and same-rank never-down", () => {
+  const SONNET = "anthropic/claude-sonnet-5-5";
+  const HAIKU = "anthropic/claude-haiku-5-5";
+  const FABLE = "anthropic/claude-fable-5-5";
+  const OPUS = "anthropic/claude-opus-5-5";
+  const scored = (id: string, model: string, variant: string, costRatio: number, rank: number, capabilityScore?: number): Candidate =>
+    rung(id, model, variant, costRatio, rank, capabilityScore === undefined ? {} : { capabilityScore });
+
+  afterEach(() => setConfigBuildHost(undefined));
+
+  it("D is the bundled medium -> heavy gap: sonnet#high 41 to opus#xhigh 58", () => {
+    expect(CAPABILITY_SCORE_PER_RANK).toBe(17);
+    expect(ANTHROPIC_CAPABILITY_TABLE.opus.xhigh - ANTHROPIC_CAPABILITY_TABLE.sonnet.high).toBe(CAPABILITY_SCORE_PER_RANK);
+  });
+
+  describe("prior of a rung = priorForOffset(rank - ref + shift - shiftRef), shift = clamp((score - baseScore) / 17, +-0.5)", () => {
+    const R0 = scored("fast", SONNET, "low", 1, 0, 26);
+    const R1 = scored("medium", SONNET, "medium", 5, 1, 31);
+    const R1h = scored("medium", SONNET, "high", 8, 1, 41); // +10/17 = 0.588 -> clamped to +0.5
+    const R1m = scored("medium", SONNET, "mid", 6, 1, 36); // +5/17 = 0.29411764705882354
+    const R1x = scored("medium", HAIKU, "high", 4, 1, 19); // -12/17 = -0.706 -> clamped to -0.5
+    const R2 = scored("heavy", OPUS, "xhigh", 20, 2, 58);
+    const cands = [R0, R1, R1h, R1m, R1x, R2];
+    const ladderOf = (over: Partial<Ladder> = {}): Ladder => ({ ...routerLadder(cands, 1), baseScores: [26, 31, 58], ...over });
+    const priorsOf = (ladder: Ladder, chosen: Candidate, f: TaskFacts = facts()): Map<string, BetaPrior> => {
+      const store = fakeStore();
+      decide(input({ ladder, chosen: chosenOf(chosen), store, facts: f }));
+      return store.priors;
+    };
+    const expectPrior = (priors: Map<string, BetaPrior>, c: Candidate, alpha: number): void => {
+      const prior = priors.get(keyOf(c))!;
+      expect(prior.alpha, keyOf(c)).toBeCloseTo(alpha, 12);
+      expect(prior.beta, keyOf(c)).toBeCloseTo(5 - alpha, 12);
+    };
+
+    it("the class rank is the reference: ranks give the D7 means, scores move a rung by up to half a rank", () => {
+      const priors = priorsOf(ladderOf(), R2);
+      expectPrior(priors, R0, 2.75); // x = -1: 0.55
+      expectPrior(priors, R1, 4); // x = 0: 0.80
+      expectPrior(priors, R1h, 4.125); // x = +0.5: 80 + 2.5 = 82.5 hundredths
+      expectPrior(priors, R1m, 4.073529411764706); // x = 5/17: 80 + 5 * 5/17 = 81.470588...
+      expectPrior(priors, R1x, 3.375); // x = -0.5: 80 - 12.5 = 67.5 hundredths
+      expectPrior(priors, R2, 4.25); // x = +1: 0.85
+    });
+
+    it("a pick with a shifted score does not move the prior while the class rank is the reference", () => {
+      expect(priorsOf(ladderOf(), R1h).get(keyOf(R1))).toEqual({ alpha: 4, beta: 1 });
+    });
+
+    it("no class rank: the pick is the reference, and its own shift cancels (x = rank - ref + shift - shiftRef)", () => {
+      const priors = priorsOf(ladderOf({ classRank: null }), R1h);
+      expectPrior(priors, R1h, 4); // 0 + 0.5 - 0.5
+      expectPrior(priors, R1, 3.375); // 0 + 0 - 0.5 = -0.5
+      expectPrior(priors, R1m, 3.742647058823529); // 0.29411764705882354 - 0.5 = -0.20588235294117646
+      expectPrior(priors, R2, 4.125); // +1 + 0 - 0.5 = +0.5
+      expectPrior(priors, R0, 2.125); // -1 + 0 - 0.5 = -1.5: 80 - 37.5 = 42.5 hundredths
+    });
+
+    it("without scores, or without a base score for the rank, every shift is 0 (integer offsets as before)", () => {
+      const noBase = priorsOf({ ...routerLadder(cands, 1) }, R2);
+      expect(noBase.get(keyOf(R1h))).toEqual({ alpha: 4, beta: 1 });
+      expect(noBase.get(keyOf(R1x))).toEqual({ alpha: 4, beta: 1 });
+      expect(noBase.get(keyOf(R0))).toEqual({ alpha: 2.75, beta: 2.25 });
+      const gap = priorsOf(ladderOf({ baseScores: [26, undefined, 58] }), R2);
+      expect(gap.get(keyOf(R1h))).toEqual({ alpha: 4, beta: 1 });
+      const unscored = [R0, scored("medium", SONNET, "high", 8, 1), R2];
+      const mixed = priorsOf({ ...routerLadder(unscored, 1), baseScores: [26, 31, 58] }, R2);
+      expect(mixed.get(keyOf(unscored[1]!))).toEqual({ alpha: 4, beta: 1 });
+    });
+
+    it("v2 end to end: a tier with sonnet medium / high / xhigh rungs gets the priors of the formula", () => {
+      setConfigBuildHost("v2");
+      const tierOf = (model: string, variant: string, costRatio: number, extra: Partial<TierConfig> = {}): TierConfig => ({ model, variant, costRatio, ...extra });
+      const cfg: RouterConfig = {
+        activePreset: "p",
+        presets: {
+          p: {
+            fast: tierOf(SONNET, "low", 1),
+            medium: tierOf(SONNET, "medium", 5, {
+              candidates: [{ variant: "medium" }, { variant: "high", costRatio: 8 }, { variant: "xhigh", costRatio: 12 }],
+            }),
+            heavy: tierOf(OPUS, "xhigh", 20),
+          },
+        },
+        rules: [],
+        defaultTier: "medium",
+      };
+      const agents: HostAgentInfo[] = ["fast", "medium", "heavy"].map((id) => ({ id, mode: "subagent", hidden: false, permitted: true, grants: ALL_NEEDS }));
+      const ladder = buildLadder({ cfg, routing: { roles: {} }, facts: { class: "implement", needs: [] }, agents });
+      expect(ladder.baseScores).toEqual([26, 31, 58]);
+      expect(ladder.classRank).toBe(1);
+      const byVariant = (tierId: string, variant: string): Candidate => ladder.candidates.find((c) => c.tier === tierId && c.variant === variant)!;
+      const store = fakeStore();
+      decide(input({ ladder, chosen: chosenOf(byVariant("medium", "medium")), store }));
+      expectPrior(store.priors, byVariant("fast", "low"), 2.75);
+      expectPrior(store.priors, byVariant("medium", "medium"), 4);
+      expectPrior(store.priors, byVariant("medium", "high"), 4.125); // 41 - 31 = 10: +0.588 -> +0.5
+      expectPrior(store.priors, byVariant("medium", "xhigh"), 4.125); // 50 - 31 = 19: +1.12 -> +0.5
+      expectPrior(store.priors, byVariant("heavy", "xhigh"), 4.25);
+      // The same config on v1: no scores, every prior is an integer-offset D7 prior.
+      setConfigBuildHost("v1");
+      const plain = buildLadder({ cfg, routing: { roles: {} }, facts: { class: "implement", needs: [] }, agents });
+      expect("baseScores" in plain).toBe(false);
+      const plainStore = fakeStore();
+      decide(input({ ladder: plain, chosen: chosenOf(plain.candidates.find((c) => c.tier === "medium" && c.variant === "medium")!), store: plainStore }));
+      expect(plainStore.priors.get(keyOf(plain.candidates.find((c) => c.tier === "medium" && c.variant === "high")!))).toEqual({ alpha: 4, beta: 1 });
+    });
+  });
+
+  describe("never-down by score at the same rank (risk high, detection none)", () => {
+    const PICK = scored("medium", SONNET, "high", 8, 1, 41);
+    const LOWER = scored("alt", HAIKU, "high", 2, 1, 30); // same rank, lower score
+    const HIGHER = scored("up", FABLE, "high", 3, 1, 62); // same rank, higher score
+    const EQUAL = scored("same", OPUS, "high", 3, 1, 41); // same rank, equal score
+    const BLANK = scored("blank", "openai/gpt-5", "high", 3, 1); // same rank, no score
+    const evidenced = (c: Candidate): [string, number] => [keyOf(c), 10];
+    const run = (over: Partial<DecisionInput> = {}, cands: readonly Candidate[] = [PICK, LOWER, HIGHER, EQUAL, BLANK]) =>
+      decide(input({
+        ladder: routerLadder(cands, 1),
+        chosen: chosenOf(PICK),
+        detection: "none",
+        store: fakeStore({
+          p: Object.fromEntries(cands.map((c) => [keyOf(c), c === PICK ? 0.5 : 0.99])),
+          n: Object.fromEntries(cands.map(evidenced)),
+        }),
+        ...over,
+      }));
+
+    it("a same-rank rung with a lower score is never-down; higher, equal and unscored rungs are not", () => {
+      const d = run();
+      expect(d.pickRank).toBe(1);
+      expect(d.ineligible[keyOf(LOWER)]).toBe("never-down");
+      for (const c of [HIGHER, EQUAL, BLANK]) expect(d.ineligible[keyOf(c)], keyOf(c)).toBeUndefined();
+      expect(d.best?.key).not.toBe(keyOf(LOWER));
+      // LOWER is the cheapest candidate: without the rule it would win.
+      expect(run({ detection: "deterministic" }).best?.key).toBe(keyOf(LOWER));
+    });
+
+    it("the rule needs high risk and no detection, like the rank rule", () => {
+      expect(run({ detection: "grader" }).ineligible[keyOf(LOWER)]).toBeUndefined();
+      expect(run({ detection: "deterministic" }).ineligible[keyOf(LOWER)]).toBeUndefined();
+      expect(run({ facts: facts({ risk: "medium" }) }).ineligible[keyOf(LOWER)]).toBeUndefined();
+    });
+
+    it("an unscored pick, or an unscored candidate, is not compared", () => {
+      const plainPick = scored("medium", SONNET, "high", 8, 1);
+      const d = run({ chosen: chosenOf(plainPick) }, [plainPick, LOWER, HIGHER]);
+      expect(d.ineligible[keyOf(LOWER)]).toBeUndefined();
+      expect(run().ineligible[keyOf(BLANK)]).toBeUndefined();
+    });
+
+    it("a lower rank stays never-down whatever the scores", () => {
+      const below = scored("fast", SONNET, "low", 1, 0, 90);
+      const d = run({}, [PICK, below]);
+      expect(d.ineligible[keyOf(below)]).toBe("never-down");
+    });
+
+    it("the A27 evidence exemption stays rank-only: a higher score at the same rank still needs evidence", () => {
+      const store = fakeStore({
+        p: { [keyOf(PICK)]: 0.5, [keyOf(HIGHER)]: 0.99 },
+        n: { [keyOf(PICK)]: 10, [keyOf(HIGHER)]: 0 },
+      });
+      const d = run({ store, facts: facts({ risk: "medium" }) }, [PICK, HIGHER]);
+      expect(d.ineligible[keyOf(HIGHER)]).toBe("evidence");
+      expect(d.reasonCode).toBe("kept:evidence");
+      // One rank higher it is ungated, as before.
+      const above = scored("heavy", OPUS, "xhigh", 3, 2, 58);
+      const up = run({ store: fakeStore({ p: { [keyOf(PICK)]: 0.5, [keyOf(above)]: 0.99 } }) }, [PICK, above]);
+      expect(up.ineligible[keyOf(above)]).toBeUndefined();
+    });
   });
 });

@@ -13,7 +13,8 @@
  *  - c_k   attempt cost in the decision unit: `costRatio` (ratio) or `expectedAttemptUSD` (usd);
  *  - tax_k orchestrator re-read cost of k's final message (`taxUSD`); 0 until measured, always 0 in
  *          ratio units (there is no USD→ratio exchange rate, so it is never invented);
- *  - p_k   Beta posterior mean of the key, prior `priorForRankOffset(rank(k) − rank(static tier))`;
+ *  - p_k   Beta posterior mean of the key, prior `priorForOffset(rank(k) − rank(static tier) + shift(k) − shift(ref))`, where
+ *          `shift` is the rung's capability score distance from its tier's own rung in ranks (±½ at most; 0 off v2);
  *  - d     `routing.detection[detection]`;
  *  - U     `GIVE_UP_COST[profile][risk]` (fast = 1), times the USD value of one ratio unit in usd.
  *
@@ -31,13 +32,14 @@
  *
  * Pure: no I/O, no clock, no module state. The only reads are the injected store view's
  * `posterior`/`cost`/`classTokenProfile`. Memoisation lives in arrays local to one `decide` call.
- * Every runtime import is a pure module (`outcomes/beta`, `outcomes/cost`, `outcomes/types`, `escalate/variants`).
+ * Every runtime import is a pure module (`outcomes/beta`, `outcomes/cost`, `outcomes/types`, `escalate/variants`, `router/cost-table`).
  */
 
 import type { RoutingProfile } from "../../router/config";
 import { variantPosition } from "../../escalate/variants";
 import type { Need, Risk } from "../classify/types";
-import { PRIOR_STRENGTH, priorForRankOffset } from "../outcomes/beta";
+import { CAPABILITY_SCORE_PER_RANK } from "../../router/cost-table";
+import { PRIOR_STRENGTH, priorForOffset } from "../outcomes/beta";
 import { compareUnit, expectedAttemptUSD, isUnpriced, taxUSD } from "../outcomes/cost";
 import type {
   AgentRef,
@@ -235,6 +237,27 @@ export function lowerEffortOnSameModel(
   return cPos === null || pPos === null || cPos < pPos;
 }
 
+/** The most a capability score moves a rung within its rank, in ranks (either way). */
+const MAX_CAPABILITY_SHIFT = 0.5;
+
+/**
+ * How far a rung sits above (+) or below (−) its tier's own rung, in ranks: `(score − baseScore(rank)) / D`, clamped to ±½,
+ * with `D` = {@link CAPABILITY_SCORE_PER_RANK}. 0 when the rung or the tier's own rung has no score (always off OpenCode v2).
+ */
+function capabilityShift(candidate: Pick<Candidate, "rank" | "capabilityScore">, baseScores: Ladder["baseScores"]): number {
+  const score = candidate.capabilityScore;
+  const base = baseScores?.[candidate.rank];
+  if (!isFiniteNumber(score) || !isFiniteNumber(base)) return 0;
+  return Math.min(MAX_CAPABILITY_SHIFT, Math.max(-MAX_CAPABILITY_SHIFT, (score - base) / CAPABILITY_SCORE_PER_RANK));
+}
+
+/** Both rungs are scored and `candidate`'s score is strictly below `pick`'s: a lower rung at the same rank. */
+function scoredBelow(candidate: Pick<Candidate, "capabilityScore">, pick: Pick<Candidate, "capabilityScore">): boolean {
+  const a = candidate.capabilityScore;
+  const b = pick.capabilityScore;
+  return isFiniteNumber(a) && isFiniteNumber(b) && a < b;
+}
+
 /** D5 `tokenSamples`: the key's own token samples, else the class-pooled profile's (1.3, C1). */
 function tokenSamples(stats: CostStats | null, profile: TokenMeans | null): number {
   if (stats !== null && stats.tokens.n >= 1) return stats.tokens.n;
@@ -255,7 +278,7 @@ function tokenSamples(stats: CostStats | null, profile: TokenMeans | null): numb
  * its permissions cover `facts.needs` (A11), it is not below `floorRank`, and when `risk == high &&
  * detection == none` (D9 "never down", A34) it is neither below the pick's CAPABILITY rank
  * ({@link capabilityRank}, not the pick's capped candidate rank) nor the pick's own model on a lower-effort
- * variant ({@link lowerEffortOnSameModel}). The A24/A27 "strictly higher rank" exemption from the evidence
+ * variant ({@link lowerEffortOnSameModel}) nor, on v2, a same-rank rung with a lower capability score than the pick's. The A24/A27 "strictly higher rank" exemption from the evidence
  * gate is measured against the same capability rank.
  *
  * Class trust (1.2 → 1.4 handoff): below `minClassConfidence` the store is not read at all — no
@@ -323,10 +346,15 @@ export function decide(input: DecisionInput): Decision {
   const referenceRank = trusted
     ? (ladder.classRank ?? chosenRank ?? 0)
     : (chosenRank ?? ladder.classRank ?? 0);
+  // Capability shift (OpenCode v2, scored rungs only): a rung's score moves its offset by up to half a rank, relative to the
+  // reference's own shift when the reference is the pick (the class rank is a tier, shift 0). No score → integer offsets, as before.
+  const referenceIsPick = chosenRank !== null && !(trusted && ladder.classRank !== null);
+  const referenceShift = referenceIsPick ? capabilityShift(cands[chosenIndex]!, ladder.baseScores) : 0;
   const p = new Float64Array(total);
   const evidence = new Float64Array(total);
   for (let k = 0; k < total; k++) {
-    const prior = priorForRankOffset(all[k]!.rank - referenceRank);
+    const candidate = all[k]!;
+    const prior = priorForOffset(candidate.rank - referenceRank + capabilityShift(candidate, ladder.baseScores) - referenceShift);
     const priorMean = prior.alpha / (prior.alpha + prior.beta);
     if (store === null) {
       p[k] = priorMean;
@@ -479,8 +507,14 @@ export function decide(input: DecisionInput): Decision {
     if (usable[k] !== 1 || !isFiniteNumber(C[k])) why = "invalid-cost";
     else if (!coversNeeds(cand.grants, facts.needs)) why = "needs";
     else if (floorRank !== null && cand.rank < floorRank) why = "floor";
-    else if (neverDown && pickRank !== null && (cand.rank < pickRank || (cand.rank === pickRank && lowerEffortOnSameModel(cand, input.chosen)))) {
-      why = "never-down"; // A34: below the pick's capability rank, or the pick's model on a lower variant at its rank (QA-G-B1/B6)
+    else if (
+      neverDown && pickRank !== null
+      && (cand.rank < pickRank
+        || (cand.rank === pickRank && (lowerEffortOnSameModel(cand, input.chosen) || scoredBelow(cand, cands[chosenIndex]!))))
+    ) {
+      // A34: below the pick's capability rank, the pick's model on a lower variant at its rank (QA-G-B1/B6), or (v2) a rung
+      // at the pick's rank with a lower capability score.
+      why = "never-down";
     }
     if (why !== null) {
       if (!Object.prototype.hasOwnProperty.call(ineligible, keys[k]!)) ineligible[keys[k]!] = why;
@@ -632,9 +666,12 @@ function seededDraws(seed: string): () => number {
   };
 }
 
-/** `a` sits strictly above `b` on the escalate ladder: a higher rank, or `b`'s own model on a higher-effort variant at its rank. */
+/**
+ * `a` sits strictly above `b` on the escalate ladder: a higher rank, or at the same rank `b`'s own model on a higher-effort
+ * variant, or (v2) a rung with a higher capability score (both scored).
+ */
 function rungAbove(a: Candidate, b: Candidate): boolean {
-  return a.rank > b.rank || (a.rank === b.rank && lowerEffortOnSameModel(b, a));
+  return a.rank > b.rank || (a.rank === b.rank && (lowerEffortOnSameModel(b, a) || scoredBelow(b, a)));
 }
 
 /** First candidate of the first window tier at or above `rank` that has one, else of the highest tier that has one. */
