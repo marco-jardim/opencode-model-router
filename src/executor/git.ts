@@ -138,21 +138,36 @@ export interface GitContext {
   conversion: { autocrlf: string | null; eol: string | null };
 }
 
+function slotExcludesPath(executorHome: string): string {
+  return join(executorHome, "git", "slot-excludes");
+}
+
+function slotViewGitArgs(excludesFile: string): string[] {
+  return ["-c", "core.longpaths=true", "-c", `core.excludesFile=${excludesFile}`, "-c", "submodule.recurse=false"];
+}
+
+/** GitOps prepares the excludes file before creating a slot. Keep it off the owner's checkout and its dirty checks. */
+export function withSlotGitView(git: GitRunner, executorHome: string): GitRunner {
+  const prefix = slotViewGitArgs(slotExcludesPath(executorHome));
+  return { run: (args, opts) => git.run([...prefix, ...args], opts) };
+}
+
 /**
  * `hardeningArgs()` (git-tools) then, in this order (a later `-c` wins over the NUL hooksPath it sets):
- * core.longpaths, core.hooksPath, core.excludesFile, core.editor, sequence.editor, the signing switches, the
- * rebase/merge switches, rerere, submodule.recurse, advice.detachedHead, user.useConfigOnly, then core.autocrlf and
+ * the slot view, core.hooksPath, core.editor, sequence.editor, the signing switches, the
+ * rebase/merge switches, rerere, advice.detachedHead, user.useConfigOnly, then core.autocrlf and
  * core.eol when the snapshot has them. The repository-only driver blanking is the runner's ({@link withRepositoryDrivers}).
  */
 export function executorGitArgs(c: GitContext): string[] {
   const args = [
     ...hardeningArgs(),
-    "-c", "core.longpaths=true", "-c", `core.hooksPath=${c.hooksPath}`, "-c", `core.excludesFile=${c.excludesFile}`,
+    ...slotViewGitArgs(c.excludesFile),
+    "-c", `core.hooksPath=${c.hooksPath}`,
     "-c", "core.editor=:", "-c", "sequence.editor=:",
     "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "tag.forceSignAnnotated=false",
     "-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "-c", "rebase.autoSquash=false",
     "-c", "merge.autoStash=false",
-    "-c", "rerere.enabled=false", "-c", "submodule.recurse=false", "-c", "advice.detachedHead=false",
+    "-c", "rerere.enabled=false", "-c", "advice.detachedHead=false",
     "-c", "user.useConfigOnly=true",
   ];
   if (c.conversion.autocrlf !== null) args.push("-c", `core.autocrlf=${c.conversion.autocrlf}`);
@@ -898,7 +913,7 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   const gitHome = join(d.executorHome, "git");
   // #215: a regular file, not the former `no-hooks` directory (an old home keeps that one, unused).
   const hooksPath = join(gitHome, "hooks-off");
-  const excludesFile = join(gitHome, "slot-excludes");
+  const excludesFile = slotExcludesPath(d.executorHome);
   const refFormatCache = new Map<string, boolean>();
   let versionCache: string | undefined;
   let contextPromise: Promise<OpsContext> | undefined;

@@ -21,7 +21,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createGitOps, createGitRunner, formatCommitMessage, lineEndingArgs, readCommitIdentity, snapshotSlotWork, withRepositoryDrivers, type GitOps } from "../../src/executor/git";
+import { createGitOps, createGitRunner, formatCommitMessage, lineEndingArgs, readCommitIdentity, snapshotSlotWork, withRepositoryDrivers, withSlotGitView, type GitOps } from "../../src/executor/git";
 import { commitTaskInSlot } from "../../src/executor/runtime";
 import { hardeningArgs } from "../../src/router/git-tools";
 import { createSlotPool, markerPath, slotLockReason } from "../../src/executor/slots/pool";
@@ -740,8 +740,33 @@ describe("slot work under the user's global core.autocrlf=true", () => {
     const path = join(base, `slots-${name}`, slotName);
     await ops.worktreeAdd(path, c1, slotLockReason(PLAN, slotName));
     expect(read(join(path, "a.txt")), "GitOps checks the slot out with the user's conversion").toBe("one\r\ntwo\r\nthree\r\n");
-    return { repo, c1, path, userGit, shared: runner(true), bare: runner(false) };
+    return { repo, c1, path, userGit, home, ops, shared: runner(true), bare: runner(false) };
   }
+
+  it.each(["task", "wip"])("the %s save stages only what GitOps sees in the slot (#315)", async kind => {
+    const s = await crlfSlot(`excludes-${kind}`, "slot-1");
+    const slotGit = withSlotGitView(s.shared, s.home);
+    const identity = () => readCommitIdentity(s.userGit, s.repo);
+    const branch = `excludes-${kind}`;
+    mkdirSync(join(s.path, "node_modules", "dep"), { recursive: true });
+    const vendored = join(s.path, "node_modules", "vendored.js");
+    writeFileSync(vendored, "// tracked\n");
+    const baseCommit = commitAll(s.path, "vendor a dependency");
+    const slot = { slot: "slot-1", path: s.path, planId: PLAN, owner: "task-1", commit: baseCommit };
+    const save = () => kind === "task"
+      ? commitTaskInSlot(slotGit, { slot, branch, message: "edit a.txt", timeoutMs: 30_000, identity })
+      : snapshotSlotWork(slotGit, { cwd: s.path, ref: branch, message: "wip", trailer: "Omr-Wip: test", timeoutMs: 30_000, identity });
+    writeFileSync(join(s.path, "node_modules", "dep", "index.js"), "// installed\n");
+    writeFileSync(join(s.path, ".omr-lfs-leftover"), "x\n");
+    expect(await s.ops.statusPorcelain(s.path)).toEqual([]);
+    expect.soft(await save()).toEqual(kind === "task" ? { changed: false } : { saved: false, reason: "clean" });
+    writeFileSync(join(s.path, "a.txt"), "edited\r\n");
+    writeFileSync(vendored, "// edited\n");
+    const expected = ["a.txt", "node_modules/vendored.js"];
+    expect((await s.ops.statusPorcelain(s.path)).map(e => e.path)).toEqual(expected);
+    await save();
+    expect(git(s.repo, "diff", "--name-only", baseCommit, branch).split("\n")).toEqual(expected);
+  }, 30_000);
 
   it("the WIP save does not take the CRLF checkout for a change when git reads the file by content", async () => {
     const s = await crlfSlot("crlf-wip", "slot-1");

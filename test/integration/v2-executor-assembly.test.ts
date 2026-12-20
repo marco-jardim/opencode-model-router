@@ -868,6 +868,25 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     await vi.waitFor(() => expect(seen.value).toEqual({ branch: expected, path: value.integration.worktree, head: expected }), { timeout: GIT_WORK_MS });
   }, LAUNCH_TEST_MS);
 
+  it("keeps the slot excludes off the owner's checkout (#315)", async () => {
+    const fixture = await repository();
+    await configure(fixture.root, fixture.slotsRoot);
+    await seed(fixture, plan(fixture));
+    const { deps } = built(await boot(fixture.repo));
+    const slot = await deps.slotsFor!("plan-a").acquire("plan-a", "plan:plan-a:T1", fixture.base);
+    await mkdir(join(fixture.root, "git"), { recursive: true });
+    await writeFile(join(fixture.root, "git", "ignore"), ".idea/\n"); // XDG_CONFIG_HOME
+    for (const cwd of [fixture.repo, slot.path]) {
+      for (const dir of [".idea", "node_modules"]) {
+        await mkdir(join(cwd, dir), { recursive: true });
+        await writeFile(join(cwd, dir, "local"), "local\n");
+      }
+    }
+    const status = ["status", "--porcelain", "--untracked-files=all"];
+    expect((await deps.slotGit!.run(status, { cwd: slot.path, timeoutMs: GIT_WORK_MS })).stdout.trim()).toBe("?? .idea/local");
+    expect((await deps.git.run(status, { cwd: fixture.repo, timeoutMs: GIT_WORK_MS })).stdout.trim()).toBe("?? node_modules/local");
+  }, GIT_WORK_MS);
+
   it("A11: the assembly lease port finds a slot lease from the repository toplevel", async () => {
     const fixture = await repository();
     await configure(fixture.root, fixture.slotsRoot);

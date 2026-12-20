@@ -649,6 +649,8 @@ export interface RuntimeDeps {
   routes: RouteResolver;
   verifier: PlanTaskVerifier;
   git: GitRunner;
+  /** The shared runner with GitOps' slot settings, only for task commits and WIP saves. */
+  slotGit?: GitRunner;
   /** User-mode config read, validated and cached by readCommitIdentity; never enables global config for writes. */
   commitIdentity?: ResolveCommitIdentity;
   hosts: HostSessions;
@@ -2107,7 +2109,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
         await wipHold(p, taskId, slot.slot, `it was quarantined at ${destination} (repository metadata missing)`);
         return "failed";
       }
-      const r = await snapshotSlotWork(d.git, {
+      const r = await snapshotSlotWork(d.slotGit ?? d.git, {
         cwd: slot.path,
         ref,
         message,
@@ -3902,7 +3904,7 @@ export function createExecutorRuntime(d: RuntimeDeps): ExecutorRuntimeHandle {
     try {
       if (p.disposed) return;
       const slotLease = lease;
-      r = await commitTaskInSlot(d.git, {
+      r = await commitTaskInSlot(d.slotGit ?? d.git, {
         slot: lease,
         branch,
         message: `${taskId}: ${t.title} (attempt ${n})`,

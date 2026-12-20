@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cost advisor recognises an unmodified bundled tier when `tiers.json` omits its `costRatio`: both sides of its
   comparison are now taken with the defaults applied (the bundled `anthropic.medium` and `heavy` omit it on v2).
 
+### Fixed
+
+- Task commits and WIP snapshots now respect the slot's Git excludes, keeping untracked dependencies and
+  `.omr-lfs-*` leftovers out of saved work. Changes to tracked files still count. New matching files are ignored
+  even in a directory with tracked files. The owner's checkout keeps its usual ignore rules (#315).
+
 ## [2.17.0] - 2026-12-11
 
 ### Added
