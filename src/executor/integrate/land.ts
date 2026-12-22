@@ -4,7 +4,7 @@
 // Never forces and never creates a non-fast-forward.
 
 import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { hardeningArgs } from "../../router/git-tools";
 import { phaseTagName as gitPhaseTagName } from "../git";
 import type { GitOps } from "../git";
@@ -92,6 +92,22 @@ export function createLander(d: LanderDeps): LanderApi {
     return populated;
   }
 
+  /**
+   * #321: the unconcluded operation in which git refuses a fast-forward: a merge (MERGE_HEAD) or a cherry-pick
+   * (CHERRY_PICK_HEAD). A revert or a bisect does not stop it, so neither is looked for. `--git-path` resolves a linked
+   * worktree's own git directory. A probe that fails decides nothing: the fast-forward then fails in git itself.
+   */
+  async function operationInProgress(toplevel: string): Promise<LandRefusal | null> {
+    const paths = await probe(toplevel, ["rev-parse", "--git-path", "MERGE_HEAD", "--git-path", "CHERRY_PICK_HEAD"]);
+    if (paths.code !== 0) return null;
+    const [mergeHead, pickHead] = paths.stdout.split("\n").map(line => line.replace(/\r$/, ""));
+    if (mergeHead && await exists(resolve(toplevel, mergeHead))) return { reason: "merge-in-progress" };
+    if (!pickHead || !(await exists(resolve(toplevel, pickHead)))) return null;
+    // `cherry-pick --continue` fails on a pick with nothing to commit (exit 0: the index equals HEAD).
+    const staged = await probe(toplevel, ["diff", "--cached", "--quiet"]);
+    return { reason: "cherry-pick-in-progress", continuable: staged.code !== 0 };
+  }
+
   async function inspect(req: LandRequest): Promise<LandInspection> {
     const { toplevel, baseBranch, candidate } = req;
 
@@ -114,6 +130,11 @@ export function createLander(d: LanderDeps): LanderApi {
     // QA-3.2-35: the base already contains the candidate (landed before, or the owner moved on after landing): a no-op that
     // touches nothing, so neither the checked-out branch nor the cleanliness of the owner checkout matters.
     if (baseTip === candidate || await d.igit.isAncestor(toplevel, candidate, baseTip)) return { ok: true, baseTip, noop: true };
+
+    // #321: before the branch and cleanliness checks: `switch` refuses during these operations, and their changes would
+    // otherwise be reported as `dirty` without naming the operation that holds them.
+    const operation = await operationInProgress(toplevel);
+    if (operation !== null) return { ok: false, refusal: operation, baseTip };
 
     // 2. The base branch is checked out in the owner checkout.
     const head = await probe(toplevel, ["symbolic-ref", "-q", "HEAD"]);
@@ -181,7 +202,28 @@ export function createLander(d: LanderDeps): LanderApi {
   function commands(req: LandRequest, refusal: LandRefusal): string[] {
     const t = `git -C "${req.toplevel}"`;
     const merge = `${t} merge --ff-only ${req.candidate}`;
+    // After a finished operation the base branch may have moved on; `--ff-only` then refuses and nothing changes.
+    const then = ["# then:", `${t} switch ${req.baseBranch}`, merge];
     switch (refusal.reason) {
+      case "merge-in-progress":
+        return [
+          "# a merge is in progress; finish it (resolve and `git add` any conflicts first):",
+          `${t} merge --continue`,
+          "# or abandon it:",
+          `${t} merge --abort`,
+          ...then,
+        ];
+      case "cherry-pick-in-progress":
+        return [
+          ...(refusal.continuable
+            ? ["# a cherry-pick is in progress; finish it (resolve and `git add` any conflicts first):", `${t} cherry-pick --continue`,
+              "# or drop this commit:"]
+            : ["# a cherry-pick with nothing to commit is in progress; drop this commit:"]),
+          `${t} cherry-pick --skip`,
+          "# or abandon the whole cherry-pick:",
+          `${t} cherry-pick --abort`,
+          ...then,
+        ];
       case "dirty":
         return [`${t} status --porcelain=v1 --untracked-files=all`, "# commit or stash the changes above, then:", merge];
       case "not-checked-out":
