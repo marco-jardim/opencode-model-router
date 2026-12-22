@@ -111,7 +111,9 @@ export type RevertVerdict = { kind: "ok"; revertHead: string; reverted: string[]
 export interface LandRequest { toplevel: string; baseBranch: string; candidate: string; integrationBranch: string }
 export type LandRefusal = { reason: "toplevel-mismatch"; actual: string } | { reason: "not-checked-out"; head: string | null }
   | { reason: "dirty"; paths: string[] } | { reason: "diverged"; baseTip: string } | { reason: "ignored-overwrite"; paths: string[] }
-  | { reason: "base-missing" };
+  | { reason: "base-missing" }
+  /** #321: the owner checkout has an unconcluded merge or cherry-pick, in which git refuses to fast-forward. */
+  | { reason: "merge-in-progress" } | { reason: "cherry-pick-in-progress"; continuable: boolean };
 export type LandInspection = { ok: true; baseTip: string; noop: boolean } | { ok: false; refusal: LandRefusal; baseTip: string | null };
 /** `lfsLeft` (#227): the LFS files the fast-forward left as pointer files in the owner checkout (absent: none). */
 export type LandOutcome = { kind: "landed"; from: string; to: string; lfsLeft?: readonly LfsPointersLeft[] }

@@ -267,14 +267,17 @@ function structuredRejection(error: unknown): boolean {
 }
 
 /** What to do next after a refusal, by error code. */
-function hint(code: string, action: string, error: unknown): string {
+function hint(code: string, action: string, error: unknown, hasPlanId: boolean): string {
   switch (code) {
     // QA-4.1-16 (round 3): adopt is no way around the user's approval.
     case "E_NOT_OWNER": return "That plan belongs to another session; do not act on it. Adoption is only for a running or paused plan " +
       "whose owning session is gone: then action=adopt planId=<id> takes it over. A plan awaiting approval is never adopted: " +
       "the user approves it in its own session, or it is compiled again.";
     case "E_PLAN_STATE": return "The plan is not in a state that allows this; action=status shows its status.";
-    case "E_LEDGER_NOT_FOUND": return "No such plan; action=status (without planId) shows the plan of this session.";
+    // #323: without a planId the call already asked for this session's plan, so it is never told to ask again.
+    case "E_LEDGER_NOT_FOUND": return hasPlanId
+      ? "No such plan; action=status (without planId) shows the plan of this session."
+      : "This session has no plan; action=compile starts one.";
     case "E_INVALID_INPUT": return "Fix the input and call again.";
     case "E_COMPILE":
       return structuredRejection(error)
@@ -293,11 +296,11 @@ function hint(code: string, action: string, error: unknown): string {
   }
 }
 
-function describeError(action: string, error: unknown): string {
+function describeError(action: string, error: unknown, hasPlanId = true): string {
   if (error instanceof ExecutorError || (error instanceof Error && error.name === "ExecutorError")) {
     const code = (error as { code?: unknown }).code;
     const c = isString(code) ? code : "E_UNKNOWN";
-    const h = hint(c, action, error);
+    const h = hint(c, action, error, hasPlanId);
     return `${PREFIX} ${action} refused (${c}): ${oneLine(error.message, MAX_ERROR)}${h ? ` ${h}` : ""}`;
   }
   const msg = error instanceof Error ? error.message : String(error);
@@ -539,17 +542,19 @@ export async function executeRouterPlan(
   opts?: RouterPlanToolOptions,
 ): Promise<string> {
   let action = "router_plan";
+  let hasPlanId = true;
   try {
     const parsed = parseArgs(rawArgs);
     if (!parsed.ok) return parsed.error;
     action = `action=${parsed.action}`;
+    hasPlanId = parsed.a.planId !== undefined;
     const sessionID = isString(ctx?.sessionID) ? ctx.sessionID : "";
     if (sessionID.length === 0) return `${PREFIX} ${action} refused: no calling session; plans are owned by the session that runs them.`;
     // QA-4.1-10: the approve getter is read lazily, inside compile and residue only.
     const auto = (): boolean => opts?.approve?.() === "auto";
     return await run(runtime, parsed.a, { sessionID, baseDir: projectDir(ctx), auto });
   } catch (error) {
-    return describeError(action, error);
+    return describeError(action, error, hasPlanId);
   }
 }
 

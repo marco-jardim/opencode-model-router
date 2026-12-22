@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cost advisor recognises an unmodified bundled tier when `tiers.json` omits its `costRatio`: both sides of its
   comparison are now taken with the defaults applied (the bundled `anthropic.medium` and `heavy` omit it on v2).
 
+### Fixed
+
+- **Executor: `router_plan action=status` without `planId` in a session with no plan no longer tells the caller to
+  repeat the same call.** The refusal (`no plan for this session`) now says that `action=compile` starts a plan; an
+  unknown `planId` keeps the previous hint (#323).
+- **Executor: landing with a merge or cherry-pick in progress in the owner checkout names it.** It was reported as
+  `git merge failed (exit 128)` (or `dirty`). The landing is now refused as `merge-in-progress` or
+  `cherry-pick-in-progress` with the commands that finish or abandon the operation; a revert or a bisect in progress
+  still lands (#321).
+
 ## [2.17.0] - 2026-12-11
 
 ### Added

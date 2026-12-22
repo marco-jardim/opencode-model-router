@@ -535,6 +535,94 @@ describe("landing on real git (3.2.5)", SLOW, () => {
     expect(detached).toEqual({ ok: false, refusal: { reason: "not-checked-out", head: null }, baseTip: s.c0 });
   });
 
+  /** #321: a `side` branch whose one commit changes `file`, with `main` checked out again. */
+  function sideCommit(s: LandSetup, file: string, content: string): string {
+    git(s.repo, "checkout", "-q", "-b", "side");
+    const sha = commitFiles(s.repo, "side", { [file]: content });
+    git(s.repo, "checkout", "-q", "main");
+    return sha;
+  }
+  const asOwner = ["-c", "user.name=Setup", "-c", "user.email=setup@example.test", "-c", "commit.gpgSign=false"];
+  const gitFails = (repo: string, ...args: string[]): void => expect(() => git(repo, ...asOwner, ...args)).toThrow();
+
+  it("#321: an unconcluded merge with a clean tree is refused by name, and --abort then lands", async () => {
+    const s = landSetup("merge-head");
+    sideCommit(s, "side.txt", "side\n");
+    git(s.repo, ...asOwner, "merge", "-q", "--no-ff", "--no-commit", "-s", "ours", "side");
+    expect(git(s.repo, "status", "--porcelain")).toBe("");
+    const out = await s.lander.fastForward(s.req);
+    expect(out).toEqual({ kind: "refused", refusal: { reason: "merge-in-progress" } });
+    if (out.kind !== "refused") return;
+    const commands = s.lander.commands(s.req, out.refusal).join("\n");
+    expect(commands).toContain("merge --continue");
+    expect(commands).toContain("merge --abort");
+    expect(git(s.repo, "rev-parse", "main")).toBe(s.c0);
+    git(s.repo, "merge", "--abort");
+    expect(await s.lander.fastForward(s.req)).toEqual({ kind: "landed", from: s.c0, to: s.cand });
+  });
+
+  it("#321: a cherry-pick that became empty (clean tree) is refused without --continue, and --skip then lands", async () => {
+    const s = landSetup("pick-empty");
+    const picked = sideCommit(s, "side.txt", "same\n");
+    const base = commitFiles(s.repo, "the same change on main", { "side.txt": "same\n" });
+    // The candidate has to descend from the moved base, so that only the pick stands in the way.
+    git(s.repo, "checkout", "-q", s.req.integrationBranch);
+    git(s.repo, "reset", "-q", "--hard", base);
+    const cand = commitFiles(s.repo, "candidate", { "src/value.txt": "landed\n" });
+    git(s.repo, "checkout", "-q", "main");
+    gitFails(s.repo, "cherry-pick", picked);
+    expect(git(s.repo, "status", "--porcelain")).toBe("");
+    const req: LandRequest = { ...s.req, candidate: cand };
+    const out = await s.lander.fastForward(req);
+    expect(out).toEqual({ kind: "refused", refusal: { reason: "cherry-pick-in-progress", continuable: false } });
+    if (out.kind !== "refused") return;
+    const commands = s.lander.commands(req, out.refusal).join("\n");
+    expect(commands).toContain("cherry-pick --skip");
+    expect(commands).toContain("cherry-pick --abort");
+    expect(commands).not.toContain("--continue");
+    expect(git(s.repo, "rev-parse", "main")).toBe(base);
+    git(s.repo, "cherry-pick", "--skip");
+    expect(await s.lander.fastForward(req)).toEqual({ kind: "landed", from: base, to: cand });
+  });
+
+  it("#321: a conflicted cherry-pick is named instead of `dirty`, with --continue", async () => {
+    const s = landSetup("pick-conflict");
+    const picked = sideCommit(s, "src/value.txt", "theirs\n");
+    const base = commitFiles(s.repo, "ours", { "src/value.txt": "ours\n" });
+    gitFails(s.repo, "cherry-pick", picked);
+    expect(await s.lander.inspect(s.req)).toEqual({ ok: false, refusal: { reason: "cherry-pick-in-progress", continuable: true }, baseTip: base });
+    expect(git(s.repo, "rev-parse", "main")).toBe(base);
+  });
+
+  it("#321: a linked worktree's own MERGE_HEAD is found", async () => {
+    const s = landSetup("merge-linked");
+    sideCommit(s, "side.txt", "side\n");
+    git(s.repo, "checkout", "-q", "--detach");
+    const linked = `${s.repo}-linked`;
+    git(s.repo, "worktree", "add", "-q", linked, "main");
+    git(linked, ...asOwner, "merge", "-q", "--no-ff", "--no-commit", "-s", "ours", "side");
+    const inspection = await s.lander.inspect({ ...s.req, toplevel: linked });
+    expect(inspection).toEqual({ ok: false, refusal: { reason: "merge-in-progress" }, baseTip: s.c0 });
+  });
+
+  it("#321: a revert or a bisect in progress does not stop the fast-forward", async () => {
+    const s = landSetup("revert");
+    // A conflicted revert resolved back to HEAD leaves REVERT_HEAD with a clean tree.
+    const older = commitFiles(s.repo, "one", { "src/value.txt": "one\n" });
+    const base = commitFiles(s.repo, "two", { "src/value.txt": "two\n" });
+    git(s.repo, "checkout", "-q", s.req.integrationBranch);
+    git(s.repo, "reset", "-q", "--hard", base);
+    const cand = commitFiles(s.repo, "candidate", { "src/value.txt": "landed\n" });
+    git(s.repo, "checkout", "-q", "main");
+    gitFails(s.repo, "revert", "--no-edit", older);
+    git(s.repo, "checkout", "-q", "HEAD", "--", "src/value.txt");
+    git(s.repo, "rev-parse", "-q", "--verify", "REVERT_HEAD");
+    git(s.repo, "bisect", "start");
+    expect(git(s.repo, "status", "--porcelain")).toBe("");
+    expect(await s.lander.fastForward({ ...s.req, candidate: cand })).toEqual({ kind: "landed", from: base, to: cand });
+    expect(git(s.repo, "rev-parse", "main")).toBe(cand);
+  });
+
   it("an ignored file where the fast-forward adds a path is refused (git would overwrite it silently)", async () => {
     const s = landSetup("ignored", { "src/value.txt": "landed\n" });
     // Rebuild the candidate so that it force-adds out/gen.txt, a path the base ignores.
