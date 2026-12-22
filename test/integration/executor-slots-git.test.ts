@@ -18,10 +18,10 @@ import {
 } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createGitOps, createGitRunner, formatCommitMessage, lineEndingArgs, readCommitIdentity, snapshotSlotWork, withRepositoryDrivers, type GitOps } from "../../src/executor/git";
+import { createGitOps, createGitRunner, formatCommitMessage, lineEndingArgs, readCommitIdentity, SLOT_EXCLUDES_CONTENT, snapshotSlotWork, withRepositoryDrivers, withSlotGitView, type GitOps } from "../../src/executor/git";
 import { commitTaskInSlot } from "../../src/executor/runtime";
 import { hardeningArgs } from "../../src/router/git-tools";
 import { createSlotPool, markerPath, slotLockReason } from "../../src/executor/slots/pool";
@@ -533,12 +533,15 @@ describe("slot pool on real git", () => {
   });
 
   it("reset: tracked edits and untracked files are gone, node_modules and .venv are kept, no reinstall", async () => {
+    await withSlotGitView(createGitRunner({ mode: "hardened", toplevel: s.repo }), s.home)
+      .run(["status", "--porcelain"], { cwd: slot, timeoutMs: 30_000, env: { XDG_CONFIG_HOME: emptyHome } });
     writeFileSync(join(slot, "src", "app.txt"), "edited\n");
     writeFileSync(join(slot, "requirements.txt"), "edited\n");
     writeFileSync(join(slot, "untracked.txt"), "x\n");
     mkdirSync(join(slot, "scratch", "deep"), { recursive: true });
     writeFileSync(join(slot, "scratch", "deep", "f.txt"), "x\n");
     await s.pool.reset("slot-1", c2);
+    expect(read(join(s.home, "git", "slot-excludes"))).toBe(SLOT_EXCLUDES_CONTENT);
     expect(await s.ops.revParse(slot, "HEAD")).toBe(c2);
     expect(read(join(slot, "src", "app.txt"))).toBe("two\n");
     expect(read(join(slot, "requirements.txt"))).toBe(read(join(FIXTURES, "py-pip", "requirements.txt")));
@@ -740,8 +743,82 @@ describe("slot work under the user's global core.autocrlf=true", () => {
     const path = join(base, `slots-${name}`, slotName);
     await ops.worktreeAdd(path, c1, slotLockReason(PLAN, slotName));
     expect(read(join(path, "a.txt")), "GitOps checks the slot out with the user's conversion").toBe("one\r\ntwo\r\nthree\r\n");
-    return { repo, c1, path, userGit, shared: runner(true), bare: runner(false) };
+    return { repo, c1, path, userGit, home, ops, shared: runner(true), bare: runner(false) };
   }
+
+  it.each(["task", "wip"])("the %s save keeps new vendored files and respects user ignores (#315)", async kind => {
+    const s = await crlfSlot(`excludes-${kind}`, "slot-1");
+    const env = { HOME: s.home, XDG_CONFIG_HOME: kind === "task" ? join(s.home, "xdg") : "" };
+    const ignore = join(env.XDG_CONFIG_HOME || join(s.home, ".config"), "git", "ignore");
+    mkdirSync(dirname(ignore), { recursive: true });
+    writeFileSync(ignore, "\uFEFF.idea/\r\n.DS_Store\r\n/private.egg-info/");
+    const view = withSlotGitView(s.shared, s.home);
+    const slotGit: GitRunner = { run: (args, opts) => view.run(args, { ...opts, env }) };
+    const identity = () => readCommitIdentity(s.userGit, s.repo);
+    const branch = `excludes-${kind}`;
+    const put = (file: string, text = "new\n") => {
+      const path = join(s.path, file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+    };
+    git(s.path, "config", "core.ignoreCase", String(kind === "task"));
+    const dirs = ["fixtures/node_modules", "pkg.egg-info", ".yarn/cache", "packages/[id]/node_modules", "Mixed.EGG-INFO"];
+    if (kind === "wip") dirs.push(".OMR-LFS-vendor.egg-info"); // case-sensitive: only the egg-info rule matches
+    for (const dir of [...dirs, "private.egg-info", ".omr-lfs-backup.egg-info"]) put(`${dir}/tracked`);
+    put(".gitignore", "*.secret\n");
+    const baseCommit = commitAll(s.path, "vendor a dependency");
+    const slot = { slot: "slot-1", path: s.path, planId: PLAN, owner: "task-1", commit: baseCommit };
+    const save = () => kind === "task"
+      ? commitTaskInSlot(slotGit, { slot, branch, message: "update fixtures", timeoutMs: 30_000, identity })
+      : snapshotSlotWork(slotGit, { cwd: s.path, ref: branch, message: "wip", trailer: "Omr-Wip: test", timeoutMs: 30_000, identity });
+    for (const file of ["node_modules/dep/index.js", "fixtures/node_modules/pkg/node_modules/dep", "other.egg-info/new",
+      "packages/i/node_modules/new", ".omr-lfs-leftover", ".omr-lfs-backup.egg-info/new", ".idea/local", ".DS_Store",
+      "pkg.egg-info/.DS_Store", "private.egg-info/new", ".yarn/cache/token.secret"]) put(file);
+    expect.soft(await save()).toEqual(kind === "task" ? { changed: false } : { saved: false, reason: "clean" });
+    const expected = [...dirs.map(dir => `${dir}/new`), "pkg.egg-info/tracked", "nested/.yarn/cache/new"];
+    for (const file of expected) put(file, "edited\n");
+    await save();
+    expect(git(s.repo, "diff", "--name-only", baseCommit, branch).split("\n")).toEqual(expected.sort());
+    expect(read(join(s.home, "git", "slot-excludes"))).toBe(SLOT_EXCLUDES_CONTENT);
+  }, 30_000);
+
+  it("keeps simultaneous slot views independent and cleans up failed saves (#315)", async () => {
+    const s = await crlfSlot("save-views", "slot-1");
+    const other = join(dirname(s.path), "slot-2");
+    await s.ops.worktreeAdd(other, s.c1, slotLockReason(PLAN, "slot-2"));
+    const before = await fsp.readdir(join(s.home, "git"));
+    for (const cwd of [s.path, other]) {
+      mkdirSync(join(cwd, "node_modules"));
+      if (cwd === s.path) {
+        writeFileSync(join(cwd, "node_modules", "tracked"), "tracked\n");
+        commitAll(cwd, "vendor");
+      }
+      writeFileSync(join(cwd, "node_modules", "new"), "new\n");
+    }
+    const status = (git: GitRunner, cwd = s.path) => withSlotGitView(git, s.home)
+      .run(["status", "--porcelain", "-uall"], { cwd, timeoutMs: 30_000, env: { XDG_CONFIG_HOME: emptyHome } });
+    const results = await Promise.all([status(s.shared), status(s.shared, other)]);
+    expect(results.map(r => r.stdout.trim())).toEqual(["?? node_modules/new", ""]);
+    for (const op of ["ls-files", "config", "check-ignore", "status"]) {
+      await expect(status({ run: async (args, opts) => {
+        if (args.includes(op)) throw new Error(`failed ${op}`);
+        return s.shared.run(args, opts);
+      } })).rejects.toThrow(`failed ${op}`);
+    }
+    await expect(status({ run: async (args, opts) => ({
+      ...await s.shared.run(args, opts), truncated: args.includes("ls-files"),
+    }) })).rejects.toThrow(/truncated/);
+    await expect(status({ run: async (args, opts) => {
+      const result = await s.shared.run(args, opts);
+      return args.includes("ls-files") ? { ...result, stdout: "a\nb/node_modules/file\0" } : result;
+    } })).rejects.toThrow(/line break/);
+    const xdg = join(s.home, "unreadable");
+    mkdirSync(join(xdg, "git", "ignore"), { recursive: true }); // a directory, not a missing file
+    await expect(withSlotGitView(s.shared, s.home).run(["status"], {
+      cwd: s.path, timeoutMs: 30_000, env: { XDG_CONFIG_HOME: xdg },
+    })).rejects.toThrow(/EISDIR|EPERM|EACCES/);
+    expect(await fsp.readdir(join(s.home, "git"))).toEqual(before);
+  }, 30_000);
 
   it("the WIP save does not take the CRLF checkout for a change when git reads the file by content", async () => {
     const s = await crlfSlot("crlf-wip", "slot-1");

@@ -16,7 +16,7 @@ import { hardeningArgs, spawnBounded, workRootGuards } from "../router/git-tools
 import { onDrvfs, UNKNOWN_DRVFS_ROOT, wslDrvfsRoot, type CommonDirDeps } from "../router/common-dir";
 import { createCapacityController } from "./capacity";
 import { createPlanCompiler, type CompilerDeps } from "./compile";
-import { createGitOps, createGitRunner, executorGitExecutable, lineEndingArgs, readCommitIdentity, withRepositoryDrivers } from "./git";
+import { createGitOps, createGitRunner, executorGitExecutable, lineEndingArgs, readCommitIdentity, withRepositoryDrivers, withSlotGitView } from "./git";
 import { BackgroundRuns, createIntegrateGit, createIntegrationChecks, createWriteGuard } from "./integrate/checks";
 import { createLander } from "./integrate/land";
 import { createPhaseSuiteRunner } from "./integrate/phase-suite";
@@ -604,6 +604,7 @@ function assembleExecutor(context: { directory: string }, options: CreateExecuto
       slots: planPools.facade, slotsFor: (id) => planPools.of(id), purgeSlots: (id, finished) => planPools.purge(id, finished),
       forgetSlots: (id) => planPools.forget(id),
       scheduler: createScheduler(), launcher: taskLauncher, routes, verifier: host.verifier, git,
+      slotGit: withSlotGitView(git, home),
       commitIdentity: () => readCommitIdentity(userGit, toplevel), hosts: host.hosts, bindings: host.bindings, clock,
       leaseRegistry: { acquireWrite: (owner, writes) => {
           const result = leases.registry.acquireWrite(owner, writes);

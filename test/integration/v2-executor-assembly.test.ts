@@ -10,6 +10,7 @@ import { createV2Runtime } from "../../src/compat/v2-client";
 import ModelRouterPlugin from "../../src/index";
 import { createExecutor, createExecutorAccess, prepareExecutor } from "../../src/executor/create";
 import { renderRouteLine } from "../../src/executor/expand";
+import { wipRefName } from "../../src/executor/git";
 import * as ledgerModule from "../../src/executor/ledger";
 import * as provisionModule from "../../src/executor/slots/provision";
 import * as poolModule from "../../src/executor/slots/pool";
@@ -866,6 +867,52 @@ describe.runIf(process.platform === "win32" || process.platform === "linux" || p
     await waitForChild(child, executor);
     expect(child.calls[0]?.cwd).toBe(join(fixture.slotsRoot, "plan-a", "slot-1"));
     await vi.waitFor(() => expect(seen.value).toEqual({ branch: expected, path: value.integration.worktree, head: expected }), { timeout: GIT_WORK_MS });
+  }, LAUNCH_TEST_MS);
+
+  it("keeps the slot excludes off the owner's checkout (#315)", async () => {
+    const fixture = await repository();
+    await configure(fixture.root, fixture.slotsRoot);
+    await seed(fixture, plan(fixture));
+    const { deps } = built(await boot(fixture.repo));
+    const slot = await deps.slotsFor!("plan-a").acquire("plan-a", "plan:plan-a:T1", fixture.base);
+    await mkdir(join(fixture.root, "git"), { recursive: true });
+    await writeFile(join(fixture.root, "git", "ignore"), ".idea/\n"); // XDG_CONFIG_HOME
+    for (const cwd of [fixture.repo, slot.path]) {
+      for (const dir of [".idea", "node_modules"]) {
+        await mkdir(join(cwd, dir), { recursive: true });
+        await writeFile(join(cwd, dir, "local"), "local\n");
+      }
+    }
+    const status = ["status", "--porcelain", "--untracked-files=all"];
+    expect((await deps.slotGit!.run(status, { cwd: slot.path, timeoutMs: GIT_WORK_MS })).stdout.trim()).toBe("");
+    expect((await deps.git.run(status, { cwd: fixture.repo, timeoutMs: GIT_WORK_MS })).stdout.trim()).toBe("?? node_modules/local");
+  }, GIT_WORK_MS);
+
+  it.each(["task", "wip"])("the runtime saves %s work through the slot runner (#315)", async kind => {
+    const fixture = await repository();
+    const tracked = await configure(fixture.root, fixture.slotsRoot);
+    const value = plan(fixture);
+    value.tasks.T1 = assemblyTask("T1", {
+      footprint: { writes: ["result.txt"], reads: [], confidence: "explicit", sources: ["path"] },
+    });
+    await seed(fixture, value);
+    const child = scriptedRunner(tracked.clock, async request => {
+      await mkdir(join(request.cwd, "node_modules"));
+      await writeFile(join(request.cwd, "node_modules", "local"), "installed\n");
+      await writeFile(join(request.cwd, "result.txt"), "verified work\n");
+      return kind === "task" ? "DONE: wrote result.txt" : "ESCALATE: stuck";
+    });
+    const executor = built(await boot(fixture.repo, child.runner));
+    expect(executor.deps.slotGit).not.toBe(executor.deps.git);
+    const run = vi.spyOn(executor.deps.slotGit!, "run");
+    child.capture();
+    await executor.runtime.approve("plan-a", "root");
+    executor.runtime.onRouterToolCall("root");
+    await waitForChild(child, executor);
+    const ref = kind === "task" ? value.integration.branch : wipRefName("plan-a", "T1");
+    await vi.waitFor(() => expect(git(fixture.repo, "show", ref + ":result.txt")).toBe("verified work"), { timeout: GIT_WORK_MS });
+    expect(run).toHaveBeenCalledWith(["add", "-A"], expect.objectContaining({ cwd: child.calls[0]!.cwd }));
+    expect(git(fixture.repo, "diff", "--name-only", fixture.base, ref)).toBe("result.txt");
   }, LAUNCH_TEST_MS);
 
   it("A11: the assembly lease port finds a slot lease from the repository toplevel", async () => {

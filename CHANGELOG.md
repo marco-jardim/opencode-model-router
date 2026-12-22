@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Task commits and WIP snapshots now exclude untracked slot dependencies and `.omr-lfs-*` leftovers while
+  respecting Git's default ignore file. New files in dependency directories with tracked content are still saved
+  unless Git already ignores them (#315).
+
 ## [2.18.0] - 2026-12-22
 
 ### Added

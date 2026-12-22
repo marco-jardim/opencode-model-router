@@ -4,9 +4,11 @@
 // spawns a shell; hooks never run (`core.hooksPath` is an empty regular file), signing and editors are off, and an in-slot call
 // never trusts the slot's own `.git` (explicit `--git-dir`/`--work-tree` after `verifySlotPointers`).
 
+import { randomUUID } from "node:crypto";
+import { open, readFile, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
-  gitEnvironment, gitExecutable, gitPointers, hardeningArgs, isNetworkOrDevicePath, realGitExecutable, repositoryDriverArgs,
+  gitEnvironment, gitExecutable, gitPointers, hardeningArgs, isNetworkOrDevicePath, quoteGitPath, realGitExecutable, repositoryDriverArgs,
   spawnBounded, stripUrlUserinfo, workRootGuards,
 } from "../router/git-tools";
 import {
@@ -138,21 +140,30 @@ export interface GitContext {
   conversion: { autocrlf: string | null; eol: string | null };
 }
 
+function slotExcludesPath(executorHome: string): string {
+  return join(executorHome, "git", "slot-excludes");
+}
+
+function slotViewGitArgs(excludesFile: string): string[] {
+  return ["-c", "core.longpaths=true", "-c", `core.excludesFile=${excludesFile}`, "-c", "submodule.recurse=false"];
+}
+
 /**
  * `hardeningArgs()` (git-tools) then, in this order (a later `-c` wins over the NUL hooksPath it sets):
- * core.longpaths, core.hooksPath, core.excludesFile, core.editor, sequence.editor, the signing switches, the
- * rebase/merge switches, rerere, submodule.recurse, advice.detachedHead, user.useConfigOnly, then core.autocrlf and
+ * the slot view, core.hooksPath, core.editor, sequence.editor, the signing switches, the
+ * rebase/merge switches, rerere, advice.detachedHead, user.useConfigOnly, then core.autocrlf and
  * core.eol when the snapshot has them. The repository-only driver blanking is the runner's ({@link withRepositoryDrivers}).
  */
 export function executorGitArgs(c: GitContext): string[] {
   const args = [
     ...hardeningArgs(),
-    "-c", "core.longpaths=true", "-c", `core.hooksPath=${c.hooksPath}`, "-c", `core.excludesFile=${c.excludesFile}`,
+    ...slotViewGitArgs(c.excludesFile),
+    "-c", `core.hooksPath=${c.hooksPath}`,
     "-c", "core.editor=:", "-c", "sequence.editor=:",
     "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "tag.forceSignAnnotated=false",
     "-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "-c", "rebase.autoSquash=false",
     "-c", "merge.autoStash=false",
-    "-c", "rerere.enabled=false", "-c", "submodule.recurse=false", "-c", "advice.detachedHead=false",
+    "-c", "rerere.enabled=false", "-c", "advice.detachedHead=false",
     "-c", "user.useConfigOnly=true",
   ];
   if (c.conversion.autocrlf !== null) args.push("-c", `core.autocrlf=${c.conversion.autocrlf}`);
@@ -286,10 +297,93 @@ export function withRepositoryDrivers(inner: GitRunner, toplevel: string, execut
  * Fixed content of `slot-excludes` (DV5): ignore rules never affect tracked files. `.omr-lfs-*` (#208): a temporary or
  * pointer backup file the local LFS restore could not remove is never staged by a slot's `add -A`.
  */
-export const SLOT_EXCLUDES_CONTENT = [
+const DEPENDENCY_EXCLUDES = [
   "node_modules/", "/.venv/", "/.yarn/cache/", "/.yarn/unplugged/", "/.yarn/install-state.gz", "/.pnp.*", "*.egg-info/",
-  ".omr-lfs-*",
-].join("\n") + "\n";
+];
+export const SLOT_EXCLUDES_CONTENT = [...DEPENDENCY_EXCLUDES, ".omr-lfs-*"].join("\n") + "\n";
+
+/** core.excludesFile replaces Git's default ignore file, even when global config is disabled. */
+async function defaultIgnores(opts: ProcOpts): Promise<string> {
+  const env = hardenedEnvironment(opts.env);
+  const home = env.HOME || (process.platform === "win32" &&
+    (env.HOMEDRIVE && env.HOMEPATH ? env.HOMEDRIVE + env.HOMEPATH : env.USERPROFILE));
+  const config = env.XDG_CONFIG_HOME || (home && join(home, ".config"));
+  if (!config) return "";
+  try {
+    const rules = await readFile(resolve(opts.cwd, config, "git", "ignore"), "utf8");
+    return rules.replace(/^\uFEFF/, "") + (rules.endsWith("\n") ? "" : "\n");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return "";
+    throw error;
+  }
+}
+
+/** Only the fixed dependency patterns above: leading / anchors the path, * stays within a component. */
+function trackedDirectories(files: string, ignoreCase: boolean): string[] {
+  const patterns = DEPENDENCY_EXCLUDES.map(rule => (rule.startsWith("/") ? "^" : "/") +
+    rule.replace(/\/$/, "").replace(/\./g, "\\.").replace(/\*/g, "[^/]*") + "$");
+  const flags = ignoreCase ? "i" : "";
+  const matches = new RegExp(patterns.join("|"), flags);
+  const lfs = new RegExp("(^|/)\\.omr-lfs-", flags);
+  const dirs = new Set<string>();
+  for (const file of splitNul(files)) {
+    for (let i = file.indexOf("/"); i !== -1; i = file.indexOf("/", i + 1)) {
+      const dir = file.slice(0, i);
+      if (!matches.test("/" + dir) || lfs.test(dir)) continue;
+      if (/[\r\n]/.test(dir)) throw new ExecutorError("E_GIT", "cannot represent a tracked directory with a line break in git excludes");
+      dirs.add(dir);
+    }
+  }
+  return [...dirs].sort();
+}
+
+async function saveExcludes(git: GitRunner, opts: ProcOpts): Promise<string> {
+  let rules = (await defaultIgnores(opts)) + SLOT_EXCLUDES_CONTENT;
+  const query = async (op: string, ...args: string[]) => {
+    const r = await git.run(["-c", "core.quotePath=true", "-c", "core.longpaths=true", op, ...args], opts);
+    if (r.truncated) throw new ExecutorError("E_GIT", "git " + op + " output truncated");
+    if (r.code !== 0 && !(op === "check-ignore" && r.code === 1)) throw gitFailure(op, r);
+    return r.stdout;
+  };
+  const files = await query("ls-files", "--cached", "--full-name", "-z");
+  const ignoreCase = await query("config", "--type=bool", "--default=false", "--get", "core.ignoreCase");
+  const dirs = trackedDirectories(files, ignoreCase.trim() === "true");
+  // The runner has no stdin. Bound argv for Windows and prefix ./ so a leading colon stays literal.
+  for (let i = 0; i < dirs.length;) {
+    const batch: string[] = [];
+    let size = 0;
+    while (i < dirs.length && size < 16_000) {
+      const path = "./" + dirs[i++] + "/";
+      batch.push(path);
+      size += path.length + 3;
+    }
+    const ignored = new Set((await query("check-ignore", "--no-index", "--", ...batch)).split("\n"));
+    for (const path of batch) {
+      // Reopen this directory only. A recursive negation would also admit ignored children.
+      if (!ignored.has(quoteGitPath(path))) rules += "!" + path.slice(1).replace(/[\\*?[\]]/g, "\\$&") + "\n";
+    }
+  }
+  return rules;
+}
+
+/** Only status and add discover untracked work. Never change the shared reset file or the owner's Git view. */
+export function withSlotGitView(git: GitRunner, executorHome: string): GitRunner {
+  const prefix = slotViewGitArgs(slotExcludesPath(executorHome));
+  return {
+    async run(args, opts) {
+      if (args[0] !== "status" && args[0] !== "add") return git.run([...prefix, ...args], opts);
+      const rules = await saveExcludes(git, opts);
+      const path = resolve(executorHome, "git", "save-excludes-" + randomUUID());
+      const file = await open(path, "wx", 0o600);
+      try {
+        await file.writeFile(rules).finally(() => file.close());
+        return await git.run([...slotViewGitArgs(path), ...args], opts);
+      } finally {
+        await unlink(path);
+      }
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Small helpers
@@ -898,7 +992,7 @@ export function createGitOps(d: GitOpsDeps): GitOps {
   const gitHome = join(d.executorHome, "git");
   // #215: a regular file, not the former `no-hooks` directory (an old home keeps that one, unused).
   const hooksPath = join(gitHome, "hooks-off");
-  const excludesFile = join(gitHome, "slot-excludes");
+  const excludesFile = slotExcludesPath(d.executorHome);
   const refFormatCache = new Map<string, boolean>();
   let versionCache: string | undefined;
   let contextPromise: Promise<OpsContext> | undefined;
