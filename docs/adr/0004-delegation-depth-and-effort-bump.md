@@ -220,7 +220,7 @@ also disables the guard subject to D6's environment precedence (`src/index.ts`,
 `src/compat/v2-hooks.ts`; A11).
 
 OpenCode 2 has its own independent nesting cap, `experimental.subagent_depth`, default **1**,
-as captured on 2.0.22 in `docs/qa/depth-and-effort/phase-2.3.md`. When router enforcement is
+as captured on 2.0.22 in `docs/qa/depth-and-effort/phase-2.3.md` (**2** since OpenCode 2.6.0, #339). When router enforcement is
 enabled, the lower cap constrains dispatch; an advisory router limit is a warning, not a second
 host block. Raising only the router key does not enable nesting on v2. The v2 proof also required
 explicit `subagent` permission for `general`; v2 resumes only a direct child. The proof's v1

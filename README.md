@@ -1161,10 +1161,13 @@ so it may delegate, but its depth-1 children would exceed the limit by delegatin
 This is not a sandbox: shell-launched `opencode run` and other plugins' session
 tools are outside its scope. `/bypass on` also disables the depth guard. If the
 caller depth cannot be resolved, the guard fails open with a logged warning.
-OpenCode 2 has its own independent `experimental.subagent_depth` cap (default 1):
-raising or disabling the router limit does not lift that host cap. With both caps
-enforced, the lower one wins. V2's `general` agent also needs explicit `subagent`
-permission to dispatch. The Phase 2.3 host proof on OpenCode v1 1.18.19 likewise encountered
+OpenCode 2 has its own independent `experimental.subagent_depth` cap (default 2
+since OpenCode 2.6.0, 1 before): raising or disabling the router limit does not lift
+that host cap. With both caps enforced, the lower one wins. On 2.6.0 and later the host
+therefore lets `medium`, `heavy` and the built-in `general` agent dispatch one more level,
+and the router only warns in `advisory` mode; `fast` and the role agents are denied the
+`subagent` tool. To keep a single level, use `enforced` mode or set
+`experimental.subagent_depth: 1` in the OpenCode config. The Phase 2.3 host proof on OpenCode v1 1.18.19 likewise encountered
 a host cap and used top-level `subagent_depth: 4` to lift it; its default and upstream
 documentation are unverified. Raising only the router limit does not lift a host cap.
 These are observations from the [host-proof fixtures](docs/qa/depth-and-effort/phase-2.3.md#handoffs),

@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `git merge failed (exit 128)` (or `dirty`). The landing is now refused as `merge-in-progress` or
   `cherry-pick-in-progress` with the commands that finish or abandon the operation; a revert or a bisect in progress
   still lands (#321).
+- **Docs: the OpenCode host allows two levels of subagents by default since 2.6.0 (it was one).** With the router in
+  `advisory` mode, `medium`, `heavy` and the built-in `general` agent can therefore dispatch one more level and only get
+  the depth warning. The README and the configuration reference say so, and how to keep a single level (#339).
 
 ## [2.17.0] - 2026-12-11
 
