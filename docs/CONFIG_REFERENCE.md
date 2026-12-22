@@ -387,12 +387,16 @@ the default `build` agent, which has `task`; their depth is recorded at creator
 depth + 1, so their own dispatches are subject to the depth guard.
 
 **OpenCode 2 also has a host limit:** `experimental.subagent_depth` in the host's
-configuration defaults to `1`. When the router depth guard is enforced, the
+configuration defaults to `2` since OpenCode 2.6.0 and to `1` before. With the host
+default of `2` and the router in `advisory` mode, a depth-1 `medium`, `heavy` or built-in
+`general` agent can dispatch one more level and only gets the warning; `fast` and the role
+agents are denied the `subagent` tool. Set `experimental.subagent_depth: 1` or use
+`enforced` mode to keep a single level. When the router depth guard is enforced, the
 effective nesting limit is the **lower of the two limits**. Raising only
 `enforcement.maxDelegationDepth` does not lift the host cap, and a top-level
 `subagent_depth` is not the v2 setting. The host cap still applies when the router
-only warns or is disabled. V2's `general` agent also needs an explicit `subagent`
-permission to dispatch at all. See the [host-proof handoff](./qa/depth-and-effort/phase-2.3.md#handoffs).
+only warns or is disabled. In the host proof on 2.0.22, V2's `general` agent also needed an
+explicit `subagent` permission to dispatch; on 2.6.4 it does not. See the [host-proof handoff](./qa/depth-and-effort/phase-2.3.md#handoffs).
 
 ```json
 {
