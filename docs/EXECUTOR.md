@@ -87,10 +87,12 @@ or `.venv`, never a dependency-directory junction into the owner's checkout. Slo
 between tasks; dependency-manifest drift triggers re-provisioning. Check preparation cleans other generated files
 before verification/integration checks. Slot markers and the durable ledger live outside the worktrees.
 
-Task commits and WIP snapshots use the slot's Git excludes (`node_modules/`, `/.venv/`, `/.yarn/cache/`,
-`/.yarn/unplugged/`, `/.yarn/install-state.gz`, `/.pnp.*`, `*.egg-info/`, `.omr-lfs-*`). Changes to tracked files
-are still saved. New untracked files matching those rules are ignored even in directories with tracked entries,
-for example a new archive in a vendored Yarn cache. Landing still checks your checkout with its usual ignore rules.
+Task commits and WIP snapshots respect Git's default ignore file and the repository's ignore rules. They also
+exclude `node_modules/`, `/.venv/`, `/.yarn/cache/`, `/.yarn/unplugged/`, `/.yarn/install-state.gz`, `/.pnp.*`,
+`*.egg-info/` and `.omr-lfs-*` leftovers. Changes to tracked files are always included. If a dependency directory
+already contains tracked files, new files there are saved unless Git otherwise ignores them. For example, tracking
+`fixtures/node_modules/example.js` allows additions in that directory while a separate `node_modules/` stays excluded.
+These save rules leave slot resets and the dirty check in your checkout unchanged.
 
 Declared write footprints guide scheduling, but are not permission grants. Enforced leases protect actual writes,
 including undeclared overlaps: in one checkout a foreign holder blocks writes and child reads, searches omit leased
