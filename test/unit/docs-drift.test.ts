@@ -3603,13 +3603,13 @@ describe("docs drift: the built-in Anthropic tables (OpenCode v2) are the code's
     expect(tableAfter(reference, "<!-- anthropic-capability-table -->")).toEqual(ANTHROPIC_CAPABILITY_TABLE);
   });
 
-  it("names the source and its date wherever a table appears, and in the [Unreleased] notes", () => {
+  it("names the source and its date wherever a table appears, and in the 2.18.0 notes", () => {
     const near = (text: string, heading: string): string => text.slice(text.indexOf(heading), text.indexOf(heading) + 2500);
     for (const [where, text] of [
       ["CONFIG_REFERENCE cost", near(reference, "### Built-in Anthropic cost table (OpenCode v2)")],
       ["CONFIG_REFERENCE capability", near(reference, "### Built-in Anthropic capability score table (OpenCode v2)")],
       ["README cost", near(readmeText, "#### Built-in Anthropic cost table (OpenCode v2)")],
-      ["CHANGELOG", sectionOf(read("CHANGELOG.md"), "## [Unreleased]")],
+      ["CHANGELOG", sectionOf(read("CHANGELOG.md"), "## [2.18.0] - 2026-12-22")],
     ] as const) {
       expect(text, where).toContain(SOURCE);
       expect(text, where).toContain("2026-12-16");
