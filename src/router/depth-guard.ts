@@ -42,6 +42,8 @@ export function createDepthGuard(deps: {
   tracker: Pick<DepthTracker, "depthOf">;
   limit: () => number | null;
   mode: (callerSessionID: string | undefined) => EnforcementMode;
+  /** Refuse an over-limit dispatch in `advisory` mode too (OpenCode v2, #339). `off` still allows. */
+  refuseInAdvisory: boolean;
   logger: { warn(msg: string): void };
 }): { checkDispatch(callerSessionID: string | undefined): Promise<DepthGuardResult> } {
   const warnedCallers = new Set<string>();
@@ -141,7 +143,7 @@ export function createDepthGuard(deps: {
       }
 
       if (depth + 1 > max) {
-        if (mode === "enforced") {
+        if (mode === "enforced" || deps.refuseInAdvisory) {
           return { block: true, mode, message: depthLimitMessage(depth, max), guard: DELEGATION_DEPTH_GUARD };
         }
         return { block: false, mode, guard: DELEGATION_DEPTH_GUARD, banner: depthAdvisoryBanner(depth, max) };

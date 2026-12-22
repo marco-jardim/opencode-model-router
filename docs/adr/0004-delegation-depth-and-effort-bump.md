@@ -4,6 +4,7 @@
 > **Supersedes:** none **Depends on:** ADR 0001 (hard-block guard), ADR 0002 (acceptance gate), ADR 0003 (deferred verification)
 > **Deciders:** owner (Marco Jardim); implementation amendments and adversarial QA recorded in the plan and phase reports
 > **Plan:** [`../plans/delegation-depth-and-effort-bump-plan.md`](../plans/delegation-depth-and-effort-bump-plan.md)
+> **Amended:** 2026-12-22, #339 ([Amendment](#amendment-2026-12-22-339-v2-refuses-in-advisory-mode))
 
 ## Context
 
@@ -226,6 +227,24 @@ host block. Raising only the router key does not enable nesting on v2. The v2 pr
 explicit `subagent` permission for `general`; v2 resumes only a direct child. The proof's v1
 fixture used top-level `subagent_depth: 4`, but its default is unverified: this ADR does not turn
 that fixture setting into a cross-version recommendation.
+
+## Amendment 2026-12-22 (#339): v2 refuses in advisory mode
+
+Owner decision. OpenCode 2.6.0 raised the host's `experimental.subagent_depth` default from 1 to 2, so
+`medium`, `heavy` and the built-in `general` agent could start a second level of subagents and the
+router only warned. ADR 0005 rejects nested delegation, so the router keeps one level by default:
+
+- **OpenCode v2:** a dispatch past `enforcement.maxDelegationDepth` is refused with the D5 text in
+  `advisory` mode as well as in `enforced`, on both dispatch paths.
+- **OpenCode v1:** unchanged (feature freeze, [ADR 0009](0009-opencode-v1-sunset.md)): `advisory` allows
+  the dispatch with the D6 banner.
+- **Unchanged:** `off` (global or caller tier), `/bypass`, `null` or a higher limit still allow the
+  dispatch; unknown depth fails open (D2); the default limit stays 1. No other guard changes, and
+  there is no new config key.
+
+This supersedes, for v2 only, the advisory-warns statements in D1, D2, D6, D11, Consequences and the
+rejected alternative "Hard-block at the bundled advisory default" below. To nest, both the router
+limit and the host limit must allow it; on 2.6.0 and later, `maxDelegationDepth: 2` is enough.
 
 ## Findings (evidence)
 

@@ -1150,25 +1150,29 @@ The guard checks model-initiated dispatches through native `task` (OpenCode v1),
 `enforcement.maxDelegationDepth` defaults to `1`: the root orchestrator is depth 0,
 so it may delegate, but its depth-1 children would exceed the limit by delegating again.
 
-- **`advisory` (bundled default):** allows the dispatch and warns with
-  `[⚠ GUARD:delegation_depth]` in its result; it does not refuse it.
-- **`enforced`:** refuses a dispatch past the limit before another subagent runs.
-  Set `enforcement.mode: "enforced"` or `MODEL_ROUTER_ENFORCE=1` to enforce it.
-  The caller tier's `enforcement.perTier` override applies unless the environment
-  gate overrides it.
-- **`off`:** skips the check. Set `enforcement.maxDelegationDepth: null` to disable
-  just this guard, or use an integer from 1 to 32 to change the depth limit.
+- **`advisory` (bundled default):** on OpenCode 2, refuses a dispatch past the limit
+  before another subagent runs, exactly as `enforced` does. This guard is the one
+  exception to advisory's warn-only behavior. On OpenCode v1 it allows the dispatch and
+  warns with `[⚠ GUARD:delegation_depth]` in its result.
+- **`enforced`:** refuses a dispatch past the limit on both hosts.
+- **`off`:** skips the check. It comes from `enforcement.mode`, `MODEL_ROUTER_ENFORCE=0`
+  or the caller tier's `enforcement.perTier` entry (the environment gate overrides
+  `perTier`).
+
+To allow one more level, set `enforcement.maxDelegationDepth: 2` (any integer from 1
+to 32 works); set it to `null` to disable just this guard.
 
 This is not a sandbox: shell-launched `opencode run` and other plugins' session
 tools are outside its scope. `/bypass on` also disables the depth guard. If the
 caller depth cannot be resolved, the guard fails open with a logged warning.
 OpenCode 2 has its own independent `experimental.subagent_depth` cap (default 2
 since OpenCode 2.6.0, 1 before): raising or disabling the router limit does not lift
-that host cap. With both caps enforced, the lower one wins. On 2.6.0 and later the host
-therefore lets `medium`, `heavy` and the built-in `general` agent dispatch one more level,
-and the router only warns in `advisory` mode; `fast` and the role agents are denied the
-`subagent` tool. To keep a single level, use `enforced` mode or set
-`experimental.subagent_depth: 1` in the OpenCode config. The Phase 2.3 host proof on OpenCode v1 1.18.19 likewise encountered
+that host cap, and the lower of the two limits wins. So on 2.6.0 and later the host
+would let `medium`, `heavy` and the built-in `general` agent dispatch one more level, but
+the router refuses it by default; `fast` and the role agents are denied the `subagent`
+tool. To nest, both limits must allow it: on 2.6.0 and later
+`enforcement.maxDelegationDepth: 2` is enough, and older hosts also need
+`experimental.subagent_depth: 2` in the OpenCode config. The Phase 2.3 host proof on OpenCode v1 1.18.19 likewise encountered
 a host cap and used top-level `subagent_depth: 4` to lift it; its default and upstream
 documentation are unverified. Raising only the router limit does not lift a host cap.
 These are observations from the [host-proof fixtures](docs/qa/depth-and-effort/phase-2.3.md#handoffs),
@@ -1221,7 +1225,7 @@ Set `taskPromptRepair: false` to restore the previous behaviour; see [configurat
 For work outside the router directory (e.g. a git worktree), add `cwd: <dir>` inside the task's `[acceptance]` block; a non-empty tool `args.cwd` takes precedence.
 If every changed file is absolute and outside the verification base, deterministic checks return unverifiable instead of running in the wrong directory.
 
-**Modes:** `off` — disables enforcement guards and skips native `task`/`subagent` verification (must be set explicitly, since `advisory` is the default); `advisory` (default) — warns on guard violations without blocking; `enforced` — blocks guard violations. Native-task verification annotates completed results in both advisory and enforced modes, subject to verification policy. Whenever the opt-in `delegate` tool is enabled, its produce → verify → accept/escalate pipeline runs in **every mode**, including retries and eligible effort bumps, subject to its verification policy and attempt/cost limits.
+**Modes:** `off` — disables enforcement guards and skips native `task`/`subagent` verification (must be set explicitly, since `advisory` is the default); `advisory` (default) — warns on guard violations without blocking, except that on OpenCode 2 the [delegation depth guard](#delegation-depth-guard) refuses; `enforced` — blocks guard violations. Native-task verification annotates completed results in both advisory and enforced modes, subject to verification policy. Whenever the opt-in `delegate` tool is enabled, its produce → verify → accept/escalate pipeline runs in **every mode**, including retries and eligible effort bumps, subject to its verification policy and attempt/cost limits.
 
 > Enforcement applies to subagent/delegate sessions only. The orchestrator session is never hard-blocked.
 

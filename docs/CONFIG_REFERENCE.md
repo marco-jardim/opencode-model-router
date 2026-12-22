@@ -313,8 +313,8 @@ may contain instruction text or paths.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | `"off" \| "advisory" \| "enforced"` | `"advisory"` | Global enforcement mode. `off` disables enforcement guards and skips native-task verification. `advisory` warns on guard violations without blocking; `enforced` blocks them. Native-task verification annotates results in both advisory and enforced modes, subject to verification policy. The enabled `delegate` tool's gate, retries, escalation and effort bump run independently of this mode. |
-| `maxDelegationDepth` | `integer 1–32 \| null` | `1` | Deepest session a model-initiated dispatch may create; root/orchestrator = depth 0. `null` disables the depth guard. |
+| `mode` | `"off" \| "advisory" \| "enforced"` | `"advisory"` | Global enforcement mode. `off` disables enforcement guards and skips native-task verification. `advisory` warns on guard violations without blocking, except that on OpenCode v2 the [delegation depth guard](#delegation-depth) refuses; `enforced` blocks them. Native-task verification annotates results in both advisory and enforced modes, subject to verification policy. The enabled `delegate` tool's gate, retries, escalation and effort bump run independently of this mode. |
+| `maxDelegationDepth` | `integer 1–32 \| null` | `1` | Deepest session a model-initiated dispatch may create; root/orchestrator = depth 0. A dispatch past it is refused on OpenCode v2 in `advisory` and `enforced` (on v1, `advisory` only warns). `null` disables the depth guard. |
 | `envGate` | `string` | `"MODEL_ROUTER_ENFORCE"` | Name of the env var that overrides mode at runtime. See env-gate truth table below. |
 | `perTier` | `Record<string, "off" \| "advisory" \| "enforced">` | `{}` | Per-tier mode overrides. Keyed by tier name. Overrides base `mode` whenever the env gate is not `"1"` or `"0"` (unset, empty, or any other value). |
 | `guard` | object | see below | Request-level hard guards (caps, script controls, budget). |
@@ -325,27 +325,27 @@ may contain instruction text or paths.
 ### Delegation depth
 
 `enforcement.maxDelegationDepth` defaults to `1`: only orchestrators may
-dispatch in `enforced` mode; in the default `advisory` mode, deeper dispatches
-are warned rather than blocked. Set it to `2` to let a delegate dispatch one more level, or `null` to
+dispatch. Set it to `2` to let a delegate dispatch one more level, or `null` to
 disable the guard.
 
-A dispatch past the limit is **warned**, not blocked, in `advisory` mode (the
-bundled default), with a `[⚠ GUARD:delegation_depth]` banner. It is **refused** in
-`enforced` mode and ignored in `off`. To enforce the limit, set
-`enforcement.mode: "enforced"` or `MODEL_ROUTER_ENFORCE=1`.
+On OpenCode v2 a dispatch past the limit is **refused** in `advisory` mode (the
+bundled default) as well as in `enforced` mode, and ignored in `off`. This is the
+one guard that blocks in `advisory` mode. On OpenCode v1, `advisory` mode **warns**
+instead, with a `[⚠ GUARD:delegation_depth]` banner, and only `enforced` refuses.
 An `enforcement.perTier` entry for the caller's tier overrides `mode` when the
-env gate is not `"1"` or `"0"` (unset, empty, or any other value); an `advisory`
-entry keeps that tier warn-only. Other non-empty values produce a warning and
+env gate is not `"1"` or `"0"` (unset, empty, or any other value); only an `off`
+entry lets that tier through on v2 (on v1, an `advisory` entry keeps it warn-only).
+Other non-empty values produce a warning and
 fall through to config resolution. The env gate `MODEL_ROUTER_ENFORCE=1`
 overrides both to `enforced`, and `MODEL_ROUTER_ENFORCE=0` overrides both to `off`.
 
-For caller depth `d` and limit `max`, the advisory banner is:
+For caller depth `d` and limit `max`, the v1 advisory banner is:
 
 ```text
 [⚠ GUARD:delegation_depth] this session is at delegation depth ${d}; enforcement.maxDelegationDepth is ${max}. In enforced mode this dispatch would have been refused. Do not dispatch further subagents from this session; do that work yourself.
 ```
 
-The enforced refusal is:
+The refusal is:
 
 ```text
 [router] DELEGATION DEPTH LIMIT — this session is at delegation depth ${d}; enforcement.maxDelegationDepth is ${max}, so it cannot dispatch another subagent. Do this part of the work yourself and report the result; do not retry the dispatch.
@@ -357,13 +357,11 @@ The enforced refusal is:
 the guard unless the env gate forces enforcement; `/bypass` disables it on both
 dispatch paths.
 
-For accepted and deferred `delegate` results, the depth banner follows the producer
+The banner appears on OpenCode v1 only. For accepted and deferred `delegate` results, it follows the producer
 text and precedes the verification suffix or deferred footer. On unmet, safety-net
 and failure returns, it is appended last, after the router text and any forcing note.
-For native dispatch results, it precedes verification text on v1
-and follows it on v2. It is delivered once and is not part of the text graded by
-the verifier. V2 retains the host envelope when appending it (see
-[OpenCode v2 compatibility](./OPENCODE_V2.md#child-sessions-cancellation-and-verification)).
+For native dispatch results, it precedes verification text. It is delivered once and
+is not part of the text graded by the verifier.
 
 The guard covers the native `task` tool (including `task_id` resume and OpenCode 2
 background dispatches) and the `delegate` tool. Unknown depth caused by a backend
@@ -387,21 +385,21 @@ the default `build` agent, which has `task`; their depth is recorded at creator
 depth + 1, so their own dispatches are subject to the depth guard.
 
 **OpenCode 2 also has a host limit:** `experimental.subagent_depth` in the host's
-configuration defaults to `2` since OpenCode 2.6.0 and to `1` before. With the host
-default of `2` and the router in `advisory` mode, a depth-1 `medium`, `heavy` or built-in
-`general` agent can dispatch one more level and only gets the warning; `fast` and the role
-agents are denied the `subagent` tool. Set `experimental.subagent_depth: 1` or use
-`enforced` mode to keep a single level. When the router depth guard is enforced, the
-effective nesting limit is the **lower of the two limits**. Raising only
+configuration defaults to `2` since OpenCode 2.6.0 and to `1` before. The host default
+of `2` would let a depth-1 `medium`, `heavy` or built-in `general` agent dispatch one more
+level; the router refuses it at its own default of `1`. `fast` and the role agents are
+denied the `subagent` tool. The effective nesting limit is the **lower of the two limits**,
+so both must allow nesting: on 2.6.0 and later
+`enforcement.maxDelegationDepth: 2` is enough, and older hosts also need
+`experimental.subagent_depth: 2`. Raising only
 `enforcement.maxDelegationDepth` does not lift the host cap, and a top-level
 `subagent_depth` is not the v2 setting. The host cap still applies when the router
-only warns or is disabled. In the host proof on 2.0.22, V2's `general` agent also needed an
+guard is disabled. In the host proof on 2.0.22, V2's `general` agent also needed an
 explicit `subagent` permission to dispatch; on 2.6.4 it does not. See the [host-proof handoff](./qa/depth-and-effort/phase-2.3.md#handoffs).
 
 ```json
 {
   "enforcement": {
-    "mode": "enforced",
     "maxDelegationDepth": 2
   }
 }
@@ -1829,8 +1827,9 @@ Changing the effective mode to `"enforced"` changes guard behaviour:
 
 - **Guards block.** A call that violates `readDraftCap`, `sameOpRetryCap`, `blockSelfScript`,
   `deliverableFirst`, `blockScriptWrites` or `budget` is refused instead of noted.
-- **The depth guard refuses.** Dispatches past `maxDelegationDepth` are refused
-  instead of warned (`null` disables this guard).
+- **The depth guard refuses (change on OpenCode v1 only).** On v1, dispatches past
+  `maxDelegationDepth` are refused instead of warned. On v2 they are already refused in
+  `advisory` mode. `null` disables this guard.
 - **`proportional.trivialBypass` starts mattering.** It only has an effect in `enforced`
   mode, where a task classified trivial is demoted back to advisory for that dispatch.
   The delegation-depth guard is explicitly exempt from this downgrade.

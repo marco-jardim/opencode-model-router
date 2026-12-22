@@ -380,16 +380,14 @@ describe("delegation depth plugin wiring", () => {
             const checkProducer = async (sid: string) => {
               nestedCalls++;
               const before: Record<PropertyKey, unknown> = taskOutput();
-              if (mode === "enforced") {
+              if (mode === "enforced" || host === "v2") {
                 await expect(hooks["tool.execute.before"](taskInput(sid, "nested"), before)).rejects.toThrow(depthLimitMessage(1, 1));
+                expect(DEPTH_BANNER in before).toBe(false);
               } else {
                 await hooks["tool.execute.before"](taskInput(sid, "nested"), before);
-                if (host === "v2") expect(before[DEPTH_BANNER]).toBe(depthAdvisoryBanner(1, 1));
-                else {
-                  const after = { output: "nested output" };
-                  await hooks["tool.execute.after"](taskInput(sid, "nested"), after);
-                  expect(countBanners(after.output)).toBe(1);
-                }
+                const after = { output: "nested output" };
+                await hooks["tool.execute.after"](taskInput(sid, "nested"), after);
+                expect(countBanners(after.output)).toBe(1);
               }
               expect(ctx.client.session.get.mock.calls.some(([req]) => req.path.id === sid)).toBe(false);
             };
@@ -440,13 +438,15 @@ describe("delegation depth plugin wiring", () => {
     ["session creation", "session creation not recorded"],
   ])("safely formats unprintable errors in %s diagnostics", async (operation, diagnostic) => {
     vi.stubEnv("MODEL_ROUTER_ENFORCE", operation === "refusal record" ? "1" : "");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const { hooks } = await setup({ ...makeCtx(dir), ...(operation === "banner storage" ? { routerHost: "v2" as const } : {}) });
-    await seed(hooks);
     const fail = () => { throw Object.create(null); };
+    // v2 no longer stores a banner (#339): the v1 store is failed through its missing-callID warning.
+    const warn = vi.spyOn(console, "warn").mockImplementation((text) => {
+      if (String(text).includes("without callID")) fail();
+    });
+    const { hooks } = await setup();
+    await seed(hooks);
     if (operation === "banner storage") {
-      const output = Object.defineProperty(taskOutput(), DEPTH_BANNER, { set: fail });
-      await expect(hooks["tool.execute.before"](taskInput(), output)).resolves.toBeUndefined();
+      await expect(hooks["tool.execute.before"]({ tool: "task", sessionID: "C" }, taskOutput())).resolves.toBeUndefined();
     } else if (operation === "refusal record") {
       vi.spyOn(captured.trajectory!, "recordToolEvent").mockImplementation(fail);
       await expect(hooks["tool.execute.before"](taskInput(), taskOutput())).rejects.toThrow(depthLimitMessage(1, 1));
@@ -613,16 +613,68 @@ describe("delegation depth plugin wiring", () => {
     expect(ctx.client.session.create.mock.calls[0][0].body?.parentID).toBeUndefined();
   });
 
-  it("uses the v2 symbol channel without also stashing a v1 banner", async () => {
-    const ctx = { ...makeCtx(dir), routerHost: "v2" as const };
-    const { hooks } = await setup(ctx);
-    await seed(hooks);
-    const before: Record<PropertyKey, unknown> = taskOutput();
-    await hooks["tool.execute.before"](taskInput(), before);
-    expect(before[DEPTH_BANNER]).toBe(depthAdvisoryBanner(1, 1));
-    const out = { output: "done" };
-    await hooks["tool.execute.after"](taskInput(), out);
-    expect(countBanners(out.output)).toBe(0);
+  describe("v2 advisory refuses past the limit (#339)", () => {
+    const v2Setup = async () => {
+      const ctx = {
+        ...makeCtx(dir), routerHost: "v2" as const,
+        routerChildRunner: {
+          run: vi.fn(async (request: ChildSessionRequest) => {
+            const sessionID = `host-child-${request.system === undefined ? "producer" : "grader"}`;
+            await request.onCreated(sessionID);
+            return { sessionID, text: '{"pass":true,"reasons":[]}' };
+          }),
+          dispose: vi.fn(async () => undefined),
+        },
+      };
+      const { hooks } = await setup(ctx);
+      await seed(hooks);
+      return { hooks, run: ctx.routerChildRunner.run };
+    };
+    beforeEach(() => { vi.stubEnv("MODEL_ROUTER_VERIFIED_DELEGATE", "1"); });
+
+    const expectAllowed = async (hooks: TestHooks, sid: string) => {
+      const before: Record<PropertyKey, unknown> = taskOutput();
+      await expect(hooks["tool.execute.before"](taskInput(sid), before)).resolves.toBeUndefined();
+      expect(DEPTH_BANNER in before).toBe(false);
+      const out = { output: "done" };
+      await hooks["tool.execute.after"](taskInput(sid), out);
+      expect(countBanners(out.output)).toBe(0);
+    };
+
+    it("refuses the native tool and delegate at the default limit, but allows the root", async () => {
+      const { hooks, run } = await v2Setup();
+      await expectAllowed(hooks, "O");
+      const before: Record<PropertyKey, unknown> = taskOutput();
+      await expect(hooks["tool.execute.before"](taskInput(), before)).rejects.toThrow(depthLimitMessage(1, 1));
+      expect(DEPTH_BANNER in before).toBe(false);
+      expect(TASK_VERIFICATION in before).toBe(false);
+      expect(await hooks.tool.delegate.execute(delegateArgs, { sessionID: "C" })).toBe(depthLimitMessage(1, 1));
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("allows depth one and refuses depth two at limit two", async () => {
+      configure({ maxDelegationDepth: 2 });
+      const { hooks, run } = await v2Setup();
+      await created(hooks, "G", "C");
+      await expectAllowed(hooks, "C");
+      await expect(hooks["tool.execute.before"](taskInput("G"), taskOutput())).rejects.toThrow(depthLimitMessage(2, 2));
+      expect(await hooks.tool.delegate.execute(delegateArgs, { sessionID: "G" })).toBe(depthLimitMessage(2, 2));
+      expect(run).not.toHaveBeenCalled();
+      expect(await hooks.tool.delegate.execute(delegateArgs, { sessionID: "C" })).toContain("[router ✓ verified:");
+    });
+
+    it.each(["null", "off", "perTier off", "bypass"])("%s allows both dispatch paths", async (disabled) => {
+      if (disabled === "null") configure({ maxDelegationDepth: null });
+      if (disabled === "off") vi.stubEnv("MODEL_ROUTER_ENFORCE", "0");
+      if (disabled === "perTier off") configure({ perTier: { fast: "off" } });
+      const { hooks, run } = await v2Setup();
+      // perTier follows the caller's tier.
+      await hooks["chat.message"]({ sessionID: "C", agent: "fast" }, { parts: [] });
+      if (disabled === "bypass") await hooks["command.execute.before"]({ command: "bypass", arguments: "on" }, { parts: [] });
+      await expectAllowed(hooks, "C");
+      expect(await hooks.tool.delegate.execute(delegateArgs, { sessionID: "C" })).toContain("[router ✓ verified:");
+      expect(run).toHaveBeenCalled();
+    });
   });
 
   it("starts without lookups and seeds a root with only its transform lookup", async () => {

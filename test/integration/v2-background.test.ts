@@ -36,9 +36,12 @@ const ORCH = "orch";
 const CHILD = "child-1";
 const RUNNING = { output: { sessionID: CHILD, status: "running", output: "Working in the background" }, content: "Working in the background", metadata: { sessionID: CHILD } };
 
-async function boot(mode: "auto" | "model" | "off", more: { sessions?: Record<string, { parentID?: string }>; journalText?: string; home?: string; omitSynthetic?: boolean; omitCompaction?: boolean } = {}): Promise<BgHost> {
+async function boot(mode: "auto" | "model" | "off", more: { sessions?: Record<string, { parentID?: string }>; journalText?: string; home?: string; omitSynthetic?: boolean; omitCompaction?: boolean; maxDelegationDepth?: number } = {}): Promise<BgHost> {
   host = await bootBgHost({
-    overrides: { routing: { background: { mode }, leases: { mode: "off" } } },
+    overrides: {
+      routing: { background: { mode }, leases: { mode: "off" } },
+      ...(more.maxDelegationDepth === undefined ? {} : { enforcement: { maxDelegationDepth: more.maxDelegationDepth } }),
+    },
     sessions: { [ORCH]: {}, [CHILD]: { parentID: ORCH }, ...(more.sessions ?? {}) },
     ...(more.journalText === undefined ? {} : { journalText: more.journalText }),
     ...(more.home === undefined ? {} : { home: more.home }),
@@ -844,8 +847,11 @@ describe("QA-DF1-23 (DF-1-9): the background decision for a parent the plugin ne
   const valueOf = async (h: BgHost, parent: string, explicit: boolean | undefined): Promise<unknown> =>
     inputOf(await h.before(dispatch({ agent: "fast", ...(explicit === undefined ? {} : { background: explicit }) }, parent))).background;
 
+  // The recorded child dispatches from depth 1: allow it past the depth guard (#339).
+  const maxDelegationDepth = 2;
+
   it("QA-DF1-23 a tier (non-role) dispatch from an unrecorded child stays foreground: a recorded child's value (guard)", async () => {
-    const h = await boot("auto", { sessions: { [UNRECORDED]: { parentID: ORCH }, [RECORDED]: { parentID: ORCH } } });
+    const h = await boot("auto", { sessions: { [UNRECORDED]: { parentID: ORCH }, [RECORDED]: { parentID: ORCH } }, maxDelegationDepth });
     h.emit(created(RECORDED, ORCH));
     await h.drain();
     expect(await valueOf(h, UNRECORDED, undefined)).not.toBe(true);
@@ -855,7 +861,7 @@ describe("QA-DF1-23 (DF-1-9): the background decision for a parent the plugin ne
   });
 
   it("QA-DF1-23 a failed session lookup keeps the foreground value: a recorded child's value (guard)", async () => {
-    const h = await boot("auto", { sessions: { [UNRECORDED]: { parentID: ORCH }, [RECORDED]: { parentID: ORCH } } });
+    const h = await boot("auto", { sessions: { [UNRECORDED]: { parentID: ORCH }, [RECORDED]: { parentID: ORCH } }, maxDelegationDepth });
     h.emit(created(RECORDED, ORCH));
     await h.drain();
     h.failingSessionLookups.add(UNRECORDED);

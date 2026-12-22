@@ -2410,7 +2410,8 @@ describe("P3.3 global QA round 1 (QA-G-B-2, QA-G-A1-2)", () => {
   });
 
   it("QA-G-A1-2: a delegate's resume never consumes the request; another session's resume drops it with a notice", async () => {
-    const { dir, cfg } = home(ROLES);
+    // The delegate is a depth-1 session that dispatches: allow it past the depth guard (#339).
+    const { dir, cfg } = home({ ...ROLES, enforcement: { maxDelegationDepth: 2 } });
     const hooks = await plugin(dir);
     const sessions: Sessions = {
       other: { id: "other", agent: "build", model: { providerID: "anthropic", id: "claude-opus-5-5" }, location: { directory: dir } },
