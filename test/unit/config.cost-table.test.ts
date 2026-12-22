@@ -44,6 +44,28 @@ const HAIKU = "anthropic/claude-haiku-5-5";
 
 type TierCandidate = NonNullable<TierConfig["candidates"]>[number];
 
+/**
+ * The bundled `anthropic` and `hybrid` tiers on the models the tables were measured on (the shipped ones are 5.6, which the
+ * tables do not cover): {@link measured} is the shipped file rewritten, {@link writeMeasured} the same as a user's override.
+ */
+const MEASURED = {
+  anthropic: { medium: { model: SONNET }, heavy: { model: OPUS } },
+  hybrid: { heavy: { model: OPUS } },
+};
+
+const measured = structuredClone(shipped);
+for (const [preset, tiers] of Object.entries(MEASURED)) {
+  for (const [name, over] of Object.entries(tiers)) Object.assign(measured.presets[preset]![name]!, over);
+}
+
+/** {@link writeOverride} of {@link MEASURED}, with `anthropic.medium` patched by `medium`. */
+function writeMeasured(medium: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): void {
+  writeOverride({
+    ...extra,
+    presets: { ...MEASURED, anthropic: { ...MEASURED.anthropic, medium: { ...MEASURED.anthropic.medium, ...medium } } },
+  });
+}
+
 let tmpHome = "";
 let savedEnv: { HOME: string | undefined; USERPROFILE: string | undefined };
 
@@ -208,7 +230,7 @@ describe("slice 2.0 (a): an own rung that states a price sets an unpriced tier's
   });
 
   it("keeps a list through loadConfig with no 'candidates are ignored' notice", () => {
-    writeOverride({ presets: { anthropic: { medium: { candidates: [{ variant: "high", costRatio: 5 }, { variant: "xhigh" }] } } } });
+    writeMeasured({ candidates: [{ variant: "high", costRatio: 5 }, { variant: "xhigh" }] });
     const cfg = loadConfig();
     expect(costOf(cfg, "anthropic", "medium")).toBe(5);
     expect(resolveCandidates("medium", cfg).map((rung) => rung.costRatio)).toEqual([5, 12]);
@@ -588,7 +610,7 @@ describe("slice 2.3: candidate order by capability score (v2)", () => {
   });
 
   it("reaches the loaded config's notices, tagged v2Only", () => {
-    writeOverride({ presets: { anthropic: { medium: { candidates: [{ variant: "high" }, { variant: "medium" }] } } } });
+    writeMeasured({ candidates: [{ variant: "high" }, { variant: "medium" }] });
     const cfg = loadConfig();
     expect(cfg.presets.anthropic!.medium!.candidates).toHaveLength(2);
     const found = getConfigNotices().filter((n) => /capability score/.test(n.message));
@@ -600,7 +622,14 @@ describe("slice 2.3: candidate order by capability score (v2)", () => {
 describe("loadConfig", () => {
   const costs = (cfg: RouterConfig, preset: string) => Object.fromEntries(Object.entries(cfg.presets[preset]!).map(([name, t]) => [name, t.costRatio]));
 
-  it("prices the bundled anthropic preset 1 / 4.8 / 17.8 and the hybrid heavy tier 10.2 on v2", () => {
+  it("prices the bundled presets 1 / 5 / 20 on v2: the tables do not cover their 5.6 models", () => {
+    const cfg = loadConfig();
+    expect(costs(cfg, "anthropic")).toEqual({ fast: 1, medium: 5, heavy: 20 });
+    expect(costs(cfg, "hybrid")).toEqual({ fast: 1, medium: 5, heavy: 20 });
+  });
+
+  it("prices the anthropic preset on 5.5 models 1 / 4.8 / 17.8 and the hybrid heavy tier 10.2 on v2", () => {
+    writeMeasured();
     const cfg = loadConfig();
     expect(costs(cfg, "anthropic")).toEqual({ fast: 1, medium: 4.8, heavy: 17.8 });
     expect(costs(cfg, "hybrid")).toEqual({ fast: 1, medium: 5, heavy: 10.2 });
@@ -637,6 +666,7 @@ describe("loadConfig", () => {
   });
 
   it("rebuilds the config when the build host changes", () => {
+    writeMeasured();
     const asV2 = loadConfig();
     expect(costOf(asV2, "anthropic", "heavy")).toBe(17.8);
     expect(loadConfig()).toBe(asV2);
@@ -651,19 +681,19 @@ describe("loadConfig", () => {
   });
 
   it("lets an override's explicit costRatio win over the table", () => {
-    writeOverride({ presets: { anthropic: { medium: { costRatio: 7 } } } });
+    writeMeasured({ costRatio: 7 });
     const cfg = loadConfig();
     expect(costs(cfg, "anthropic")).toEqual({ fast: 1, medium: 7, heavy: 17.8 });
     expect(getConfigNotices().filter((n) => /costRatio/.test(n.message))).toEqual([]);
   });
 
   it("prices an override that changes a tier's variant by the new rung", () => {
-    writeOverride({ presets: { anthropic: { medium: { variant: "xhigh", effort: "xhigh" } } } });
+    writeMeasured({ variant: "xhigh", effort: "xhigh" });
     expect(costOf(loadConfig(), "anthropic", "medium")).toBe(12);
   });
 
   it.each([0, -1, "5"])("drops an invalid tier costRatio (%j) from an override with a notice; the tier gets the table's value", (value) => {
-    writeOverride({ presets: { anthropic: { medium: { costRatio: value } } } });
+    writeMeasured({ costRatio: value });
     const cfg = loadConfig();
     expect(costOf(cfg, "anthropic", "medium")).toBe(4.8);
     expect(costOf(cfg, "anthropic", "heavy")).toBe(17.8);
@@ -674,7 +704,7 @@ describe("loadConfig", () => {
 
   it("does not drop it on v1, which never checked the tier's costRatio", () => {
     setConfigBuildHost(undefined);
-    writeOverride({ presets: { anthropic: { medium: { costRatio: 0 } } } });
+    writeMeasured({ costRatio: 0 });
     const cfg = loadConfig();
     expect(getConfigNotices().filter((n) => /costRatio/.test(n.message))).toEqual([]);
     expect(costOf(cfg, "anthropic", "medium")).toBe(0);
@@ -715,8 +745,8 @@ describe("the escalation ladder, priced from the loaded config", () => {
     throw new Error("the ladder did not stop");
   }
 
-  const hybrid = (): RouterConfig => buildOf({ ...structuredClone(shipped), activePreset: "hybrid" });
-  const anthropic = (): RouterConfig => buildOf({ ...structuredClone(shipped), activePreset: "anthropic" });
+  const hybrid = (): RouterConfig => buildOf({ ...structuredClone(measured), activePreset: "hybrid" });
+  const anthropic = (): RouterConfig => buildOf({ ...structuredClone(measured), activePreset: "anthropic" });
 
   it("hybrid on v2 (5, 5, then heavy 10.2): 20.2 is over the ceiling of 20, so it gives up on cost after one heavy attempt", () => {
     expect(walk(hybrid(), "hybrid", "medium")).toEqual(["medium", "medium", "heavy", "cost ceiling exceeded"]);
@@ -758,8 +788,9 @@ describe("the cost advisor", () => {
     writeOverride({ routing: {} });
     const cfg = loadConfig();
     expect(cfg.activePreset).toBe("anthropic");
-    expect(costOf(cfg, "anthropic", "medium")).toBe(4.8);
-    const findings = runAdvisor(cfg, { agents: [] }, [model(SONNET), model(OPUS), model(HAIKU)]);
+    expect(costOf(cfg, "anthropic", "medium")).toBe(5);
+    const { medium, heavy } = cfg.presets.anthropic!;
+    const findings = runAdvisor(cfg, { agents: [] }, [model(medium!.model), model(heavy!.model), model(HAIKU)]);
     const effort = findings.filter((f) => f.id === "variant-effort");
     expect(effort.map((f) => f.subject).sort()).toEqual(["fast", "heavy", "medium"]);
     expect(effort.every((f) => f.bundledTier && !f.notify)).toBe(true);
@@ -767,7 +798,9 @@ describe("the cost advisor", () => {
 
   it("notifies again once an override changes the tier's price", () => {
     writeOverride({ routing: {}, presets: { anthropic: { medium: { costRatio: 6 } } } });
-    const findings = runAdvisor(loadConfig(), { agents: [] }, [model(SONNET), model(OPUS), model(HAIKU)]);
+    const cfg = loadConfig();
+    const { medium, heavy } = cfg.presets.anthropic!;
+    const findings = runAdvisor(cfg, { agents: [] }, [model(medium!.model), model(heavy!.model), model(HAIKU)]);
     const byTier = new Map(findings.filter((f) => f.id === "variant-effort").map((f) => [f.subject, f]));
     expect(byTier.get("medium")).toMatchObject({ bundledTier: false, notify: true });
     expect(byTier.get("heavy")).toMatchObject({ bundledTier: true, notify: false });
@@ -775,8 +808,13 @@ describe("the cost advisor", () => {
 });
 
 describe("roles mode on the bundled presets (v2)", () => {
-  it.each(Object.keys(shipped.presets))("%s: no preset cost order is inverted, so no role is disabled for it", (preset) => {
-    const cfg = buildOf({ ...structuredClone(shipped), activePreset: preset, routing: { delegation: "roles" } });
+  const cases = [
+    ...Object.keys(shipped.presets).map((preset) => [preset, "as shipped", shipped] as const),
+    ...Object.keys(MEASURED).map((preset) => [preset, "on 5.5 models", measured] as const),
+  ];
+
+  it.each(cases)("%s %s: no preset cost order is inverted, so no role is disabled for it", (preset, _label, raw) => {
+    const cfg = buildOf({ ...structuredClone(raw), activePreset: preset, routing: { delegation: "roles" } });
     const table = resolveRoleTable(cfg, "v2");
     expect(table.issues.filter((issue) => /cheaper than/.test(issue.message))).toEqual([]);
     expect(table.roles.size).toBeGreaterThan(0);
@@ -829,9 +867,15 @@ describe("scores: the capability table through the config accessors", () => {
     expect(resolveCandidateScores("constructor", ignored)).toEqual([]);
   });
 
-  it("v2: the bundled anthropic tiers score 25 (Haiku medium), 41 (Sonnet high) and 58 (Opus xhigh)", () => {
+  it("v2: the anthropic tiers on 5.5 models score 25 (Haiku medium), 41 (Sonnet high) and 58 (Opus xhigh)", () => {
+    writeMeasured();
     const cfg = loadConfig();
     expect(["fast", "medium", "heavy"].map((name) => resolveCandidateScores(name, cfg))).toEqual([[25], [41], [58]]);
+  });
+
+  it("v2: of the bundled anthropic tiers only Haiku is scored; the 5.6 ones are not covered", () => {
+    const cfg = loadConfig();
+    expect(["fast", "medium", "heavy"].map((name) => resolveCandidateScores(name, cfg))).toEqual([[25], [undefined], [undefined]]);
   });
 
   it.each([undefined, "v1"] as const)("with the build host %s every accessor is undefined, still index-aligned", (host) => {

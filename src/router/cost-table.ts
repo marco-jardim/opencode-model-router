@@ -50,6 +50,8 @@ const ANTHROPIC_PREFIX = "anthropic/";
 /**
  * The models the tables were measured on: Haiku 5.5, Sonnet 5.5, Opus 5.5 and Fable 5.2. After the version an
  * optional dated or suffixed snapshot id may follow (`-20260922`, `-latest`), never another version.
+ * 5.6 is not covered: Artificial Analysis publishes it only on Index v5.1, which it states is not
+ * directly comparable with v5.0.2.
  */
 const FAMILY_PATTERN = /^claude-(?:(haiku)-5-5|(sonnet)-5-5|(opus)-5-5|(fable)-5-2)(?:-[A-Za-z][\w.]*|-\d{8})?$/;
 

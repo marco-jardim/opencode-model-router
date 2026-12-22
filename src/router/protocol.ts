@@ -303,11 +303,16 @@ export function isClaudeModel(modelID: string | undefined): boolean {
  * Claude models that only accept adaptive thinking: a manually supplied
  * thinking budget (and `{"type": "disabled"}`) is rejected. The list mirrors
  * the catalogue entries carrying `rejects_disabled_thinking` in
- * claude-code-wire-compat's 2.1.280 profile. Neighbours are deliberately not
- * covered: `claude-opus-5` and `claude-mythos-5` still accept a budget.
+ * claude-code-wire-compat's 2.1.280 profile, plus `claude-opus-5-6` and
+ * `claude-sonnet-5-6`, for which Anthropic documents a 400 on both
+ * (https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration).
+ * Neighbours are deliberately not covered: `claude-opus-5` and
+ * `claude-mythos-5` still accept a budget.
  */
 const ADAPTIVE_ONLY_CLAUDE_MODELS = [
   "claude-opus-5-5",
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
   "claude-fable-5",
   "claude-fable-5-1",
   "claude-mythos-5-1",

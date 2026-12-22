@@ -1126,12 +1126,14 @@ table > the conventional default of its name (`fast` 1, `medium` 5, `heavy` 20, 
 - **Covered models:** the measured ones, as direct refs: `anthropic/claude-haiku-5-5`, `anthropic/claude-sonnet-5-5`,
   `anthropic/claude-opus-5-5` and `anthropic/claude-fable-5-2`, each optionally followed by a date (`-20260922`) or a
   name suffix (`-latest`). Any other version (`claude-opus-4-1`, `claude-sonnet-4-6`, `claude-fable-5-1`),
-  `github-copilot/*`, `openrouter/anthropic/*` and older ids such as `claude-3-5-sonnet` are not covered.
+  `github-copilot/*`, `openrouter/anthropic/*` and older ids such as `claude-3-5-sonnet` are not covered. Neither is
+  Claude 5.6 yet: Artificial Analysis publishes it only on Index v5.1, which it states is not directly comparable with
+  v5.0.2.
 - **Effort column:** the `variant` when it is one of `low|medium|high|xhigh|max` (case-sensitive), else the tier's
   `effort`. A rung has no `effort` of its own, so a rung is looked up by its `variant` only. Neither set: not covered.
-- **Bundled presets on v2:** `anthropic` resolves to `fast` 1 (Haiku medium, stated, equal to the table), `medium` 4.8
-  (Sonnet high), `heavy` 17.8 (Opus xhigh); `hybrid`'s `heavy` (Opus high) to 10.2. The other bundled presets state
-  their ratios and are unchanged.
+- **Bundled presets on v2:** `anthropic` resolves to `fast` 1 (Haiku medium, stated, equal to the table), `medium` 5
+  and `heavy` 20, and `hybrid`'s `heavy` to 20: their Sonnet and Opus 5.6 are not covered, so they take the name
+  defaults and have no capability score. The other bundled presets state their ratios and are unchanged.
 - **OpenCode v1:** the table is not used; every omitted `costRatio` is the name default, as before (`anthropic` 1 / 5 /
   20, `hybrid` heavy 20).
 - **Validation on v2:** a tier `costRatio` that is set must be a number > 0 (see [Validation](#validation)). The
@@ -1500,7 +1502,9 @@ See [PER_TURN_EFFORT.md](./PER_TURN_EFFORT.md) for how this meets Claude Code 2.
 The adaptive-only set is `isAdaptiveOnlyClaudeModel` in `src/router/protocol.ts`: the
 Anthropic models whose catalogue entry carries `rejects_disabled_thinking` in
 claude-code-wire-compat's 2.1.280 profile — `claude-opus-5-5`, `claude-fable-5`,
-`claude-fable-5-1` and `claude-mythos-5-1`. Neighbours are not in it: `claude-opus-5`
+`claude-fable-5-1` and `claude-mythos-5-1` — plus `claude-opus-5-6` and `claude-sonnet-5-6`, for which
+[Anthropic documents](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration) a 400
+for thinking `enabled` and `disabled`. Neighbours are not in it: `claude-opus-5`
 and `claude-mythos-5` still register a budget. Matching is exact on the model name
 (after any provider prefix, with dots read as dashes), optionally followed by a date
 stamp (`-YYYYMMDD`, or the Vertex `@YYYYMMDD` form) and a bracketed tag such as `[1m]`.
@@ -1513,15 +1517,15 @@ wire-compat catalogue records this as `rejects_disabled_thinking`), and a manual
 supplied thinking budget is **reported to be rejected with HTTP 400** — a report this
 repository has not reproduced (see [PER_TURN_EFFORT.md](./PER_TURN_EFFORT.md)). Effort
 on that model is expressed through `effort` / `output_config.effort`, never through a
-token budget. The bundled `anthropic` preset already points `@heavy` at
-`anthropic/claude-opus-5-5`, so a tier written as:
+token budget. The bundled `anthropic` preset points `@heavy` at
+`anthropic/claude-opus-5-6`, which is in the set too, so a tier written as:
 
 ```jsonc
 {
   "presets": {
     "anthropic": {
       "heavy": {
-        "model": "anthropic/claude-opus-5-5",
+        "model": "anthropic/claude-opus-5-6",
         "thinking": { "budgetTokens": 32000 }
       }
     }
@@ -1620,12 +1624,12 @@ shipped `tiers.json` that is **three tiers** now receiving the goal-oriented pro
 
 | Preset / tier | Model | Resolved style |
 |---|---|---|
-| `anthropic.heavy` | `anthropic/claude-opus-5-5` | `goal-oriented` |
+| `anthropic.heavy` | `anthropic/claude-opus-5-6` | `goal-oriented` |
 | `github-copilot.heavy` | `github-copilot/claude-fable-5-1` | `goal-oriented` |
-| `hybrid.heavy` | `anthropic/claude-opus-5-5` | `goal-oriented` |
+| `hybrid.heavy` | `anthropic/claude-opus-5-6` | `goal-oriented` |
 
 Everything else stays `prescriptive`, including `anthropic.medium`
-(`claude-sonnet-5-5` matches no pattern in the list) and all three `zai` tiers
+(`claude-sonnet-5-6` matches no pattern in the list) and all three `zai` tiers
 (no `glm-*` id matches a pattern either). To keep the previous wording on
 a strong-model tier, set `"promptStyle": "prescriptive"` on it — either in the preset or in
 an overrides file.

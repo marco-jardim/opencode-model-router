@@ -394,8 +394,11 @@ for (const host of hosts) {
                 expect(events.filter(e => e === "result-observed")).toHaveLength(1);
                 expect(events.every((e, i) => e !== "leaf-released" || i > events.indexOf("result-observed"))).toBe(true);
               } else {
-                expect(text).toContain("<subagent sessionID=");
-                expect(after?.result?.output?.status).toBe("completed");
+                // Hosts 2.3+ detach every child: the call answers "running" and names the child it started.
+                const detached = after?.result?.output?.status === "running";
+                if (!detached) expect(after?.result?.output?.status).toBe("completed");
+                expect(run.grandchildID).toBeTruthy();
+                expect(text).toContain(detached ? `(sessionID: ${run.grandchildID})` : "<subagent sessionID=");
                 if (existing) expect(after?.result?.output?.sessionID).toBe(existing);
               }
             }
