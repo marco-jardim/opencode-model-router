@@ -3639,13 +3639,14 @@ describe("docs drift: README in step with the code (2.13.2)", () => {
     };
     const tierLine = Object.entries(presets[activePreset]!)
       .map(([name, t]) => {
-        const cost = t.costRatio ?? defaultAnthropicCostRatio(t.model, t.variant, t.effort);
+        const byName = ({ fast: 1, medium: 5, heavy: 20 } as Record<string, number>)[name];
+        const cost = t.costRatio ?? defaultAnthropicCostRatio(t.model, t.variant, t.effort) ?? byName;
         return `@${name}=${t.model.split("/").pop()}${t.variant ? `/${t.variant}` : ""}${cost != null ? `(${cost}x)` : ""}`;
       })
       .join(" ");
     expect(sample!.split("\n")).toContain(`Preset: ${activePreset}. Tiers: ${tierLine}. mode:${activeMode}`);
-    // The literal the README quotes: Sonnet 5.5 high 4.8x, Opus 5.5 xhigh 17.8x, from the built-in table.
-    expect(sample).toContain("@medium=claude-sonnet-5-5/high(4.8x) @heavy=claude-opus-5-5/xhigh(17.8x)");
+    // The literal the README quotes: Sonnet 5.6 high 5x, Opus 5.6 xhigh 20x (not in the built-in table).
+    expect(sample).toContain("@medium=claude-sonnet-5-6/high(5x) @heavy=claude-opus-5-6/xhigh(20x)");
     // Mutation self-test: an edited sample, or one without its marker, no longer passes.
     expect(fencedAfter(readme.replace(tierLine, tierLine.replace("(1x)", "(2x)")), "protocol-sample")).not.toBe(buildDelegationProtocol(cfg));
     expect(fencedAfter(readme.replace("<!-- protocol-sample -->", ""), "protocol-sample")).toBeUndefined();

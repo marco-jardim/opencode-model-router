@@ -83,7 +83,7 @@ test("shipped hybrid preset mixes styles by model under auto", async () => {
     // No shipped preset sets promptStyle, so every tier resolves through auto.
     expect(agent.fast?.model).toBe("anthropic/claude-haiku-5-5");
     expect(agent.medium?.model).toBe("openai/gpt-6.1-sol-fast");
-    expect(agent.heavy?.model).toBe("anthropic/claude-opus-5-5");
+    expect(agent.heavy?.model).toBe("anthropic/claude-opus-5-6");
 
     // Weak models keep the enumerated prompts.
     expect(agent.fast?.prompt).toContain(PRESCRIPTIVE_MARKER);
@@ -91,7 +91,7 @@ test("shipped hybrid preset mixes styles by model under auto", async () => {
     expect(agent.medium?.prompt).toContain(PRESCRIPTIVE_MARKER);
     expect(agent.medium?.prompt).not.toContain(GOAL_MARKER);
 
-    // claude-opus-5-5 matches a strong pattern: goal-oriented.
+    // claude-opus-5-6 matches a strong pattern: goal-oriented.
     expect(agent.heavy?.prompt).toContain(GOAL_MARKER);
     expect(agent.heavy?.prompt).not.toContain(PRESCRIPTIVE_MARKER);
     expect(agent.heavy?.prompt).toContain("SCOPE GROWTH:");

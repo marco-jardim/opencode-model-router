@@ -60,10 +60,10 @@
         ]
       },
       "medium": {
-        "model": "anthropic/claude-sonnet-5-5",
+        "model": "anthropic/claude-sonnet-5-6",
         "variant": "high",
         "effort": "high",
-        "description": "Sonnet 5.5 high for implementation, refactoring, and tests",
+        "description": "Sonnet 5.6 high for implementation, refactoring, and tests",
         "steps": 50,
         "whenToUse": [
           "Feature implementation",
@@ -74,10 +74,10 @@
         ]
       },
       "heavy": {
-        "model": "anthropic/claude-opus-5-5",
+        "model": "anthropic/claude-opus-5-6",
         "variant": "xhigh",
         "effort": "xhigh",
-        "description": "Opus 5.5 xhigh for architecture, complex debugging, and security",
+        "description": "Opus 5.6 xhigh for architecture, complex debugging, and security",
         "steps": 120,
         "whenToUse": [
           "Architecture decisions",
@@ -279,10 +279,10 @@
         ]
       },
       "heavy": {
-        "model": "anthropic/claude-opus-5-5",
+        "model": "anthropic/claude-opus-5-6",
         "variant": "high",
         "effort": "high",
-        "description": "Claude Opus 5.5 high for architecture, complex debugging, and security",
+        "description": "Claude Opus 5.6 high for architecture, complex debugging, and security",
         "steps": 120,
         "whenToUse": [
           "Architecture decisions",

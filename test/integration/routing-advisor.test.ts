@@ -56,6 +56,9 @@ const shipped: Record<string, unknown> = JSON.parse(readFileSync(join(here, "../
 
 const SONNET = "anthropic/claude-sonnet-5-5";
 const OPUS = "anthropic/claude-opus-5-5";
+/** The bundled `anthropic` medium and heavy models; the built-in cost and capability tables cover the 5.5 ones above, not these. */
+const BUNDLED_SONNET = "anthropic/claude-sonnet-5-6";
+const BUNDLED_OPUS = "anthropic/claude-opus-5-6";
 
 interface CfgOver {
   readonly preset?: string;
@@ -112,6 +115,8 @@ const CATALOG: AdvisorCatalogModel[] = [
   model(SONNET),
   model(OPUS, { cost: [{ input: 15, output: 75, cache: { read: 1.5, write: 18 } }] }),
   model(HAIKU, { variants: ["none", "low", "medium", "high", "xhigh", "max"].map((id) => ({ id })) }),
+  model(BUNDLED_SONNET),
+  model(BUNDLED_OPUS, { cost: [{ input: 15, output: 75, cache: { read: 1.5, write: 18 } }] }),
 ];
 
 const noHost: HostConfigView = { agents: [] };
@@ -330,7 +335,7 @@ describe("cost doctor: variant ladders", () => {
     expect(medium?.message).toContain("Drop the effort");
     const snippet = JSON.parse(medium?.snippet ?? "null") as { presets: Record<string, Record<string, { candidates: Array<{ variant: string; costRatio?: number }> }>> };
     const candidates = snippet.presets.anthropic!.medium!.candidates;
-    expect(candidates[0]).toEqual({ variant: "high", costRatio: 5 }); // the tier's own rung first (bundled medium = Sonnet 5.5 high since 2.6.0) (a list without it is ignored)
+    expect(candidates[0]).toEqual({ variant: "high", costRatio: 5 }); // the tier's own rung first (bundled medium = Sonnet 5.6 high) (a list without it is ignored)
     expect(candidates.slice(1).map((c) => c.variant)).toEqual(["xhigh", "max"]);
   });
 
@@ -1579,7 +1584,7 @@ describe("cost doctor: findings on bundled tiers never notify (QA-2.4-5)", () =>
       expect(found.length, id).toBeGreaterThan(0);
       expect(found.every((f) => !f.bundledTier && f.notify), id).toBe(true);
     }
-    const noTools = runAdvisor(cfgOf({ preset: "anthropic", routing: {} }), noHost, [model(SONNET, { capabilities: { tools: false, input: ["text"], output: ["text"] } }), model(OPUS)]);
+    const noTools = runAdvisor(cfgOf({ preset: "anthropic", routing: {} }), noHost, [model(BUNDLED_SONNET, { capabilities: { tools: false, input: ["text"], output: ["text"] } }), model(BUNDLED_OPUS)]);
     expect(noTools.filter((f) => f.id === "no-tool-support").every((f) => !f.bundledTier && f.notify)).toBe(true);
     expect(find(noTools, "no-tool-support")).toBeDefined();
     // the configuration findings of the same tiers stay quiet
@@ -1827,10 +1832,10 @@ describe("cost doctor in the plugin", { timeout: 60_000 }, () => {
     model("opencode-go/deepseek-v4.1-flash", { cost: [{ input: 0.15, output: 0.6, cache: { read: 0, write: 0 } }] }),
   ];
 
-  async function plugin(over: { routing?: Record<string, unknown> | null; host?: "v1" | "v2"; agents?: Host["agents"]; catalog?: Host["catalog"]; parents?: Record<string, string>; synthetic?: boolean | "fail"; preset?: string }): Promise<{ hooks: Hooks; host: Host }> {
+  async function plugin(over: { routing?: Record<string, unknown> | null; host?: "v1" | "v2"; agents?: Host["agents"]; catalog?: Host["catalog"]; parents?: Record<string, string>; synthetic?: boolean | "fail"; preset?: string; presets?: Record<string, unknown> }): Promise<{ hooks: Hooks; host: Host }> {
     const routing = over.routing === undefined ? null : over.routing;
     mkdirSync(dirname(overridePath()), { recursive: true });
-    writeFileSync(overridePath(), JSON.stringify({ activePreset: over.preset ?? "anthropic", ...(routing === null ? {} : { routing }) }));
+    writeFileSync(overridePath(), JSON.stringify({ activePreset: over.preset ?? "anthropic", ...(over.presets === undefined ? {} : { presets: over.presets }), ...(routing === null ? {} : { routing }) }));
     invalidateConfigCache();
     const logs: string[] = [];
     let agentCalls = 0;
@@ -1930,7 +1935,7 @@ describe("cost doctor in the plugin", { timeout: 60_000 }, () => {
 
   describe("capability-evidence through the plugin's own gatherer (3.4)", () => {
     const decisionLogReads = (): number => vi.mocked(createPersister).mock.calls.filter(([dir]) => dir === store).length;
-    /** 20 first-attempt verdicts on each of the bundled anthropic `medium` (Sonnet high, score 41) and `heavy` (Opus xhigh, 58) rungs. */
+    /** 20 first-attempt verdicts on each of the anthropic `medium` (Sonnet 5.5 high, score 41) and `heavy` (Opus 5.5 xhigh, 58) rungs. */
     function seedEvidence(): void {
       const sonnet = makeKey("implement", { origin: "router", id: "medium" }, "anthropic", "claude-sonnet-5-5", "high");
       const opus = makeKey("implement", { origin: "router", id: "heavy" }, "anthropic", "claude-opus-5-5", "xhigh");
@@ -1956,7 +1961,8 @@ describe("cost doctor in the plugin", { timeout: 60_000 }, () => {
 
     it("/router on a v2 tiers-mode live engine shows the capability-evidence line, reading the decision log once", async () => {
       seedEvidence();
-      const { hooks } = await plugin({ routing: { engine: "shadow", outcomes: { path: store } } });
+      // on 5.5 models: the table does not score the bundled 5.6 ones
+      const { hooks } = await plugin({ routing: { engine: "shadow", outcomes: { path: store } }, presets: { anthropic: { medium: { model: SONNET }, heavy: { model: OPUS } } } });
       const before = decisionLogReads();
       const text = await ask(hooks);
       expect(text).toContain("[info] capability-evidence (implement)");
