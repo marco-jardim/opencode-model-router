@@ -200,6 +200,16 @@ describe("isAdaptiveOnlyClaudeModel", () => {
     ["anthropic/claude-mythos-5-1", true],
     ["github-copilot/claude-fable-5-1", true],
     ["ANTHROPIC/Claude-Opus-5-5", true],
+    // Claude 5.6: Anthropic documents a 400 for "enabled" and "disabled".
+    ["claude-opus-5-6", true],
+    ["claude-sonnet-5-6", true],
+    ["anthropic/claude-opus-5-6", true],
+    ["anthropic/claude-sonnet-5-6", true],
+    ["anthropic/claude-opus-5-6-20261201", true],
+    ["anthropic/claude-sonnet-5-6-20261201", true],
+    ["github-copilot/claude-opus-5.6", true],
+    ["github-copilot/claude-sonnet-5.6", true],
+    ["anthropic/claude-sonnet-5-5", false],
     // Re-spellings and suffixes of a listed model.
     ["github-copilot/claude-fable-5.1", true],
     ["anthropic/claude-opus-5-5-20260901", true],

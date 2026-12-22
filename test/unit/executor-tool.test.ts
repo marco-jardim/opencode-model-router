@@ -969,6 +969,23 @@ describe("router_plan: an unknown plan", () => {
     const rt = new FakeRuntime();
     const out = await call(rt, { action: "status" });
     expect(out).toContain("E_LEDGER_NOT_FOUND");
+    // #323: the call was status without planId, so the hint must not send the caller to repeat it.
+    expect(out).toContain("This session has no plan; action=compile starts one.");
+    expect(out).not.toContain("without planId");
+  });
+
+  it("#323: an unknown planId still points at status without planId", async () => {
+    const rt = new FakeRuntime();
+    const out = await call(rt, { action: "status", planId: "ghost" });
+    expect(out).toContain("No such plan; action=status (without planId) shows the plan of this session.");
+    expect(out).not.toContain("action=compile");
+  });
+
+  it("#323: answer without planId and no plan of the session does not point back at status", async () => {
+    const rt = new FakeRuntime();
+    const out = await call(rt, { action: "answer", inboxId: "F-1", text: "yes" });
+    expect(out).toContain("action=answer refused: this session runs no plan now; pass planId");
+    expect(out).not.toContain("action=status");
   });
 });
 

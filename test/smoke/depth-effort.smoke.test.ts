@@ -331,25 +331,28 @@ for (const host of hosts) {
       expect(run.stdout).toContain("[router ✓ verified: checker]");
     }, 120_000);
 
-    for (const mode of ["enforced", "advisory"] as const) {
+    // v2 refuses in advisory too (#339); "nested" is advisory with maxDelegationDepth 2, where the second level is allowed.
+    const modes: ("enforced" | "advisory" | "nested")[] = host.version === "v2" ? ["enforced", "advisory", "nested"] : ["enforced", "advisory"];
+    for (const mode of modes) {
+      const refused = mode === "enforced" || (mode === "advisory" && host.version === "v2");
       for (const kind of (host.version === "v2" ? ["foreground", "background", "resume"] : ["foreground", "resume"])) {
-        it(`${mode} ${kind}: root allowed; child ${mode === "enforced" ? "refused with exact D5" : "proceeds with exactly one banner"}`, async () => {
+        it(`${mode} ${kind}: root allowed; child ${refused ? "refused with exact D5" : mode === "nested" ? "proceeds without a banner" : "proceeds with exactly one banner"}`, async () => {
           expect(depthLimitMessage(1, 1)).toBe(D5);
           expect(depthAdvisoryBanner(1, 1)).toBe(A1);
           const f = await fixture(host);
-          const project = await f.project("project", scenarioConfig(mode));
+          const project = await f.project("project", mode === "nested" ? scenarioConfig("advisory", false, true, { maxDepth: 2 }) : scenarioConfig(mode));
           let run: Run;
           let existing: string | undefined;
           if (kind === "resume") {
-            // Enforced refusal is before native ownership validation. Advisory
+            // A refusal is before native ownership validation. An allowed dispatch
             // must resume a true direct child, not a sibling of the caller.
-            const setup = await f.run(project, mode === "advisory" ? "ROOT_NEST_FG" : "ROOT_SETUP");
-            existing = mode === "advisory" ? setup.grandchildID : setup.childID;
+            const setup = await f.run(project, refused ? "ROOT_SETUP" : "ROOT_NEST_FG");
+            existing = refused ? setup.childID : setup.grandchildID;
             expect(existing).toBeTruthy();
             // On v1, resume the existing caller in BOTH modes. The enforced
             // nested call is refused before native resume; the root's successful
             // resume still proves task_id was honored, not a fresh child opened.
-            run = await f.run(project, `ROOT_NEST_RESUME RESUME_ID=${existing}${mode === "advisory" || host.version === "v1" ? ` RESUME_CALLER_ID=${setup.childID}` : ""}`, setup.rootID);
+            run = await f.run(project, `ROOT_NEST_RESUME RESUME_ID=${existing}${!refused || host.version === "v1" ? ` RESUME_CALLER_ID=${setup.childID}` : ""}`, setup.rootID);
             if (host.version === "v1") {
               expect(run.childID).toBe(setup.childID);
               const rootBlocks = f.provider.captures.filter(c => c.session === run.rootID).flatMap(c => blocks(c.body));
@@ -371,14 +374,15 @@ for (const host of hosts) {
           const result = childBlocks.find(b => b.type === "tool_result" && b.tool_use_id === call?.id);
           expect(result).toBeDefined();
           const text = blockText(result?.content);
-          if (mode === "enforced") {
+          if (refused) {
             expect(result?.is_error).toBe(true);
+            expect(run.grandchildID).toBeUndefined();
             const message = host.version === "v2" ? (JSON.parse(text) as { error: { message: string } }).error.message : text;
             expect(message).toBe(D5);
           } else {
             expect(result?.is_error).not.toBe(true);
-            expect(text.split("[⚠ GUARD:delegation_depth]")).toHaveLength(2);
-            expect(text.trimEnd().endsWith(A1)).toBe(true);
+            expect(text.split("[⚠ GUARD:delegation_depth]")).toHaveLength(mode === "nested" ? 1 : 2);
+            if (mode !== "nested") expect(text.trimEnd().endsWith(A1)).toBe(true);
             if (host.version === "v1" && kind === "resume") {
               expect(run.grandchildID).toBe(existing);
               expect(text).toContain(`<task id="${existing}"`);
@@ -388,14 +392,17 @@ for (const host of hosts) {
               if (kind === "background") {
                 expect(after?.result?.output?.status).toBe("running");
                 expect(after?.result?.metadata?.status).toBe("running");
-                expect(after?.result?.output?.output?.split("[⚠ GUARD:delegation_depth]")).toHaveLength(2);
+                expect(after?.result?.output?.output).not.toContain("[⚠ GUARD:delegation_depth]");
                 const events = f.provider.barrierEvents.filter(e => e.parent === run.childID).map(e => e.event);
                 expect(events[0]).toBe("armed");
                 expect(events.filter(e => e === "result-observed")).toHaveLength(1);
                 expect(events.every((e, i) => e !== "leaf-released" || i > events.indexOf("result-observed"))).toBe(true);
               } else {
-                expect(text).toContain("<subagent sessionID=");
-                expect(after?.result?.output?.status).toBe("completed");
+                // Hosts 2.3+ detach every child: the call answers "running" and names the child it started.
+                const detached = after?.result?.output?.status === "running";
+                if (!detached) expect(after?.result?.output?.status).toBe("completed");
+                expect(run.grandchildID).toBeTruthy();
+                expect(text).toContain(detached ? `(sessionID: ${run.grandchildID})` : "<subagent sessionID=");
                 if (existing) expect(after?.result?.output?.sessionID).toBe(existing);
               }
             }

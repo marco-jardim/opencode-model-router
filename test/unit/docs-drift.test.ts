@@ -3603,13 +3603,13 @@ describe("docs drift: the built-in Anthropic tables (OpenCode v2) are the code's
     expect(tableAfter(reference, "<!-- anthropic-capability-table -->")).toEqual(ANTHROPIC_CAPABILITY_TABLE);
   });
 
-  it("names the source and its date wherever a table appears, and in the [Unreleased] notes", () => {
+  it("names the source and its date wherever a table appears, and in the 2.18.0 notes", () => {
     const near = (text: string, heading: string): string => text.slice(text.indexOf(heading), text.indexOf(heading) + 2500);
     for (const [where, text] of [
       ["CONFIG_REFERENCE cost", near(reference, "### Built-in Anthropic cost table (OpenCode v2)")],
       ["CONFIG_REFERENCE capability", near(reference, "### Built-in Anthropic capability score table (OpenCode v2)")],
       ["README cost", near(readmeText, "#### Built-in Anthropic cost table (OpenCode v2)")],
-      ["CHANGELOG", sectionOf(read("CHANGELOG.md"), "## [Unreleased]")],
+      ["CHANGELOG", sectionOf(read("CHANGELOG.md"), "## [2.18.0] - 2026-12-22")],
     ] as const) {
       expect(text, where).toContain(SOURCE);
       expect(text, where).toContain("2026-12-16");
@@ -3639,13 +3639,14 @@ describe("docs drift: README in step with the code (2.13.2)", () => {
     };
     const tierLine = Object.entries(presets[activePreset]!)
       .map(([name, t]) => {
-        const cost = t.costRatio ?? defaultAnthropicCostRatio(t.model, t.variant, t.effort);
+        const byName = ({ fast: 1, medium: 5, heavy: 20 } as Record<string, number>)[name];
+        const cost = t.costRatio ?? defaultAnthropicCostRatio(t.model, t.variant, t.effort) ?? byName;
         return `@${name}=${t.model.split("/").pop()}${t.variant ? `/${t.variant}` : ""}${cost != null ? `(${cost}x)` : ""}`;
       })
       .join(" ");
     expect(sample!.split("\n")).toContain(`Preset: ${activePreset}. Tiers: ${tierLine}. mode:${activeMode}`);
-    // The literal the README quotes: Sonnet 5.5 high 4.8x, Opus 5.5 xhigh 17.8x, from the built-in table.
-    expect(sample).toContain("@medium=claude-sonnet-5-5/high(4.8x) @heavy=claude-opus-5-5/xhigh(17.8x)");
+    // The literal the README quotes: Sonnet 5.6 high 5x, Opus 5.6 xhigh 20x (not in the built-in table).
+    expect(sample).toContain("@medium=claude-sonnet-5-6/high(5x) @heavy=claude-opus-5-6/xhigh(20x)");
     // Mutation self-test: an edited sample, or one without its marker, no longer passes.
     expect(fencedAfter(readme.replace(tierLine, tierLine.replace("(1x)", "(2x)")), "protocol-sample")).not.toBe(buildDelegationProtocol(cfg));
     expect(fencedAfter(readme.replace("<!-- protocol-sample -->", ""), "protocol-sample")).toBeUndefined();

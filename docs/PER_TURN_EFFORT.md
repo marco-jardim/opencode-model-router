@@ -81,11 +81,11 @@ This section is **not** covered by the upstream-mechanism section above.
 
 ### Facts read from this repository
 
-The bundled `anthropic` preset points `@heavy` at `claude-opus-5-5`. From `tiers.json`:
+The bundled `anthropic` preset points `@heavy` at `claude-opus-5-6`. From `tiers.json`:
 
 ```jsonc
 "heavy": {
-  "model": "anthropic/claude-opus-5-5",
+  "model": "anthropic/claude-opus-5-6",
   "variant": "xhigh",
   "effort": "xhigh",
 ```
@@ -96,7 +96,7 @@ never registers `thinking: { type: "enabled", budgetTokens }` on an adaptive-onl
 Claude model (`isAdaptiveOnlyClaudeModel` in `src/router/protocol.ts`, which lists
 the 2.1.280 catalogue entries carrying
 `rejects_disabled_thinking`: `claude-opus-5-5`, `claude-fable-5`, `claude-fable-5-1` and
-`claude-mythos-5-1`).
+`claude-mythos-5-1`, plus `claude-opus-5-6` and `claude-sonnet-5-6` on Anthropic's documentation).
 Each drop warns once per tier. Non-Claude tiers are still passed through unchecked. See
 [CONFIG_REFERENCE.md — Provider gate for explicit `thinking` and `reasoning` fields](./CONFIG_REFERENCE.md#provider-gate-for-explicit-thinking-and-reasoning-fields).
 

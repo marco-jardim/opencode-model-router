@@ -2105,6 +2105,8 @@ export async function registerV2Hooks(
   };
   const hookContext = (event: { sessionID: any; agent: any; messageID: any; id: any }): ToolContext => ({
     ...event, signal: abort.signal, progress: async () => {},
+    // Hook events carry no tool-calling capability, so a use fails visibly.
+    tool: { call: () => { throw new Error("[router] a context rebuilt from a hook event cannot call other tools"); } },
   });
   /** QA-PDF12-1: how long a rebuilt context waits for the parent session's current agent. */
   const CALLER_AGENT_LOOKUP_MS = 2_000;

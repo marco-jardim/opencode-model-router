@@ -12,12 +12,12 @@ import type { EnforcementMode } from "../../src/router/enforcement";
 import { resolveEnforcementMode } from "../../src/router/enforcement";
 import type { RouterConfig } from "../../src/router/config";
 
-function setup(depth: number | undefined, max: number | null = 1, mode: EnforcementMode = "enforced") {
+function setup(depth: number | undefined, max: number | null = 1, mode: EnforcementMode = "enforced", refuseInAdvisory = false) {
   const depthOf = vi.fn<DepthTracker["depthOf"]>().mockResolvedValue(depth);
   const limit = vi.fn(() => max);
   const resolveMode = vi.fn<(caller: string | undefined) => EnforcementMode>(() => mode);
   const warn = vi.fn<(message: string) => void>();
-  const guard = createDepthGuard({ tracker: { depthOf }, limit, mode: resolveMode, logger: { warn } });
+  const guard = createDepthGuard({ tracker: { depthOf }, limit, mode: resolveMode, refuseInAdvisory, logger: { warn } });
   return { ...guard, depthOf, limit, resolveMode, warn };
 }
 
@@ -46,6 +46,20 @@ describe("delegation depth guard", () => {
     if (active) expect(guard.depthOf).toHaveBeenCalledWith("caller");
     expect(guard.limit).toHaveBeenCalledTimes(mode === "off" ? 0 : 1);
     expect(guard.resolveMode).toHaveBeenCalledExactlyOnceWith("caller");
+    expect(guard.warn).not.toHaveBeenCalled();
+  });
+
+  it.each(cases)("refuseInAdvisory: depth=$depth limit=$max mode=$mode (#339)", async ({ depth, max, mode }) => {
+    const guard = setup(depth, max, mode, true);
+    const result = await guard.checkDispatch("caller");
+    const active = mode !== "off" && max !== null;
+    const exceeded = active && depth !== undefined && depth + 1 > max;
+    const expected = !active
+      ? { block: false, mode }
+      : !exceeded
+        ? { block: false, mode, guard: null }
+        : { block: true, mode, guard: DELEGATION_DEPTH_GUARD, message: depthLimitMessage(depth, max) };
+    expect(result).toStrictEqual(expected);
     expect(guard.warn).not.toHaveBeenCalled();
   });
 
@@ -210,7 +224,7 @@ describe("delegation depth guard", () => {
     const logger = { warn };
     const getParent = vi.fn<DepthTrackerSeams["getParent"]>().mockRejectedValue(new Error("offline"));
     const tracker = createDepthTracker({ getParent, now: Date.now, logger });
-    const guard = createDepthGuard({ tracker, limit: () => 1, mode: () => "enforced", logger });
+    const guard = createDepthGuard({ tracker, limit: () => 1, mode: () => "enforced", refuseInAdvisory: false, logger });
     for (const caller of ["first", "first", "second", "second"]) {
       expect(await guard.checkDispatch(caller)).toStrictEqual({ block: false, mode: "enforced", guard: null });
     }
@@ -227,7 +241,7 @@ describe("delegation depth guard", () => {
       const pending = new Promise<string | null>((done) => { resolve = done; });
       const getParent = vi.fn<DepthTrackerSeams["getParent"]>().mockReturnValue(pending);
       const tracker = createDepthTracker({ getParent, now: Date.now, logger });
-      const guard = createDepthGuard({ tracker, limit: () => 1, mode: () => "enforced", logger });
+      const guard = createDepthGuard({ tracker, limit: () => 1, mode: () => "enforced", refuseInAdvisory: false, logger });
       if (ancestor) tracker.recordCreated("caller", "parent");
       const checks = Array.from({ length: 100 }, () => guard.checkDispatch("caller"));
       await vi.advanceTimersByTimeAsync(5);
@@ -253,7 +267,7 @@ describe("delegation depth guard", () => {
       const logger = { warn: vi.fn<(message: string) => void>() };
       const getParent = vi.fn<DepthTrackerSeams["getParent"]>(() => new Promise(() => { /* backend hangs */ }));
       const tracker = createDepthTracker({ getParent, now: Date.now, logger });
-      const guard = createDepthGuard({ tracker, limit: () => 1, mode: () => "enforced", logger });
+      const guard = createDepthGuard({ tracker, limit: () => 1, mode: () => "enforced", refuseInAdvisory: false, logger });
       const settled = vi.fn();
       const pending = guard.checkDispatch("caller").then((result) => { settled(); return result; });
       await vi.advanceTimersByTimeAsync(1999);

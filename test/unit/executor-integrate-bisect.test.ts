@@ -447,9 +447,10 @@ describe("createLander", () => {
   it("every owner-checkout probe runs hardened with -C <toplevel>", async () => {
     const { w, lander } = world();
     expect(await lander.inspect(req)).toEqual({ ok: true, baseTip: "base", noop: false });
-    expect(w.seen.map(a => a.slice(0, PROBE_PREFIX_LENGTH))).toEqual([probePrefix("/repo"), probePrefix("/repo"), probePrefix("/repo"), probePrefix("/repo")]);
+    expect(w.seen.map(a => a.slice(0, PROBE_PREFIX_LENGTH))).toEqual(Array.from({ length: 5 }, () => probePrefix("/repo")));
     expect(w.seen.map(a => a.slice(PROBE_PREFIX_LENGTH))).toEqual([
-      ["rev-parse", "--show-toplevel"], ["symbolic-ref", "-q", "HEAD"], ["ls-files", "--stage", "-z"],
+      ["rev-parse", "--show-toplevel"], ["rev-parse", "--git-path", "MERGE_HEAD", "--git-path", "CHERRY_PICK_HEAD"],
+      ["symbolic-ref", "-q", "HEAD"], ["ls-files", "--stage", "-z"],
       ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
     ]);
   });
@@ -650,6 +651,18 @@ describe("createLander", () => {
     ]);
     expect(lander.commands(req, { reason: "toplevel-mismatch", actual: "/z" })).toEqual([]);
     expect(lander.commands(req, { reason: "base-missing" })).toEqual([]);
+  });
+
+  it("#321 commands: an operation in progress names how to finish or abandon it; --continue only when it can work", () => {
+    const { lander } = world();
+    const run = (lines: string[]): string[] => lines.filter(l => !l.startsWith("#"));
+    const after = ['git -C "/repo" switch main', 'git -C "/repo" merge --ff-only cand'];
+    expect(run(lander.commands(req, { reason: "merge-in-progress" })))
+      .toEqual(['git -C "/repo" merge --continue', 'git -C "/repo" merge --abort', ...after]);
+    const skipOrAbort = ['git -C "/repo" cherry-pick --skip', 'git -C "/repo" cherry-pick --abort', ...after];
+    expect(run(lander.commands(req, { reason: "cherry-pick-in-progress", continuable: true })))
+      .toEqual(['git -C "/repo" cherry-pick --continue', ...skipOrAbort]);
+    expect(run(lander.commands(req, { reason: "cherry-pick-in-progress", continuable: false }))).toEqual(skipOrAbort);
   });
 });
 

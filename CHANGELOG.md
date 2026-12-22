@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Task commits and WIP snapshots now exclude untracked slot dependencies and `.omr-lfs-*` leftovers while
+  respecting Git's default ignore file. New files in dependency directories with tracked content are still saved
+  unless Git already ignores them (#315).
+
+## [2.18.0] - 2026-12-22
+
 ### Added
 
 - **OpenCode v2: a built-in Anthropic capability score table.** The Artificial Analysis Intelligence Index v5.0.2
@@ -28,6 +36,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **OpenCode v2: the delegation depth guard now refuses a dispatch past `enforcement.maxDelegationDepth` in
+  `advisory` mode (the bundled default), not only in `enforced`. This is a behavior change.** By default
+  (`maxDelegationDepth: 1`), a subagent can no longer start another subagent through `subagent` or `delegate`; before,
+  it was warned and allowed. To opt out, set `enforcement.maxDelegationDepth: 2` (one more level) or `null` (no limit).
+  `off` and `/bypass on` still allow the dispatch, no other guard changes in `advisory` mode, and OpenCode v1 is
+  unchanged (it still warns) (#339).
+- **The bundled `anthropic` and `hybrid` presets move to Claude 5.6.** `anthropic` `medium` is now
+  `anthropic/claude-sonnet-5-6` and `heavy` `anthropic/claude-opus-5-6`; `hybrid` `heavy` is
+  `anthropic/claude-opus-5-6`. Their cost ratios stay 5x (`medium`) and 20x (`heavy`) on both hosts, and on OpenCode v2
+  they have no built-in capability score: the built-in tables below do not cover 5.6, because Artificial Analysis
+  publishes it only on Index v5.1, which it states is not directly comparable with v5.0.2. The `github-copilot` preset
+  is unchanged.
+- **`claude-opus-5-6` and `claude-sonnet-5-6` are adaptive-only.** A `thinking.budgetTokens` on them is ignored with a
+  warning, since Anthropic documents a 400 for thinking `enabled` and `disabled` on both.
 - **OpenCode v2: a built-in Anthropic cost table prices the tiers and `candidates` rungs that state no `costRatio`.**
   Source: Artificial Analysis Intelligence Index v5.0.2 cost per task at list price, fetched 2026-12-16, normalized
   to Haiku 5.5 medium = 1 (one decimal; high-effort runs include Claude Code's refusal fallback). Keyed by model
@@ -41,10 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tier name's default (1 / 5 / 20). A rung that is not the tier's own takes the table's value by its model and
   variant, else the tier's; the tier's own rung costs what the tier costs. The bundled `tiers.json` drops the
   `costRatio` of `anthropic.medium`, `anthropic.heavy` and `hybrid.heavy` (the Haiku tiers keep 1, the table's own
-  value), so on v2 the `anthropic` preset is 1 / 4.8 / 17.8 (was 1 / 5 / 20) and the protocol line shows
-  `@medium=claude-sonnet-5-5/high(4.8x) @heavy=claude-opus-5-5/xhigh(17.8x)`; `hybrid`'s `heavy` (Opus high) is 10.2
-  (was 20). The default escalation shapes stay the same: from `medium`, `anthropic` (4.8, 9.6, 27.4 > 19.2) and
-  `hybrid` (5, 10, 20.2 > 20) both give up on the cost ceiling after one `heavy` attempt. OpenCode v1 is unchanged: no
+  value); their Claude 5.6 models are not covered, so they keep 5 / 20 (above). On Claude 5.5 the same tiers price at
+  4.8 (Sonnet high), 17.8 (Opus xhigh) and 10.2 (Opus high). OpenCode v1 is unchanged: no
   table, 1 / 5 / 20. A `(model, variant)` that two tiers price differently only because of this version (the table,
   or a `candidates` list that 2.17.0 ignored) is a config notice, not an error: where exactly one side states its
   price, that price applies to both sides; otherwise each tier keeps its own. A difference that 2.17.0 prices (no
@@ -70,9 +90,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Task commits and WIP snapshots now respect the slot's Git excludes, keeping untracked dependencies and
-  `.omr-lfs-*` leftovers out of saved work. Changes to tracked files still count. New matching files are ignored
-  even in a directory with tracked files. The owner's checkout keeps its usual ignore rules (#315).
+- **Executor: `router_plan action=status` without `planId` in a session with no plan no longer tells the caller to
+  repeat the same call.** The refusal (`no plan for this session`) now says that `action=compile` starts a plan; an
+  unknown `planId` keeps the previous hint (#323).
+- **Executor: landing with a merge or cherry-pick in progress in the owner checkout names it.** It was reported as
+  `git merge failed (exit 128)` (or `dirty`). The landing is now refused as `merge-in-progress` or
+  `cherry-pick-in-progress` with the commands that finish or abandon the operation; a revert or a bisect in progress
+  still lands (#321).
+- **Docs: the OpenCode host allows two levels of subagents by default since 2.6.0 (it was one).** The host would let
+  `medium`, `heavy` and the built-in `general` agent dispatch one more level; the router's depth guard refuses it by
+  default (see Changed). The README and the configuration reference say so, and how to allow nesting (#339).
 
 ## [2.17.0] - 2026-12-11
 

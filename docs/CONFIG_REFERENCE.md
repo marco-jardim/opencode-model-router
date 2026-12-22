@@ -313,8 +313,8 @@ may contain instruction text or paths.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | `"off" \| "advisory" \| "enforced"` | `"advisory"` | Global enforcement mode. `off` disables enforcement guards and skips native-task verification. `advisory` warns on guard violations without blocking; `enforced` blocks them. Native-task verification annotates results in both advisory and enforced modes, subject to verification policy. The enabled `delegate` tool's gate, retries, escalation and effort bump run independently of this mode. |
-| `maxDelegationDepth` | `integer 1–32 \| null` | `1` | Deepest session a model-initiated dispatch may create; root/orchestrator = depth 0. `null` disables the depth guard. |
+| `mode` | `"off" \| "advisory" \| "enforced"` | `"advisory"` | Global enforcement mode. `off` disables enforcement guards and skips native-task verification. `advisory` warns on guard violations without blocking, except that on OpenCode v2 the [delegation depth guard](#delegation-depth) refuses; `enforced` blocks them. Native-task verification annotates results in both advisory and enforced modes, subject to verification policy. The enabled `delegate` tool's gate, retries, escalation and effort bump run independently of this mode. |
+| `maxDelegationDepth` | `integer 1–32 \| null` | `1` | Deepest session a model-initiated dispatch may create; root/orchestrator = depth 0. A dispatch past it is refused on OpenCode v2 in `advisory` and `enforced` (on v1, `advisory` only warns). `null` disables the depth guard. |
 | `envGate` | `string` | `"MODEL_ROUTER_ENFORCE"` | Name of the env var that overrides mode at runtime. See env-gate truth table below. |
 | `perTier` | `Record<string, "off" \| "advisory" \| "enforced">` | `{}` | Per-tier mode overrides. Keyed by tier name. Overrides base `mode` whenever the env gate is not `"1"` or `"0"` (unset, empty, or any other value). |
 | `guard` | object | see below | Request-level hard guards (caps, script controls, budget). |
@@ -325,27 +325,27 @@ may contain instruction text or paths.
 ### Delegation depth
 
 `enforcement.maxDelegationDepth` defaults to `1`: only orchestrators may
-dispatch in `enforced` mode; in the default `advisory` mode, deeper dispatches
-are warned rather than blocked. Set it to `2` to let a delegate dispatch one more level, or `null` to
+dispatch. Set it to `2` to let a delegate dispatch one more level, or `null` to
 disable the guard.
 
-A dispatch past the limit is **warned**, not blocked, in `advisory` mode (the
-bundled default), with a `[⚠ GUARD:delegation_depth]` banner. It is **refused** in
-`enforced` mode and ignored in `off`. To enforce the limit, set
-`enforcement.mode: "enforced"` or `MODEL_ROUTER_ENFORCE=1`.
+On OpenCode v2 a dispatch past the limit is **refused** in `advisory` mode (the
+bundled default) as well as in `enforced` mode, and ignored in `off`. This is the
+one guard that blocks in `advisory` mode. On OpenCode v1, `advisory` mode **warns**
+instead, with a `[⚠ GUARD:delegation_depth]` banner, and only `enforced` refuses.
 An `enforcement.perTier` entry for the caller's tier overrides `mode` when the
-env gate is not `"1"` or `"0"` (unset, empty, or any other value); an `advisory`
-entry keeps that tier warn-only. Other non-empty values produce a warning and
+env gate is not `"1"` or `"0"` (unset, empty, or any other value); only an `off`
+entry lets that tier through on v2 (on v1, an `advisory` entry keeps it warn-only).
+Other non-empty values produce a warning and
 fall through to config resolution. The env gate `MODEL_ROUTER_ENFORCE=1`
 overrides both to `enforced`, and `MODEL_ROUTER_ENFORCE=0` overrides both to `off`.
 
-For caller depth `d` and limit `max`, the advisory banner is:
+For caller depth `d` and limit `max`, the v1 advisory banner is:
 
 ```text
 [⚠ GUARD:delegation_depth] this session is at delegation depth ${d}; enforcement.maxDelegationDepth is ${max}. In enforced mode this dispatch would have been refused. Do not dispatch further subagents from this session; do that work yourself.
 ```
 
-The enforced refusal is:
+The refusal is:
 
 ```text
 [router] DELEGATION DEPTH LIMIT — this session is at delegation depth ${d}; enforcement.maxDelegationDepth is ${max}, so it cannot dispatch another subagent. Do this part of the work yourself and report the result; do not retry the dispatch.
@@ -357,13 +357,11 @@ The enforced refusal is:
 the guard unless the env gate forces enforcement; `/bypass` disables it on both
 dispatch paths.
 
-For accepted and deferred `delegate` results, the depth banner follows the producer
+The banner appears on OpenCode v1 only. For accepted and deferred `delegate` results, it follows the producer
 text and precedes the verification suffix or deferred footer. On unmet, safety-net
 and failure returns, it is appended last, after the router text and any forcing note.
-For native dispatch results, it precedes verification text on v1
-and follows it on v2. It is delivered once and is not part of the text graded by
-the verifier. V2 retains the host envelope when appending it (see
-[OpenCode v2 compatibility](./OPENCODE_V2.md#child-sessions-cancellation-and-verification)).
+For native dispatch results, it precedes verification text. It is delivered once and
+is not part of the text graded by the verifier.
 
 The guard covers the native `task` tool (including `task_id` resume and OpenCode 2
 background dispatches) and the `delegate` tool. Unknown depth caused by a backend
@@ -387,17 +385,21 @@ the default `build` agent, which has `task`; their depth is recorded at creator
 depth + 1, so their own dispatches are subject to the depth guard.
 
 **OpenCode 2 also has a host limit:** `experimental.subagent_depth` in the host's
-configuration defaults to `1`. When the router depth guard is enforced, the
-effective nesting limit is the **lower of the two limits**. Raising only
+configuration defaults to `2` since OpenCode 2.6.0 and to `1` before. The host default
+of `2` would let a depth-1 `medium`, `heavy` or built-in `general` agent dispatch one more
+level; the router refuses it at its own default of `1`. `fast` and the role agents are
+denied the `subagent` tool. The effective nesting limit is the **lower of the two limits**,
+so both must allow nesting: on 2.6.0 and later
+`enforcement.maxDelegationDepth: 2` is enough, and older hosts also need
+`experimental.subagent_depth: 2`. Raising only
 `enforcement.maxDelegationDepth` does not lift the host cap, and a top-level
 `subagent_depth` is not the v2 setting. The host cap still applies when the router
-only warns or is disabled. V2's `general` agent also needs an explicit `subagent`
-permission to dispatch at all. See the [host-proof handoff](./qa/depth-and-effort/phase-2.3.md#handoffs).
+guard is disabled. In the host proof on 2.0.22, V2's `general` agent also needed an
+explicit `subagent` permission to dispatch; on 2.6.4 it does not. See the [host-proof handoff](./qa/depth-and-effort/phase-2.3.md#handoffs).
 
 ```json
 {
   "enforcement": {
-    "mode": "enforced",
     "maxDelegationDepth": 2
   }
 }
@@ -1124,12 +1126,14 @@ table > the conventional default of its name (`fast` 1, `medium` 5, `heavy` 20, 
 - **Covered models:** the measured ones, as direct refs: `anthropic/claude-haiku-5-5`, `anthropic/claude-sonnet-5-5`,
   `anthropic/claude-opus-5-5` and `anthropic/claude-fable-5-2`, each optionally followed by a date (`-20260922`) or a
   name suffix (`-latest`). Any other version (`claude-opus-4-1`, `claude-sonnet-4-6`, `claude-fable-5-1`),
-  `github-copilot/*`, `openrouter/anthropic/*` and older ids such as `claude-3-5-sonnet` are not covered.
+  `github-copilot/*`, `openrouter/anthropic/*` and older ids such as `claude-3-5-sonnet` are not covered. Neither is
+  Claude 5.6 yet: Artificial Analysis publishes it only on Index v5.1, which it states is not directly comparable with
+  v5.0.2.
 - **Effort column:** the `variant` when it is one of `low|medium|high|xhigh|max` (case-sensitive), else the tier's
   `effort`. A rung has no `effort` of its own, so a rung is looked up by its `variant` only. Neither set: not covered.
-- **Bundled presets on v2:** `anthropic` resolves to `fast` 1 (Haiku medium, stated, equal to the table), `medium` 4.8
-  (Sonnet high), `heavy` 17.8 (Opus xhigh); `hybrid`'s `heavy` (Opus high) to 10.2. The other bundled presets state
-  their ratios and are unchanged.
+- **Bundled presets on v2:** `anthropic` resolves to `fast` 1 (Haiku medium, stated, equal to the table), `medium` 5
+  and `heavy` 20, and `hybrid`'s `heavy` to 20: their Sonnet and Opus 5.6 are not covered, so they take the name
+  defaults and have no capability score. The other bundled presets state their ratios and are unchanged.
 - **OpenCode v1:** the table is not used; every omitted `costRatio` is the name default, as before (`anthropic` 1 / 5 /
   20, `hybrid` heavy 20).
 - **Validation on v2:** a tier `costRatio` that is set must be a number > 0 (see [Validation](#validation)). The
@@ -1498,7 +1502,9 @@ See [PER_TURN_EFFORT.md](./PER_TURN_EFFORT.md) for how this meets Claude Code 2.
 The adaptive-only set is `isAdaptiveOnlyClaudeModel` in `src/router/protocol.ts`: the
 Anthropic models whose catalogue entry carries `rejects_disabled_thinking` in
 claude-code-wire-compat's 2.1.280 profile — `claude-opus-5-5`, `claude-fable-5`,
-`claude-fable-5-1` and `claude-mythos-5-1`. Neighbours are not in it: `claude-opus-5`
+`claude-fable-5-1` and `claude-mythos-5-1` — plus `claude-opus-5-6` and `claude-sonnet-5-6`, for which
+[Anthropic documents](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration) a 400
+for thinking `enabled` and `disabled`. Neighbours are not in it: `claude-opus-5`
 and `claude-mythos-5` still register a budget. Matching is exact on the model name
 (after any provider prefix, with dots read as dashes), optionally followed by a date
 stamp (`-YYYYMMDD`, or the Vertex `@YYYYMMDD` form) and a bracketed tag such as `[1m]`.
@@ -1511,15 +1517,15 @@ wire-compat catalogue records this as `rejects_disabled_thinking`), and a manual
 supplied thinking budget is **reported to be rejected with HTTP 400** — a report this
 repository has not reproduced (see [PER_TURN_EFFORT.md](./PER_TURN_EFFORT.md)). Effort
 on that model is expressed through `effort` / `output_config.effort`, never through a
-token budget. The bundled `anthropic` preset already points `@heavy` at
-`anthropic/claude-opus-5-5`, so a tier written as:
+token budget. The bundled `anthropic` preset points `@heavy` at
+`anthropic/claude-opus-5-6`, which is in the set too, so a tier written as:
 
 ```jsonc
 {
   "presets": {
     "anthropic": {
       "heavy": {
-        "model": "anthropic/claude-opus-5-5",
+        "model": "anthropic/claude-opus-5-6",
         "thinking": { "budgetTokens": 32000 }
       }
     }
@@ -1618,12 +1624,12 @@ shipped `tiers.json` that is **three tiers** now receiving the goal-oriented pro
 
 | Preset / tier | Model | Resolved style |
 |---|---|---|
-| `anthropic.heavy` | `anthropic/claude-opus-5-5` | `goal-oriented` |
+| `anthropic.heavy` | `anthropic/claude-opus-5-6` | `goal-oriented` |
 | `github-copilot.heavy` | `github-copilot/claude-fable-5-1` | `goal-oriented` |
-| `hybrid.heavy` | `anthropic/claude-opus-5-5` | `goal-oriented` |
+| `hybrid.heavy` | `anthropic/claude-opus-5-6` | `goal-oriented` |
 
 Everything else stays `prescriptive`, including `anthropic.medium`
-(`claude-sonnet-5-5` matches no pattern in the list) and all three `zai` tiers
+(`claude-sonnet-5-6` matches no pattern in the list) and all three `zai` tiers
 (no `glm-*` id matches a pattern either). To keep the previous wording on
 a strong-model tier, set `"promptStyle": "prescriptive"` on it — either in the preset or in
 an overrides file.
@@ -1821,8 +1827,9 @@ Changing the effective mode to `"enforced"` changes guard behaviour:
 
 - **Guards block.** A call that violates `readDraftCap`, `sameOpRetryCap`, `blockSelfScript`,
   `deliverableFirst`, `blockScriptWrites` or `budget` is refused instead of noted.
-- **The depth guard refuses.** Dispatches past `maxDelegationDepth` are refused
-  instead of warned (`null` disables this guard).
+- **The depth guard refuses (change on OpenCode v1 only).** On v1, dispatches past
+  `maxDelegationDepth` are refused instead of warned. On v2 they are already refused in
+  `advisory` mode. `null` disables this guard.
 - **`proportional.trivialBypass` starts mattering.** It only has an effect in `enforced`
   mode, where a task classified trivial is demoted back to advisory for that dispatch.
   The delegation-depth guard is explicitly exempt from this downgrade.

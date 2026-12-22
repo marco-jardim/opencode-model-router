@@ -21,6 +21,7 @@ const NOT_WIRED: Readonly<Record<string, string>> = {
   "session.compaction.delta": "a summary in progress",
   "session.compaction.failed": "the context is unchanged",
   "session.forked": "a new session, with no answers of its own",
+  "session.asset.removed": "a row of the session's file index (attachments, tool files); no message leaves the context",
 };
 
 describe("host events that take answers out of context (#108 slice 4)", () => {

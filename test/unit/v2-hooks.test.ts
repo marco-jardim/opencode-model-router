@@ -565,21 +565,30 @@ describe("OpenCode 2 hook adapter", () => {
     result: { output: { status, output: text }, content: `<subagent sessionID="leaf" state="${status}">\n${text}\n</subagent>` },
   });
 
-  it.each([{}, { background: true }, { sessionID: "previous" }])("propagates the real D5 refusal for dispatch options %j without mutating native input", async (options) => {
-    const f = await depthFixture("enforced");
-    const event = { ...depthCall(), input: { ...depthCall().input, ...options } };
-    const original = { ...event.input };
-    await expect(f.toolHooks["execute.before"](event)).rejects.toThrow(depthLimitMessage(1, 1));
-    expect(event.input).toEqual(original);
-    // These lifecycle facts, including parentID, seeded recordCreated: no backend lookup.
-    expect(f.get).not.toHaveBeenCalled();
-    const after = depthResult();
-    await f.toolHooks["execute.after"](after);
-    expect(after.result.output.output).toBe("Done");
-  });
+  it.each((["enforced", "advisory"] as const).flatMap((mode) =>
+    [{}, { background: true }, { sessionID: "previous" }].map((options) => ({ mode, options }))))(
+    "propagates the real D5 refusal in $mode mode for dispatch options $options without mutating native input", async ({ mode, options }) => {
+      const f = await depthFixture(mode);
+      const event = { ...depthCall(), input: { ...depthCall().input, ...options } };
+      const original = { ...event.input };
+      await expect(f.toolHooks["execute.before"](event)).rejects.toThrow(depthLimitMessage(1, 1));
+      expect(event.input).toEqual(original);
+      // These lifecycle facts, including parentID, seeded recordCreated: no backend lookup.
+      expect(f.get).not.toHaveBeenCalled();
+      const after = depthResult();
+      await f.toolHooks["execute.after"](after);
+      expect(after.result.output.output).toBe("Done");
+    });
 
-  it.each(["completed", "running"])("delivers the real advisory banner exactly once on a %s result", async (status) => {
-    const f = await depthFixture("advisory");
+  /** The v2 plugin no longer produces a banner (#339), so the adapter's banner channel is fed by a stand-in legacy hook. */
+  async function bannerFixture() {
+    const f = fixture();
+    await f.start({ "tool.execute.before": async (_: unknown, output: Record<PropertyKey, unknown>) => { output[DEPTH_BANNER] = depthAdvisoryBanner(1, 1); } });
+    return f;
+  }
+
+  it.each(["completed", "running"])("delivers a stashed banner exactly once on a %s result", async (status) => {
+    const f = await bannerFixture();
     await f.toolHooks["execute.before"](depthCall());
     const after = depthResult("call", status);
     const hostText = after.result.content;
@@ -594,11 +603,10 @@ describe("OpenCode 2 hook adapter", () => {
     const replay = depthResult("call", status);
     await f.toolHooks["execute.after"](replay);
     expect(replay.result.output.output).toBe("Done");
-    expect(f.get).not.toHaveBeenCalled();
   });
 
   it.each(["failed", "error", "interrupted"])("drops the advisory banner after a %s event, including replay", async (status) => {
-    const f = await depthFixture("advisory");
+    const f = await bannerFixture();
     await f.toolHooks["execute.before"](depthCall());
     const failed = { ...depthResult(), status };
     await f.toolHooks["execute.after"](failed);
@@ -622,13 +630,7 @@ describe("OpenCode 2 hook adapter", () => {
       if (request.system !== undefined) {
         graders++;
         const event = { ...depthCall("grader-task"), sessionID: sid };
-        if (mode === "enforced") await expect(f.toolHooks["execute.before"](event)).rejects.toThrow(depthLimitMessage(1, 1));
-        else {
-          await f.toolHooks["execute.before"](event);
-          const after = { ...depthResult("grader-task"), sessionID: sid };
-          await f.toolHooks["execute.after"](after);
-          expect(after.result.output.output.match(/GUARD:delegation_depth/g)).toHaveLength(1);
-        }
+        await expect(f.toolHooks["execute.before"](event)).rejects.toThrow(depthLimitMessage(1, 1));
         expect(f.get.mock.calls.some(([req]) => req.path.id === sid)).toBe(false);
       }
       return { sessionID: sid, text: '{"pass":true,"reasons":[]}' };
@@ -1104,6 +1106,17 @@ describe("OpenCode 2 hook adapter", () => {
     expect(await f.tools.delegate.execute({ prompt: "work" }, context)).toEqual({ content: "Tool result" });
     expect(execute.mock.calls[0]?.[1]).toMatchObject({ abort: context.signal, directory: "/project", worktree: "/project" });
     expect(within).toHaveBeenCalledWith(context, expect.any(Function));
+  });
+
+  it("a context rebuilt from a hook event refuses to call other tools", async () => {
+    const f = fixture();
+    const within = vi.fn(async (_context: any, run: any) => run());
+    await f.start({}, { withToolContext: within, applyChildSystem: vi.fn() });
+    await f.toolHooks["execute.before"]({ ...call, tool: "read", input: { path: "src/index.ts" } });
+    expect(within).toHaveBeenCalledOnce();
+    const context = within.mock.calls[0]![0];
+    expect(context).toMatchObject({ sessionID: call.sessionID, id: call.id });
+    expect(() => context.tool.call()).toThrow("[router] a context rebuilt from a hook event cannot call other tools");
   });
 
   it("bridges session lifecycle and emits narration warnings as synthetic transcript entries", async () => {

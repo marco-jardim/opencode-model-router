@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { validateConfig } from "../../src/router/config";
+import { applyTierDefaults, setConfigBuildHost, validateConfig } from "../../src/router/config";
 import type { RouterConfig } from "../../src/router/config";
 import { formatNotice, runAdvisor } from "../../src/routing/advisor";
 import type { AdvisorCatalogModel } from "../../src/routing/advisor";
@@ -44,7 +44,13 @@ const model = (id: string, cost: number): AdvisorCatalogModel => ({
   cost: [{ input: cost, output: cost * 5, cache: { read: 0, write: 0 } }],
   limit: { context: 1_000_000, output: 64_000 },
 });
-const CATALOG: AdvisorCatalogModel[] = [model("claude-sonnet-5-5", 3), model("claude-opus-5-5", 15), model("claude-haiku-4-5", 1)];
+const CATALOG: AdvisorCatalogModel[] = [
+  model("claude-sonnet-5-6", 3),
+  model("claude-opus-5-6", 15),
+  model("claude-sonnet-5-5", 3),
+  model("claude-opus-5-5", 15),
+  model("claude-haiku-4-5", 1),
+];
 
 /** The bundled `anthropic` preset as a config, with the medium tier's `costRatio` set to `ratio` (what a plugin update may change). */
 function configWith(shippedText: string, ratio: number | null): RouterConfig {
@@ -107,6 +113,21 @@ describe("the advisor's copy of the shipped tiers.json (QA-2.4-R2-11)", () => {
   afterEach(() => {
     seam.shipped = null;
     seam.reads = 0;
+  });
+
+  it("on v2, counts a table-priced tier (a 5.5 model, no stated costRatio) as bundled", () => {
+    const raw = JSON.parse(SHIPPED) as { presets: Record<string, Record<string, { model: string }>> };
+    raw.presets.anthropic!.medium!.model = "anthropic/claude-sonnet-5-5";
+    seam.shipped = JSON.stringify(raw);
+    setConfigBuildHost("v2");
+    try {
+      const cfg = configWith(seam.shipped, null);
+      applyTierDefaults(cfg);
+      expect(cfg.presets.anthropic!.medium!.costRatio).toBe(4.8);
+      expect(effortOnMedium(cfg)).toMatchObject({ bundledTier: true, notify: false });
+    } finally {
+      setConfigBuildHost(undefined);
+    }
   });
 
   it("is read once per loaded config, and again for a reloaded one", () => {

@@ -165,6 +165,11 @@ describe("v1: the text-only roles line (A28, D1)", () => {
     ["@fast=claude-haiku-5-5/medium(1x)", "@fast=claude-haiku-5-5/low(1x)"],
     ["@medium=claude-sonnet-5-5/high(5x)", "@medium=claude-sonnet-5-5/medium(5x)"],
   ] as const;
+  /** The two `anthropic` model names the Claude 5.6 upgrade changed after that, as `[current, previous]`; same length, nothing else differs. */
+  const MODELS_5_6 = [
+    ["@medium=claude-sonnet-5-6/", "@medium=claude-sonnet-5-5/"],
+    ["@heavy=claude-opus-5-6/", "@heavy=claude-opus-5-5/"],
+  ] as const;
 
   it.each([
     ["no routing block", null],
@@ -174,7 +179,7 @@ describe("v1: the text-only roles line (A28, D1)", () => {
     ["roles: {}", { roles: {} }],
     ["advisor disabled", { advisor: { enabled: false } }],
     ["classifier rules", { classifier: { backend: "rules" } }],
-  ] as const)("without an explicit routing.roles (%s) the whole output.system is 1fc94a3's output plus only the anthropic fast tier on Haiku 5.5 and the 2.6.0 fast/medium tier changes: one part with the pinned SHA-256", async (_name, routing) => {
+  ] as const)("without an explicit routing.roles (%s) the whole output.system is 1fc94a3's output plus only the anthropic fast tier on Haiku 5.5, the 2.6.0 fast/medium tier changes and the 5.6 medium/heavy models: one part with the pinned SHA-256", async (_name, routing) => {
     invalidateConfigCache();
     const { hooks, agentsCall } = await plugin(routing as Record<string, unknown> | null);
     const system = await turn(hooks);
@@ -182,10 +187,13 @@ describe("v1: the text-only roles line (A28, D1)", () => {
     // #77 deliberately moves rename to medium. Invert exactly that text delta
     // before checking the historical hash: NO other prompt byte may change.
     expect(system[0]).toContain("exists-check @medium→rename/impl-feature");
-    const unrename = (part: string) => part.replace("exists-check @medium→rename/impl-feature", "exists-check/rename @medium→impl-feature");
+    // the 5.6 upgrade: invert exactly those two model names as well
+    for (const [current] of MODELS_5_6) expect(system[0]!.split(current).length - 1).toBe(1);
+    const to55 = (part: string) => MODELS_5_6.reduce((text, [current, old]) => text.replace(current, old), part);
+    const unrename = (part: string) => to55(part).replace("exists-check @medium→rename/impl-feature", "exists-check/rename @medium→impl-feature");
     expect(system.map((part) => ({ sha256: sha(unrename(part)), length: part.length }))).toEqual([SYSTEM_PROMPT_2_6_0]);
     // 2.6.0 changed the bundled anthropic fast and medium tiers: invert exactly those two tier tokens and the output is the Haiku-low one again
-    for (const [current] of TIERS_2_6_0) expect(system[0]!.split(current).length - 1).toBe(1);
+    for (const [current] of TIERS_2_6_0) expect(to55(system[0]!).split(current).length - 1).toBe(1);
     const to250 = (part: string) => TIERS_2_6_0.reduce((text, [current, old]) => text.replace(current, old), unrename(part));
     expect(system.map((part) => ({ sha256: sha(to250(part)), length: to250(part).length }))).toEqual([SYSTEM_PROMPT_FAST_HAIKU]);
     // the bundled anthropic fast tier moved from Sonnet 5.5 to Haiku 5.5: invert exactly that one model name too and the output is 1fc94a3's again
