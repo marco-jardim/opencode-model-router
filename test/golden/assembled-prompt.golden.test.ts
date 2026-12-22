@@ -12,7 +12,7 @@ describe("assembled-prompt golden", () => {
   // Built as the unset host (and OpenCode v1) builds it: the per-tier defaults fill the bundled tiers that state no costRatio
   // (1x / 5x / 20x), so the original snapshots below stay pinned byte for byte.
   const base = bundledOnUnsetHost(raw);
-  // Built as on OpenCode v2: the built-in cost table prices those tiers (4.8x / 17.8x).
+  // Built as on OpenCode v2: the built-in cost table prices those tiers (the bundled 5.6 tiers are not covered: 5x / 20x).
   const v2 = bundledOnV2(raw);
 
   for (const { label, modelID } of [

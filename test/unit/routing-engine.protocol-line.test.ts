@@ -65,11 +65,27 @@ const ANTHROPIC_2_6_0_TIERS: ReadonlyArray<readonly [string, string]> = [
   ["@medium=claude-sonnet-5-5/high(5x)", "@medium=claude-sonnet-5-5/medium(5x)"],
 ];
 
+/**
+ * The `anthropic` medium and heavy tiers moved from Sonnet / Opus 5.5 to 5.6. The 5.5 D2 hashes are kept here: the lineage
+ * test below proves the current protocol is that text with only these two model ids changed.
+ */
+const ANTHROPIC_5_5_D2 = {
+  raw: "5d0a043b6c865b10563385fe4b50ca95a258cac7cd6dae477ad0ebb998c58847",
+  v2: "6725dbc85e24cb324dcb3edea4336aceeaa7a60fca2eb87fc75773ee8658509a",
+  chars: 3249,
+} as const;
+
+/** The two `anthropic` model ids the 5.6 upgrade changed, as `[current, previous]`. */
+const ANTHROPIC_5_6_MODELS: ReadonlyArray<readonly [string, string]> = [
+  ["claude-sonnet-5-6", "claude-sonnet-5-5"],
+  ["claude-opus-5-6", "claude-opus-5-5"],
+];
+
 const D2: Readonly<Record<string, { raw: string; rawChars: number; v2: string; v2Chars: number }>> = {
   anthropic: {
-    raw: "5d0a043b6c865b10563385fe4b50ca95a258cac7cd6dae477ad0ebb998c58847",
+    raw: "84ee7277f8aea16c6975d28ac6b7a427053e670b71b96679fed2571b977f9340",
     rawChars: 3249,
-    v2: "6725dbc85e24cb324dcb3edea4336aceeaa7a60fca2eb87fc75773ee8658509a",
+    v2: "2dbbe39b32d177f659ae78fbc713a4901e58864b438230fe5341fe103103f45b",
     v2Chars: 3249,
   },
   "hybrid-2": {
@@ -159,8 +175,14 @@ describe("D2 snapshot: raw protocol text (0.P.3)", () => {
 describe("D2 lineage: anthropic fast tier on Haiku 5.5", () => {
   it("the protocol is the 2.5.0 text with only the fast and medium tier tokens changed, and the Sonnet-era text with also the fast model name changed", () => {
     const cfg = shipped("anthropic");
-    const raw = buildDelegationProtocol(cfg);
-    const v2 = v2Instructions(raw);
+    const current56 = buildDelegationProtocol(cfg);
+    for (const [current] of ANTHROPIC_5_6_MODELS) expect(current56.split(current).length - 1).toBe(1);
+    const to55 = (text: string) => ANTHROPIC_5_6_MODELS.reduce((t, [current, old]) => t.replace(current, old), text);
+    const raw = to55(current56);
+    const v2 = to55(v2Instructions(current56));
+    expect(sha256(raw)).toBe(ANTHROPIC_5_5_D2.raw);
+    expect(raw).toHaveLength(ANTHROPIC_5_5_D2.chars);
+    expect(sha256(v2)).toBe(ANTHROPIC_5_5_D2.v2);
     for (const [current] of ANTHROPIC_2_6_0_TIERS) expect(raw.split(current).length - 1).toBe(1);
     const to250 = (text: string) => ANTHROPIC_2_6_0_TIERS.reduce((t, [current, old]) => t.replace(current, old), text);
     expect(sha256(to250(raw))).toBe(ANTHROPIC_FAST_HAIKU_LOW_D2.raw);
