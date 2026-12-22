@@ -1106,6 +1106,17 @@ describe("OpenCode 2 hook adapter", () => {
     expect(within).toHaveBeenCalledWith(context, expect.any(Function));
   });
 
+  it("a context rebuilt from a hook event refuses to call other tools", async () => {
+    const f = fixture();
+    const within = vi.fn(async (_context: any, run: any) => run());
+    await f.start({}, { withToolContext: within, applyChildSystem: vi.fn() });
+    await f.toolHooks["execute.before"]({ ...call, tool: "read", input: { path: "src/index.ts" } });
+    expect(within).toHaveBeenCalledOnce();
+    const context = within.mock.calls[0]![0];
+    expect(context).toMatchObject({ sessionID: call.sessionID, id: call.id });
+    expect(() => context.tool.call()).toThrow("[router] a context rebuilt from a hook event cannot call other tools");
+  });
+
   it("bridges session lifecycle and emits narration warnings as synthetic transcript entries", async () => {
     const f = fixture(); const lifecycle = vi.fn(async (_input: any) => {}); const dispose = vi.fn(async () => {});
     const cleanup = await f.start({
