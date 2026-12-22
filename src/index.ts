@@ -1098,6 +1098,8 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       tier: (typeof sid === "string" ? sessionStore.getTier(sid) : null) ?? undefined,
       env: process.env,
     }).mode,
+    // #339: one delegation level by default on v2; v1 is feature-frozen and keeps the advisory banner.
+    refuseInAdvisory: isV2Host,
     logger: routerWarn,
   });
   // State-changing executor actions require depth 0, even for an exactly bound plan child.

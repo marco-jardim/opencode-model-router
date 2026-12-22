@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **OpenCode v2: the delegation depth guard now refuses a dispatch past `enforcement.maxDelegationDepth` in
+  `advisory` mode (the bundled default), not only in `enforced`. This is a behavior change.** By default
+  (`maxDelegationDepth: 1`), a subagent can no longer start another subagent through `subagent` or `delegate`; before,
+  it was warned and allowed. To opt out, set `enforcement.maxDelegationDepth: 2` (one more level) or `null` (no limit).
+  `off` and `/bypass on` still allow the dispatch, no other guard changes in `advisory` mode, and OpenCode v1 is
+  unchanged (it still warns) (#339).
+
 - **OpenCode v2: a built-in Anthropic cost table prices the tiers and `candidates` rungs that state no `costRatio`.**
   Source: Artificial Analysis Intelligence Index v5.0.2 cost per task at list price, fetched 2026-12-16, normalized
   to Haiku 5.5 medium = 1 (one decimal; high-effort runs include Claude Code's refusal fallback). Keyed by model
@@ -77,9 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `git merge failed (exit 128)` (or `dirty`). The landing is now refused as `merge-in-progress` or
   `cherry-pick-in-progress` with the commands that finish or abandon the operation; a revert or a bisect in progress
   still lands (#321).
-- **Docs: the OpenCode host allows two levels of subagents by default since 2.6.0 (it was one).** With the router in
-  `advisory` mode, `medium`, `heavy` and the built-in `general` agent can therefore dispatch one more level and only get
-  the depth warning. The README and the configuration reference say so, and how to keep a single level (#339).
+- **Docs: the OpenCode host allows two levels of subagents by default since 2.6.0 (it was one).** The host would let
+  `medium`, `heavy` and the built-in `general` agent dispatch one more level; the router's depth guard refuses it by
+  default (see Changed). The README and the configuration reference say so, and how to allow nesting (#339).
 
 ## [2.17.0] - 2026-12-11
 
